@@ -175,8 +175,9 @@ class CodexView(TranscriptView):
     native_id: str
 
 
+# Codex still reports explicit edges. The stored-turn provenance flag is not part of its saved row format.
 _INDEX_FACT = tuple(field.name for field in fields(CodexFact)
-                    if field.name not in ('position', 'command', 'args', 'stop', 'ends_turn', 'native_turn'))
+                    if field.name not in ('position', 'command', 'args', 'stop', 'ends_turn', 'typed', 'turn_end_state', 'native_turn'))
 _INDEX_ENTRY = tuple(field.name for field in fields(Entry)
                      if field.name not in ('fact', 'offset', 'digest', 'chain', 'model', 'effort', 'review', 'primary'))
 

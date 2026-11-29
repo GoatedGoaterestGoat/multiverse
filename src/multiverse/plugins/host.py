@@ -62,6 +62,11 @@ STOP_SECONDS = 10.0  # a stopped worker has this long before its process group i
 SERVICES_STOP_SECONDS = 5.0  # a stopped worker waits this long for its services (a draining one waits until done)
 RESTART = "restart.json"  # state/plugins/host/: a request for the supervisor to drain and run the new code
 RESTART_WAIT = 20.0  # seconds refresh() waits to see the host back before it says the restart is under way
+# What this host's code publishes from agents' staged queues, recorded in status.json. Raise it when work that newer
+# code stages needs a host with that code: ask_older_host() asks a host recording less (or none: an mv2 from before)
+# to restart. 2: the rows Claude reports stored (TurnsStored); a host from before reads them as invalid and holds
+# the agent's queue behind them until it restarts (CTG-7).
+HOST_PROTOCOL = 2
 TIMEOUTS_PER_EVENT = 3  # a handler out of time on one event this many times is given up on for that event
 READ_LIMIT = 500  # events one journal read returns
 PAGES_PER_POLL = 4  # reads one poll may make, so handlers ahead of a stuck one keep going
@@ -136,6 +141,8 @@ def _recorded(root):
     running_code = value.get("code")
     if isinstance(running_code, dict) and all(isinstance(running_code.get(key), str) for key in ("source", "signature")):
         recorded["code"] = {key: running_code[key] for key in ("source", "signature")}
+    if type(value.get("protocol")) is int:
+        recorded["protocol"] = value["protocol"]
     if isinstance(value.get("workers"), dict):
         recorded["workers"] = {name: {"pid": info["pid"] if _is_pid(info.get("pid")) else None,
                                       "state": info["state"] if isinstance(info.get("state"), str) else "unknown",
@@ -638,9 +645,10 @@ def _write_status(root, started, workers, restarts, stopped, state="running", co
         path = host_directory(root) / "status.json"
         with _status_lock(root):
             previous, _ = _recorded(root)
-            kept = ("socket", "session", "pane", "server_identity") + (("code",) if code is None else ())
+            kept = ("socket", "session", "pane", "server_identity") + (("code", "protocol") if code is None else ())
             write(path, {**{key: previous[key] for key in kept if key in previous},
-                         **({"code": code} if code is not None else {}), "state": state, "pid": os.getpid(), "started_at": started, "updated_at": now(),
+                         **({"code": code, "protocol": HOST_PROTOCOL} if code is not None else {}),
+                         "state": state, "pid": os.getpid(), "started_at": started, "updated_at": now(),
                          "workers": {name: {"pid": process.pid,
                                             "state": "exited" if _exited(process) else "running",
                                             "restarts": len(restarts.get(name, []))}
@@ -805,9 +813,61 @@ def _restart_outcome(top, before):
             "plugins host stop, then mv2 plugins host start"}
 
 
-def refresh(root):
+def older(root):
+    """Whether the host of the tree `root` is in runs and would be restarted by refresh(): it runs this mv2's code
+    from before (another fingerprint), or records no code (an mv2 from before this check). False for a host of
+    another mv2, or none running."""
+    top = Path(root)
+    while universes.parent(top) is not None:
+        top = universes.parent(top)
+    if not running(top):
+        return False
+    running_code, current = _recorded(top)[0].get("code"), code()
+    return running_code is None or (running_code["source"] == current["source"] and running_code != current)
+
+
+def ask_older_host(root):
+    """Ask the host of the tree `root` is in to restart when it runs this mv2's code from before work this code
+    stages for it: it records a lower HOST_PROTOCOL, or none (an mv2 from before). Otherwise the agent's queue waits
+    behind work it can't publish until someone restarts it (CTG-7), as when an upgrade didn't go through mv2 update.
+
+    For an agent's report path, after its locks: one bounded read of status.json (never following a link or
+    waiting on it), at most one write of restart.json, the request refresh() writes, which the supervisor checks
+    every SUPERVISE_SECONDS; no process check, no fingerprint, no wait. A host of another mv2, one that records no
+    code (it doesn't read requests; mv2 update stops and starts it), one whose heartbeat is old, one restarting and
+    one already asked are left alone. Never raises; True when it asked."""
+    from .. import source
+    try:
+        top = Path(root)
+        while (parent := universes.parent(top)) is not None:
+            top = parent
+        directory = host_directory(top)
+        value = json.loads(trust.read_regular(directory / "status.json", raw=True))
+        recorded_code = value.get("code") if isinstance(value, dict) else None
+        if (not isinstance(recorded_code, dict) or recorded_code.get("source") != source()
+                or value.get("state") != "running" or value.get("restarting") is True
+                or not _is_pid(value.get("pid")) or not isinstance(value.get("started_at"), str)
+                or _age(value.get("updated_at", ""), unknown=float("inf")) > HEARTBEAT_SECONDS):
+            return False
+        protocol = value.get("protocol")
+        if type(protocol) is int and protocol >= HOST_PROTOCOL:
+            return False
+        request = directory / RESTART
+        if os.path.lexists(request):
+            return False
+        write(request, {"for": value["started_at"], "pid": value["pid"], "protocol": HOST_PROTOCOL,
+                        "requested_at": now()})
+        _log(top, f"asked the host to restart: work staged for it needs protocol {HOST_PROTOCOL}, it has "
+                  f"{protocol if type(protocol) is int else 1}")
+        return True
+    except Exception:
+        return False
+
+
+def refresh(root, *, force=False):
     """Restart the host of the tree `root` is in when it runs other code than this process: after mv2 update it
-    would keep the old code while its workers import new modules as they go, and fail (PR #32 review).
+    would keep the old code while its workers import new modules as they go, and fail (PR #32 review). With
+    `force` (mv2 plugins host restart), a host already on this code restarts too.
 
     A host that records its code is asked to restart (restart.json, naming that supervisor): its workers start no
     new handler call, and it waits, with no deadline, for every call of theirs still running, those past their limit
@@ -828,7 +888,7 @@ def refresh(root):
         if not running(top):  # a status file and a heartbeat: no plugin scan
             return {"state": "not_running", "universe": str(top)}
         running_code, current = _recorded(top)[0].get("code"), code()
-        if running_code == current:
+        if running_code == current and not force:
             return {"state": "current", "universe": str(top)}
         if running_code is not None and running_code["source"] != current["source"]:
             return {"state": "other", "universe": str(top), "reason": f"it runs the mv2 in {running_code['source']}"}

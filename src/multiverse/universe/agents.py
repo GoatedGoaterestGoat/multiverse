@@ -855,22 +855,26 @@ def stage_before_boundary(agent_dir, stage):
 
 
 def _admit_report_batches(agent_dir, facts, prompt_batch, turn_batch, binding):
+    from ..harnesses.types import TurnsStored
     from ..runtime import prompt_events
 
-    prepared = []
+    prepared, stored = [], False
+    prior_gap = facts.get('turn_gap')
     if prompt_batch is not None:
         native_id, transitions = prompt_batch
         prepared.append(prompt_events.prepare_native_batch(agent_dir, facts, native_id, transitions,
                                                            warn_prompt_scope=True, properties=binding))
     if turn_batch is not None:
         root, native_id, transitions = turn_batch
-        prepared.append(prompt_events.prepare_native_batch(agent_dir, facts, native_id, transitions, root=root,
-                                                           properties=binding))
-    deferred = False
+        batch = prompt_events.prepare_native_batch(agent_dir, facts, native_id, transitions, root=root,
+                                                   properties=binding, track_turn_gap=True)
+        prepared.append(batch)
+        stored = batch is not None and any(isinstance(edge, TurnsStored) for edge in transitions)
+    deferred = facts.get('turn_gap') != prior_gap
     for batch in prepared:
         if batch is not None:
             deferred = _admit_native_batch(agent_dir, facts, *batch, blocking=False) or deferred
-    return deferred
+    return deferred, stored
 
 
 def mutate_runtime(agent_dir, launch_id, changes_for, *, create_parent=False, blocking=True, status_observed=False,
@@ -893,7 +897,8 @@ def mutate_runtime(agent_dir, launch_id, changes_for, *, create_parent=False, bl
         data = _recover_session_event_locked(agent_dir, data, binding)
         staged_statuses = _stage_status_intents(agent_dir, data, blocking=False, maximum=8)
         deferred_session = _reserve_missing_session(agent_dir, data, binding, lineage=lineage)
-        deferred = _admit_report_batches(agent_dir, data, prompt_batch, turn_batch, binding) or deferred_session
+        deferred, stored = _admit_report_batches(agent_dir, data, prompt_batch, turn_batch, binding)
+        deferred = deferred or deferred_session
         changes = changes_for(data)
         if changes is not None:
             before = data.get("status")
@@ -974,6 +979,10 @@ def mutate_runtime(agent_dir, launch_id, changes_for, *, create_parent=False, bl
         from ..plugins import events, projection_wake
 
         if (root := events.root_of(agent_dir)) is not None:
+            if stored or any(map(prompt_events.legacy_idle, staged_statuses)):
+                from ..plugins import host
+
+                host.ask_older_host(root)
             projection_wake.wake(root, tree=True)
     if ended:
         # The turn ended a focus: tell the agent about messages it held, after the lock.

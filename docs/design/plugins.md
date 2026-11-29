@@ -428,7 +428,7 @@ caller can forget one:
 | `prompt.opened` | core's prompt ledger, when a harness's waiting prompt can first be listed: reported by the adapter, or found by a read of the listing (1.21; see [waiting prompts](waiting-prompts.md)) | id, kind, requires_waiting |
 | `prompt.closed` | core's prompt ledger, when that prompt ends: reported by the adapter, before a status change away from `waiting`, or at its launch's or conversation's end | id, kind, state, cause (as `prompt_result()` gives them then) |
 | `agent.prompt` | `runtime/prompts.py`, when an answer mv2 sent changes outcome | id, kind, tool, caller, state, cause; `outcome` (the same as state, until 2.0); never the prompt's text or the answer |
-| `turn.started`, `turn.joined`, `turn.ended` | core's ledger, from the adapter's turn edges (1.21; see [turn events](transcript-protocols.md#turn-events)) | turn, kind, ref, generation, resolved; on a start or join source (person, mv2 or harness) and message (the mv2 message ID); first_task on a start; state on an end |
+| `turn.started`, `turn.joined`, `turn.ended` | core's ledger, from the adapter's turn edges or, for a harness whose rows core groups, from the rows it reports stored (1.21; see [turn events](transcript-protocols.md#turn-events)) | turn, kind, ref, generation, resolved; on a start or join source (person, mv2 or harness) and message (the mv2 message ID); first_task on a start; state on an end |
 | `PLUGIN.*` | `mv.events.emit` from a plugin | anything JSON (namespaced to its name) |
 
 Moving or removing a whole subverse records nothing in its own journal, which
@@ -549,7 +549,14 @@ So the host is a general **supervisor** for plugins' long-running work:
   of mv2's files), and `mv2 plugins migrate --apply`, the step every updater
   runs with the code it just installed, asks it to restart when that differs
   (`restart.json`, naming the supervisor it is for, so a request left from an
-  earlier one never restarts a later host). The supervisor then drains its
+  earlier one never restarts a later host). Its status also records the
+  protocol of what it publishes from agents' staged queues (`HOST_PROTOCOL`),
+  and code that stages work an older host can't publish asks that host for the
+  same restart, so an upgrade made without `mv2 update`, such as a `git pull`,
+  doesn't leave an agent's events held until someone restarts the host (CTG-7).
+  The check is one bounded read of its status and at most one write, for an
+  agent's report path. `mv2 plugins host restart` asks for it by hand, and a
+  dry-run `mv2 plugins migrate` says it would. The supervisor then drains its
   workers: each starts no new handler call, not even another handler's of the
   same event, and the host waits, with no deadline, for every handler call
   still running, those past their limit too (a timeout never stops a call's

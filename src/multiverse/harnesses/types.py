@@ -19,7 +19,7 @@ EFFECTS: Mapping[str, Effect] = {
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
-        'project_turn_event', 'turn_cursor_projection',
+        'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
         'models', 'model_names', 'check_model', 'run_options', 'display_pane', 'slash_commands', 'slash_result',
         'waiting_prompts', 'prompt_outcome', 'queued_prompts',
     ), 'observe'),
@@ -649,9 +649,11 @@ class RowFact:
     args: str | None = None
     stop: str | None = None
     ends_turn: bool = False
+    turn_end_state: Literal['finished', 'interrupted', 'error'] | None = None
     at: str | None = None
     size: int = 0
     preview: str = ''
+    typed: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -739,7 +741,43 @@ class TurnEnded:
     state: Literal['finished', 'interrupted', 'error', 'unknown']
 
 
-TurnTransition = TurnStarted | TurnJoined | TurnEnded
+@dataclass(frozen=True, kw_only=True)
+class TurnsStored:
+    """Bounded metadata for the newly stored rows of one native conversation."""
+    through: str
+    command_ending: Literal['finished', 'interrupted', 'error'] | None = None
+    ending: Literal['finished', 'interrupted', 'error'] | None = None
+    attempts: Mapping[str, str] = field(default_factory=dict)
+    task: str | None = None
+    since: str | None = None
+    first: str | None = None
+    starting: bool = False
+    reload: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class StoredTurnRow:
+    """One row on the current history, selected by its position in storage order."""
+    position: str
+    nearest: str | None
+    ref: str | None
+    label: str
+    anchor: str | None
+    typed: bool = False
+    names_command: bool = False
+    ends_turn: bool = False
+    turn_end_state: Literal['finished', 'interrupted', 'error'] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class StoredTurnRange:
+    """Proved history rows in the requested range, in history order."""
+    through: str
+    rows: tuple[StoredTurnRow, ...]
+    stale: bool = False
+
+
+TurnTransition = TurnStarted | TurnJoined | TurnEnded | TurnsStored
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -758,6 +796,10 @@ class TurnEventProvider(Protocol):
                                reader: TranscriptReader | None = None) -> tuple[TurnCursorProjection, ...] | None: ...
 
     def transcript_index(self, session: SessionHandle, *, reader: TranscriptReader | None = None) -> bool | None: ...
+
+    def stored_turn_rows(self, session: SessionHandle, after: str | None, through: str | None, *,
+                         since: str | None = None, first: str | None = None,
+                         reader: TranscriptReader | None = None) -> StoredTurnRange | None: ...
 
 
 @dataclass(frozen=True, kw_only=True)

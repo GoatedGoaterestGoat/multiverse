@@ -19,7 +19,7 @@ from typing import Any
 from .. import harnesses
 from ..harnesses.transcript_groups import turn_anchors
 from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptRowsChanged, TurnCursorProjection,
-                              TurnProjection,
+                              StoredTurnRange, StoredTurnRow, TurnProjection,
                               normalize_session_id)
 from ..plugins.access import Denied
 from ..plugins.agent_files import AgentGone
@@ -52,6 +52,10 @@ class Unavailable(ValueError):
 class Retry(Unavailable):
     def __init__(self, reason='Transcript identity is changing; retry shortly'):
         super().__init__(reason, retry=True)
+
+
+class _OwnershipBusy(Retry):
+    """A concurrent snapshot or claimant holds the conversation ownership lock."""
 
 
 class _ReadDeadline(Retry):
@@ -181,7 +185,7 @@ def _namespace(root):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Retry('Native conversation ownership is updating; retry shortly') from None
+            raise _OwnershipBusy('Native conversation ownership is updating; retry shortly') from None
         try:
             yield
         finally:
@@ -425,6 +429,7 @@ def _validate_view(view):
         if (not isinstance(row, RowFact) or not isinstance(row.position, str) or not row.position
                 or row.position in positions or not isinstance(row.size, int) or isinstance(row.size, bool)
                 or row.size < 0 or not isinstance(row.kind, str) or not isinstance(row.label, str)
+                or type(row.typed) is not bool or row.turn_end_state not in (None, 'finished', 'interrupted', 'error')
                 or (row.ref is not None and not isinstance(row.ref, str))):
             raise Unavailable('The harness returned invalid transcript rows', state='error')
         positions.add(row.position)
@@ -970,6 +975,68 @@ def _indexed_turn_references(snapshot, selected, transitions):
                                    generation=generation, kind=proof.kind))
     snapshot.reader.check()
     return _TurnRead(snapshot, generation, None, tuple(ready), pending_rows)
+
+
+def stored_turn_rows(root, directory, storage, after, through, *, since=None, first=None,
+                     deadline, indexed_only=False):
+    """Read the current history's rows within the proved storage-order range."""
+    while True:
+        try:
+            snap = _snapshot(root, directory, allow_navigation=True, reconcile=False, deadline=deadline)
+            break
+        except _OwnershipBusy:
+            if not indexed_only:
+                raise
+            # An indexed lookup can absorb brief namespace contention without a cold worker.
+            time.sleep(max(0, min(.01, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                raise _ReadDeadline() from None
+    if (storage.home is None or any(getattr(storage, field) != getattr(snap.session, field)
+                                   for field in ('agent_id', 'harness', 'workspace', 'launch_id'))):
+        return None
+    generation = _generation(storage)
+    session = _selected_session(snap, generation)
+    if native.adapter_hook(snap.adapter, 'stored_turn_rows') is not None:
+        bounds = {'first': first} if first is not None else {}
+        result = _provider(snap, 'stored_turn_rows', session, after, through, since=since, **bounds)
+        if result is not None:
+            if (not isinstance(result, StoredTurnRange) or not result.through
+                    or through is not None and result.through != through or not isinstance(result.rows, tuple)
+                    or type(result.stale) is not bool or result.stale and result.rows
+                    or any(not isinstance(row, StoredTurnRow) or type(row.typed) is not bool
+                           or row.turn_end_state not in (None, 'finished', 'interrupted', 'error')
+                           for row in result.rows)):
+                raise Unavailable('The harness returned invalid stored turn rows')
+            return result, generation, snap.universe_id
+    if indexed_only:
+        raise TurnIndexRequired
+    loaded = _load(root, directory, generation=generation, snapshot=snap)
+    if through is None:
+        through = loaded.view.tip
+    if through is None:
+        return None
+    stop = loaded.refs.get(through)
+    bounds = [loaded.refs.get(ref) for ref in (after, since) if ref is not None]
+    if first is not None:
+        begin = loaded.refs.get(first)
+        bounds.append(None if begin is None else begin - 1)
+    if stop is None or None in bounds:
+        return None
+    start = max(bounds, default=-1)
+    if stop < start:
+        return StoredTurnRange(through=through, rows=(), stale=True), generation, snap.universe_id
+    rows = []
+    facts = loaded.view.rows
+    for index, label, anchor in turn_anchors((index, facts[index].label) for index in loaded.view.history):
+        snap.reader._check_deadline()
+        if start < index <= stop:
+            row = facts[index]
+            rows.append(StoredTurnRow(position=row.position, nearest=loaded.nearest[index], ref=row.ref,
+                                      label=label, anchor=facts[anchor].ref if anchor is not None else None,
+                                      typed=row.typed, names_command=bool(row.command), ends_turn=row.ends_turn,
+                                      turn_end_state=row.turn_end_state))
+    snap.reader.check()
+    return StoredTurnRange(through=through, rows=tuple(rows)), generation, snap.universe_id
 
 
 def _turn_boundary(loaded, groups, anchor, *, before=False):
