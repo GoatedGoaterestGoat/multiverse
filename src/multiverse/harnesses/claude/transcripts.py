@@ -415,8 +415,10 @@ class Transcript:
         step()
         blobs.append(('history', encode(list(analysis.history.rows))))
         step()
+        # labels' state past the last row: a proof of an append labels its rows on from it (label_row).
         header = {'schema': ROW_SCHEMA, 'derivation': ROW_DERIVATION, 'path': str(self.path), 'inode': snap.inode,
                   'offset': snap.offset, 'prefix': snap.prefix, 'chain': snap.chain, 'rows': len(entries),
+                  'state': analysis.state,
                   'sections': [[name, len(blob), hashlib.sha256(blob).hexdigest()] for name, blob in blobs]}
         data = json.dumps(header, separators=(',', ':')).encode() + b'\n' + b''.join(blob for _, blob in blobs)
         return data if len(data) <= ROW_STORE_BYTES else None
@@ -614,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 6
+ROW_DERIVATION = 7
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1102,92 +1104,132 @@ COMMAND_OUTPUT = ('<local-command-stdout>', '<local-command-stderr>', '<local-co
 CAVEAT = '<local-command-caveat>'  # the first of the user rows Claude stores a local command as (2.1.332: /reload-plugins)
 
 
-def labels(entries, check=None):
-    """(label, source) for each entry, by Claude's rules (docs/design/transcript-protocols.md, Labels)."""
-    out, seen, command, span = [], set(), None, False  # command: the promptId of the latest typed command
-    caveat = None  # (promptId, ref) of the local command a caveat opened: its '<command-name>' row is its output
-    outputs = set()  # the refs of command output rows: a meta row under one is the command's report (/context's)
-    opened = None  # in a span: the promptId of Claude's own command there (its /compact), whose rows are its own
-    tick = ticker(check)
+class LabelState:
+    """What labels' rules carry from one row to the next: the promptIds seen, the latest typed command's promptId, the
+    (promptId, ref) of the local command a caveat opened, the refs of command output rows, whether a compaction's span
+    is open, and the promptId of Claude's own command in it. `scalars` is what a saved row index keeps of it; the
+    rest is the rows' own saved fields (their promptIds, and which are command output)."""
+    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span')
+
+    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False):
+        self.seen = set() if seen is None else seen
+        self.outputs = set() if outputs is None else outputs
+        self.command, self.caveat, self.opened, self.span = command, caveat, opened, span
+
+    def scalars(self):
+        return {'command': self.command, 'caveat': list(self.caveat) if self.caveat else None, 'opened': self.opened,
+                'span': self.span}
+
+
+def label_row(item, state):
+    """(label, source) of one entry, after the rows `state` carries, by Claude's rules (docs/design/transcript-
+    protocols.md, Labels); `state` moves on past it. The one rule for every row: labels() and a saved index's
+    proof of an append both use it."""
+    label, source = 'meta', None
+    new = item.prompt_id is not None and item.prompt_id not in state.seen
+    if item.kind == 'system/compact_boundary':
+        label, state.span = 'compaction', True
+        state.caveat = state.opened = None  # nothing before the boundary pairs with what the compaction stored
+    elif state.span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
+                         or item.tool_result and item.tool_use_result):
+        state.span = False  # the first real row ends what a compaction stored
+    if label == 'compaction':
+        pass
+    elif item.summary:
+        label = 'compaction'
+    elif item.kind == 'user':
+        # Where Claude stores a local command as user rows, its caveat is its first row: the command, whatever its
+        # origin (a command mv2 runs has it stamped); the '<command-name>' row after it is its output, matched by
+        # promptId or by the caveat being its parent (2.1.332 stores /clear's caveat with no promptId, and its
+        # name row with another or none). So in a compaction's span too, where Claude's own caveat opens its
+        # /compact's turn; but where the typed /compact row was stored before the boundary (2.1.288 to 2.1.318),
+        # its caveat, name row and output there carry its promptId and are its output, one turn.
+        if item.mark == 'caveat' and item.meta and state.span and item.prompt_id is not None and item.prompt_id == state.command:
+            label, state.opened = 'command_output', item.prompt_id
+        elif item.mark == 'caveat' and item.meta:
+            label, state.command = 'command', item.prompt_id
+            state.caveat = (item.prompt_id, item.ref)
+            if state.span:
+                state.opened = item.prompt_id
+        elif item.mark == 'command-name' and state.caveat is not None and (
+                item.prompt_id is not None and item.prompt_id == state.caveat[0]
+                or item.parent is not None and item.parent == state.caveat[1]):
+            label = 'command_output'
+        elif item.origin:
+            label, source = 'prompt', item.origin
+        elif item.tool_result:
+            label = 'compaction' if state.span else 'tool_result'
+        elif state.span and item.mark == 'command-name':
+            # In a span, a name row is Claude's own command's only under its caveat, or under its typed row from
+            # before the boundary; a command a compaction installed has neither, and is part of what it installed.
+            label = 'command_output' if state.opened is not None and item.prompt_id == state.opened else 'compaction'
+        elif state.span and item.mark == 'output':
+            label = 'command_output' if state.opened is not None and item.prompt_id == state.opened else 'compaction'
+            if label == 'command_output':
+                state.span = False  # a manual compaction's /compact output is the last row Claude writes for it
+        elif item.mark in ('output', 'caveat') or item.mark == 'command-name' and item.prompt_id == state.command:
+            label = 'command_output'
+        elif item.mark == 'command-name':
+            label, state.command = 'command', item.prompt_id
+        elif item.mark in ('slash', 'compact') and new and not item.meta:
+            label, state.command = 'command', item.prompt_id
+        elif item.meta and item.parent is not None and item.parent in state.outputs:
+            label = 'command_output'
+        elif item.companion or item.mark == 'interrupted' or item.meta:
+            label = 'injected'
+        elif state.span:
+            label = 'compaction'
+        elif new:
+            label = 'prompt'  # a Claude without origin: a new promptId with content, not meta, not a command
+        else:
+            label = 'injected'
+    elif item.kind == 'attachment':
+        label = 'mid_turn' if item.attachment == 'queued_command' and item.command_mode == 'prompt' else 'injected'
+        source = item.origin if label == 'mid_turn' else None
+    elif item.kind == 'system/local_command':
+        label = 'command_output' if item.mark in ('output', 'caveat') else 'command'  # a system caveat is output
+    elif item.kind == 'assistant':
+        label = 'compaction' if state.span else 'response'
+    if item.prompt_id:
+        state.seen.add(item.prompt_id)
+    if label == 'command_output' and item.ref:
+        state.outputs.add(item.ref)
+    return label, source
+
+
+def labels(entries, check=None, end=None):
+    """(label, source) for each entry, by label_row. `end` gets the state's scalars past the last entry, for the saved
+    row index (LabelState.scalars)."""
+    out, state, tick = [], LabelState(), ticker(check)
     for item in entries:
         if tick is not None:
             tick()
-        label, source = 'meta', None
-        new = item.prompt_id is not None and item.prompt_id not in seen
-        if item.kind == 'system/compact_boundary':
-            label, span = 'compaction', True
-            caveat = opened = None  # nothing before the boundary pairs with what the compaction stored
-        elif span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
-                       or item.tool_result and item.tool_use_result):
-            span = False  # the first real row ends what a compaction stored
-        if label == 'compaction':
-            pass
-        elif item.summary:
-            label = 'compaction'
-        elif item.kind == 'user':
-            # Where Claude stores a local command as user rows, its caveat is its first row: the command, whatever its
-            # origin (a command mv2 runs has it stamped); the '<command-name>' row after it is its output, matched by
-            # promptId or by the caveat being its parent (2.1.332 stores /clear's caveat with no promptId, and its
-            # name row with another or none). So in a compaction's span too, where Claude's own caveat opens its
-            # /compact's turn; but where the typed /compact row was stored before the boundary (2.1.288 to 2.1.318),
-            # its caveat, name row and output there carry its promptId and are its output, one turn.
-            if item.mark == 'caveat' and item.meta and span and item.prompt_id is not None and item.prompt_id == command:
-                label, opened = 'command_output', item.prompt_id
-            elif item.mark == 'caveat' and item.meta:
-                label, command = 'command', item.prompt_id
-                caveat = (item.prompt_id, item.ref)
-                if span:
-                    opened = item.prompt_id
-            elif item.mark == 'command-name' and caveat is not None and (
-                    item.prompt_id is not None and item.prompt_id == caveat[0]
-                    or item.parent is not None and item.parent == caveat[1]):
-                label = 'command_output'
-            elif item.origin:
-                label, source = 'prompt', item.origin
-            elif item.tool_result:
-                label = 'compaction' if span else 'tool_result'
-            elif span and item.mark == 'command-name':
-                # In a span, a name row is Claude's own command's only under its caveat, or under its typed row from
-                # before the boundary; a command a compaction installed has neither, and is part of what it installed.
-                label = 'command_output' if opened is not None and item.prompt_id == opened else 'compaction'
-            elif span and item.mark == 'output':
-                label = 'command_output' if opened is not None and item.prompt_id == opened else 'compaction'
-                if label == 'command_output':
-                    span = False  # a manual compaction's /compact output is the last row Claude writes for it
-            elif item.mark in ('output', 'caveat') or item.mark == 'command-name' and item.prompt_id == command:
-                label = 'command_output'
-            elif item.mark == 'command-name':
-                label, command = 'command', item.prompt_id
-            elif item.mark in ('slash', 'compact') and new and not item.meta:
-                label, command = 'command', item.prompt_id
-            elif item.meta and item.parent is not None and item.parent in outputs:
-                label = 'command_output'
-            elif item.companion or item.mark == 'interrupted' or item.meta:
-                label = 'injected'
-            elif span:
-                label = 'compaction'
-            elif new:
-                label = 'prompt'  # a Claude without origin: a new promptId with content, not meta, not a command
-            else:
-                label = 'injected'
-        elif item.kind == 'attachment':
-            label = 'mid_turn' if item.attachment == 'queued_command' and item.command_mode == 'prompt' else 'injected'
-            source = item.origin if label == 'mid_turn' else None
-        elif item.kind == 'system/local_command':
-            label = 'command_output' if item.mark in ('output', 'caveat') else 'command'  # a system caveat is output
-        elif item.kind == 'assistant':
-            label = 'compaction' if span else 'response'
-        if item.prompt_id:
-            seen.add(item.prompt_id)
-        if label == 'command_output' and item.ref:
-            outputs.add(item.ref)
-        out.append((label, source))
+        out.append(label_row(item, state))
+    if end is not None:
+        end.update(state.scalars())
     return out
+
+
+def typed(item, label):
+    """Whether a row was typed in the terminal: a prompt with the person's origin, or a command with none (a typed
+    local command's first row, a typed /compact)."""
+    return item.origin in ('composer', 'human') or (
+        label == 'command' and item.origin in (None, 'engine'))
+
+
+def turn_end_state(item):
+    """How a native turn-end marker ended its turn: finished for Claude's turn_duration row, interrupted for its
+    interruption row (an Esc); None for any other row."""
+    if item.kind == 'system/turn_duration':
+        return 'finished'
+    if item.kind == 'user' and item.mark == 'interrupted':
+        return 'interrupted'
+    return None
 
 
 def ends_turn(item):
     """A native turn-end marker: Claude's turn_duration row, or its interruption row."""
-    return item.kind == 'system/turn_duration' or item.kind == 'user' and item.mark == 'interrupted'
+    return turn_end_state(item) is not None
 
 
 @dataclass(frozen=True)
@@ -1430,6 +1472,7 @@ class Analysis:
     context: frozenset     # entry indexes in context
     version: int           # rises when the history changes other than by growing at its end
     epoch: int = 0         # the index's epoch these rows were read in (Transcript._reset starts a new one)
+    state: dict | None = None  # labels' state past the last row (LabelState.scalars), saved with the index
 
 
 def _on_history(history):
@@ -1452,7 +1495,8 @@ def analyse(index, tip=None, check=None):
         return cached[1]
     step = check if check is not None else (lambda: None)
     step()
-    labelled = tuple(labels(entries, check))
+    state = {}
+    labelled = tuple(labels(entries, check, state))
     step()
     history = walk(entries, tip, labelled, check)
     step()
@@ -1470,7 +1514,7 @@ def analyse(index, tip=None, check=None):
     version = next(_versions) if rewritten else getattr(index, 'history_version', 0)
     if tip is None:
         index.history_version, index.history_refs, index.history_rewrites = version, refs, index.rewrites
-    result = Analysis(len(entries), labelled, history, on, context, version, epoch)
+    result = Analysis(len(entries), labelled, history, on, context, version, epoch, state)
     index.analysis = (key, result)
     return result
 

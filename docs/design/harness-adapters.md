@@ -1663,7 +1663,7 @@ Core gives each delivery attempt its own message ID (the adapter sets
 `delivery_attempt_ids`), so the tag's `id=`, the frame's `msg_id` and a receipt
 all name one attempt, and a retry is a new one. When the message's row enters the
 conversation, the mod writes `claude-receipts/<id>.json` in the agent's
-directory. When Claude refuses its submit, or doesn't store the row within five
+directory, naming the row and its launch and conversation. When Claude refuses its submit, or doesn't store the row within five
 seconds while idle (idle as the mod has seen it: after a load, a hot reload
 included, it knows of no turn until one starts or ends, so a session just loaded,
 perhaps mid-turn, never times a message out) or by the end of a turn that
@@ -1867,99 +1867,92 @@ leaves `waiting` core can ask `prompt_outcome` in its metadata-only mode, which 
 only that record and says `closed` only when the record is this launch's and
 conversation's, never from Claude's transcript.
 
-Turn events go the same way (`--turn-events-json`), from the rows Claude stores
-(`session.append`, with each row's id) and its turn hooks, grouped as the transcript
-reader groups rows. A user row with an origin opens a prompt turn; so does one with
-none that is neither meta, nor marked as a command, its output, a `/compact` or an
-interruption, nor in an automatic compaction's span (from its `session.compact`
-returning, until the next stamped row, reply or tool result, which is itself counted
-outside it, or the user stdout row of a command a caveat opened in the span), as the
-reader counts it; a manual compaction's span ends with its
-`/compact`'s output, which Claude writes before `session.compact` returns, and a
-compaction that fails or has nothing to compact stores no boundary, so neither leaves one. The reader also
-wants such a row's `promptId` to be new, which an append doesn't show; on Claude
-Code 2.1.332 the only rows with no origin that reach it as a prompt or a command are a
-typed local command's, and a native compaction's own rows never reach it. A prompt row
-is stored just before `turn.start`, which starts the turn under that row's id; a
-`turn.start` with no new row continues the last turn, which then ends again. Claude
-can store several such rows before one `turn.start`, as it does for follow-ups queued
-behind a turn: each is a turn of its own, started in the order stored, and each but
-the last ends finished before the next one's start, naming its last row (its own, or
-one stored with it before the next, such as hook context, but never a `/compact`, a caveat
-or a `<command-name>` row, which the reader puts in a command turn of its own), once that
-row is in the file, as for any end. An end is proved in its own conversation's file, named after its
-session beside the current one, so an end a `/clear` overtakes is still proved there;
-one no read proved, its conversation since moved on, names its last noted row. The `turn.start` waits, up to 2 s, for an opener row whose
-append is still running, so its start goes in its place; one noted after that is
-never a turn. Such rows a conversation stored and never took in before a `/clear`
-are still its turns: each starts under it, each but the last ends finished, naming
-its last noted row since the old file is no longer read, and the last is left for
-core to end at the switch. The move itself (`--native-session-id`) goes only once
-those edges and its prompt events have reached core, at most an end's bound and
-every try a report gets later, and each conversation a switch (a `/clear`, a `/resume`, a fork)
-moved to keeps its edges until the move to it is recorded or given up: core drops a batch for a
-conversation other than the one it has recorded. Turn edges and prompt events go one
-conversation at a time, so one waiting for its move never holds up another's. The moves go one
-at a time, in order, each from the conversation core has; a move overtaken by a later switch
-before Claude's process file named its conversation is given up (core would refuse it), so the
-next goes from the one before it. Before a `/clear` or a `/resume` switches at all, the
-conversation it leaves hands its edges to core in Claude's `SessionEnd` hook, which Claude
-waits for (about 1.5 s at most) before it switches and before its process file names the new
-conversation: any mv2 read after that rebinds the agent itself (reason `detected`), and core
-takes none of the old conversation's edges after it. The hold runs beside the other
-`SessionEnd` hooks and also waits for a local command of the old conversation still open (its
-output row not noted yet) while its row is recent, within an end's bound, so one that never gets an
-output (a `/model` with none) holds no later switch; a command's end waiting for the next row goes then with no report,
-since none comes, and a move into the old conversation still pending is recorded first, so the
-middle conversation of two quick `/clear`s is recorded too. A `queued_command` row
-in a running turn is a join. A local command's row opens a command turn, and its
-output row ends it, a system row or, for `/model` or `/effort` typed with an argument on
-2.1.332, a user `<local-command-stdout>` row; where Claude stores the command as user rows (a caveat, its
-`<command-name>` row, then its output, as Claude Code 2.1.332 does for
-`/reload-plugins`, typed or run by mv2), the caveat opens it, and its start takes its
-place at once and goes once the row after it says how: the `<command-name>` row
-names the command and, for one mv2 ran, the run, and any other row leaves the
-caveat's own source; a caveat inside an automatic compaction's span opens its command too, as
-the reader counts it, and the span goes on, as the reader's does: a system output row (2.1.332's
-`/reload-plugins`) leaves it, and only that command's user stdout row or a real row ends it. The output row ends it, or the note it stores for the model right after its output
-(`/context`'s report), which the reader groups with it: the command's end waits for
-the next row in its conversation to say which; Claude raises no turn hooks for
-those. A `/compact`'s own row (typed, a note from
-Claude's engine; run by mv2, a prompt mv2's plugin submitted), which the file later holds
-as its `<command-name>` row under the same id, starts its command turn, and the turn ends,
-finished, when the manual compaction's `session.compact` returns: no row after it reaches
-the mod. Claude stores that row under its caveat, the row's parent, whether the compaction
-worked (inside its span) or failed (as a local command's rows, with no boundary), and the
-caveat opens its turn in the file; so the start waits until the file holds its row, then
-the start and end name the caveat and the end the output under the row. Where the row has
-no caveat as its parent (Claude Code 2.1.288 to 2.1.318 stored the typed row before the
-boundary), they name the row. A compaction that fails ends it as an error, or interrupted
-when Esc aborted its request. One that never comes (Claude raises no `session.compact` for "No messages
-to compact") lets its start go at the next command, `turn.start` or `/clear`, and leaves its end
-to core. A command's report for the model is a meta note: a typed `/compact` right after a
-local command's output is a note too, but not that command's report. The source is the
-person's for a typed row (Claude stores a typed local command as its own) and the
-harness's otherwise, with the mv2 delivery attempt the mod matched the row to;
-core makes it mv2's. On the first load, `MV2_FIRST_TASK` marks the first composer
-prompt row as the launch's command-line input, a task or a wake message. A row belongs to the turn
-running when its append is entered, and rows rank in that order, which is the order
-Claude stores them in (their appends can finish in another). A turn's end goes once
-its rows, from the first the file's tail holds on, are whole in the transcript file
-and none is still arriving: Claude raises `turn.complete` about 0.1 to 0.2 s before
-it writes them, so the agent stays `working` until then, at most 2 s, and the end
-goes with the idle report, naming the turn's row latest in the file. The end takes
-its place as `turn.complete` is entered, before Claude's own part of that hook runs,
-so a turn started meanwhile goes after it; it goes only once that part has returned
-(rows Claude stores meanwhile are the turn's), or at the bound. A continuation keeps
-the turn, but an end proves only the rows admitted before the next `turn.start`, and
-the hook leaves the status alone if any turn started while it waited. A join takes
-its place among the edges when its append is entered and gives it up if its step's
-end goes first (a continuation's join keeps its place when an earlier end goes); edges keep their order within a conversation, so an old
-conversation's never hold up a new one's after a `/clear`, which also stops the
-file reads for the old conversation's ends. Its state comes from `turn.complete`'s
-reason: `answer` and `refusal` are finished, `aborted` (Esc) interrupted, `error`
-an error. A load that never saw what opened the running turn (a reload mid-turn)
-reports no end for it; core closes it.
+Turn events go the same way (`--turn-events-json`), as stored-rows reports (type
+`stored`): core groups the rows into turns with the transcript reader and derives the
+events ([transcript protocols](transcript-protocols.md#turn-events)), so the mod reads
+no row's text and knows no layout. It notes each main row Claude stores
+(`session.append`, with the row's id) in the order its append was entered, which is
+the order Claude stores them in, with the mv2 delivery attempt (or `mv2 slash` run) it
+matched the row to, which goes with the first report to cover that row, whatever order
+the reports are proved in. It reports, in order per conversation:
+
+- at each main `turn.start` (`starting`), covering every input stored before it, one
+  still being stored waited for;
+- at `turn.complete` (`ending`: `answer` and `refusal` finished, `aborted` (Esc)
+  interrupted, `error` an error), over the rows the call stores up to the first input
+  (a prompt or an outside origin's row, never a local command's own rows, which an
+  immediate command typed during the call stores at its end, before `turn_duration`)
+  stored after that hook was entered: Claude can store an input queued behind the call
+  before its own part of the hook returns, and the call's `turn_duration` row after.
+  Its range is drawn once it is proved after that part returns, or when the
+  conversation's next report is queued;
+- once rows stored between calls stop arriving for 150 ms (a local command's), and
+  150 ms after an outside input stored while a call runs (a steer, a queued command, a
+  typed prompt, a slash run's rows; the call's other rows don't extend the wait), so
+  rows Claude stores together, such as a slash run's caveat and its name row, which
+  carries the run, go in one report;
+- after `session.compact` returns, worked or failed, and, for the conversation a
+  `/clear` or a `/resume` leaves, in its `SessionEnd`, up to the file's last row:
+  Claude writes a compaction's boundary and summary, and a `/compact`'s output,
+  without `session.append`. A manual compaction that failed may leave its `/compact`
+  no output to end it, so that report carries `command_ending`: interrupted when Esc
+  aborted its request, error otherwise (core lets an output stored for it win). One
+  with nothing to compact raises no `session.compact`; its stderr output ends it.
+
+Each report names `through`, the newest of its rows once the file holds it (Claude
+raises `turn.complete` about 0.1 to 0.2 s before it writes a call's last rows). One
+the file doesn't prove within 2 s is dropped if it only covers rows, and the next
+report covers them: Claude writes a typed `/compact`'s row only once the compaction
+has run (never, when Esc aborts it), and a report named after it would start the next
+one past the caveat Claude writes before it. A call's start or end, or a command's,
+goes anyway, with the newest row it noted, which core looks for within its own bound. An ending
+keeps the agent `working` until it is sent, so a call's end goes with or before the
+idle report. A report is proved in its own conversation's file, named after its
+session beside the current one, so one a `/clear` overtakes is still proved there.
+The first report after a load, and after a `/resume` or a fork to a conversation the
+load hasn't seen, carries `first`, the first row the plugin noted there; every later
+one carries `since`, the previous report's `through`. A `/clear`'s new conversation
+is one the load hasn't seen too, and a first report with no row noted yet covers
+nothing (`since` its own `through`), so the next one carries `first`. After a hot
+reload within the same launch, the first report also carries `reload`, and the
+deliveries an earlier load's receipts from the last minute name for rows this load
+didn't note: Claude can store a follow-up taken in behind a call and reload the
+plugin before the earlier load's report goes, and the new load never sees that row
+stored. A receipt that names no row (one an older mod wrote) is left alone. After a
+hot reload, the plugin's first report goes before its first status (Claude stores
+its notice of the reload as the load starts, so that report comes within a few
+hundred milliseconds, and the status waits for it 2 s at most), so core derives the
+rows no plugin noted before the status that came after them.
+On the first load, `MV2_FIRST_TASK` marks the first composer prompt row as the
+launch's command-line input (`task`), a task or a wake message. Core reads a report's
+rows through `stored_turn_rows`, which the adapter answers from the saved row index
+when the rows appended since it was saved extend its history as one chain, as
+`turn_cursor_projection` proves them, reading back from the transcript only the text
+of a row that names a command. A switch's range (no `through`) runs to the saved
+history's newest leaf. The append proof labels each appended row with the reader's
+own per-row rule (`label_row`), from the reader's state saved with the index where
+its rows end (the latest typed command, an open caveat, Claude's own command in a
+span and whether a span is open) and the promptIds and command outputs its saved rows
+hold. What could change the history goes to a full read: a compaction, a row off the
+single chain (parallel tool results, which branch off their calls), and a link that
+could revive an abandoned row.
+
+The move itself (`--native-session-id`) goes only once the old conversation's reports
+and prompt events have reached core, at most a report's bound and every try a report
+gets later, and each conversation a switch (a `/clear`, a `/resume`, a fork) moved to
+keeps its reports until the move to it is recorded or given up: core drops a batch for
+a conversation other than the one it has recorded. Reports and prompt events go one
+conversation at a time, so one waiting for its move never holds up another's. The
+moves go one at a time, in order, each from the conversation core has; a move overtaken
+by a later switch before Claude's process file named its conversation is given up
+(core would refuse it), so the next goes from the one before it. Before a `/clear` or
+a `/resume` switches at all, the conversation it leaves hands its reports to core in
+Claude's `SessionEnd` hook, beside the other `SessionEnd` hooks, which Claude waits for
+(about 1.5 s at most) before it switches and before its process file names the new
+conversation: any mv2 read after that rebinds the agent itself (reason `detected`),
+and core derives the old conversation's last turns from its file then. A move into
+the old conversation still pending is recorded first, so the middle conversation of
+two quick `/clear`s is recorded too.
 
 The mod also writes `claude-queue.json`: the mv2 messages Claude holds now
 (`waitingRows`: taken, neither stored nor refused), each by its delivery attempt's

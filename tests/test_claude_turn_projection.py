@@ -1,14 +1,13 @@
 """The compact Claude turn reader must make the same claims as public history."""
 
+import fcntl
 import json
 import time
 from collections import Counter
-from dataclasses import replace
 from unittest.mock import patch
 from uuid import uuid4
 
 from multiverse import harnesses
-from multiverse.harnesses import claude as claude_adapter
 from multiverse.harnesses.claude import transcripts as claude
 from multiverse.harnesses.types import TurnEnded, TurnJoined, TurnStarted, TurnsStored
 from multiverse.plugins import events, host
@@ -36,16 +35,6 @@ class ClaudeTurnProjectionTest(BaseTest):
         _, self.session, _ = transcripts.transcript_snapshot(self.root, self.agent)
         claude._transcripts.clear()
         self.addCleanup(claude._transcripts.clear)
-
-        # Model a provider's typed proof before Claude's new adapter is installed.
-        fact = claude_adapter._fact
-
-        def with_typed(item, label, source):
-            value = fact(item, label, source)
-            end = 'interrupted' if item.mark == 'interrupted' else 'finished' if value.ends_turn else None
-            return replace(value, typed=item.origin in ('composer', 'human'), turn_end_state=end)
-
-        self.enterContext(patch.object(claude_adapter, '_fact', side_effect=with_typed))
 
     def append(self, *rows):
         with self.path.open('a') as stream:
@@ -135,6 +124,39 @@ class ClaudeTurnProjectionTest(BaseTest):
             agents.mutate_runtime(self.agent, self.launch, lambda _: None,
                                   turn_batch=(self.root, self.native, (stored,)))
             request.assert_called_once_with(self.root)
+
+    def test_warm_stored_projection_retries_busy_conversation_ownership(self):
+        """A momentarily busy ownership lock should not send a proved index range to the cold worker."""
+        fixture = ClaudeRows()
+        opener = fixture.prompt('Already stored')
+        self.append(opener)
+        page = transcripts.rows(self.root, self.agent, bodies=False)
+        self.assertTrue(list((self.agent / claude.ROW_STORE).glob('*.idx')))
+        published, journal = self.capture()
+        snapshot = transcripts._snapshot
+        busy = []
+
+        with (self.root / 'state' / '.sessions.lock').open('a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def contention(*args, **kwargs):
+                try:
+                    return snapshot(*args, **kwargs)
+                except transcripts.Retry as error:
+                    busy.append(str(error))
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                    raise
+
+            with patch.object(events, 'subscribers', return_value=['fixture']), \
+                    patch.object(prompt_events, '_journal_event', side_effect=journal), \
+                    patch.object(transcripts, '_snapshot', side_effect=contention):
+                prompt_events.stage_turns(self.root, self.agent, self.launch, self.native,
+                                          (TurnsStored(through=opener['uuid'], starting=True),))
+                prompt_events.publish(self.agent, resolve_turns=True, indexed_only=True)
+
+        self.assertEqual(busy, ['Native conversation ownership is updating; retry shortly'])
+        self.assertEqual([(kind, data['turn'], data['ref'], data['resolved']) for kind, data in published],
+                         [('turn.started', opener['uuid'], page.rows[0].cursor, True)])
 
     def test_a_cold_read_slower_than_half_a_second_resolves_like_an_explicit_start(self):
         """The explicit path gives a cold read 60 s and waits 0.5 s only for unstored rows."""
@@ -601,7 +623,7 @@ class ClaudeTurnProjectionTest(BaseTest):
             turn_events.decode({**turn_events.encode(edge), 'since': old['uuid']})
         with patch.object(events, 'subscribers', return_value=['fixture']), \
                 patch.object(prompt_events, '_journal_event', side_effect=journal), \
-                patch.object(type(self.adapter), 'stored_turn_rows', create=True, return_value=None) as indexed:
+                patch.object(type(self.adapter), 'stored_turn_rows', return_value=None) as indexed:
             self.report(self.native, edge)
             self.report(self.native, TurnsStored(through=last['uuid'], first=old['uuid'], starting=True))
             self.assertEqual([call.kwargs['first'] for call in indexed.call_args_list],
@@ -647,7 +669,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                     write(path, data)
                     published.clear()
                     # The pre-upgrade adapter can decline an indexed range with the new boundary.
-                    with patch.object(type(self.adapter), 'stored_turn_rows', create=True, return_value=None):
+                    with patch.object(type(self.adapter), 'stored_turn_rows', return_value=None):
                         self.report(self.native, TurnsStored(through=end['uuid'], first=first, ending='finished'))
                     self.assertEqual([(kind, row['turn'], row['ref'], row['resolved']) for kind, row in published],
                                      [('turn.ended', opening['uuid'], expected_ref, True)])
@@ -659,7 +681,6 @@ class ClaudeTurnProjectionTest(BaseTest):
         self.append(opening)
         published, journal = self.capture()
         with patch.object(events, 'subscribers', return_value=['fixture']), \
-                patch.object(type(self.adapter), 'stored_turn_rows', create=True, return_value=None), \
                 patch.object(prompt_events, '_journal_event', side_effect=journal):
             self.report(self.native, TurnStarted(turn=opening['uuid'], kind='prompt',
                                                   ref=opening['uuid'], source='person'))
@@ -703,7 +724,6 @@ class ClaudeTurnProjectionTest(BaseTest):
         published, journal = self.capture()
 
         with patch.object(events, 'subscribers', return_value=['fixture']), \
-                patch.object(type(self.adapter), 'stored_turn_rows', create=True, return_value=None), \
                 patch.object(prompt_events, '_journal_event', side_effect=journal):
             self.report(self.native, TurnStarted(turn=opening['uuid'], kind='prompt',
                                                   ref=opening['uuid'], source='person'))
@@ -1315,8 +1335,8 @@ class ClaudeTurnProjectionTest(BaseTest):
             successful = compact and not empty
             if successful:
                 fixture.compaction()
-            origin = {'kind': 'plugin', 'name': 'multiverse'} if mv2 else {'kind': 'composer'}
-            stamp = {'origin': origin}
+            # mv2's run is stamped with its plugin; a typed one has no origin, as Claude Code 2.1.332 stores it.
+            stamp = {'origin': {'kind': 'plugin', 'name': 'multiverse'}} if mv2 else {}
             prompt_id = str(uuid4())
             caveat = fixture.add('user', isMeta=True, promptId=prompt_id, **stamp,
                                  message={'role': 'user', 'content': '<local-command-caveat>Notice</local-command-caveat>'})

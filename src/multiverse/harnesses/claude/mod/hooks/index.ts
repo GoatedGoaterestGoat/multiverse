@@ -8,15 +8,12 @@ import { PRUNE_EVERY, prune } from './prune'
 import { retryMissing } from './records'
 import { registerUsage } from './usage'
 import { type Transition, closeAll, closeKeys, form, hold as holdPrompt, sweep, transitions } from './prompts'
-import { type DiskRecord, type Ending, type Ticket, type TurnTransition, abandon as turnAbandon, admit as turnAdmit,
-  batch as turnBatch, cleared as turnsCleared, take as turnTake,
-  active as turnActive, ended as turnEnded, ending as turnEnding, latest as turnLatest, loaded as turnsLoaded, proving as turnProving,
-  release as turnRelease, reserve as turnPlace, started as turnStarted, stepped as turnStepped, limit as turnLimit,
-  storing as turnStoring, stored as turnRow, arrived as turnArrived, onArrival as turnOnArrival, lastRow as turnLastRow,
-  compacted as turnsCompacted, edgesFor as turnEdgesFor, compactEnded as turnCompactEnded, storedUnder as turnStoredUnder,
-  turnTransitions } from './turns'
+import { type DiskRecord, type Ending as StoredEnding, type Report, type Ticket, admit as storedAdmit,
+  batch as storedBatch, bound as storedBound, fill as storedFill, fresh as storedFresh, latest as storedLatest, opening as storedOpening,
+  loaded as storedLoaded, loadedIn as storedLoadedIn, newest as storedNewest, newestNoted as storedNewestNoted, noted as storedNoted,
+  onNoted as storedOnNoted, pendingFor as storedPendingFor, queue as storedQueue, recover as storedRecover, reports as storedReports,
+  drop as storedDrop, switchedFrom as storedSwitchedFrom, storing as storedStoring, take as storedTake, takesInput as storedTakesInput } from './stored'
 import { publishQueue, reloaded } from './queue'
-import { leaving as turnLeaving, openCommand as turnOpenCommand } from './turns'
 import type { QueueView } from './queue'
 import { dialogIn, watch } from './dialog'
 
@@ -245,17 +242,18 @@ let reported: string | undefined
 let registered = false
 let reporting = false
 
-// The status as it stands once the first `sent` turn edges have gone: a prompt turn's end not yet sent keeps it
-// working, so a report can carry that end together with the idle it allows.
-function status(sent: TurnTransition[] = []): string {
-  return waiting.size > 0 ? "waiting" : turnRunning || turnTransitions.some((t) => t.holds && !sent.includes(t)) ? "working" : "idle"
+// The status as it stands once the first `sent` reports have gone: a call's ending not yet sent keeps it working, so
+// a report can carry that ending together with the idle it allows.
+function status(sent: Report[] = []): string {
+  return waiting.size > 0 ? "waiting" : turnRunning || storedReports.some((r) => r.holds && !sent.includes(r)) ? "working" : "idle"
 }
 
-// A turn's end goes once its last stored row is in the transcript file: Claude raises turn.complete about 0.1-0.2 s
-// before it writes them, and a plugin reading the turn on its end must find them. Until then the agent stays working,
-// so the end goes with or before the idle report; once TURN_ROWS_WAIT_MS have passed by the clock (each read and
-// each pause is cut to what is left, since a read is a process that can take long, and a lookup that never answers
-// is cut off one pause later), it goes with the latest of its rows any read found whole in the file, or no row.
+// A report of stored rows goes once they are in the transcript file: Claude raises turn.complete about 0.1-0.2 s
+// before it writes a turn's last rows, and core reads the rows the report covers. Until then the agent stays working
+// (an ending's place holds it), so a call's end goes with or before the idle report; once TURN_ROWS_WAIT_MS have
+// passed by the clock (each read and each pause is cut to what is left, since a read is a process that can take long,
+// and a lookup that never answers is cut off one pause later), it names the newest row it noted, which core looks
+// for in the file within its own bound.
 const TURN_ROWS_WAIT_MS = 2000
 const TURN_ROWS_POLL_MS = 50
 const TURN_ROWS_READ_MS = 2000
@@ -269,7 +267,10 @@ async function sessionNow($: EngineInterface) {
     const before = clears
     try {
       const id = await $.session.id()
-      if (sessionId === undefined && clears === before) sessionId = id
+      if (sessionId === undefined && clears === before) {
+        sessionId = id
+        storedLoadedIn(id)
+      }
     } catch { /* not yet known */ }
   }
   return sessionId
@@ -290,11 +291,8 @@ async function rowsOnDisk($: EngineInterface, path: string, timeoutMs: number): 
     const records: DiskRecord[] = []
     for (const line of lines) {
       try {
-        const record = JSON.parse(line) as { uuid?: unknown; parentUuid?: unknown; type?: unknown; isMeta?: unknown } | null
-        if (record !== null && typeof record === "object" && typeof record.uuid === "string") {
-          records.push({ uuid: record.uuid, parent: typeof record.parentUuid === "string" ? record.parentUuid : undefined,
-            type: typeof record.type === "string" ? record.type : undefined, meta: record.isMeta === true })
-        }
+        const record = JSON.parse(line) as { uuid?: unknown } | null
+        if (record !== null && typeof record === "object" && typeof record.uuid === "string") records.push({ uuid: record.uuid })
       } catch { /* not a whole record */ }
     }
     return records
@@ -303,14 +301,6 @@ async function rowsOnDisk($: EngineInterface, path: string, timeoutMs: number): 
   }
 }
 
-// A prompt turn's end holds the status at working until it is sent (its place in the queue says so); a local
-// command's, which changes no status, doesn't. The end names the latest of its owner's noted rows in the file's own
-// order (the order rows are noted in can differ), once the file holds every row noted for it, none is still arriving
-// and no next row is awaited; a /clear ends the wait, since the new conversation's file can't hold them.
-// `downstream`: for a turn.complete, Claude's own part of that hook. Until it returns, rows Claude stores for the turn
-// may still come, so the proof can't end early; the bound and the backstop hold as ever.
-// `reserved`: a place the end took already (a turn that Claude took in with later ones), so nothing queued since goes
-// before it.
 // A conversation's transcript, beside the current one: the same folder, named after its session, as Claude names
 // each one (2.1.332 at startup, after /clear and after /resume). Never the current path as it stands: during a switch
 // Claude names the new conversation's file before the mod's own session id moves. A path with no folder: none.
@@ -320,75 +310,95 @@ function transcriptOf(current: string | undefined, session: string | undefined) 
   return folder < 0 ? undefined : `${current.slice(0, folder + 1)}${session}.jsonl`
 }
 
-async function finishTurn($: EngineInterface, end: Ending, downstream?: Promise<unknown>, reserved?: { place: TurnTransition | undefined }) {
-  const place = reserved !== undefined ? reserved.place : turnPlace(end)  // before any wait: later edges queue behind it
-  const owner = end.owner
-  let ref: string | null = null  // the latest of its rows any read found whole in the file
+// A report is proved once its own conversation's file holds the rows it covers: every row admitted up to its boundary
+// noted (an ending's boundary is drawn once Claude's own part of turn.complete has returned: rows Claude stores for
+// the call come until then), and the newest of them in the file. Its own conversation's file: Claude keeps the old one
+// after a /clear, so a report a /clear overtakes is still proved there. The reads keep to the bound; the backstop, one
+// pause later, sends it even when a lookup never answers.
+async function prove($: EngineInterface, place: Report) {
   let done = false
-  let released = downstream === undefined
-  const settled = (downstream ?? Promise.resolve()).then(() => {}, () => {})
-  void settled.finally(() => { released = true; owner.wake?.() })
+  let disk: DiskRecord[] = []
+  let through: string | undefined
   const finish = () => {
     if (done) return
     done = true
-    turnProving(owner, false)
-    turnAbandon(end)  // a join of its step still being stored gives up its place
-    turnStoredUnder(end, undefined)  // a failed /compact's start goes before its end, whatever the file showed
-    // With no row proved, an end whose conversation has moved on names its last noted row, the best proof left.
-    turnEnded(place, end, ref ?? (end.unread === true || sessionId !== end.session ? turnLastRow(owner) : null))
+    // Not proved in time. A report that only covers rows goes no further: the next one covers them, and nothing waits
+    // on it. Named after a row the file doesn't hold yet (Claude writes a typed /compact's only once the compaction
+    // has run), it would start the next report past rows Claude writes before that one. A call's start, its end or a
+    // command's end must go: with the newest row it noted (a 'file' report's, the file's last it read), which core
+    // looks for in the file within its own bound.
+    const fileLast = disk[disk.length - 1]?.uuid
+    const proved = through ?? (place.scope === "file" ? fileLast : undefined)
+    if (proved === undefined && !place.starting && !place.ending && !place.commandEnding) storedDrop(place)
+    else storedFill(place, proved ?? storedNewestNoted(place) ?? fileLast)
     void report($)
   }
-  // The bound starts before anything is looked up. The reads below keep to it; this backstop, one pause later, ends
-  // the turn even when a lookup never answers.
   $.clock.after(TURN_ROWS_WAIT_MS + TURN_ROWS_POLL_MS, finish)
-  turnProving(owner, true)
   try {
     const deadline = (await $.clock.now()) + TURN_ROWS_WAIT_MS
-    // Its own conversation's file: Claude names each after its session and keeps the old one after a /clear, so an
-    // end a /clear overtakes is still proved there.
-    const path = transcriptOf((await $.session.info()).transcriptPath, end.session)
-    while (!done && path) {
+    const path = transcriptOf((await $.session.info()).transcriptPath, place.session)
+    while (!done) {
       const left = deadline - await $.clock.now()
       if (left <= 0) break
-      if (end.session !== undefined || sessionId === end.session) {
-        const disk = await rowsOnDisk($, path, Math.min(TURN_ROWS_READ_MS, left))
+      if (!storedStoring(place)) {
+        if (!path) break  // no file to read: it goes with the newest row noted
+        disk = await rowsOnDisk($, path, Math.min(TURN_ROWS_READ_MS, left))
         if (done) break
-        turnStoredUnder(end, disk)
-        const found = turnLatest(owner, disk, turnLimit(end))
-        ref = found.ref ?? ref
-        if (found.complete && !turnStoring(end) && released) break
-      } else if (!turnStoring(end) && released) break  // a conversation never known has no file of its own to read
+        const found = storedLatest(place, disk)
+        if (found.complete) {
+          through = found.through
+          break
+        }
+      }
       const after = deadline - await $.clock.now()
       if (after <= 0) break
-      // A row arriving for it, the next row deciding, a /clear or Claude's part returning wakes it at once; otherwise the
-      // next read is a pause away.
-      // The pause a wake-up beats is left running: it must not reject unheard when the plugin unloads meanwhile.
+      // A row noted, an ending's boundary drawn or the next read: whichever comes first. The pause a wake-up beats is
+      // left running: it must not reject unheard when the plugin unloads meanwhile.
       const pause = $.clock.sleep(Math.min(TURN_ROWS_POLL_MS, after))
       pause.catch(() => {})
-      await Promise.race([pause, new Promise<void>((resolve) => { owner.wake = resolve })])
+      await Promise.race([pause, new Promise<void>((resolve) => { storedOnNoted(resolve) })])
     }
-  } catch { /* no file to prove a row by: the end goes with what was found */ }
-  // With no file to read (no path, a failed lookup), the end still waits for Claude's part to return; the backstop
-  // ends it at the bound if that never comes.
-  if (!done && !released) await settled
+  } catch { /* no file to prove a row by: it goes with the newest row noted */ }
   finish()
 }
 
-// Until every opener row admitted up to `boundary` is noted, or the bound passes: a row still being stored when its
-// turn.start comes would otherwise lose its turn.
-async function openersNoted($: EngineInterface, boundary: number) {
-  try {
-    const deadline = (await $.clock.now()) + TURN_ROWS_WAIT_MS
-    while (!turnArrived(boundary)) {
-      const left = deadline - await $.clock.now()
-      if (left <= 0) return
-      const pause = $.clock.sleep(Math.min(TURN_ROWS_POLL_MS, left))
-      pause.catch(() => {})  // left running when a row's arrival beats it: it must not reject unheard
-      await Promise.race([pause, new Promise<void>((resolve) => { turnOnArrival(resolve) })])
-    }
-  } catch { /* the session is going: nothing more to wait for */ } finally {
-    turnOnArrival(undefined)
+// Rows Claude stores together go in one report: a local command's caveat, name and output, between calls or during
+// one, and a slash run's (whose run rides on its name row, which core credits only with its caveat in the same
+// report). Rows stored between calls are reported once they stop arriving for QUIET_ROWS_MS, under their own
+// conversation; during a call, an outside input (a steer, a typed prompt or command, a slash run's rows) starts the
+// same wait, and the call's other rows don't extend it. A call starting or ending meanwhile takes them into its own
+// report, and a switch away from their conversation sends them at once.
+const QUIET_ROWS_MS = 150
+const quietTimers = new Map<string, { cancel: () => void }>()
+
+function quietRows($: EngineInterface, session: string) {
+  quietTimers.get(session)?.cancel()
+  quietTimers.set(session, $.clock.after(QUIET_ROWS_MS, () => { quietFlush($, session) }))
+}
+
+// `now`: a switch away from the conversation, whose rows go before its move, an open end's range drawn with them.
+function quietFlush($: EngineInterface, session: string, now = false) {
+  quietTimers.get(session)?.cancel()
+  quietTimers.delete(session)
+  if (!storedFresh(session)) return  // a report queued since covers them
+  // A call's end still open covers these rows once its proof draws it; a report queued now would draw it early, before
+  // the call's turn_duration row. Look again after it.
+  if (!now && storedOpening(session)) {
+    quietRows($, session)
+    return
   }
+  const place = storedQueue(session)
+  if (place !== undefined) void prove($, place)
+}
+
+// An outside input stored while a call runs (a steer or a typed prompt, queued at a tool result) is reported once
+// the rows stored with it are in, so its join goes in its place among the call's events.
+const OUTSIDE = new Set(["composer", "peer", "peer-send-message", "plugin"])
+
+const ENDINGS: Record<string, StoredEnding> = { answer: "finished", refusal: "finished", aborted: "interrupted", error: "error" }
+
+function endingOf(reason: string | undefined, aborted: boolean | undefined): StoredEnding {
+  return ENDINGS[reason ?? ""] ?? (aborted ? "interrupted" : "finished")
 }
 
 // Report the current status once it changes, one report at a time, so a
@@ -404,7 +414,13 @@ const TRANSITIONS = 32
 const TRANSITION_TRIES = 3
 let transitionFailures = 0
 
+function uuidOf(result: object): string | undefined {
+  return "uuid" in result && typeof result.uuid === "string" ? result.uuid : undefined
+}
+
 async function report($: EngineInterface) {
+  if (recovering !== undefined) await recovering
+  if (statusHeld && storedBatch(1, moving).length === 0) return
   if (reporting) return
   reporting = true
   try {
@@ -416,14 +432,14 @@ async function report($: EngineInterface) {
     // While a conversation switch's move isn't recorded, the new conversation's edges wait: core drops a batch for a
     // conversation other than the one it has recorded. Another conversation's still go (an old one's must, before
     // the move), as the turn edges do.
-    while (!registered || reported !== status() || promptBatch().length > 0 || turnBatch(1, moving).length > 0) {
+    while (!registered || reported !== status() || promptBatch().length > 0 || storedBatch(1, moving).length > 0) {
       const argv = [python, "-m", "multiverse.tools.runtime_update", "--status", ""]
       const batch = promptBatch()
       const session = batch[0]?.session
       if (session !== undefined) {
         argv.push("--prompt-events-json", JSON.stringify(batch.map((t) => t.event)), "--prompt-session-id", session)
       }
-      const edges = turnBatch(TRANSITIONS, moving)
+      const edges = storedBatch(TRANSITIONS, moving)
       const turnSession = edges[0]?.session
       if (turnSession !== undefined) {
         argv.push("--turn-events-json", JSON.stringify(edges.map((t) => t.event)), "--turn-session-id", turnSession)
@@ -450,7 +466,8 @@ async function report($: EngineInterface) {
         return
       }
       takeTransitions(batch)
-      turnTake(edges)
+      storedTake(edges)
+      if (edges.length > 0) statusHeld = false
       transitionFailures = 0
       reported = value
       registered = true
@@ -474,12 +491,12 @@ function takeTransitions(batch: Transition[]) {
   }
 }
 
-function failed(batch: Transition[], edges: TurnTransition[]) {
+function failed(batch: Transition[], edges: Report[]) {
   if (batch.length === 0 && edges.length === 0) return
   transitionFailures += 1
   if (transitionFailures < TRANSITION_TRIES) return
   takeTransitions(batch)
-  turnTake(edges)
+  storedTake(edges)
   transitionFailures = 0
 }
 
@@ -505,19 +522,15 @@ let newest: string | undefined    // the conversation the latest switch moved to
 const SWITCH_ENDS = new Set(["clear", "resume"])
 const SWITCH_HANDOVER_MS = 1200
 
-// The local command open now, and when the mod noted its row: the hold waits for its output only while it is recent.
-const commandRow: { id?: string; at: number } = { at: 0 }
-
+// The old conversation's last report covers its file up to its last row: a compaction's, and a local command's
+// output, which Claude writes without telling the mod which turn it ends.
 async function handedOver($: EngineInterface, conversation: string) {
   try {
+    const place = storedQueue(conversation, { scope: "file" })
+    if (place !== undefined) void prove($, place)
     const deadline = (await $.clock.now()) + SWITCH_HANDOVER_MS
     for (;;) {
-      // Each pass, as rows keep arriving: a command's end is decided at once, and one still open is waited for while
-      // its output can still come: within an end's bound of its row (one that never gets one, a /model with none,
-      // never holds a switch long after).
-      const command = turnLeaving(conversation)
-      const open = command !== undefined && command === commandRow.id && await $.clock.now() - commandRow.at < TURN_ROWS_WAIT_MS
-      if (!open && !turnEdgesFor(conversation) && !transitions.some((t) => t.session === conversation)) return
+      if (!storedPendingFor(conversation) && !transitions.some((t) => t.session === conversation)) return
       void report($)
       const left = deadline - await $.clock.now()
       if (left <= 0) return
@@ -575,7 +588,7 @@ async function recordMove($: EngineInterface, cleared: string, session: string, 
   // longer has recorded, so a move recorded before them would lose the starts and ends of its turns. An edge leaves
   // the queue only once core has taken it; past the bound, the move goes anyway.
   const deadline = (await $.clock.now()) + MOVE_EDGES_WAIT_MS
-  const left_ = (conversation: string) => turnEdgesFor(conversation) || transitions.some((t) => t.session === conversation)
+  const left_ = (conversation: string) => storedPendingFor(conversation) || transitions.some((t) => t.session === conversation)
   while (left_(previous) || left_(cleared)) {
     void report($)
     const left = deadline - await $.clock.now()
@@ -774,12 +787,58 @@ function submit($: EngineInterface, message: Message) {
   }))
 }
 
-async function receipt($: EngineInterface, entry: { id?: string }, route: string) {
-  const directory = await $.env.get("MV2_AGENT_DIR")
+// A delivery's receipt, written once its row is stored: the attempt, its route and when, and the row with its launch
+// and conversation, so a later load of the launch knows the row's delivery after a hot reload (recoverAttempts).
+async function receipt($: EngineInterface, entry: { id?: string }, route: string, row?: string, session?: string) {
+  const [directory, launch] = await Promise.all([$.env.get("MV2_AGENT_DIR"), $.env.get("MV2_LAUNCH_ID")])
   if (entry.id === undefined || !directory) return
   const at = await $.clock.now()
-  await $.fs.write(`${directory}/claude-receipts/${entry.id}.json`, JSON.stringify({ id: entry.id, route, at }) + "\n")
+  const named = row !== undefined && session !== undefined && launch ? { row, launch, session } : {}
+  await $.fs.write(`${directory}/claude-receipts/${entry.id}.json`, JSON.stringify({ id: entry.id, route, at, ...named }) + "\n")
 }
+
+// After a hot reload: the deliveries an earlier load of this launch stored rows for in the conversation, from the
+// receipts it wrote in the last RECOVER_MS that name their row, launch and conversation. The earlier load may have
+// unloaded before its report carried them (Claude stores a follow-up taken in behind a call, then reloads), and this
+// load never sees those rows stored: its marked first report carries them (stored.ts recover), and core attributes the
+// rows it derives for the window. A receipt naming no row (a mod from before this) is left alone: no text decides
+// whose a row is. A row two receipts name is left out.
+const RECOVER_MS = 60000
+const RECOVER_MAX = 64
+const RECEIPT_FILE = /^[0-9a-f-]{36}\.json$/
+
+async function recoverAttempts($: EngineInterface) {
+  const [directory, launch] = await Promise.all([$.env.get("MV2_AGENT_DIR"), $.env.get("MV2_LAUNCH_ID")])
+  const session = await sessionNow($)
+  if (!directory || !launch || session === undefined) return
+  const folder = `${directory}/claude-receipts`
+  const since = (await $.clock.now()) - RECOVER_MS
+  let entries
+  try { entries = await $.fs.list(folder) } catch { return }
+  const recent = entries.filter((entry) => RECEIPT_FILE.test(entry.name) && entry.mtimeMs >= since)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, RECOVER_MAX)
+  const attempts: Record<string, string> = {}
+  const doubtful = new Set<string>()
+  for (const entry of recent) {
+    let record: Record<string, unknown>
+    try { record = JSON.parse(await $.fs.read(`${folder}/${entry.name}`)) as Record<string, unknown> } catch { continue }
+    const { id, row, at } = record ?? {}
+    if (typeof id !== "string" || `${id}.json` !== entry.name || typeof row !== "string" || typeof at !== "number" ||
+        at < since || record.launch !== launch || record.session !== session) continue
+    if (row in attempts) doubtful.add(row)
+    attempts[row] = id
+  }
+  for (const row of doubtful) delete attempts[row]
+  if (Object.keys(attempts).length > 0) storedRecover(session, attempts)
+}
+
+// After a hot reload, the load's first status goes with or after its first stored report: core derives the rows no
+// plugin noted (the earlier load's call end, the inputs it took in) before the status that came after them. Claude
+// stores its notice of the reload right after the load starts, so that report comes within a few hundred ms; at most
+// TURN_ROWS_WAIT_MS. The receipts are read first, so that report carries their deliveries; the reports wait for that
+// read TURN_ROWS_WAIT_MS at most (its session id lookup can hang), and a later answer goes unused.
+let statusHeld = false
+let recovering: Promise<void> | undefined
 
 // Answer a side question over the session's own transcript; nothing is added
 // to the conversation.
@@ -977,13 +1036,28 @@ export const register: Register = (on) => {
     const epoch = clears
     const result = await next(e)
     // Before this load registers the bridge, which is how a later load of this launch knows it is a reload.
-    queueComplete = !(await reloaded($))
+    const again = await reloaded($)
+    queueComplete = !again
     const firstTask = queueComplete && (await $.env.get("MV2_FIRST_TASK")) === "1"
-    if (clears === epoch) turnsLoaded(firstTask)
+    if (clears === epoch) storedLoaded(firstTask, sessionId, again)
+    // A hot reload under mv2: a launch with an earlier load (with no launch or agent folder, reloaded() says yes too).
+    const [directory, launch] = await Promise.all([$.env.get("MV2_AGENT_DIR"), $.env.get("MV2_LAUNCH_ID")])
+    if (again && clears === epoch && directory && launch) {
+      statusHeld = true
+      $.clock.after(TURN_ROWS_WAIT_MS, () => { statusHeld = false; void report($) })
+      recovering = new Promise<void>((resolve) => {
+        $.clock.after(TURN_ROWS_WAIT_MS, resolve)
+        recoverAttempts($).catch(() => {}).finally(resolve)
+      }).finally(() => { recovering = undefined })
+    }
     queueChanged($)
     void report($)
     void sweep($).then(() => report($)).catch(() => {})  // a session already gone has nothing to sweep
-    void $.session.id().then((id) => { if (clears === epoch) sessionId = id }, () => {})  // never over a later /clear's id
+    void $.session.id().then((id) => {  // never over a later /clear's id
+      if (clears !== epoch) return
+      sessionId = id
+      storedLoadedIn(id)
+    }, () => {})
     $.command.register({ name: NAME, description: DESCRIPTION, argumentHint: HINT, immediate: true })
       .catch((error: unknown) => $.ui.log(`multiverse: could not register /${NAME}: ${String(error)}`))
     // A new session (or a reload) knows nothing of what is on screen or on disk.
@@ -1019,11 +1093,10 @@ export const register: Register = (on) => {
     // must stay as session.start leaves it.
     if (e.source !== "clear" && (sessionId === undefined || !e.session_id || e.session_id === sessionId)) return result
     const previous = sessionId
+    storedSwitchedFrom(previous)
+    if (previous !== undefined) quietFlush($, previous, true)  // the old conversation's rows go before its move
     sessionId = e.session_id
     clears += 1
-    // The old conversation's waits stop; its edges still go, in their own order, the turns it stored and never took
-    // in included.
-    for (const { end, place } of turnsCleared()) void finishTurn($, end, undefined, { place })
     if (previous && e.session_id && previous !== e.session_id) {
       const session = e.session_id
       recorded ??= previous  // the conversation core had before this load's first /clear
@@ -1040,7 +1113,11 @@ export const register: Register = (on) => {
   on("turn.start", async ($, e, next) => {
     if (e.agentId === undefined) {
       starts += 1  // on entry: a turn.complete still in Claude's part sees that a turn (a continuation too) began since
-      const boundary = turnStepped()  // and an end still being proved takes no row admitted from here on
+      const boundary = storedNewest()  // the inputs this call takes in: the rows stored before it
+      if (sessionId !== undefined) {  // rows stored between calls go in this call's report
+        quietTimers.get(sessionId)?.cancel()
+        quietTimers.delete(sessionId)
+      }
       // A command mv2 ran that expanded into a prompt starts its turn under its own name.
       const watch = watching.find((w) => !w.prompted && startsWith(e.text, w.name))
       if (watch !== undefined) {
@@ -1050,17 +1127,15 @@ export const register: Register = (on) => {
       turnRunning = true
       turnKnown = true
       takenBeforeTurn = pending()
-      // A /clear while the session is looked up makes this start the old conversation's: the opener it would take
-      // is gone, and a new one is the new conversation's.
+      // A /clear while the session is looked up: core's switch takes the old conversation's rows from its file.
       const epoch = clears
       const session = await sessionNow($)
-      // The inputs this turn takes in are the opener rows stored before it. One still being noted is waited for, up to
-      // the bound, so it gets its start in its own place; the status goes meanwhile.
-      if (!turnArrived(boundary)) {
-        void report($)
-        await openersNoted($, boundary)
+      if (clears === epoch) {
+        // A row still being stored as the call starts is waited for, within the bound; the status goes meanwhile. A
+        // call that takes in no input (Claude continues on its own) is a plain report.
+        const place = storedQueue(session, { starting: storedTakesInput(session, boundary), upTo: boundary })
+        if (place !== undefined) void prove($, place)
       }
-      if (clears === epoch) for (const { end, place } of turnStarted(session, boundary)) void finishTurn($, end, undefined, { place })
       void report($)
       void refreshStatus($)
     }
@@ -1068,21 +1143,20 @@ export const register: Register = (on) => {
   })
 
   on("turn.complete", async ($, e, next) => {
-    // The turn this hook ends, and the conversation it was in, are the ones current as it is entered. Its end takes
-    // its place now, before Claude's own part runs, so a turn started meanwhile goes after it; finishTurn takes the
-    // place before its first await, and its bound runs from here.
+    // The call this hook ends, and the conversation it was in, are the ones current as it is entered. Its report takes
+    // its place now, before Claude's own part runs, so a call started meanwhile goes after it; its range is drawn once
+    // Claude's part has returned (rows it stores for the call come until then, inputs queued behind the call after),
+    // and its bound runs from here.
     const epoch = clears
     const begun = starts
-    const turn = e.agentId === undefined ? turnActive() : undefined
-    const end = turnEnding("reason" in e ? e.reason : undefined, e.isAborted, turn)
-    let release = () => {}
-    const downstream = new Promise<void>((resolve) => { release = resolve })
-    if (end !== undefined) void finishTurn($, end, downstream)  // its place, before Claude's part runs
+    const place = e.agentId === undefined
+      ? storedQueue(sessionId, { ending: endingOf("reason" in e ? e.reason : undefined, e.isAborted), open: true })
+      : undefined
+    if (place !== undefined) void prove($, place)
     let result
-    try { result = await next(e) } finally { release() }
-    // A /clear or a turn start (a continuation keeps the same turn) came while it waited: its end is under way
-    // already, and what runs now is left alone.
-    if (e.agentId === undefined && (clears !== epoch || starts !== begun || turnActive() !== turn)) return result
+    try { result = await next(e) } finally { if (place !== undefined) storedBound(place) }
+    // A /clear or a call start (a continuation too) came while it waited: what runs now is left alone.
+    if (e.agentId === undefined && (clears !== epoch || starts !== begun)) return result
     if (e.agentId === undefined) {
       turnRunning = false
       turnKnown = true
@@ -1262,51 +1336,50 @@ export const register: Register = (on) => {
     }
   })
 
-  // A compaction's own rows, until its first real one, open no turn: the reader counts them as the compaction's. A
-  // /compact's command turn ends when its compaction returns.
+  // A compaction stores its boundary and summary, and a /compact its output, without session.append: once it returns
+  // (worked or failed), the conversation's file up to its last row is reported. A manual one that failed may leave its
+  // /compact no output to end it, so the report says how it ended (core lets an output stored for it win): Esc aborts
+  // its request ("API Error: Request was aborted."), anything else failed it. One with nothing to compact raises no
+  // session.compact, and its stderr output ends its command.
   on("session.compact", async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    let state = "finished"
+    let failed: StoredEnding | undefined
     try {
-      const result = await next(e)
-      // Only an automatic compaction that happened leaves a span after it: a manual one's ends with its /compact's
-      // output, which Claude writes before this returns, and one with nothing to compact, or that failed, stores
-      // none. Otherwise the next command's caveat would open no turn.
-      if (e.trigger !== "manual") turnsCompacted()
-      return result
+      return await next(e)
     } catch (error) {
-      // Esc during the compaction aborts its request ("API Error: Request was aborted."); anything else failed it.
-      state = /aborted/i.test(String(error)) ? "interrupted" : "error"
+      failed = /aborted/i.test(String(error)) ? "interrupted" : "error"
       throw error
     } finally {
-      const end = e.trigger === "manual" ? turnCompactEnded(state) : undefined
-      if (end !== undefined) void finishTurn($, end)
+      const commandEnding = e.trigger === "manual" ? failed : undefined
+      const place = storedQueue(sessionId, { scope: "file", ...(commandEnding ? { commandEnding } : {}) })
+      if (place !== undefined) void prove($, place)
     }
   })
 
   on("session.append", async ($, e, next) => {
-    // The running turn this row belongs to is decided as it arrives, and held pending until it is noted: Claude
-    // stores a turn's turn_duration row just before turn.complete, and noting it only once stored could fall after
-    // the turn was marked over, or after the next one started.
-    const ticket: Ticket = e.agentId === undefined
-      ? turnAdmit({ type: e.message.type, name: e.message.name, door: e.door, origin: e.origin, meta: e.message.isMeta === true,
-          text: text(e.message.content) }, turnRunning, sessionId)
-      : { seq: 0 }
+    // A main row's place in storage order is taken as it arrives, and its conversation then if known: a report waits
+    // for the rows admitted up to its boundary, Claude storing a call's last rows just before turn.complete.
+    const epoch = clears
+    // An input: a prompt, or a row from an outside origin (a typed command or skill, a slash run's, a steer). A command
+    // row Claude's engine stores itself (a local command's, run between calls or, when immediate, at a call's end
+    // between its reply and its turn_duration row) is no input a call takes in, so it doesn't end a call's range.
+    const input = e.door === "prompt" || OUTSIDE.has(e.origin.kind)
+    const ticket: Ticket | undefined = e.agentId === undefined ? storedAdmit(sessionId, input) : undefined
     try {
     const stored = text(e.message.content)
     // A command mv2 ran: core joins the turn to its slash record by the run's id.
     const run = e.agentId === undefined && watching.length > 0 ? noteCommand(stored, e.origin) : undefined
-    // Every main row goes to the turn tracker once stored, with the mv2 delivery attempt (or run) it was matched to.
+    // Every main row is noted once stored, with the mv2 delivery attempt (or run) it was matched to.
     const noted = async (result: Awaited<ReturnType<typeof next>>, attempt?: string) => {
-      if (e.agentId === undefined && "uuid" in result && typeof result.uuid === "string") {
-        const commandEnd = turnRow(await sessionNow($), { door: e.door, origin: e.origin, type: e.message.type, name: e.message.name,
-          meta: e.message.isMeta === true, uuid: result.uuid, text: stored }, attempt ?? run, ticket, run !== undefined)
-        const opened = turnOpenCommand()
-        if (opened !== undefined && opened !== commandRow.id) Object.assign(commandRow, { id: opened, at: await $.clock.now() })
-        // A local command's end goes once its output row is in the file, as a turn's does.
-        if (commandEnd !== undefined) void finishTurn($, commandEnd)
-        // A join or a local command changes no status: its event goes in a report of its own.
-        if (turnTransitions.length > 0) void report($)
+      if (ticket !== undefined) {
+        const uuid = uuidOf(result)
+        // A row that arrived before its session id was known is the conversation's it was stored in.
+        const session = ticket.session ?? (clears === epoch ? await sessionNow($) : undefined)
+        storedNoted(ticket, session, uuid, attempt ?? run, { door: e.door, origin: e.origin.kind })
+        // A row admitted before the running call started is in that call's report already.
+        if (uuid !== undefined && session !== undefined && storedFresh(session)) {
+          if (!turnRunning || attempt !== undefined || run !== undefined || OUTSIDE.has(e.origin.kind)) quietRows($, session)
+        }
       }
       return result
     }
@@ -1329,7 +1402,8 @@ export const register: Register = (on) => {
         : index === first ? [{ ...block, text: reminder ? `<system-reminder>\n${shown}\n</system-reminder>` : shown }]
         : [])
       const result = await next({ ...e, message: { ...e.message, content } })
-      await receipt($, message, e.message.name === "queued_command" ? "mid-turn" : "peer-prompt")
+      await receipt($, message, e.message.name === "queued_command" ? "mid-turn" : "peer-prompt", uuidOf(result),
+        ticket?.session ?? (clears === epoch ? await sessionNow($) : undefined))
       return await noted(result, message.id)  // awaited: the ticket is released only once the row is noted
     }
     if (submitted && found !== undefined && message !== undefined) {
@@ -1353,12 +1427,12 @@ export const register: Register = (on) => {
       const content = e.message.content.map((part, index) => part.type !== "text" ? part
         : index === first && shown !== undefined ? { ...part, text: shown } : { ...part, text: strip(String(part.text), index) })
       const result = await next({ ...e, message: { ...e.message, content } })
-      await receipt($, message, "prompt")
+      await receipt($, message, "prompt", uuidOf(result), ticket?.session ?? (clears === epoch ? await sessionNow($) : undefined))
       return await noted(result, message.id)  // awaited: the ticket is released only once the row is noted
     }
     return await noted(await next(e))
     } finally {
-      if (turnRelease(ticket)) void report($)  // a join's place given up: what was behind it may go now
+      if (ticket !== undefined) storedNoted(ticket, undefined, undefined, undefined)  // an append that failed: released
     }
   })
 

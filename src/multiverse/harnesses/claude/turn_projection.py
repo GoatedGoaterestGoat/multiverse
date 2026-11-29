@@ -30,7 +30,8 @@ def _saved(stream, path, check):
     if (type(header['schema']) is not int or header['schema'] != rows.ROW_SCHEMA
             or type(header['derivation']) is not int or header['derivation'] != rows.ROW_DERIVATION
             or header['path'] != str(path)
-            or any(type(header[key]) is not int or header[key] <= 0 for key in ('inode', 'offset', 'rows'))):
+            or any(type(header[key]) is not int or header[key] <= 0 for key in ('inode', 'offset', 'rows'))
+            or not _state_shape(header.get('state'))):
         return None
     sections, columns = {}, {}
     for name, size, digest in header['sections']:
@@ -64,6 +65,29 @@ def _saved(stream, path, check):
             or not isinstance(header['chain'], str)):
         return None
     return header, sections, columns
+
+
+def _state_shape(state):
+    """Whether a saved labelling state (LabelState.scalars) has its shape."""
+    def text(value):
+        return value is None or type(value) is str
+    return (isinstance(state, dict) and set(state) == {'command', 'caveat', 'opened', 'span'}
+            and text(state['command']) and text(state['opened']) and type(state['span']) is bool
+            and (state['caveat'] is None or isinstance(state['caveat'], list) and len(state['caveat']) == 2
+                 and all(text(value) for value in state['caveat'])))
+
+
+def _saved_state(stream, sections, columns, header, base, check):
+    """labels' state past the saved rows: its scalars from the header, and the promptIds seen and the refs of command
+    output rows from the saved columns, so label_row labels an appended row as a full read would."""
+    scalars = header['state']
+    seen = set(_column(stream, sections, 'prompt_id', base, check)) - {None}
+    refs, labels, codes = columns['ref'], columns['label'], columns['codes']
+    check()
+    outputs = {refs[i] for i in range(base) if refs[i] and codes[labels[i]] == 'command_output'}
+    return rows.LabelState(seen=seen, outputs=outputs, command=scalars['command'],
+                           caveat=tuple(scalars['caveat']) if scalars['caveat'] else None,
+                           opened=scalars['opened'], span=scalars['span'])
 
 
 def _column(stream, sections, name, count, check):
@@ -114,30 +138,40 @@ def _proof_and_tail(path, header, check):
         return tail
 
 
-def _extension(stream, header, sections, columns, tail, check):
-    """Accept a new chain only when it leaves the saved public history intact."""
-    if not tail:
-        return True
+def _saved_tip(stream, header, sections, columns, check):
+    """The saved history's newest leaf, where a walk with no tip starts: the newest main row with a ref, on the
+    history and no row's parent; None when the index can't show it is. Also (live, parents, sidechain) for an append."""
     base = header['rows']
     history = columns['history']
     live = bytearray(base)
     for i in history:
         if type(i) is not int or not 0 <= i < base:
-            return False
+            return None, None
         live[i] = True
     refs = columns['ref']
     sidechain = _column(stream, sections, 'sidechain', base, check)
     parents = _column(stream, sections, 'parent', base, check)
     main = next((i for i in range(base - 1, -1, -1) if refs[i] and not sidechain[i]), None)
     if main is None or not live[main] or refs[main] in parents:
+        return None, None
+    return refs[main], (live, parents, sidechain)
+
+
+def _extension(stream, header, sections, columns, tail, check):
+    """Accept a new chain only when it leaves the saved public history intact."""
+    if not tail:
+        return True
+    base = header['rows']
+    history = columns['history']
+    refs = columns['ref']
+    tip, found = _saved_tip(stream, header, sections, columns, check)
+    if tip is None:
         return False
-    tip = refs[main]
+    live, parents, sidechain = found
     offset, row_chain = header['offset'], header['chain']
-    # A locally classified assistant needs a known non-compaction span. An explicit prompt or
-    # an assistant with usage ends any inherited span. A run of normal duration rows need not.
     codes = columns['codes']
-    previous = next((codes[code] for code in reversed(columns['label'])
-                     if codes[code] in ('prompt', 'response', 'compaction')), None)
+    # Each appended row is labelled by the reader's own rule, from its state past the saved rows.
+    state = _saved_state(stream, sections, columns, header, base, check)
     added, added_refs = [], set()
     for line in tail.splitlines(keepends=True):
         if not line.endswith(b'\n'):
@@ -149,26 +183,7 @@ def _extension(stream, header, sections, columns, tail, check):
                 or item.kind == 'system/compact_boundary'
                 or item.ref and (item.ref in added_refs or item.parent != tip)):
             return False
-        if item.kind == 'user':
-            if item.mark in ('caveat', 'command-name'):
-                return False  # A local command's caveat and name rows are labelled by earlier rows: the full analysis.
-            if item.origin:
-                label = 'prompt'
-                previous = label
-            elif item.mark == 'interrupted' and not item.tool_result:
-                label = 'injected'
-            else:
-                return False  # Older prompt IDs and tool-result branches need the full analysis.
-        elif item.kind == 'assistant':
-            if not item.usage and previous not in ('prompt', 'response'):
-                return False
-            label = previous = 'response'
-        elif item.kind == 'attachment':
-            label = 'mid_turn' if item.attachment == 'queued_command' and item.command_mode == 'prompt' else 'injected'
-        elif item.kind == 'system/local_command':
-            label = 'command_output' if item.mark in ('output', 'caveat') else 'command'
-        else:
-            label = 'meta'
+        label, _ = rows.label_row(item, state)
         if item.ref:
             tip = item.ref
             added_refs.add(tip)
@@ -193,6 +208,7 @@ def _extension(stream, header, sections, columns, tail, check):
             codes.append(label)
         columns['label'].append(codes.index(label))
     columns['added'] = [rows.position_of(item) for item, _ in added]
+    columns['tip'] = tip  # the newest leaf, where a walk with no tip starts
     return True
 
 
