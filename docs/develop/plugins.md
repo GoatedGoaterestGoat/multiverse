@@ -470,12 +470,14 @@ Core records `agent.created`, `agent.launched`, `agent.ready`, `agent.status` (`
 - **Start and retention.** Turning a plugin on starts its cursor at the journal's end. A journal keeps 7 days and 32 MiB by default (`"events": {"retain_days": 7, "max_mb": 32}` in `plugins.json`). `mv2 plugins events` shows its size and cursors, and `--prune` prunes it now.
 
 ```python
-def start(context):            # api.ServiceContext: universes, stopping, log
+def start(context):            # api.ServiceContext: universes, stopping, log, caught_up
     while not context.stopping.wait(5):
         poll(context.universes)
 
 mv.service(start)
 ```
+
+A service that tells another system what the plugin's handlers saw can wait for them first: `context.caught_up` (1.22) is a `threading.Event` the host sets once the handlers have handled (finished, raised or been given up on) every event recorded before the service started, in each of its universes. That includes the events the host publishes only once it runs, from what agents staged while it wasn't: an agent's turn events reach the journal that way. It is set at once for a plugin with no handlers, and a handler still on an event from before holds it until that call ends. A service started again, because its universes changed or its worker restarted, gets a new one. Wait on it with a bound, such as `context.caught_up.wait(20)`: a handler that hangs holds it until it is given up on, and a universe or an agent mv2 can't read when the host starts (a damaged folder, records it can't schedule) holds it until mv2 can, since what that one staged can't be told. A context made by hand, in a test, is caught up.
 
 A service's `start` runs in a thread of the plugin's worker until it returns or `context.stopping` is set. When you give `stop()`, it runs as the host stops the service. When the host restarts after `mv2 update`, it starts no new handler call, lets the one in flight finish and waits for `start` to return after `context.stopping` is set, however long that takes: finish what is under way, and take nothing new. `mv2 plugins host stop` gives `start` 5 seconds. Turning the plugin on or off in another universe restarts the service with the new `universes`.
 

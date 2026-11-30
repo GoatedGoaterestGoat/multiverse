@@ -723,6 +723,23 @@ def _merge_spills(root, budget=MERGE_BYTES, single=False):
         os.close(folder)
 
 
+def last_sequence(root):
+    """The sequence of the newest event journaled in `root` (the counter's next one less one), 0 when none."""
+    following = _counter(directory(root))
+    return following - 1 if following else 0
+
+
+def spilled(root):
+    """Whether events spilled while the journal was busy still wait to be merged (they take their seq only then);
+    True too when that can't be told."""
+    try:
+        return any(name.endswith(".jsonl") for name in os.listdir(directory(root) / SPILL))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def merge(root):
     """Merge spilled events into the journal now, if its lock is free within a moment (the plugin host's poll).
     Never raises."""

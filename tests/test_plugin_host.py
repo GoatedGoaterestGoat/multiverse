@@ -396,6 +396,56 @@ def _without_waitid(test):
         test.addCleanup(setattr, os, "waitid", saved)
 
 
+TELLER = """
+import json, os
+from pathlib import Path
+
+def register(mv):
+    @mv.events.on("agent.status")
+    def handle(event):
+        with open(os.environ["TELLER_SEEN"], "a") as seen:
+            seen.write(f"{event.seq}\\n")
+
+    def start(context):
+        told = context.caught_up.wait(60)
+        handled = Path(os.environ["TELLER_SEEN"]).read_text().split() if Path(os.environ["TELLER_SEEN"]).exists() else []
+        Path(os.environ["TELLER_TOLD"]).write_text(json.dumps({"told": told, "handled": handled}))
+        context.stopping.wait()
+    mv.service(start)
+"""
+
+
+class CaughtUpHostTest(PluginTestCase):
+    def test_a_real_host_tells_a_service_once_its_handlers_had_what_came_before(self):
+        """A real supervisor and worker tell a service caught_up only once its handlers had the events recorded before the host started (1.22); else the supervisor's record or the worker's check, each tested alone, is never wired up and caught_up is never set, or set too soon."""
+        from multiverse.plugins import events
+        self.write_plugin("teller", {"module": "plugin", "extends": ["events", "service"], "events": ["agent.status"]},
+                          {"plugin.py": TELLER})
+        self.enable("teller")
+        host._write_cursor(self.root, "teller", 0)  # it ran before: what came while the host was down is its
+        for index in range(3):
+            events.emit(self.root, "agent.status", {"id": "a", "name": "w"}, data={"to": str(index)})
+        seen, told = self.work / "teller.seen", self.work / "teller.told"
+        environment = {**os.environ, "TELLER_SEEN": str(seen), "TELLER_TOLD": str(told), "PYTHONPATH": str(SOURCE)}
+        supervisor = subprocess.Popen([sys.executable, "-m", "multiverse.plugins.host", str(self.root)],
+                                      env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+
+        def cleanup():
+            supervisor.terminate()
+            try:
+                supervisor.wait(30)
+            except subprocess.TimeoutExpired:
+                _kill(supervisor.pid)
+        self.addCleanup(cleanup)
+        self.assertTrue(_until(told.exists, 60), "the service was never told")
+        result = json.loads(told.read_text())
+        self.assertTrue(result["told"], "caught_up wasn't set within the service's wait")
+        self.assertEqual(sorted(map(int, result["handled"])), [1, 2, 3])  # everything from before, then told
+        recorded = json.loads((host.host_directory(self.root) / host.PROJECTED).read_text())
+        self.assertEqual(recorded["pid"], supervisor.pid)
+
+
 class SupervisorGoneTest(PluginTestCase):
     """A worker whose supervisor died abruptly (kill -9, OOM) stops, instead of holding its service's socket."""
 

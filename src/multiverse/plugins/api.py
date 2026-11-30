@@ -526,12 +526,24 @@ def _panel_context(loaded, root, widget, rows, plugins_on):
     return PanelContext(mv.universe(root), dict(widget or {}), agents, frozenset(plugins_on))
 
 
+def _set_event():
+    import threading
+    signal = threading.Event()
+    signal.set()
+    return signal
+
+
 @dataclass
 class ServiceContext:
-    """What a service's start() receives: the universes the host runs for, and an event set when it must stop."""
+    """What a service's start() receives: the universes the host runs for, and an event set when it must stop.
+    `caught_up` (1.22) is set once this plugin's handlers have handled every event recorded before the service
+    started, in each of its universes: those the host publishes only after it starts, from what agents staged while
+    it wasn't running, included. Set at once for a plugin with no handlers; a handler still on an event from before
+    holds it until it finishes or is given up on. Wait on it with a bound. A context made by hand is caught up."""
     universes: list
     stopping: object  # threading.Event
     log: object = None
+    caught_up: object = field(default_factory=_set_event)  # threading.Event
 
 
 class Helpers(_Points):
