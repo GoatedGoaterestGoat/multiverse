@@ -118,6 +118,202 @@ class ClaudePromptsTest(BaseTest):
         # A v3 mod still runs mv2 slash: the new bridge name must not take it away.
         self.assertEqual(self.adapter.capabilities(self.session(bridge='claude-mod-v3'))['slash'].state, 'supported')
 
+    def test_listed_only_terminal_choice_uses_the_closed_receipt_after_stop(self):
+        """A terminal pick can be lost after the agent stops, even though Claude still proves it in the receipt."""
+        from multiverse.runtime import native, prompts
+        session = self.session()
+        executor = native.NativeExecutor(session.workspace, properties={'name': 'a1'})
+        executor.check_session = Mock()
+        with patch.object(prompts.agents, 'directory', return_value=self.agent_dir), \
+                patch.object(native, 'context', return_value=(self.agent_dir, self.adapter, session, executor)), \
+                patch.object(native, 'observe', return_value={'live': 'alive'}) as observe:
+            for choice, label, short, decision, content, extra, answer_fields in (
+                    ('allow', 'Allow this call', 'Allow once',
+                     {'decision': 'accept', 'source': 'user_temporary', 'grantScope': 'once'},
+                     'ok', {}, {}),
+                    ('deny', 'Deny and keep going', 'Deny', {'decision': 'reject', 'source': 'user_reject'},
+                     "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a "
+                     "file edit, the new_string was NOT written to the file). To tell you how to proceed, the user "
+                     "said:\nuse another name", {'toolDenialKind': 'user-rejected'}, {'message': 'use another name'})):
+                with self.subTest(choice=choice):
+                    observe.return_value = {'live': 'alive'}
+                    choices = [{'id': choice, 'label': label, 'meaning': choice, 'saves_rule': False,
+                                'takes_message': choice == 'deny'}]
+                    id = self.publish(choices=choices)
+                    listed = self.adapter.waiting_prompts(session)
+                    self.assertEqual([prompt['id'] for prompt in listed.value['prompts']], [id])
+                    (self.agent_dir / 'claude-prompts' / f'{id}.json').unlink()
+                    self.end(id, launch=session.launch_id, session=self.native, how='closed', cause='resolved',
+                             choices=choices, questions=[])
+                    self.rows({'type': 'user', 'sessionId': self.native, 'permissionDecision': decision, **extra,
+                               'message': {'role': 'user', 'content': [
+                                   {'type': 'tool_result', 'tool_use_id': CALL, 'content': content}]}})
+                    expected = {'choice': {'id': choice, 'label': label, 'short': short, 'meaning': choice},
+                                **answer_fields}
+                    for live in ('alive', 'stopped'):
+                        with self.subTest(live=live):
+                            observe.return_value = {'live': live}
+                            outcome = prompts.result(self.root, 'agent', id)
+                            self.assertEqual((outcome.state, outcome.by), ('person', {'kind': 'person'}))
+                            self.assertEqual(outcome.answer, expected)
+                            self.assertEqual(outcome.person_answer, expected)
+                    for scope in ({'launch': 'older-launch', 'session': self.native},
+                                  {'launch': session.launch_id, 'session': str(uuid4())}):
+                        with self.subTest(unproved_scope=scope):
+                            self.end(id, **scope, how='closed', cause='resolved', choices=choices, questions=[])
+                            outcome = prompts.result(self.root, 'agent', id)
+                            self.assertEqual((outcome.state, outcome.cause, outcome.answer), ('gone', 'stopped', None))
+                    refused = prompts.answer(self.root, 'agent', id, choice=choice, wait=False)
+                    self.assertEqual((refused.state, refused.cause), ('gone', 'stopped'))
+                    self.assertFalse((self.agent_dir / 'prompts').exists())  # mv2 never reserved an answer
+
+    def test_a_persons_own_terminal_choice_keeps_its_meaning(self):
+        """Claude's dialogs have choices mv2 can't offer (auto mode, a plan approved into a mode, a question's "Chat
+        about this", a form's buttons) and store several of them alike, so the modes the mod recorded and Claude's
+        fixed words tell them apart. Each is reported with its meaning, which core keeps, or with no choice where
+        nothing tells. A wrong one goes unnoticed: the outcome still says the person answered."""
+        from multiverse.runtime import prompts as core
+        from multiverse.harnesses.claude import AUTO_MODE, CHAT, FORM_ANSWERS
+        result = lambda content='ok', **extra: {'type': 'user', 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': CALL, 'content': content}]}, **extra}
+        # As Claude 2.1.332 stored each answer in the scratch runs (request 6).
+        allowed = lambda **scope: result(permissionDecision={'decision': 'accept', 'source': 'user_temporary', **scope})
+        session, permanent = allowed(grantScope='session'), result(permissionDecision={'decision': 'accept', 'source': 'user_permanent'})
+        chat = ("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, "
+                "the new_string was NOT written to the file). To tell you how to proceed, the user said:\nThe user wants to "
+                "clarify these questions.\n    This means they may have additional information, context or questions for you.")
+        stop = ("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, "
+                "the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.")
+        offer = lambda *ids: [{'id': i, 'label': i, 'saves_rule': i.startswith('allow_always'), 'takes_message': i == 'deny'} for i in ids]
+        bash, write = offer('allow', 'allow_always', 'deny'), offer('allow', 'allow_session', 'deny')
+        both = offer('allow', 'allow_session', 'allow_session_2', 'deny')
+        plan = {'kind': 'plan', 'choices': offer('allow', 'deny'), 'mode_before': 'plan'}
+        approve_auto = {'choice': 'approve_auto', 'label': 'Yes, and use auto mode', 'meaning': 'approve_plan'}
+        form = {'kind': 'form', 'tool_use_id': None, 'transcript': None, 'how': 'closed', 'cause': 'person'}
+        modes = lambda before, after, **switches: {'modes': switches, 'mode_before': before, 'mode_after': after}
+        # A call that drew its progress (the mod ends its prompt with cause person then) ran long enough for the person
+        # to change the mode themselves, as can a tool that may run silently: a changed mode pins nothing there.
+        slow = {'tool': 'Bash', 'how': 'closed', 'cause': 'person'}
+        changed = 'mv2 can\'t tell which of its choices, since the permission mode changed while the call ran'
+        for label, end, rows, expected in (
+                ('a quick command switched to auto mode, which Claude never offers plugins',
+                 {'tool': 'Bash', 'choices': bash, **modes('default', 'auto')}, [session], AUTO_MODE),
+                ('the accept-edits suggestion on a write', {'tool': 'Write', 'choices': write, **modes('default', 'acceptEdits', allow_session='acceptEdits')},
+                 [session], {'choice': 'allow_session'}),
+                ('a session rule beside a mode switch: the rule', {'tool': 'Bash', 'choices': both, **modes('default', 'default', allow_session_2='acceptEdits')},
+                 [session], {'choice': 'allow_session'}),
+                ('a session rule beside a mode switch: the switch', {'tool': 'Bash', 'choices': both, **modes('default', 'acceptEdits', allow_session_2='acceptEdits')},
+                 [session], {'choice': 'allow_session_2'}),
+                ('a slow command: a rule, then the person switched to accept edits while it ran',
+                 {**slow, 'choices': both, **modes('default', 'acceptEdits', allow_session_2='acceptEdits')}, [session], {}),
+                ('a slow command switched to auto mode, or a rule and then auto mode while it ran',
+                 {**slow, 'choices': bash, **modes('default', 'auto')}, [session], {}),
+                ('a slow command whose mode stayed: the rule', {**slow, 'choices': both, **modes('default', 'default', allow_session_2='acceptEdits')},
+                 [session], {'choice': 'allow_session'}),
+                ('an MCP tool, which may run silently, with a mode change',
+                 {'tool': 'mcp__docs__fetch', 'choices': both, **modes('default', 'acceptEdits', allow_session_2='acceptEdits')}, [session], {}),
+                ('two session rules', {'choices': both, **modes('default', 'default')}, [session], {}),
+                ('a session allow with no mode after (the mod could not add it)', {'choices': write, 'modes': {}, 'mode_before': 'default'},
+                 [session], {}),
+                ("don't ask again, one saved rule offered", {'choices': bash}, [permanent], {'choice': 'allow_always'}),
+                ('a plan approved, edits then asked for (mv2\'s own approval)', {**plan, 'mode_after': 'default'}, [session], {'choice': 'allow'}),
+                ('a plan approved into auto mode, or with feedback by Shift+Tab', {**plan, 'mode_after': 'auto'}, [session], approve_auto),
+                ('a plan approved, no mode after', plan, [session], {}),
+                # Claude stores its stop alike everywhere; the label says what the person did on that prompt.
+                ('a question cancelled with Esc', {'kind': 'question', 'questions': QUESTIONS},
+                 [result(stop, toolDenialKind='user-rejected')],
+                 {'choice': 'stop', 'label': 'Cancelled with Esc (the turn stopped)', 'meaning': 'stop'}),
+                ('a plan stopped with Esc', plan, [result(stop, toolDenialKind='user-rejected')],
+                 {'choice': 'stop', 'label': 'Esc, or no change given (the turn stopped)', 'meaning': 'stop'}),
+                ('a question: Chat about this', {'kind': 'question', 'questions': QUESTIONS},
+                 [result(chat, permissionDecision={'decision': 'reject', 'source': 'user_reject'}, toolDenialKind='user-rejected')], CHAT),
+                ('a form submitted', {**form, 'action': 'accept'}, [], FORM_ANSWERS['accept']),
+                ('a form declined', {**form, 'action': 'decline'}, [], FORM_ANSWERS['decline']),
+                ('a form cancelled with Esc', {**form, 'action': 'cancel'}, [], FORM_ANSWERS['cancel']),
+                ('a form whose action is unknown', form, [], None)):
+            with self.subTest(label):
+                id = self.publish()
+                (self.agent_dir / 'claude-prompts' / f'{id}.json').unlink()
+                self.end(id, **{'how': 'closed', 'cause': 'resolved', **end})
+                self.rows(*rows)
+                reply = self.adapter.prompt_outcome(self.session(), PromptAnswer(id=id))
+                self.assertEqual((reply.value['state'], reply.value['person_answer']), ('person', expected))
+                if expected == {}:
+                    self.assertEqual(changed in reply.value['reason'], end.get('mode_after') not in (None, end.get('mode_before'))
+                                     and end.get('kind') != 'plan', reply.value['reason'])
+                if expected and 'meaning' in expected:  # Claude's own choice: core keeps it with its meaning
+                    listed = [c['id'] for c in end.get('choices', [])]
+                    kept = core._safe_person(expected, {'choices': listed, 'choice_labels': {}, 'message_choices': []})
+                    short = expected.get('short') or core.PROMPT_CHOICE_LABELS[expected['meaning']]
+                    self.assertEqual(kept.get('choice'), {'id': expected['choice'], 'label': expected['label'],
+                                                          'short': short, 'meaning': expected['meaning']})
+
+    def test_a_persons_pick_is_read_only_where_claude_stored_it_and_waited_for_until_then(self):
+        """A person's pick on a prompt mv2 only listed is proved by the stored result of the prompt's own call: for a
+        subagent's prompt that is in the subagent's own transcript, beside the conversation's, and a long call the
+        person allowed has none until it finishes. Read from the wrong file, or settled before the row exists, the
+        pick is lost for good, since core keeps a settled outcome: unnoticed, since it still says the person answered."""
+        result = lambda **extra: {'type': 'user', 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': CALL, 'content': 'ok'}]}, **extra}
+        allowed = result(permissionDecision={'decision': 'accept', 'source': 'user_temporary', 'grantScope': 'once'})
+        called = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': CALL, 'name': 'Bash'}]}}
+        agent = 'a141ed18c874ac4b0'
+        own = self.transcript.parent / self.native / 'subagents' / f'agent-{agent}.jsonl'
+        offered = [{'id': 'allow', 'label': 'Allow once', 'saves_rule': False, 'takes_message': False}]
+
+        def outcome(end, session=None):
+            id = self.publish()
+            (self.agent_dir / 'claude-prompts' / f'{id}.json').unlink()
+            self.end(id, **{'how': 'closed', 'launch': 'launch-1', 'session': self.native, 'choices': offered, **end})
+            return self.adapter.prompt_outcome(session or self.session(), PromptAnswer(id=id)).value
+
+        with self.subTest("a subagent's pick, from its own transcript"):
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(json.dumps({**allowed, 'sessionId': self.native, 'agentId': agent, 'isSidechain': True}) + '\n')
+            self.rows()
+            value = outcome({'cause': 'resolved', 'subagent': agent, 'subagent_offset': 0})
+            self.assertEqual((value['state'], value['person_answer']), ('person', {'choice': 'allow'}))
+        with self.subTest("a subagent's pick in the conversation's own file proves nothing"):
+            own.write_text('')
+            self.rows(allowed)
+            value = outcome({'cause': 'resolved', 'subagent': agent, 'subagent_offset': 0})
+            self.assertEqual((value['state'], value.get('person_answer')), ('gone', None))
+        with self.subTest("another agent's row in a subagent's file"):
+            own.write_text(json.dumps({**allowed, 'sessionId': self.native, 'agentId': 'someone-else'}) + '\n')
+            self.rows()
+            value = outcome({'cause': 'resolved', 'subagent': agent, 'subagent_offset': 0})
+            self.assertEqual((value['state'], value.get('cause')), ('unknown', 'contradicted'))
+        with self.subTest('a long call the person allowed: its pick is to come, then read'):
+            self.rows(called)
+            value = outcome({'cause': 'person'})
+            self.assertEqual((value['state'], value.get('cause'), value['person_answer']), ('person', 'choice_pending', None))
+            self.assertIn("read once Claude stores the call's result", value['reason'])
+            self.rows(called, allowed)
+            value = outcome({'cause': 'person'})
+            self.assertEqual((value['state'], value.get('cause'), value['person_answer']), ('person', 'person', {'choice': 'allow'}))
+        with self.subTest('through core: the pick to come is read again, then kept with its meaning'):
+            from multiverse.runtime import prompts as core
+            id = self.publish()
+            (self.agent_dir / 'claude-prompts' / f'{id}.json').unlink()
+            self.end(id, how='closed', cause='person', launch='launch-1', session=self.native,
+                     choices=[{**offered[0], 'meaning': 'allow'}])
+            read = lambda: self.adapter.prompt_outcome(self.session(), PromptAnswer(id=id))
+            self.rows(called)
+            reply = read()
+            pending = core._outcome(id, reply, core._closed_schema(id, reply))
+            self.assertEqual((pending.state, pending.cause, pending.person_answer, core._final(pending)),
+                             ('person', 'choice_pending', None, False))
+            self.rows(called, allowed)
+            reply = read()
+            settled = core._outcome(id, reply, core._closed_schema(id, reply))
+            self.assertEqual((settled.state, settled.cause, core._final(settled)), ('person', 'person', True))
+            self.assertEqual(settled.person_answer['choice'], {'id': 'allow', 'label': 'Allow once', 'short': 'Allow once', 'meaning': 'allow'})
+        with self.subTest("its launch ended before the result was stored: the pick can't be read"):
+            self.rows(called)
+            value = outcome({'cause': 'person'}, session=replace(self.session(), launch_id='launch-2'))
+            self.assertEqual((value['state'], value.get('cause'), value['person_answer']), ('person', 'person', None))
+            self.assertIn("couldn't be read", value['reason'])
+
     def test_an_answer_is_checked_before_core_writes_it(self):
         """An answer the mod would refuse must be refused before it is written: core writes one answer per prompt,
         so a bad one would use up the prompt's only answer. A rule saved to the person's settings is the person's."""
@@ -159,7 +355,7 @@ class ClaudePromptsTest(BaseTest):
                 "explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.")
         plain_no = rejected + 'STOP what you are doing and wait for the user to tell you how to proceed.' + note
         typed = rejected + 'To tell you how to proceed, the user said:\nuse a different file name\nand say why'
-        stopped = {'choice': 'stop', 'label': 'No (the turn stopped)', 'meaning': 'stop'}
+        stopped = {'choice': 'stop', 'label': 'No, or Esc (the turn stopped)', 'meaning': 'stop'}
         decision = lambda verdict, **extra: {'type': 'attachment', 'attachment': {'type': 'hook_permission_decision', 'decision': verdict,
                                                                                   'toolUseID': CALL}, **extra}
         decided = decision('allow')
@@ -183,9 +379,10 @@ class ClaudePromptsTest(BaseTest):
              {'state': 'answered'}),
             ('the person allowed it first', {'how': 'sent'}, [result(permissionDecision={'decision': 'accept', 'source': 'user_temporary', 'grantScope': 'once'})],
              {'state': 'person', 'person_answer': {'choice': 'allow'}}),
+            # Claude stores only the scope: with no modes recorded, which session-scoped choice it was can't be told.
             ('the person allowed it for the session', {'how': 'closed', 'cause': 'resolved'},
              [result(permissionDecision={'decision': 'accept', 'source': 'user_temporary', 'grantScope': 'session'})],
-             {'state': 'person', 'person_answer': {'choice': 'allow_session'}}),
+             {'state': 'person', 'person_answer': {}}),
             # A plain No stops the turn, which mv2's deny doesn't: the answer is Claude's own stop, not mv2's deny.
             ('the person refused it with a plain No', {'how': 'closed', 'cause': 'resolved'},
              [result(plain_no, toolDenialKind='user-rejected')], {'state': 'person', 'person_answer': stopped}),
@@ -344,7 +541,9 @@ class ClaudePromptsTest(BaseTest):
         for record, expected in (
                 ({'how': 'sent', 'choice': 'allow'}, ('submitted', None)),
                 ({'how': 'refused', 'reason': 'x'}, ('refused', 'invalid_answer')),
-                ({'how': 'closed', 'cause': 'person'}, ('person', 'person')),
+                ({'how': 'closed', 'cause': 'person'}, ('person', 'choice_pending')),
+                ({'how': 'closed', 'cause': 'person', 'kind': 'form', 'action': 'accept', 'tool_use_id': None, 'transcript': None},
+                 ('person', 'person')),
                 ({'how': 'closed', 'cause': 'interrupted'}, ('gone', 'interrupted')),
                 ({'how': 'closed', 'cause': 'turn_ended'}, ('gone', 'turn_ended')),
                 ({'how': 'closed', 'cause': 'stopped'}, ('gone', 'stopped')),

@@ -1,4 +1,5 @@
 import type { EngineInterface, On, SessionUsage } from 'claude-code'
+import { observedMode } from './prompts'
 import { pythonEnv } from './python'
 
 // Reports the session's context fill, cost and rate-limit windows to
@@ -59,6 +60,8 @@ export function registerUsage(on: On) {
 
   // A subagent's tool calls carry its agent_id; only the main loop reports.
   on("classic.PostToolUse", async ($, e, next) => {
+    // A plugin registers PostToolUse once: the prompt's mode after an allowed call is read here too.
+    await observedMode($, e.tool_use_id, e.permission_mode)
     if (e.agent_id === undefined) {
       const now = await $.clock.now()
       if (now - lastRead >= TOOL_INTERVAL_MS) {

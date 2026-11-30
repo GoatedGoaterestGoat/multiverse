@@ -7,7 +7,7 @@ import { pythonEnv } from './python'
 import { PRUNE_EVERY, prune } from './prune'
 import { retryMissing } from './records'
 import { registerUsage } from './usage'
-import { type Transition, closeAll, closeKeys, form, hold as holdPrompt, sweep, transitions } from './prompts'
+import { type Transition, closeAll, closeKeys, form, hold as holdPrompt, sweep, transitions, observedMode, subagentKeys, closeSubagent } from './prompts'
 import { type DiskRecord, type Ending as StoredEnding, type Report, type Ticket, admit as storedAdmit,
   batch as storedBatch, bound as storedBound, fill as storedFill, fresh as storedFresh, latest as storedLatest, opening as storedOpening,
   loaded as storedLoaded, loadedIn as storedLoadedIn, newest as storedNewest, newestNoted as storedNewestNoted, noted as storedNoted,
@@ -115,6 +115,7 @@ function canonical(value: unknown): string {
 
 // Tools whose call is itself a question to the person.
 const QUESTIONS = new Set(["AskUserQuestion", "ExitPlanMode"])
+const FORM_ACTIONS = new Set(["accept", "decline", "cancel"])
 
 // The status line under the prompt (statusline.ts holds the logic and the slot).
 // A timer looks at its files' size and time,
@@ -1183,8 +1184,10 @@ export const register: Register = (on) => {
       })
       // An ended turn has closed its prompts and questions. A command's dialog is the command's, not the turn's (an
       // immediate command runs mid-turn): it ends when the dialog closes or the command does.
-      closeAll($, e.isAborted ? "interrupted" : "turn_ended")
-      for (const key of [...waiting.keys()]) if (!key.startsWith("dialog:")) waiting.delete(key)
+      // A background subagent's prompt isn't the turn's: its call's end closes it, and it waits on the person meanwhile.
+      closeAll($, e.isAborted ? "interrupted" : "turn_ended", true)
+      const running = subagentKeys()
+      for (const key of [...waiting.keys()]) if (!key.startsWith("dialog:") && !running.has(key)) waiting.delete(key)
       asked.clear()
       void report($)
       void refreshStatus($)
@@ -1255,6 +1258,20 @@ export const register: Register = (on) => {
     }
   })
 
+  // The permission mode once an allowed call ran, for its prompt's end record: what the person chose in Claude's own
+  // dialog shows only in it. Waited for, so it is in before Claude stores the call's result.
+  // classic.PostToolUse is usage.ts's: registerUsage calls modeAfter for it.
+  on("classic.PostToolUseFailure", async ($, e, next) => {
+    await observedMode($, e.tool_use_id, e.permission_mode)
+    return next(e)
+  })
+
+  on("classic.SubagentStop", async ($, e, next) => {
+    for (const key of closeSubagent($, e.agent_id)) waiting.delete(key)
+    void report($)
+    return next(e)
+  })
+
   on("classic.PermissionDenied", async ($, e, next) => {
     settle($, e.tool_use_id, undefined, "denied")
     return next(e)
@@ -1278,7 +1295,8 @@ export const register: Register = (on) => {
 
   on("classic.ElicitationResult", async ($, e, next) => {
     const key = `elicitation:${e.elicitation_id ?? e.mcp_server_name}`
-    closeKeys($, [key], "person")
+    // How the person answered the form, the only thing of it Claude tells: never its contents.
+    closeKeys($, [key], "person", FORM_ACTIONS.has(e.action) ? { action: e.action } : {})
     waiting.delete(key)
     void report($)
     return next(e)
