@@ -1310,6 +1310,21 @@ class ImageBlock:
     data: bytes
 
 
+def _sender_kind(sender):
+    """Who sent a message, from the marks mv2 saves with its sender (tools/send.py): mv2 for its own, plugin for a
+    plugin's (its command an agent ran included), agent for an agent's or a command run in an agent's session, and
+    person only for what the runtime treats as the person's own words."""
+    from ..runtime.native import _person
+    plugin = sender.get("plugin")
+    if sender.get("core") is True and not sender.get("agent_process"):
+        return "mv2"
+    if isinstance(plugin, str) and manifest.NAME.fullmatch(plugin):
+        return "plugin"
+    if sender.get("agent_id") or sender.get("agent_process"):
+        return "agent"
+    return "person" if _person(sender) else "unknown"
+
+
 @dataclass(frozen=True)
 class Message:
     """One message a one-shot run builds (1.14): role "user" or "assistant", its blocks in order."""
@@ -2010,7 +2025,10 @@ class Agent:
     def message(self, id):
         """One message this agent received, by its mv2 ID, as a turn event's `message` names it (1.21; needs
         messages.read): {at, from, delivery, as_user}. `from` is the sender as mv2 records it ({name, agent_id,
-        plugin}), so a message a plugin sent as the person's names that plugin; never the text."""
+        plugin}), so a message a plugin sent as the person's names that plugin; never the text. `from` also has
+        `kind` (1.22): person, mv2, agent or plugin, or unknown for a sender mv2 can't tell (treat a kind a later
+        minor adds as unknown), and `universe`: for an agent, the path of the universe it is in, where recorded,
+        else None. A command an agent ran is that agent's (a plugin's, for a plugin's command), unnamed."""
         self._plugin._need("messages.read")
         if not isinstance(id, str) or not id:
             raise Error("message(id) takes a message's ID, as a turn event's data names it")
@@ -2025,8 +2043,11 @@ class Agent:
                     raise AgentGone(f"{self.name} is gone") from None
                 raise
         sender = found.get("from") if isinstance(found.get("from"), dict) else {}
+        kind = _sender_kind(sender)
+        universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
         return {"at": found.get("at"), "delivery": found.get("delivery"), "as_user": found.get("as_user") is True,
-                "from": {key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender}}
+                "from": {**{key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender},
+                         "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}}
 
     def inbox(self):
         """Unread inbox-only messages, left unread (needs messages.read): [{at, from, text, delivery}]."""

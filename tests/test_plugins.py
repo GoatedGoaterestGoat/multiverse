@@ -1484,7 +1484,8 @@ class ApiTest(PluginTestCase):
         worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
         found = worker.message(sent["id"])
         self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False,
-                                 "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None}})
+                                 "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None,
+                                          "kind": "plugin", "universe": None}})
         self.assertNotIn("the secret plan", repr(found))
         with self.assertRaises(api.Error):
             worker.message("not-a-message")
@@ -1500,6 +1501,43 @@ class ApiTest(PluginTestCase):
             with self.assertRaises(api.AgentGone):
                 worker.message(sent["id"])
         self.assertFalse(directory.exists())  # and the read never made it again
+
+    def test_a_messages_sender_says_what_kind_it_is_and_an_agents_universe(self):
+        """agent.message(id) says whether a person, mv2, an agent or a plugin sent it, and an agent's universe (1.22); else a plugin guesses from which fields are set and the name "user", and searches every universe for the agent."""
+        from multiverse.universe import mailbox
+        self.write_plugin("reader", {"module": "plugin", "permissions": ["agents.read", "messages.read"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("reader")
+        directory, sub = self.agent("worker"), self.subverse("side")
+        worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
+        helper = "0" * 32
+        rows = [  # (what sent it, the sender mv2 saved, as_user, kind, universe)
+            ("the person's mv2 send", {"name": "user", "agent_id": None}, False, "person", None),
+            ("the person's send from a shell that names a universe", {"name": "user", "agent_id": None,
+                                                                    "universe": str(self.root)}, False, "person", None),
+            ("mv2's own note", {"name": "mv2", "agent_id": None, "core": True}, False, "mv2", None),
+            ("a plugin", {"name": "plugin relay", "plugin": "relay", "agent_id": None}, False, "plugin", None),
+            ("a plugin relaying the person", {"name": "plugin relay", "plugin": "relay", "agent_id": None}, True,
+             "plugin", None),
+            ("an agent here", {"agent_id": helper, "universe": str(self.root), "name": "helper"}, False, "agent",
+             str(self.root)),
+            ("an agent in a subverse", {"agent_id": helper, "universe": str(sub), "name": "helper"}, False, "agent",
+             str(sub)),
+            ("an agent's session, unnamed", {"name": "agent worker", "agent_id": None, "agent_process": True,
+                                             "labelled": True}, False, "agent", None),
+            ("a plugin an agent ran", {"name": "plugin relay, run by agent worker", "agent_id": None,
+                                       "agent_process": True, "labelled": True, "plugin": "relay"}, False, "plugin",
+             None),
+            ("named user inside an agent's session", {"name": "user", "agent_id": None, "agent_process": True,
+                                                      "labelled": True}, False, "agent", None),
+            ("a sender mv2 can't tell", {"name": "someone"}, False, "unknown", None),
+        ]
+        for label, sender, as_user, kind, universe in rows:
+            with self.subTest(label):
+                sent = mailbox.append_message(directory, "words", sender, "steer", as_user=as_user)
+                found = worker.message(sent["id"])["from"]
+                self.assertEqual((found["kind"], found["universe"]), (kind, universe))
+                self.assertEqual(found["name"], sender["name"])  # what mv2 recorded, as before
 
     def test_an_agents_harness_home_is_its_recorded_storage(self):
         """mv.harness_info(..., agent=) gives the home the agent's launches use, from its records (session home,
