@@ -183,12 +183,14 @@ class NativeExecutor:
 
         def unchanged():
             runs.check_scope(scope)
+            from .navigation import Switching, require_settled
             try:
                 properties = read(directory / 'properties.json')
                 effective, _ = agents.sessions.effective(directory, properties)
                 facts = agents.runtime(directory)
-                from .navigation import require_settled
                 require_settled(facts)
+            except Switching as error:
+                raise RunFailure('unavailable', str(error), code='not_settled') from None
             except (OSError, ValueError):
                 raise RunFailure('unavailable', 'The selected agent generation cannot be read') from None
             if ({key: effective.get(key) for key in fields} != expected
@@ -665,6 +667,25 @@ def usage_snapshot(root, properties, facts, *, reconciled=False):
 
 
 def operation(root, reference, name, question=''):
+    result = _operation(root, reference, name, question)
+    return _ask_coded(result) if name == 'ask' else result
+
+
+def _ask_coded(result):
+    """An ask's result with its refusal code, the same for every harness: the adapter's own when it is one of
+    ASK_CODES, else timeout for a question that may still be answered and failed for the rest; none for an answer."""
+    from ..harnesses.types import ASK_CODES
+    state, code = result.get('state'), result.get('code')
+    if state == 'ok':
+        code = None
+    elif code not in ASK_CODES:
+        code = 'timeout' if state in ('unknown', 'pending', 'native_queued') else 'failed'
+    return {**result, 'code': code}
+
+
+def _operation(root, reference, name, question=''):
+    from .navigation import Switching, require_settled
+
     if name in ('ask', 'get_usage'):
         effects.require(name, reference)
     directory = agents.directory(root, reference)
@@ -672,7 +693,6 @@ def operation(root, reference, name, question=''):
         if name == 'ask' and not question.strip():
             raise ValueError('A side question is required')
         if name == 'ask':
-            from .navigation import require_settled
             require_settled(agents.runtime(directory))
             _, adapter, session, executor = context(root, directory.name, reconcile=False)
             if getattr(adapter, 'ask_snapshot_only', False) is True:
@@ -699,6 +719,8 @@ def operation(root, reference, name, question=''):
     except Denied:
         raise
     except Exception as error:
+        if name == 'ask' and isinstance(error, Switching):
+            return NativeResult('unavailable', str(error), code='not_settled').to_dict()
         return NativeResult('error', str(error)).to_dict()
 
 

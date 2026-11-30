@@ -270,10 +270,26 @@ class NativeResult:
     state: Literal['ok', 'unavailable', 'error', 'native_queued', 'pending', 'unknown']
     reason: str = ''
     value: Any = None
+    # Why an ask wasn't answered, the same for every harness (ASK_CODES); None for an answer. Core fills one an
+    # adapter leaves out: timeout for a question that may still be answered, failed for the rest.
+    code: str | None = None
 
     def to_dict(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.code is None:
+            del result['code']
+        return result
 
+
+# An ask's refusal codes, the most specific that's true. not_running: no harness runs for the agent (resume it).
+# not_ready: its harness runs but isn't ready to answer yet, as just after a start (try again shortly; it looks the
+# same when the launch never gets ready, so stop after a while). no_turn_yet:
+# there's no finished turn to answer from yet, in this launch or in the conversation (ask after the next turn).
+# not_settled: a conversation switch is unresolved. unchecked: mv2 can't use this harness version for side
+# questions (not checked yet, or too old): an update may fix it. unsupported: the harness, or this launch of it,
+# has no side questions. Those six ask the model nothing. timeout: asked, and no answer came within mv2's wait; it
+# may still come. failed: anything else; the reason says what.
+ASK_CODES = ('not_running', 'not_ready', 'no_turn_yet', 'not_settled', 'unchecked', 'unsupported', 'timeout', 'failed')
 
 DeliveryMode = Literal['steer', 'follow-up']
 # session_name describes naming during spawn/resume, not a live rename operation.
@@ -893,6 +909,7 @@ class RunRequest:
 class RunOptions:
     supported: bool
     reason: str = ''
+    code: str | None = None  # why not, for an ask that runs through run_once (ASK_CODES), where the harness knows
     images: bool = False
     formats: tuple[str, ...] = ()
     transport_retries: tuple[int, int] | None = None
@@ -947,8 +964,9 @@ class RunReply:
 class RunFailure(ValueError):
     """A classified, bounded native diagnostic; never attach the request or response body."""
     def __init__(self, kind, reason, *, retry_after=None, confirmed=None, usage=None, cost_usd=None,
-                 model=None, duration=0.0):
+                 model=None, duration=0.0, code=None):
         self.kind, self.reason = kind, str(reason)[:4096]
+        self.code = code  # an ask's refusal code (ASK_CODES), where known; a run's kind is its public outcome
         self.retry_after, self.confirmed = retry_after, confirmed
         self.usage, self.cost_usd, self.model = dict(usage or {}), cost_usd, model
         self.duration = duration

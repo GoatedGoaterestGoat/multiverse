@@ -110,7 +110,8 @@ def options(spec, environment):
     version = codex_version(binary, str(Path(binary).parent))
     if version not in VERSIONS:
         return RunOptions(supported=False, reason='Codex one-shot runs need a checked zero-tools release; '
-                          f'{".".join(map(str, version)) if version else "this version"} has not been checked')
+                          f'{".".join(map(str, version)) if version else "this version"} has not been checked',
+                          code='unchecked')
     try:
         login_home(environment)
     except RunFailure as error:
@@ -166,7 +167,7 @@ def environment(source, private):
 def plan(spec, request, *, source, directory):
     supported = options(spec, source)
     if not supported.supported:
-        raise RunFailure('unavailable', supported.reason)
+        raise RunFailure('unavailable', supported.reason, code=supported.code)
     binary, home = executable(spec, source), login_home(source)
     model, effort = model_info(request.model, request.effort)
     private = directory.path / 'private'
@@ -282,7 +283,7 @@ def answer(channel, request, *, cwd, rollout=None, effort=None, lost=(), select_
     initialized = dialogue.request('initialize', {'clientInfo': {'name': 'multiverse-run', 'version': '1'},
                                                  'capabilities': {'experimentalApi': True}}, unavailable=True)
     if server_version(initialized.get('userAgent')) not in VERSIONS:
-        raise RunFailure('unavailable', 'The private Codex version has not passed the zero-tools check')
+        raise RunFailure('unavailable', 'The private Codex version has not passed the zero-tools check', code='unchecked')
     dialogue.notify('initialized')
     account = dialogue.request('account/read', {'refreshToken': False}, unavailable=True)
     if not isinstance(account.get('account'), dict) or account['account'].get('type') != 'chatgpt':

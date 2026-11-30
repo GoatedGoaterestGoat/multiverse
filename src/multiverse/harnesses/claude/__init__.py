@@ -1288,6 +1288,22 @@ def bridge_of(enabled, session):
     return Bridge(launched, registered, ready, reason, launch_only, final=launch_only and not enabled)
 
 
+def ask_refusal(bridge, session):
+    """The ASK_CODES code of a side question refused before Claude is asked. A launch-only one has no side questions:
+    for good when the harness setting is off (unsupported), until Claude is updated when an auto launch fell back for
+    its version (unchecked). A stopped agent isn't running. A running or starting one whose mod hasn't registered yet
+    isn't ready: mv2 sets no deadline for the registration, so it can't tell one that never will. Its launch record
+    can, though: a registration under a bridge this mv2 doesn't know, or a launch with no conversation or inbox socket
+    recorded, never becomes ready on this launch (failed), as an agent whose state mv2 can't tell isn't known to run."""
+    if bridge.launch_only:
+        return 'unsupported' if bridge.final else 'unchecked'
+    if bridge.reason == NOT_RUNNING:
+        return 'not_running'
+    reachable = bool(session.native_id and session.endpoint and session.endpoint.transport == 'unix-lines')
+    known = session.bridge is None or session.bridge in BRIDGES
+    return 'not_ready' if reachable and known and session.state in ('running', 'starting') else 'failed'
+
+
 def unavailable(bridge):
     """Why send or ask can't run now. A launch-only one is flagged, so core advises no plain restart, and says
     whether that is final (core may close its messages) or lasts until Claude is updated and the agent resumed."""
@@ -2047,12 +2063,12 @@ class ClaudeAdapter(ConfiguredAdapter):
         """
         bridge = self._bridge(session)
         if not bridge.ready:
-            return unavailable(bridge)
+            return replace(unavailable(bridge), code=ask_refusal(bridge, session))
         if not session.session_file:
-            return NativeResult('unavailable', 'No agent directory recorded')
+            return NativeResult('unavailable', 'No agent directory recorded', code='failed')
         target, token = self._inbox(session)
         if target is None:
-            return NativeResult('unavailable', token)
+            return NativeResult('unavailable', token, code='failed')
         question_id = str(uuid4())
         answer = Path(session.session_file).parent / 'claude-asks' / f'{question_id}.json'
         frame = {'type': 'user', 'priority': 'next', 'session_id': session.native_id, 'msg_id': question_id,
@@ -2075,9 +2091,11 @@ class ClaudeAdapter(ConfiguredAdapter):
                 # Claude forks the main thread's last request in this process; a new or resumed process has none
                 # until a turn ends, though the conversation it resumed is all there.
                 return NativeResult('unavailable', "This launch hasn't finished a turn yet: Claude answers side "
-                                    "questions only after one, so ask again after the agent's next response")
-            return NativeResult('error', f'Claude did not answer: {record.get("reason", "unknown reason")}')
-        return NativeResult('unknown', f'No answer within {ASK_TIMEOUT} s; the question may still be answered')
+                                    "questions only after one, so ask again after the agent's next response",
+                                    code='no_turn_yet')
+            return NativeResult('error', f'Claude did not answer: {record.get("reason", "unknown reason")}', code='failed')
+        return NativeResult('unknown', f'No answer within {ASK_TIMEOUT} s; the question may still be answered',
+                            code='timeout')
 
     def _slash_bridge(self, session):
         """(None, None) when this launch's mod runs Claude's commands for mv2, else (None, the NativeResult why not)."""

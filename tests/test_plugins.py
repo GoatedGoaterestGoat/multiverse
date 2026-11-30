@@ -1543,6 +1543,82 @@ class ApiTest(PluginTestCase):
                 self.assertEqual((found["kind"], found["universe"]), (kind, universe))
                 self.assertEqual(found["name"], sender["name"])  # what mv2 recorded, as before
 
+    def test_an_ask_that_isnt_answered_says_why_in_a_code(self):
+        """agent.ask refuses with api.AskError and a code that is the same for every harness (1.22); else a plugin matches each harness's wording, which changes."""
+        from multiverse.harnesses import base, types
+        from multiverse.harnesses.agy import AgyAdapter
+        from multiverse.plugins.testing import _script_harness
+        from multiverse.plugins import config
+        self.write_plugin("asker", {"module": "plugin", "permissions": ["agents.read", "messages.ask"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("asker")
+        config.set_grant(self.root, "asker", "spend")
+        directory = self.agent("worker", native_id="a1b2c3d4-0000-4000-8000-000000000001")
+        outcomes = []
+
+        class Scripted:
+            def ask(self, session, question, executor):
+                if isinstance(outcomes[0], Exception):
+                    raise outcomes[0]
+                return outcomes[0]
+        _script_harness(self, Scripted, set())
+        worker = api.Plugin(loader.load(self.entry("asker"))).universe(self.root).agent("worker")
+        rows = [  # (what happened, what the adapter returned or raised, the code)
+            ("the adapter's own code", types.NativeResult("unavailable", "This agent isn't running", code="not_running"),
+             "not_running"),
+            ("no answer in time, with no code", types.NativeResult("unknown", "No answer within 120 s"), "timeout"),
+            ("a code mv2 doesn't know", types.NativeResult("unavailable", "odd", code="exploded"), "failed"),
+            ("an error with no code", types.NativeResult("error", "boom"), "failed"),
+            ("the adapter raises", RuntimeError("kaput"), "failed"),
+            ("a harness with no side questions", base.ConfiguredAdapter.ask(None, None, "q", None), "unsupported"),
+            ("agy, which has none", AgyAdapter.ask(None, None, "q", None), "unsupported"),
+        ]
+        for label, outcome, code in rows:
+            with self.subTest(label):
+                outcomes[:] = [outcome]
+                with self.assertRaises(api.AskError) as caught:
+                    worker.ask("what now?")
+                self.assertEqual(caught.exception.code, code)
+                self.assertIsInstance(caught.exception, api.Error)  # what a plugin caught before 1.22 still catches it
+        with self.subTest("a conversation switch unresolved: refused before the harness is asked"):
+            outcomes[:] = [AssertionError("the harness was asked")]
+            runtime = directory / "runtime.json"
+            facts = json.loads(runtime.read_text())
+            runtime.write_text(json.dumps({**facts, "navigation": {"state": "checking"}}))
+            try:
+                with self.assertRaises(api.AskError) as caught:
+                    worker.ask("what now?")
+                self.assertEqual(caught.exception.code, "not_settled")
+            finally:
+                runtime.write_text(json.dumps(facts))
+        with self.subTest("a switch that starts after the first check: still not_settled (lifecycle's probe)"):
+            from multiverse.runtime import native
+            outcomes[:] = [AssertionError("the harness was asked")]
+            runtime, context = directory / "runtime.json", native.context
+            facts = json.loads(runtime.read_text())
+
+            def navigating(*arguments, reconcile=False):
+                found = context(*arguments, reconcile=reconcile)
+                if not reconcile:
+                    runtime.write_text(json.dumps({**facts, "navigation": {"state": "checking"}}))
+                return found
+            try:
+                with mock.patch.object(native, "context", side_effect=navigating):
+                    with self.assertRaises(api.AskError) as caught:
+                        worker.ask("what now?")
+                self.assertEqual(caught.exception.code, "not_settled")
+            finally:
+                runtime.write_text(json.dumps(facts))
+        with self.subTest("another operation's result has no code (lifecycle's probe)"):
+            from multiverse.runtime import native
+            self.assertEqual(set(native.control(None, None, "status")), {"state", "reason", "value"})
+            usage = {"state": "ok", "reason": "", "value": {"context_tokens": 1}}
+            with mock.patch.object(native, "_operation", return_value=usage):  # only an ask is coded, at the exit
+                self.assertEqual(native.operation(self.root, "worker", "get_usage"), usage)
+        with self.subTest("answered"):
+            outcomes[:] = [types.NativeResult("ok", value={"answer": "fine"})]
+            self.assertEqual(worker.ask("what now?"), "fine")
+
     def test_an_agents_harness_home_is_its_recorded_storage(self):
         """mv.harness_info(..., agent=) gives the home the agent's launches use, from its records (session home,
         storage, or the legacy evidence resume adopts; an unset default only under a recorded launch HOME), unknown

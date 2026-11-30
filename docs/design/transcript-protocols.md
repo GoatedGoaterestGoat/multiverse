@@ -678,6 +678,8 @@ A plugin supplies `session_meta` and `turn_context` rows to establish encrypted-
 
 Codex `ask` uses this same provider with an exact recorded generation and a pinned in-context transcript snapshot. Core revalidates the captured generation and storage just before starting; the live agent can continue during inference. The copy preserves the agent's base instructions, model, effort and encrypted history as its next native turn would. A gap, unreadable model row or repeated snapshot change makes the question unavailable. Only the copied rollout is resumed, under a fresh private identity; the live daemon and original session are not contacted.
 
+An ask Codex doesn't answer has a refusal code, as for every harness. A refusal by either version check, of the installed CLI or of the private process's greeting, is `unchecked`. A conversation whose rollout holds only its header and any initial settings has no turn yet, and is `no_turn_yet`. A missing identity or storage, and the snapshot cases above (a gap, an unreadable model row, a snapshot that keeps changing), are `failed`, with the reason saying which, though the run's own outcome stays unavailable. Codex asks from the agent's saved history, so it answers for a stopped agent or from an earlier launch, and never refuses with `not_running`.
+
 The question's model and effort come from the latest `turn_context` or `thread_settings_applied` in the whole stored history, including before compaction. A settings snapshot must belong to the recorded thread and name the standard provider and model. Its omitted effort means the default. Unreadable or unproven current settings make the question unavailable. Copied turn contexts remain unchanged, preserving the separate writing-model provenance.
 
 ## Later

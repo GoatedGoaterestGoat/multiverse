@@ -1395,6 +1395,22 @@ class RunError(Error):
         self.kind, self.retry_after, self.confirmed = kind, retry_after, confirmed
 
 
+class AskError(Error):
+    """An agent.ask that wasn't answered (1.22). `code` is the same for every harness, the most specific that's true:
+    not_running (no harness runs for the agent: resume it), not_ready (its harness runs but isn't ready to answer
+    yet, as just after a start: try again shortly, and stop after a while, since a launch that never gets ready looks
+    the same), no_turn_yet (no finished turn to answer from yet, in this launch or in the conversation: ask after the
+    next turn), not_settled (a conversation switch is unresolved), unchecked (mv2 can't use this harness version for
+    side questions: not checked yet, or too old; an update may fix it), unsupported (the harness, or this launch of
+    it, has none); those six ask the model nothing. timeout: asked, with no answer within mv2's wait; it may still
+    come. failed: anything else. Read a code a later minor adds like failed. The message is mv2's reason, for people,
+    not for matching. An agent that's gone raises api.Error, as any read of it does: that isn't a refusal."""
+
+    def __init__(self, message, *, code="failed"):
+        super().__init__(message)
+        self.code = code
+
+
 class Harness:
     """A harness configured in a universe (1.13): mv.universe(root).harness(NAME)."""
 
@@ -2050,13 +2066,14 @@ class Agent:
                           str(record.get("reason") or native.get("reason") or ""), record)
 
     def ask(self, question):
-        """A side question answered from the agent's conversation, never added to it (needs messages.ask)."""
+        """A side question answered from the agent's conversation, never added to it (needs messages.ask). One it
+        doesn't answer raises AskError (1.22), whose `code` says why, the same for every harness."""
         self._plugin._need("messages.ask")
         from ..tools import ask
         with _acting(self._plugin._loaded, "spend", self.universe, "ask"):
             result = _call(ask.run, self.universe.path, agent=self.id, question=question)
         if result.get("state") != "ok":
-            raise Error(result.get("reason") or "The agent did not answer")
+            raise AskError(result.get("reason") or "The agent did not answer", code=result.get("code") or "failed")
         return (result.get("value") or {}).get("answer", "")
 
     def message(self, id):

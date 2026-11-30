@@ -5,11 +5,13 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from multiverse import harnesses
-from multiverse.harnesses.codex import ask, run_history, transcripts
+from multiverse.harnesses.codex import ask, run, run_history, transcripts
+from multiverse.harnesses.codex.plugins import CHECKED_VERSION
 from multiverse.harnesses.types import NativeResult, ObservedBinding, RunFailure, RunReply, SessionHandle, TranscriptRowsChanged
 from multiverse.runtime import native, runs
 from multiverse.store import write
 from test_codex_transcript_reading import event, message
+from test_codex_run import Channel
 from test_multiverse import BaseTest
 from test_runs import Provider, REQUEST
 
@@ -31,6 +33,89 @@ class CodexAskTests(BaseTest):
         values = [{'type': 'session_meta', 'payload': {'id': self.native, 'model_provider': 'openai', **header}},
                   {'type': 'turn_context', 'payload': {'model': 'gpt-6-sol', 'effort': 'low'}}, *rows]
         self.path.write_text(''.join(json.dumps(row) + '\n' for row in values))
+
+    def test_ask_keeps_unchecked_codes_from_both_private_version_gates(self):
+        """A version refusal must stay distinguishable through preflight and the private native greeting."""
+        self.write()
+        executor = Mock()
+        unchecked = (987, 654, 321)
+
+        def preflight(adapter, _, prepare):
+            return runs.run_once(adapter, prepare(), root=self.root, plugin='core-ask', environment={})
+
+        executor.run_once.side_effect = preflight
+        for gate, versions in (('CLI preflight', [unchecked]), ('plan recheck', [CHECKED_VERSION, unchecked])):
+            with self.subTest(gate=gate), patch.object(run, 'executable', return_value='/fixture/codex'), \
+                    patch.object(run, 'codex_version', side_effect=versions), \
+                    patch.object(run, 'login_home', return_value=self.home), patch.object(runs, '_execute') as execute:
+                result = self.adapter.ask(self.session, 'question', executor)
+                self.assertEqual((result.state, getattr(result, 'code', None)), ('unavailable', 'unchecked'))
+                self.assertIn('987.654.321', result.reason)
+                execute.assert_not_called()
+
+        class UncheckedGreeting(Channel):
+            def send(self, frame):
+                super().send(frame)
+                if frame['method'] == 'initialize':
+                    self.pending[0]['result']['userAgent'] = 'codex/987.654.321'
+
+        channel = UncheckedGreeting()
+        executor.run_once.side_effect = lambda adapter, session, prepare: run.answer(
+            channel, prepare(), cwd=self.work)
+        with self.subTest(gate='private greeting'):
+            result = self.adapter.ask(self.session, 'question', executor)
+            self.assertEqual((result.state, getattr(result, 'code', None)), ('unavailable', 'unchecked'))
+            self.assertEqual([frame['method'] for frame in channel.sent], ['initialize'])
+
+    def test_codex_ask_codes_do_not_depend_on_diagnostic_words(self):
+        """An unavailable saved snapshot or login can resemble a version refusal without proving one."""
+        executor = Mock()
+        for problem, expected in (
+                (ask.AskUnavailable('The Codex conversation has no recorded turn model'), ('unavailable', 'failed')),
+                (RunFailure('unavailable', 'This version has not been checked'), ('unavailable', 'failed')),
+                (RunFailure('invalid_request', 'Invalid model'), ('unavailable', 'failed')),
+                (RunFailure('unavailable', 'Scope no longer settled', code='not_settled'),
+                 ('unavailable', 'not_settled')),
+                (RunFailure('timeout', 'A private operation expired'), ('error', 'timeout')),
+                (RunFailure('failed', 'A private operation expired'), ('error', 'failed'))):
+            with self.subTest(problem=problem):
+                executor.run_once.side_effect = problem
+                result = self.adapter.ask(self.session, 'question', executor)
+                self.assertEqual((result.state, getattr(result, 'code', None)), expected)
+                self.assertEqual(result.reason, str(problem))
+
+    def test_ask_reports_no_turn_only_from_an_exact_pre_turn_rollout(self):
+        """Missing storage or a damaged old turn must not be reported as a new conversation."""
+        directory = self.root / 'state/agents' / self.session.agent_id
+        directory.mkdir()
+        properties = {'id': directory.name, 'harness': 'codex', 'workspace': str(self.work),
+                      'native_session_id': self.native, 'native_session_home': str(self.home),
+                      'native_storage_environment': {'CODEX_HOME': str(self.home), 'CODEX_SQLITE_HOME': None}}
+        header = {'type': 'session_meta', 'payload': {'id': self.native, 'model_provider': 'openai'}}
+        settings = event('thread_settings_applied', thread_id=self.native,
+                         thread_settings={'model': 'gpt-6-sol', 'model_provider_id': 'openai'})
+        damaged_settings = event('thread_settings_applied', thread_id=self.native,
+                                 thread_settings={'model_provider_id': 'openai'})
+        with patch.object(runs, 'run_once') as run_once:
+            for name, rows, identity, code in (
+                    ('header only', [header], {}, 'no_turn_yet'),
+                    ('initial settings', [header, settings], {}, 'no_turn_yet'),
+                    ('damaged settings', [header, damaged_settings], {}, 'failed'),
+                    ('no binding', [header], {'native_session_id': None}, 'failed'),
+                    ('no recorded home', [header], {'native_session_home': None}, 'failed'),
+                    ('no rollout', [], {}, 'failed'),
+                    ('previous turn', [header, event('task_complete', turn_id='past')], {}, 'failed'),
+                    ('missing turn model', [header, {'type': 'turn_context', 'payload': {}}], {}, 'failed'),
+                    ('compacted history', [header, {'type': 'compacted', 'payload': {}}], {}, 'failed')):
+                with self.subTest(name=name):
+                    write(directory / 'properties.json', {**properties, **identity})
+                    if rows:
+                        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                    else:
+                        self.path.unlink()
+                    result = native.operation(self.root, directory.name, 'ask', 'question')
+                    self.assertEqual((result['state'], result['code']), ('unavailable', code), result)
+            run_once.assert_not_called()
 
     def test_snapshot_starts_at_checkpoint_with_provenance_and_no_doubled_echoes(self):
         """Compaction discards old inputs, but the prior model and original instructions must survive the copy."""

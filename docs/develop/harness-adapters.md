@@ -23,7 +23,7 @@ Start with a [command harness](#command-harnesses). Write an adapter when you ne
 | `capabilities(session, executor=None)` | `observe` | `dict[str, Capability]` | Give one entry per name in `CAPABILITIES`, with a reason when not `supported`. Stay cheap without an executor. With one (`mv2 capabilities --probe`), you may ask the native side. |
 | `send(session, message, executor)` | `act` | `NativeResult` | Deliver `message.framed` to the exact session, at `message.delivery` (`steer` or `follow-up`). |
 | `get_delivery(session, message_id, executor)` | `observe` | `NativeResult` | Look up the receipt for one message, without sending anything. |
-| `ask(session, question, executor)` | `spend` | `NativeResult` | Answer a side question without adding it to the conversation, or return `unavailable`. |
+| `ask(session, question, executor)` | `spend` | `NativeResult` | Answer a side question without adding it to the conversation, or return `unavailable`. Give a refusal the most specific `code` that's true: `not_running`, `not_ready`, `no_turn_yet`, `not_settled`, `unchecked`, `unsupported`, `timeout` or `failed` (`ASK_CODES`). Core fills one left out: `timeout` for `unknown`, `pending` or `native_queued`, `failed` for the rest. |
 | `get_usage(session, executor=None)` | `observe` | `NativeResult` | Return measured context and token usage, or `unavailable`. Never estimate. |
 
 `EFFECTS` in `harnesses/types.py` declares these classes for core dispatch.
@@ -81,7 +81,7 @@ Unreadable or malformed metadata, unavailable Zstandard support, damaged compres
 | `SessionHandle` | `agent_id`, `harness`, `workspace`, `launch_id`, `native_id`, `session_file`, `state`, `endpoint`, `bridge`, `native_mode` |
 | `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `attachment`, `launch_files`, `cleanup_files`, `shell_callback`, `mouse`, `runner_listen` |
 | `ShellCallbackResult` | `native_id`, `bridge`, `launch_files` (subset of `CommandSpec.cleanup_files`) |
-| `NativeResult` | `state` (`ok`, `native_queued`, `pending`, `unavailable`, `error`, `unknown`), `reason`, `value` |
+| `NativeResult` | `state` (`ok`, `native_queued`, `pending`, `unavailable`, `error`, `unknown`), `reason`, `value`, and for `ask` a refusal's `code` |
 | `Capability` | `state` (`supported`, `unavailable`, `error`), `reason`, `mechanism`, `required` |
 
 For legacy storage adoption, `LaunchContext.storage_keys` lists proven harness storage variables, never `HOME`. A default-storage adoption can retain `HOME` in the launch environment without adding it to this mask. `None` keeps the complete selection used by existing callers; an empty tuple proves none. A listed key absent from `environment` is known unset; an omitted key is unknown and retains native inheritance. Adapters still enforce their own conversation's identity requirements.
@@ -590,7 +590,8 @@ Input and prepared file content are bounded to 32 MiB, stdout to 16 MiB and stde
 to 64 KiB. Overflow is a failure, not a truncated success. Replies stay in memory;
 errors carry only a bounded native diagnostic or a content-free core reason.
 `RunReply` and `RunFailure` carry elapsed time and any known usage and cost for the
-plugin's metadata-only run record. Core never retries the native command. The next run performs a
+plugin's metadata-only run record. For an `ask` that runs through `run_once`, `RunOptions.code` and
+`RunFailure.code` carry its refusal code where the harness knows one; a run's own outcome is still its `kind`. Core never retries the native command. The next run performs a
 bounded, silent sweep of leftovers only when all recorded producers are proven
 gone and all file ownership still matches. After the supervisor records that a run
 ended, the calling dashboard or plugin worker need not exit before cleanup. A
