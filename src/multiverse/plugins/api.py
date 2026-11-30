@@ -2043,8 +2043,10 @@ class Agent:
 
     def message(self, id):
         """One message this agent received, by its mv2 ID, as a turn event's `message` names it (1.21; needs
-        messages.read): {at, from, delivery, as_user}. `from` is the sender as mv2 records it ({name, agent_id,
-        plugin}), so a message a plugin sent as the person's names that plugin; never the text. `from` also has
+        messages.read): {at, from, delivery, as_user, text}. `text` (1.22) is the message as its sender wrote it,
+        whole, without the sender line mv2 adds when it delivers it (as agent.history() gives it). `from` is the
+        sender as mv2 records it ({name, agent_id, plugin}), so a message a plugin sent as the person's names that
+        plugin. `from` also has
         `kind` (1.22): person, mv2, agent or plugin, or unknown for a sender mv2 can't tell (treat a kind a later
         minor adds as unknown), and `universe`: for an agent, the path of the universe it is in, where recorded,
         else None. A command an agent ran is that agent's (a plugin's, for a plugin's command), unnamed."""
@@ -2064,7 +2066,9 @@ class Agent:
         sender = found.get("from") if isinstance(found.get("from"), dict) else {}
         kind = _sender_kind(sender)
         universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
+        text = found.get("text")
         return {"at": found.get("at"), "delivery": found.get("delivery"), "as_user": found.get("as_user") is True,
+                "text": text if isinstance(text, str) else None,
                 "from": {**{key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender},
                          "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}}
 

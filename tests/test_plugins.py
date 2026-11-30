@@ -1469,8 +1469,9 @@ class ApiTest(PluginTestCase):
             relay.in_agent_session()  # no universe given: the pane check still runs, in the current one
         self.assertEqual(checked.call_args_list[-1], mock.call(root=self.root))
 
-    def test_a_plugin_reads_one_messages_sender_by_its_id_never_its_text(self):
-        """agent.message(id) gives a turn event's message's sender as mv2 records it, without its text (1.21); else a plugin matches 'Message from' text, or reads what it may not."""
+    def test_a_plugin_reads_one_message_by_its_id_with_its_text_as_written(self):
+        """agent.message(id) gives a turn event's message's sender (1.21) and its text as written, whole and without the sender line mv2 adds when it delivers it (1.22); else a plugin cuts "Message from" lines and harness wrapping out of transcript rows."""
+        from multiverse.runtime import native
         from multiverse.universe import mailbox
         self.write_plugin("reader", {"module": "plugin", "permissions": ["agents.read", "messages.read"]},
                           {"plugin.py": "def register(mv): pass\n"})
@@ -1483,10 +1484,13 @@ class ApiTest(PluginTestCase):
                                                                      "agent_id": None}, "steer")
         worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
         found = worker.message(sent["id"])
-        self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False,
+        self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False, "text": "the secret plan",
                                  "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None,
                                           "kind": "plugin", "universe": None}})
-        self.assertNotIn("the secret plan", repr(found))
+        self.assertTrue(native.framed_text(self.root, sent).startswith("Message from plugin relay"))  # the agent's
+        long = "x" * 100_000
+        self.assertEqual(worker.message(mailbox.append_message(directory, long, {"name": "user"}, "steer")["id"])["text"],
+                         long)
         with self.assertRaises(api.Error):
             worker.message("not-a-message")
         with self.assertRaisesRegex(api.Error, "messages.read"):
