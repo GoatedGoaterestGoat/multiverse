@@ -213,6 +213,7 @@ Trust and permissions are not a sandbox. A plugin runs with your permissions. Th
 mv2 plugins host          # status
 mv2 plugins host start
 mv2 plugins host stop
+mv2 plugins host restart
 ```
 
 The plugin host runs plugins' event handlers and services. This is the work that goes on while no command runs and the dashboard is closed, such as notifier's notifications. Each plugin gets a worker process of its own, so a plugin that hangs or crashes affects only itself.
@@ -225,6 +226,7 @@ There is one host per top-level universe, in a tmux session on mv2's server. It 
 - When a plugin changes, its worker starts again on the new version before it handles any later event, so nothing the new version follows is skipped. That happens when you approve its edit (`mv2 plugins trust`) for one that runs at approved content, when the event types its `plugin.json` names change for one that runs as it is, or when another copy of it appears, changes or is approved elsewhere, so mv2 chooses again which copy runs. One case is noticed only within 5 seconds, and events in that time still go to the copy that was running: a competing copy that was passed over, whose files are put back as they were approved without a new trust. A competing copy whose `plugin.json` can't be read counts as absent, as everywhere in mv2; if the running copy's own `plugin.json` can't be read, its worker waits and handles nothing until it can. This restart doesn't count toward that limit.
 - A plugin whose event handlers keep hanging is also left stopped, after 3 such restarts within a day, however long each run takes. `mv2 plugins` and `mv2 doctor` say so too.
 - `mv2 update` restarts the host when it still runs the code from before the update, which its plugins would otherwise fail on. It first lets everything in flight finish, however long that takes (the remote control answers new requests 503 meanwhile), so the update may say the host restarts once that is done. A handler that never returns keeps it waiting; `mv2 plugins host stop` then stops it. A host started by an mv2 from before this restart check is stopped and started instead, which can end a call in flight.
+- When mv2 is upgraded some other way, such as a `git pull`, the host keeps the code from before, and `mv2 plugins host` and `mv2 doctor` say so. `mv2 plugins host restart` restarts it the same way, on this mv2's code, even when it already runs it. If agents record events that the older host can't publish, the first of them asks it to restart, and their events wait for the new code, in order, not lost.
 - `mv2 plugins host stop` gives each plugin 10 seconds, so it can end work in flight.
 - The host's log is `state/plugins/host/host.log` in the top-level universe.
 - If the host's `state/plugins/host/status.json` is damaged, `mv2 plugins host` says its status is unknown and why. The host rewrites the file when it starts.

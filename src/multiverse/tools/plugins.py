@@ -13,7 +13,7 @@ from ..store import is_file_replaced
 
 ACTIONS = ("list", "info", "enable", "disable", "grant", "settings", "trust", "untrust", "check", "host", "events",
            "install", "update", "remove", "migrate", "new", "packages", "secrets", "secret", "prune")
-HOST_ACTIONS = ("status", "start", "stop")
+HOST_ACTIONS = ("status", "start", "stop", "restart")
 NAMED = ("info", "enable", "disable", "grant", "settings", "trust", "untrust", "packages", "secrets", "secret")
 
 
@@ -21,7 +21,7 @@ def configure(parser):
     parser.add_argument("plugin_action", nargs="?", default="list", choices=ACTIONS, metavar="ACTION",
                         help="list (default), info, enable, disable, grant, settings, trust, untrust, check, host, "
                              "events, install, update, remove, migrate, new, packages, secrets, secret or prune")
-    parser.add_argument("name", nargs="?", help="The plugin (for check: its directory; for host: start, stop or status; "
+    parser.add_argument("name", nargs="?", help="The plugin (for check: its directory; for host: start, stop, restart or status; "
                                                "for new: the new plugin's name; for install: a git URL[@REF][#PATH] "
                                                "or a plugin's folder; for update: NAME[@REF]; for prune: the plugin "
                                                "folders whose records to remove, if any)")
@@ -134,6 +134,10 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
         action = name or "status"
         if action not in HOST_ACTIONS:
             raise ValueError(f"mv2 plugins host takes {', '.join(HOST_ACTIONS)}")
+        if action == "restart":  # drains and runs this mv2's code in the same pane, whatever code it runs now
+            restarted = host.refresh(top, force=True)
+            return {"action": action, **restarted, "universe": str(top),
+                    **({"ok": False} if restarted["state"] in ("failed", "not_running", "other", "skipped") else {})}
         answer = {"action": action, "universe": str(top), **getattr(host, action)(top)}
         if action == "status" and answer.get("running"):
             # What refresh would restart: a host that records no code (an mv2 from before) or this mv2's older code.
@@ -176,13 +180,15 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
         result = {"universe": str(root), "planned": planned, "applied": done, "apply": apply,
                   "not_installed": [{"plugin": name, "file": legacy, "universe": str(scope)}
                                     for scope in scopes for name, legacy in plugins.not_installed(scope)]}
+        from ..plugins import host
         if apply:
             # The step every mv2 update runs with the code it just installed, older updaters too: a plugin host
             # still running the code from before is restarted. It never changes the result's ok or exit status.
-            from ..plugins import host
             restarted = host.refresh(root)
             if restarted["state"] in ("restarted", "restarting", "failed", "other"):
                 result["host"] = restarted
+        elif host.older(root):  # what --apply would also do, so a dry run never says there is nothing to do
+            result["host"] = {"state": "would_restart", "universe": str(root)}
         if apply and any(item.get("problem") for item in planned):
             result["ok"] = False  # something was not converted: exit 1
         return result
@@ -471,7 +477,7 @@ def cli_run(root=None, *, plugin_action="list", name=None, assignments=(), remov
     if plugin_action in ("install", "update", "prune") and result.get("needs_yes"):
         print(text(plugin_action, result))
         raise SystemExit(1)  # shown, not done: there was no terminal to ask on
-    if plugin_action in ("check", "migrate") and result.get("ok") is False:
+    if plugin_action in ("check", "migrate", "host") and result.get("ok") is False:
         print(text(plugin_action, result))
         raise SystemExit(1)  # a failed check, or a migration that did not apply
     return text(plugin_action, result)
@@ -1043,9 +1049,12 @@ def text(action, result):
             waiting.append({"restarted": "Restarted the plugin host: it ran the code from before.",
                             "restarting": f'The plugin host {restarted.get("reason")}.',
                             "other": f'Left the plugin host alone: {restarted.get("reason")}.',
-                            "failed": f'! Could not restart the plugin host: {restarted.get("reason")}'}
+                            "failed": f'! Could not restart the plugin host: {restarted.get("reason")}',
+                            "would_restart": "Would restart the plugin host: it runs the code from before an update."}
                            [restarted["state"]])
         if not result["planned"]:
+            if restarted.get("state") == "would_restart":
+                waiting.append("Run with --apply to restart it.")
             return "\n".join(waiting) if waiting else "Nothing to migrate."
         lines = list(waiting)
         applied = {(item["plugin"], item["universe"]) for item in result["applied"]}
@@ -1061,6 +1070,13 @@ def text(action, result):
         if not result["apply"] and any(not item.get("problem") for item in result["planned"]):
             lines.append("Run with --apply to make these changes; old files go to the universe's trash.")
         return "\n".join(lines)
+    if action == "host" and result["action"] == "restart":
+        return {"restarted": "Restarted the plugin host on this mv2's code.",
+                "restarting": f'The plugin host {result.get("reason")}.',
+                "not_running": "The plugin host is not running: start it with mv2 plugins host start.",
+                "other": f'Left the plugin host alone: {result.get("reason")}.',
+                "skipped": f'Left the plugin host alone: {result.get("reason")}.',
+                "failed": f'! Could not restart the plugin host: {result.get("reason")}'}[result["state"]]
     if action == "host":
         state = "running" if result["running"] else "not running"
         lines = [f'The plugin host for {result["universe"]} is {state}' + (f' (pid {result["pid"]}).' if result["running"] and result.get("pid") else ".")]
@@ -1069,7 +1085,8 @@ def text(action, result):
         if result.get("refused"):
             lines.append(f'! Not stopped: {result["refused"]}.')
         if result.get("stale"):
-            lines.append("! It runs the code from before an update: run mv2 plugins migrate --apply to restart it.")
+            lines.append("! It runs the code from before an update: run mv2 plugins host restart to restart it on "
+                         "this code.")
         if result.get("other_source"):
             lines.append(f'It runs the mv2 in {result["other_source"]}, not this one.')
         if result.get("needed"):

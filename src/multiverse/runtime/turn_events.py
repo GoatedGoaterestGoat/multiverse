@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-from ..harnesses.types import TurnEnded, TurnJoined, TurnStarted
+from ..harnesses.types import TurnEnded, TurnJoined, TurnStarted, TurnsStored
 from ..universe import mailbox, records, sessions
 
 
@@ -14,7 +14,7 @@ _END_STATES = ('finished', 'interrupted', 'error', 'unknown')
 MAX_BATCH = 256
 MAX_RELAY_BATCHES = 128
 _RECENT_LIMIT = 512
-_TYPES = {'started': TurnStarted, 'joined': TurnJoined, 'ended': TurnEnded}
+_TYPES = {'started': TurnStarted, 'joined': TurnJoined, 'ended': TurnEnded, 'stored': TurnsStored}
 _NAMES = {kind: name for name, kind in _TYPES.items()}
 
 
@@ -29,6 +29,16 @@ def _identity(value):
 
 
 def valid(edge):
+    if isinstance(edge, TurnsStored):
+        attempts = edge.attempts
+        return (_identity(edge.through) and type(edge.starting) is bool and type(edge.reload) is bool
+                and all(value in (None, 'finished', 'interrupted', 'error')
+                        for value in (edge.ending, edge.command_ending))
+                and all(value is None or _identity(value) for value in (edge.task, edge.since, edge.first))
+                and (edge.first is None or edge.since is None)
+                and (not edge.reload or edge.first is not None or edge.since == edge.through)
+                and isinstance(attempts, dict) and len(attempts) <= MAX_BATCH
+                and all(_identity(ref) and _identity(attempt) for ref, attempt in attempts.items()))
     if (not isinstance(edge, (TurnStarted, TurnJoined, TurnEnded)) or not _identity(edge.turn)
             or edge.ref is not None and not _identity(edge.ref)):
         return False

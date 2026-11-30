@@ -99,6 +99,7 @@ def check(root, notes=None):
         found.extend((problem, problem) for problem in _plugins(scope))
         if notes is not None:
             notes.extend(_plugin_notes(scope))
+    found.extend((problem, problem) for problem in _plugin_host(root))
     return found
 
 
@@ -142,6 +143,20 @@ def _plugins(scope):
     except Exception as error:  # the rest of doctor must still run
         found = [f"the plugins could not be checked: {type(error).__name__}: {error}"]
     return [f"Plugin {problem}" if not problem.startswith("plugins.json") else problem for problem in found]
+
+
+def _plugin_host(root):
+    """The plugin host of the tree `root` is in, when it runs this mv2's code from before an update, as
+    mv2 plugins host says: its workers keep the old code, and work this code stages for it can wait until it
+    restarts. Once per check, since a tree has one host."""
+    try:
+        from ..plugins import host
+        if host.older(root):
+            return ["The plugin host runs the code from before an update: run mv2 plugins host restart to restart "
+                    "it on this mv2's code"]
+    except Exception:  # the rest of doctor must still run
+        pass
+    return []
 
 
 def _plugin_notes(scope):

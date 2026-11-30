@@ -286,9 +286,10 @@ plugin slices one history read by turn instead of reading turn by turn.
 
 A plugin follows conversations through the event journal: an event when an
 input starts or joins a turn, and one when the turn ends (asked for by a
-plugin author, 2026-11-20). Any harness that provides transcripts and reports
-these edges gets them the same way. They carry no text: a plugin reads the
-rows through this protocol, with `transcripts.read`.
+plugin author, 2026-11-20). Any harness that provides transcripts gets them
+the same way, whether it reports each edge or only which rows it stored
+(below). They carry no text: a plugin reads the rows through this protocol,
+with `transcripts.read`.
 
 | Event | `data` |
 | --- | --- |
@@ -327,11 +328,59 @@ rows through this protocol, with `transcripts.read`.
   never matches a harness's interruption text.
 
 **Order.** A turn starts once, before its joins and its end, and the journal
-keeps the order the harness reported them in, prompt events and status changes
+keeps the order the harness reported them in (within one report of stored
+rows, the order the rows were stored), prompt events and status changes
 included: a turn's end comes before the `idle` that follows it, whenever mv2
 can see the end by then. A harness may continue a turn on its own after it
 ended, with no new input; the turn then ends again with a later `ref`, and the
 latest end wins.
+
+**From stored rows.** A harness whose rows core groups can report which rows
+it stored instead of each edge: the newest row it proved stored, whether a
+model call started or ended there and how it ended, and which of the rows were
+mv2's deliveries. Core then derives the events from its own grouping of those
+rows, in the order they were stored: a start for each turn that opens among
+them, the previous prompt turn's `finished` end before a later prompt turn's
+start, a join for each input that joins a turn, a command turn's end once it
+is finished, or with the state the harness gives for a command it ran itself
+that stored no output (a cancelled `/compact`), or as `unknown` at the next
+turn's start, and, when a call ended, the end of the prompt turn it ran, with
+the state the harness gave. So the events name the same turns as a transcript
+read, whatever the harness stores. `source` is `mv2` for a row whose delivery
+mv2 matches (for a command turn, the row that names its command), `person` for
+one the harness proves was typed in its terminal, and `harness` otherwise.
+Rows on an abandoned branch publish nothing, and events already published for
+them stay. Core reads the rows from the harness's saved index where it
+answers, within about half a second per report. Where it can't (no usable
+index yet, as after an upgrade, a rebuild or in a fresh process), core reads
+the transcript within the same bound as any read in the plugin host, 60
+seconds, and the reports staged behind wait meanwhile. A reported row not
+stored yet gets a short wait. A busy conversation binding uses the read's
+existing bound. Only if the rows still can't be read does core publish in
+their place what the report proves alone: one unresolved start where a call
+started, carrying the message when the report names exactly one mv2 delivery
+and source `harness` otherwise, since only the rows say who typed an input; an
+unresolved join for each mv2 delivery a report made while a call ran names,
+carrying its message; and an end with the harness's state where one ended. It
+then goes on from there, so nothing comes later out of order, and a later
+report whose rows can be read resolves that turn's joins and end from them.
+Claude reports this way; Codex and Antigravity report each edge.
+
+After an upgrade, pending explicit edges are published as before. If the first
+stored report has no starting boundary, core resumes after the last published
+explicit row it recorded, or after the active turn's opener on older ledgers
+that recorded only that opener. When an older ledger records closed turns but
+has no checkpoint, a report with no starting boundary covers through its
+reported row without replaying the conversation. If the agent goes idle while
+a turn its explicit edges opened is still open, before the conversation's
+first stored report, core first looks in the transcript for that turn's own
+end row only, and publishes its end before the `idle` when it finds one; the
+stored reports after it then start past that row. Without that row nothing is
+inferred from the status: the turn ends with later evidence, or `unknown` at
+the next start. A follow-up that the plugin from before the upgrade delivered
+in the moment before the upgrade reloaded it, behind a running call, starts
+its turn with source `harness` and no message: that plugin recorded no row for
+it, and core never matches a delivery by its text.
 
 **Inputs taken in together.** A harness can take several stored inputs in at
 once, such as ones queued behind a turn. Each is still named as the turns
@@ -342,45 +391,60 @@ A turn that the next input's turn follows before any reply of its own ends
 `finished`, since a later prompt turn is stored, with `ref` its last stored
 row, usually its input's own. It holds no reply, so its `finished` doesn't
 mean its input was answered: the reply to them all is in the last one's turn,
-whose end says how it went. The harness reports these edges when it takes the
-inputs in, in the order their rows were stored: each such turn's start and end
-come before the next input's start, and all of them before the last turn's end
-and the `idle` after it; against `working` they are like any start. Core keeps
+whose end says how it went. These edges come when the harness takes the inputs
+in, in the order their rows were stored: each such turn's start and end come
+before the next input's start, and all of them before the last turn's end and
+the `idle` after it; against `working` they are like any start. Core keeps
 each start's own message and never matches one input's delivery to another's.
-An end the harness doesn't report is still recorded as `unknown` by the next
-start, as for any missed end.
+Where a harness reports each edge, an end it doesn't report is still recorded
+as `unknown` by the next start, as for any missed end; where core derives
+them, it ends such a turn `finished` itself.
 
 **Missed ends.** A new turn whose predecessor's end was never reported records
-that end as `unknown` first. A launch's end, a crash noticed later, or a
-conversation switch ends an open turn as `unknown` before `agent.exited`,
-`agent.killed`, the next `agent.launched` or `agent.session`. A harness
-reports every edge of a conversation, an input stored there and never taken in
+that end as `unknown` first. A command turn that starts while a prompt turn
+runs doesn't end it: the prompt turn stays open and ends with its own end. A
+launch's end, a crash noticed later, or a conversation switch ends an open
+turn as `unknown` before `agent.exited`, `agent.killed`, the next
+`agent.launched` or `agent.session`. A harness that reports each edge reports
+every edge of a conversation, an input stored there and never taken in
 included, before it records the switch away from it: core takes edges only for
 the agent's recorded conversation, so one reported after the switch is lost,
-and a lost start has nothing to stand in for it. An end or a join whose turn's
-start mv2 never saw (the in-session part reloaded mid-turn) is recorded alone.
-After a gap the journal no longer holds, a plugin reads the turns once.
+and a lost start has nothing to stand in for it. Where core derives the
+events, a switch first derives the old conversation's remaining turns from its
+file, up to its last stored row, so a turn whose own end is stored ends there,
+`interrupted` at an interruption the harness stores and `finished` otherwise,
+a turn already ended isn't ended again, and only one still running ends
+`unknown`; a later report for that conversation still counts while mv2's
+records prove it the same launch's earlier conversation. An end or a join
+whose turn's start mv2 never saw is recorded alone, resolved from its rows:
+the in-session part reloaded mid-turn, or the start's row was among rows core
+covered without publishing them, after an upgrade or a reload with nothing to
+resume after. After a gap the journal no longer holds, a plugin reads the
+turns once.
 
 **How it's kept.** A status report never reads a transcript: the harness's
-report of each edge, with its native row and turn, is staged with the status
-change in the agent's ordered queue, and the agent's status is recorded at
-once. A status report looks up which plugins subscribe once for all the events
-it records, and skips reading plugin settings only when no plugin here could
-subscribe to any of them. The plugin host then resolves each staged edge off
-every report path: it proves the public turn ID, cursor and generation (from
-the harness's own small index where it keeps one, otherwise from a bounded
-read in a separate process), maps the delivery to the message, and publishes
-the queue in order. So a status event in the journal can trail the agent's
-status by the time resolution takes, but never comes before an edge staged
-ahead of it. Edges are staged only while a plugin subscribes to turn events.
-The queue lives in the agent's folder, so a host restart resumes it. At most
-512 entries per agent wait to be resolved; anything staged beyond them goes to
-fixed files beside the queue, in order, and its turn events are published
-unresolved, which keeps the work bounded, while its other events publish as
-usual. Those files exist only while the host falls behind or isn't running,
-and each is removed, oldest first, once everything in it is published. Nothing
-staged is ever dropped. Turn events carry only the public turn ID and cursor
-fields; what the harness reports privately for each edge stays in the queue.
+report, each edge with its native row and turn or the rows it stored, is
+staged with the status change in the agent's ordered queue, and the agent's
+status is recorded at once. A status report looks up which plugins subscribe
+once for all the events it records, and skips reading plugin settings only
+when no plugin here could subscribe to any of them. The plugin host then
+resolves each staged edge off every report path: it derives the events where
+the harness reported stored rows, proves the public turn ID, cursor and
+generation (from the harness's own small index where it keeps one, otherwise
+from a bounded read in a separate process), maps the delivery to the message,
+and publishes the queue in order. So a status event in the journal can trail
+the agent's status by the time resolution takes, but never comes before an
+edge staged ahead of it. Edges are staged only while a plugin subscribes to
+turn events. The queue lives in the agent's folder, so a host restart resumes
+it. The host resolves at most 512 entries per agent in a batch. Entries beyond
+the active queue spill to files beside it, in order. Spilled explicit
+turn edges publish with unresolved cursors. Spilled stored-row reports
+still go through grouping to discover the events they represent. Other
+events publish as usual. These files exist only while the host falls behind
+or isn't running, and each is removed, oldest first, once everything in it
+is published. Nothing staged is ever dropped. Turn events carry only the public
+turn ID and cursor fields; what the harness reports privately for each edge
+stays in the queue.
 
 A staged edge wakes the host, and a recovery scan picks up missed wakes. The
 host reuses workers for indexed reads. Full reads and index builds run one at

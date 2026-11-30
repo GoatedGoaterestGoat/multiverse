@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from multiverse import store
-from multiverse.harnesses.types import PromptClosed, PromptOpened, SessionHandle, TurnEnded, TurnJoined, TurnStarted
+from multiverse.harnesses.types import PromptClosed, PromptOpened, SessionHandle, TurnEnded, TurnJoined, TurnStarted, TurnsStored
 from multiverse.plugins import agent_files, events, host, projection_wake
 from multiverse.runtime import prompt_events, rpc, runner, transcripts, turn_events
 from multiverse.runtime.transcripts import TurnReference
@@ -85,6 +85,23 @@ class TurnEventsTest(TestCase):
                       {'ref': 'private text'}, {'first_task': 1}):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, '^Invalid turn-event metadata$'):
                 turn_events.parse(json.dumps([{**start, **extra}]))
+
+
+    def test_stored_turn_callbacks_accept_only_bounded_row_ids_and_attempts(self):
+        """The stored-row protocol must carry boundaries and provenance without native row content."""
+        edge = TurnsStored(through='through', since='previous', task='through', starting=True,
+                           attempts={'through': 'attempt'})
+        encoded = turn_events.encode(edge)
+        self.assertEqual(turn_events.parse(json.dumps([encoded])), (edge,))
+        self.assertEqual(turn_events.decode(turn_events.encode(TurnsStored(through='end', ending='error'))),
+                         TurnsStored(through='end', ending='error'))
+        for extra in ({'through': 'private text'}, {'since': []}, {'ending': 'unknown'},
+                      {'command_ending': 'unknown'}, {'starting': 1},
+                      {'attempts': {'through': 'private text'}}, {'attempts': {'private text': 'attempt'}},
+                      {'attempts': {f'row-{i}': 'attempt' for i in range(turn_events.MAX_BATCH + 1)}},
+                      {'text': 'private body'}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, '^Invalid turn-event metadata$'):
+                turn_events.parse(json.dumps([{**encoded, **extra}]))
 
 
 class TurnJournalTest(BaseTest):

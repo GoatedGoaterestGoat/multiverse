@@ -48,7 +48,7 @@ from . import pane
 from . import screen
 from . import run as one_shot
 from . import transcripts as rows_source
-from . import turn_projection
+from . import stored_rows, turn_projection
 from .transcripts import (  # every transcript reader reads through this one row source
     claude_home, Unreadable, open_regular, read_regular, PROJECT_KEY_LENGTH, project_key, could_hold, project_keys,
     holds_name, session_transcripts, _scan_transcripts, IDENTITY_BYTES, transcript_identity, subagent_transcripts,
@@ -394,7 +394,8 @@ def _fact(item, label, source):
     call = item.answers[0] if item.kind == 'user' and item.tool_result and item.answers else item.companion
     return RowFact(position=rows_source.position_of(item), ref=item.ref, kind=item.kind, label=label, source=source,
                    call_id=call, command=command, args=args, stop=item.stop, ends_turn=rows_source.ends_turn(item),
-                   at=item.at, size=item.size, preview=item.head[:200] if _reads_text(item, label) else '')
+                   at=item.at, size=item.size, preview=item.head[:200] if _reads_text(item, label) else '',
+                   typed=rows_source.typed(item, label), turn_end_state=rows_source.turn_end_state(item))
 
 
 def launch_storage(session, environment):
@@ -1813,6 +1814,22 @@ class ClaudeAdapter(ConfiguredAdapter):
             return None
         try:
             return turn_projection.project(session, home, _row_store(session), transitions, lambda: _deadline(reader))
+        except (OSError, Unreadable, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
+            _check(reader)
+            return None
+
+    def stored_turn_rows(self, session, after, through, *, since=None, first=None, reader=None):
+        """The history rows a stored-rows report covers (after the latest of `after`, core's checkpoint, `since` and
+        the row before `first`, which starts it inclusively, up to `through`), from the saved row index and the rows
+        appended since, with what core's cold read gives for each; None when the index can't prove them, and core
+        reads cold."""
+        _check(reader)
+        home, _ = reading_storage(session)
+        if home is None or not session.native_id:
+            return None
+        try:
+            return stored_rows.stored(session, home, _row_store(session), after, through, since,
+                                      lambda: _deadline(reader), first)
         except (OSError, Unreadable, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
             _check(reader)
             return None

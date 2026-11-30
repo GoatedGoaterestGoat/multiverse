@@ -828,6 +828,90 @@ class RefreshTest(PluginTestCase):
             self.assertEqual({pid for _, _, pid in calls[2:]}, {new})
 
 
+    def test_work_an_older_host_cannot_publish_asks_it_to_restart_and_the_advice_names_what_helps(self):
+        """Work this code stages asks a host on this mv2's older code (by its recorded protocol) to restart, in the
+        request its supervisor takes, once, cheaply and never blocking; a person's restart and a dry-run migrate say
+        so; fragile because tests always run one version, while after an upgrade not made by mv2 update an older host
+        holds every event of the agent behind work it can't publish, until someone restarts it (CTG-7)."""
+        from multiverse.tools import doctor, plugins as tool
+
+        def doctor_names_host(scope):
+            return [problem for problem in doctor.run(scope)["problems"] if "plugin host" in problem]
+        current, top = host.code(), self.root.resolve()
+        status, request = host.host_directory(self.root) / "status.json", host.host_directory(self.root) / host.RESTART
+        sub = self.subverse("child")
+        cases = (  # (what status.json records about the host, where the caller stages, whether it is asked)
+            ("an older host records no protocol", {"code": current}, self.root, True),
+            ("it records an older protocol", {"code": current, "protocol": 1}, self.root, True),
+            ("staged in a subverse: its tree's host", {"code": current}, sub, True),
+            ("it records this protocol", {"code": current, "protocol": host.HOST_PROTOCOL}, self.root, False),
+            ("another mv2's host", {"code": {"source": "/elsewhere/src", "signature": "1" * 64}}, self.root, False),
+            ("an mv2 from before records no code", {}, self.root, False),
+            ("a restart under way", {"code": current, "restarting": True}, self.root, False),
+            ("its heartbeat is old", {"code": current, "updated_at": "2020-01-01T00:00:00+00:00"}, self.root, False),
+        )
+        for name, recorded, scope, asked in cases:
+            with self.subTest(name):
+                request.unlink(missing_ok=True)
+                write(status, {"state": "running", "pid": os.getpid(), "updated_at": now(), "started_at": "s",
+                               **recorded})
+                self.assertIs(host.ask_older_host(scope), asked)
+                self.assertEqual(request.exists(), asked)
+                if asked:  # the request the supervisor recorded there takes: its own, never another's
+                    self.assertTrue(host._restart_requested(top, "s"))
+        with self.subTest("already asked: the request stays as it was"):
+            write(status, {"state": "running", "pid": os.getpid(), "updated_at": now(), "started_at": "s",
+                           "code": current})
+            request.write_text("left")
+            self.assertFalse(host.ask_older_host(self.root))
+            self.assertEqual(request.read_text(), "left")
+            request.unlink()
+        with self.subTest("a FIFO at status.json is never waited on"):
+            status.unlink()
+            os.mkfifo(status)
+            began = time.monotonic()
+            self.assertFalse(host.ask_older_host(self.root))
+            self.assertLess(time.monotonic() - began, 1)
+            status.unlink()
+        with self.subTest("a host started now records this protocol, so it is never asked"):
+            host._write_status(self.root, "s", {}, {}, {}, code=current)
+            self.assertEqual(json.loads(status.read_text())["protocol"], host.HOST_PROTOCOL)
+            self.assertFalse(host.ask_older_host(self.root))
+        moved = {**current, "signature": "0" * 64}
+        with self.subTest("the advice: host status names host restart, a dry-run migrate says it would restart it, "
+                          "and doctor names it too, from the universe or a subverse"):
+            write(status, {"state": "running", "pid": os.getpid(), "updated_at": now(), "started_at": "s",
+                           "code": moved})
+            shown = tool.text("host", tool.run(self.root, plugin_action="host", name="status"))
+            self.assertIn("run mv2 plugins host restart", shown)
+            for scope in (self.root, sub):
+                named = doctor_names_host(scope)
+                self.assertEqual(len(named), 1, (scope, named))
+                self.assertIn("run mv2 plugins host restart", named[0])
+            dry = tool.run(self.root, plugin_action="migrate")
+            self.assertEqual(dry["host"]["state"], "would_restart")
+            self.assertFalse(request.exists())
+            said = tool.text("migrate", dry)
+            self.assertIn("Would restart the plugin host", said)
+            self.assertIn("--apply", said)
+            self.assertNotIn("Nothing to migrate", said)
+        with self.subTest("host restart asks a host on this very code to restart too"), \
+                mock.patch.object(host, "RESTART_WAIT", 0.3):
+            write(status, {"state": "running", "pid": os.getpid(), "updated_at": now(), "started_at": "s",
+                           "code": current})
+            self.assertEqual(doctor_names_host(self.root), [])  # a host on this code is no problem
+            restarted = tool.run(self.root, plugin_action="host", name="restart")
+            self.assertTrue(request.exists())  # nothing takes it here, so it is said to have failed
+            self.assertEqual((restarted["state"], restarted["ok"]), ("failed", False))
+            request.unlink()
+        with self.subTest("host restart with no host running says so and exits 1"):
+            status.unlink()
+            self.assertEqual(tool.run(self.root, plugin_action="host", name="restart")["state"], "not_running")
+            with self.assertRaises(SystemExit) as raised, mock.patch("builtins.print"):
+                tool.cli_run(self.root, plugin_action="host", name="restart")
+            self.assertEqual(raised.exception.code, 1)
+
+
 class RunningSourceTest(PluginTestCase):
     def test_the_host_and_a_plugins_helpers_import_the_mv2_that_started_them(self):
         """The plugin host's supervisor and workers, and a helper command a plugin starts, import the multiverse
