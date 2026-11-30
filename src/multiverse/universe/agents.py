@@ -10,6 +10,7 @@ from pathlib import Path
 import logging
 import re
 import stat
+from uuid import UUID
 
 
 def record_paths(root):
@@ -129,6 +130,28 @@ def directory(root, reference, *, allow_damaged=False, universe_option='-u'):
         records.properties(matches[0] / 'properties.json')
         records.runtime(matches[0] / 'runtime.json')
     return matches[0]
+
+
+def saved_by_id(root, identity):
+    """Read one agent's saved properties and runtime without resolving names or observing its launch."""
+    try:
+        canonical = str(UUID(identity)) if isinstance(identity, str) else None
+    except ValueError:
+        canonical = None
+    if canonical is None or identity != canonical:
+        raise ValueError("Agent ID must be a full canonical UUID")
+    directory = root / 'state' / 'agents' / identity
+    try:
+        local = stat.S_ISDIR(directory.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        local = False
+    if not local:
+        raise AgentNotFound(f"No agent with ID {identity} here")
+    path = directory / 'properties.json'
+    properties = records.properties(path)
+    if properties.get('id') != identity or not properties.get('name') or not properties.get('harness'):
+        raise records.RecordError(path, f"does not identify agent {identity}")
+    return properties, runtime(directory)
 
 
 def name_matches(path, name):

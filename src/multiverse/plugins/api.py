@@ -1078,6 +1078,25 @@ class Universe:
                 return Agent(row, self._plugin)
         raise Error(f"No agent named {reference} here")
 
+    def agent_by_id(self, id):
+        """One Agent by its full ID in this universe (1.22, needs agents.read).
+
+        Reads the recorded name, harness, task and status. An absent status is "unknown". The Agent's live is
+        None and its record leaves listing observations unset. Transcript and prompt reads work as on any
+        Agent. Use reload() for a listing snapshot. An invalid ID or a missing or damaged record raises api.Error.
+        """
+        self._plugin._need("agents.read")
+        from ..universe import agents
+        with _acting(self._plugin._loaded, "observe", self, "reading an agent by ID"):
+            properties, runtime = _call(agents.saved_by_id, self.path, id)
+        status = runtime.get("status")
+        return Agent({"id": id, "name": properties["name"], "harness": properties["harness"],
+                      "task": properties.get("task") or "", "summary": properties.get("summary") or "",
+                      "phase": properties.get("phase"), "workspace": properties.get("workspace"),
+                      "native_session_id": properties.get("native_session_id"), "universe": str(self.path),
+                      "runtime": runtime, "live": None,
+                      "status": status if isinstance(status, str) and status else "unknown"}, self._plugin)
+
     def spawn(self, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
         """Start a new agent (needs agents.control); returns it. `model` and `effort` (1.16) are that agent's own,
         used at each launch, never saved as the person's defaults."""
@@ -1805,13 +1824,13 @@ class SendResult:
 
 
 class Agent:
-    """One agent, as the listing showed it when it was read; `reload()` reads it again."""
+    """One agent snapshot. `reload()` refreshes it from the listing."""
 
     def __init__(self, row, plugin):
         self.record, self._plugin = dict(row), plugin
         self.id, self.name = row["id"], row["name"]
         self.harness = row.get("harness")
-        self.live = row.get("live", "unknown")  # alive, ending, stopped, dormant or unknown
+        self.live = row.get("live", "unknown")  # None on a saved-record lookup
         self.status = row.get("status", "unknown")  # working, waiting, idle, disconnected or unknown
         self.phase, self.summary, self.task = row.get("phase"), row.get("summary", ""), row.get("task", "")
         self.universe = Universe(row["universe"], plugin)

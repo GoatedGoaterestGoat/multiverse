@@ -148,6 +148,7 @@ A plugin adds; it never alters mv2. It adds commands, columns, status items, cap
 | --- | --- | --- |
 | `mv.universe(path=None)` | A `Universe`: `.path`, `.id`, `.name`, `.parent`, `.subverses()`. With no path, the one this process works in | |
 | `universe.agents(recursive=False)`, `universe.agent(name_or_id)` | `Agent`s, as the listing shows them | `agents.read` |
+| `universe.agent_by_id(id)` | An `Agent` from its saved records (1.22). Pass the full ID in this universe | `agents.read` |
 | `universe.spawn(name, harness="codex", task=None, model=None, effort=None, wait=False)` | The new `Agent`; `model` and `effort` (1.16) are its own, used at each launch | `agents.control`, `agents.read` |
 | `universe.catalog()`, `universe.command(name, arguments="")`, `universe.refresh(apply=False)` | Catalog entries; a prompt's text; the template refresh plan | `universe.write` to apply |
 | `agent.id`, `.name`, `.harness`, `.live`, `.status`, `.phase`, `.summary`, `.task`, `.universe`, `.directory`, `.record` | The agent as it was read; `agent.reload()` reads it again | `agents.read` to reload |
@@ -164,6 +165,15 @@ A plugin adds; it never alters mv2. It adds commands, columns, status items, cap
 | `agent.transcript()`, `transcript_rows(...)`, `iter_transcript_rows(...)`, `transcript_turns(...)`, `transcript_turn(id, ...)` | The agent's conversation, by cursor (1.13); see [transcripts](#transcripts) | `transcripts.read` |
 | `mv.agent_at(directory)`, `mv.current_agent()` | The agent of a `state/agents/ID` directory; the agent this process runs for, or `None` | `agents.read` |
 | `mv.in_agent_session(universe=None)` | Whether this process runs inside an agent's session (1.21): mv2's launch markers, or an agent's own tmux pane in that universe's tree (by default the universe this process is in), as core tells an agent from the person. For a command only the person should run, such as one that shows a credential; a guard against mistakes, not a sandbox | none |
+
+Use `universe.agent_by_id(id)` when you have the full ID and need the agent's name, harness, task, recorded status, or its transcript or prompt methods. The lookup reads the selected agent's saved records. `status` is `"unknown"` if there is no recorded status. `live` is `None`, and listing observations such as `active_now` are absent from `record`. Use `agent.reload()` for a listing snapshot with these observations. An invalid ID or a missing or damaged agent record raises `api.Error`.
+
+In an event handler, use `event.universe` to read the agent in the universe that recorded the event. Some events have no agent.
+
+```python
+if event.agent is not None:
+    agent = event.universe.agent_by_id(event.agent["id"])
+```
 
 These need no permission:
 
@@ -184,7 +194,7 @@ Every call above has an effect class, and a plugin works under the access level 
 
 | Class | Means | Calls |
 | --- | --- | --- |
-| `observe` | Reads, and changes nothing | `agents`, `agent`, `reload`, `terminal`, `usage`, `capabilities`, `doctor`, `catalog`, `command`, `refresh()`, `inbox`, `history`, the transcript reads, a harness's `models()`, `check()` and `run_options()`, `harness_info(..., agent=)`, `slash_commands()`, `slash_result()`, `waiting_prompts()`, `prompt_result()`, `session`, `agent_at`, `current_agent` |
+| `observe` | Reads, and changes nothing | `agents`, `agent`, `agent_by_id`, `reload`, `terminal`, `usage`, `capabilities`, `doctor`, `catalog`, `command`, `refresh()`, `inbox`, `history`, the transcript reads, a harness's `models()`, `check()` and `run_options()`, `harness_info(..., agent=)`, `slash_commands()`, `slash_result()`, `waiting_prompts()`, `prompt_result()`, `session`, `agent_at`, `current_agent` |
 | `spend` | Uses model tokens, money or time, still changing nothing | `ask`, a harness's `run_once()` |
 | `act` | Changes a session, a launch, an inbox or a universe's files | `spawn`, `resume`, `kill`, `send`, `slash`, `answer_prompt`, `refresh(apply=True)`, `mv.settings.edit`, launch contributions and harness extensions |
 
@@ -342,7 +352,7 @@ if result.state == "submitted":                 # the wait ended first: it may s
 
 | Permission | Checked | Where |
 | --- | --- | --- |
-| `agents.read` | By the API | `agents`, `agent`, `reload`, `terminal`, `usage`, `capabilities`, `doctor`, `agent_at`, `current_agent`; without it a panel's `context.agents` is empty |
+| `agents.read` | By the API | `agents`, `agent`, `agent_by_id`, `reload`, `terminal`, `usage`, `capabilities`, `doctor`, `agent_at`, `current_agent`; without it a panel's `context.agents` is empty |
 | `agents.control` | By the API | `spawn`, `resume`, `kill`, `slash` (1.16) |
 | `prompts.answer` | By the API (1.17) | `answer_prompt`: approving an agent's commands and answering its questions, with your authority. It needs `act`, but no level carries it, so a manifest relying on `access` alone can't answer: list it in `permissions` (with every other permission the plugin uses, since a manifest with a list gets only what it lists), and `mv2 plugins enable` shows it |
 | `messages.send`, `messages.ask`, `messages.read` | By the API | `send`; `ask`; `inbox` and `history` |
