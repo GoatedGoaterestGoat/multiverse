@@ -15,7 +15,7 @@ from .. import harnesses, universe
 from ..harnesses.types import (AttachmentSpec, Message, NativeEndpoint, NativeResult, NativeServiceHandle,
                               PROMPT_CHOICE_LABELS, PROMPT_CHOICE_SAVES, PromptAnswer, PromptChoice,
                               PromptClosed, PromptDisplay, PromptInput, PromptList, PromptOpened,
-                              PromptQuestion, PromptResult, SessionHandle, WaitingPrompt)
+                              PromptOutcomeQuery, PromptQuestion, PromptResult, SessionHandle, WaitingPrompt)
 from ..plugins import access, agent_files
 from ..store import lock, now, retry_missing
 from ..universe import agents, records
@@ -26,6 +26,7 @@ INPUT_LIMIT = 128 * 1024
 POLL = .5
 FINAL = frozenset(('answered', 'sent_first', 'person', 'gone', 'refused'))
 STATES = FINAL | {'submitted', 'unknown'}
+CHOICE_PENDING = 'choice_pending'
 AGENT_REASON = "Agents can't read or answer prompts yet; ask the person."
 UNKNOWN_REASON = ('The answer may have been sent, but its outcome is unconfirmed. The person may have answered, '
                   'the prompt may have closed, or the connection may have ended. Read --result; do not send it again.')
@@ -85,13 +86,20 @@ def _text(value, *, empty=True):
     return isinstance(value, str) and (empty or bool(value)) and '\0' not in value and len(value.encode()) <= LIMIT
 
 
+def _meaning(value):
+    return value if isinstance(value, str) and (value in PROMPT_CHOICE_LABELS or value == 'other') else None
+
+
+def _short_label(label):
+    return isinstance(label, str) and bool(label.strip()) and len(label) <= 24 and label.isprintable()
+
+
 def _choice_meaning(choice):
     meaning = choice.meaning
     if meaning is None and choice.short is None:
         return choice  # An older provider still supplies its long label and its original rule-saving policy.
     if meaning == 'other':
-        label = choice.short
-        if not isinstance(label, str) or not label.strip() or len(label) > 24 or not label.isprintable():
+        if not _short_label(choice.short):
             raise ValueError('Invalid short prompt choice label')
         return choice
     if (not isinstance(meaning, str) or meaning not in PROMPT_CHOICE_LABELS
@@ -342,8 +350,18 @@ def _session(record):
     return SessionHandle(**values)
 
 
+def _offered_choice(choice, record):
+    """The recorded schema supplies the labels and meaning of an offered choice."""
+    labels = record.get('choice_labels')
+    named = labels.get(choice) if isinstance(labels, dict) else None
+    named = named if isinstance(named, dict) else {}
+    return {'id': choice, 'label': named.get('label') if isinstance(named.get('label'), str) else None,
+            'short': named.get('short') if isinstance(named.get('short'), str) else None,
+            'meaning': _meaning(named.get('meaning'))}
+
+
 def _safe_person(value, record):
-    """A terminal answer as the harness reports it, in the shape mv2's own answers take: choice {id, label, short},
+    """A terminal answer as the harness reports it, in mv2's shape: choice {id, label, short, meaning},
     the message (only for a choice the prompt shows takes one), answers {question: [offered labels]}, typed
     {question: [text]}, notes {question: text}. A withheld question's entry is {"secret": true}, added first and
     kept whatever text is cut to stay within LIMIT."""
@@ -361,13 +379,13 @@ def _safe_person(value, record):
         return len(json.dumps(safe, ensure_ascii=False).encode())
     if size() > room:
         return {'truncated': True}
-    choice, meaning = value.get('choice'), value.get('meaning')
-    own = _terminal_choice(choice, value.get('label'),
-                           PROMPT_CHOICE_LABELS.get(meaning) if isinstance(meaning, str) else None, _offered(record))
-    if own is not None or (choice in record.get('choices', ()) or 'choices' not in record and isinstance(choice, str)
-                           and re.fullmatch(r'[A-Za-z0-9_:-]{1,128}', choice)):
-        labels = record.get('choice_labels', {}).get(choice, {})
-        safe['choice'] = own or {'id': choice, 'label': labels.get('label'), 'short': labels.get('short')}
+    choice, meaning = value.get('choice'), _meaning(value.get('meaning'))
+    listed = _offered(record)
+    short = value.get('short') if meaning == 'other' else PROMPT_CHOICE_LABELS.get(meaning)
+    own = _terminal_choice(choice, value.get('label'), short, meaning, listed) if meaning is not None else None
+    if own is not None or (isinstance(choice, str) and (choice in (listed or ()) or 'choices' not in record
+                                                         and re.fullmatch(r'[A-Za-z0-9_:-]{1,128}', choice))):
+        safe['choice'] = own or _offered_choice(choice, record)
         message = value.get('message')
         if own is None and choice in record.get('message_choices', ()) and _text(message, empty=False):
             safe['message'] = message
@@ -377,7 +395,10 @@ def _safe_person(value, record):
             if not safe['message']:
                 del safe['message']
         if size() > room:
-            return {key: value for key, value in safe.items() if key in ('answers', 'notes')} | {'truncated': True}
+            safe = _minimal_answer(safe)
+            if size() > room:
+                del safe['choice']
+            return safe
 
     def keep(category, key, text, single=False):
         group = safe.setdefault(category, {})
@@ -424,15 +445,14 @@ def _safe_person(value, record):
 
 
 def _kept_answer(prompt, request, schema, budget):
-    """The answer mv2 sends, as its record keeps it before anything is sent: the choice (its id, label and short),
+    """The answer mv2 sends, kept before anything is sent: the choice (id, label, short and meaning),
     the message sent with it, offered labels, typed text and notes. A withheld question's answer is left out and
     marked {"secret": true}; long text is cut to fit `budget` encoded bytes (what the record has room for), marked
     truncated."""
     withheld = set(schema['withheld_ids'])
     answer = {}
     if request.choice is not None:
-        labels = schema['choice_labels'].get(request.choice, {})
-        answer['choice'] = {'id': request.choice, 'label': labels.get('label'), 'short': labels.get('short')}
+        answer['choice'] = _offered_choice(request.choice, schema)
     if _text(request.message, empty=False):
         answer['message'] = request.message
     for key, values in request.answers.items():
@@ -451,10 +471,23 @@ def _kept_answer(prompt, request, schema, budget):
     return _fitted(answer, budget)
 
 
-def _fitted(answer, budget, person=False):
-    """`answer` cut to `budget` encoded bytes: its longest text halved until it fits, marked truncated. A person's
-    answer cut to its minimal form keeps its choice's short label too, when it is core's own text, so a choice of the
-    harness's own (which the prompt didn't offer, so no record names it) still reads back."""
+def _minimal_answer(answer):
+    """Keep the choice without its long label and every secret marker when no more text can be cut."""
+    kept = {}
+    choice = answer.get('choice')
+    if isinstance(choice, dict) and isinstance(choice.get('id'), str):
+        kept['choice'] = {'id': choice['id'], 'label': None, 'short': None}
+        if 'meaning' in choice:  # the pre-1.22 minimal kept answer had no short or meaning
+            kept['choice'].update(short=choice.get('short'), meaning=choice['meaning'])
+    for category in ('answers', 'notes'):
+        markers = {key: value for key, value in (answer.get(category) or {}).items() if value == {'secret': True}}
+        if markers:
+            kept[category] = markers
+    return {**kept, 'truncated': True}
+
+
+def _fitted(answer, budget):
+    """Cut an answer's longest text until it fits the encoded byte budget."""
     def size():
         return len(json.dumps(answer, ensure_ascii=False).encode())
 
@@ -471,15 +504,7 @@ def _fitted(answer, budget, person=False):
     while size() > budget:
         place = max(texts(), key=lambda item: len(item[0][item[1]]), default=None)
         if place is None or not place[0][place[1]]:
-            # Nothing left to cut: the choice's ID (what was sent) and the secret markers stay, the rest goes.
-            kept = {category: {key: value for key, value in (answer.get(category) or {}).items()
-                               if value == {'secret': True}} for category in ('answers', 'notes')}
-            choice = answer.get('choice')
-            short = choice.get('short') if person and isinstance(choice, dict) else None
-            short = short if short in PROMPT_CHOICE_LABELS.values() else None
-            return {**({'choice': {'id': choice['id'], 'label': None, 'short': short}}
-                       if isinstance(choice, dict) and isinstance(choice.get('id'), str) else {}),
-                    **{category: values for category, values in kept.items() if values}, 'truncated': True}
+            return _minimal_answer(answer)
         container, key = place
         container[key] = container[key][:len(container[key]) // 2]
         answer['truncated'] = True
@@ -491,7 +516,7 @@ def _record_size(record):
     return len(json.dumps(record, indent=2, ensure_ascii=False).encode()) + 1
 
 
-def _fit_in(record, place, value, margin=0, person=False):
+def _fit_in(record, place, value, margin=0):
     """`value` cut (as _fitted cuts) until `record` with `value` set at `place` (a key path) stays `margin` bytes
     under LIMIT on disk; returns the value that fits."""
     target = record
@@ -499,7 +524,7 @@ def _fit_in(record, place, value, margin=0, person=False):
         target = target[key]
     budget = len(json.dumps(value, ensure_ascii=False).encode())
     while True:
-        fitted = _fitted(json.loads(json.dumps(value)), budget, person)
+        fitted = _fitted(json.loads(json.dumps(value)), budget)
         target[place[-1]] = fitted
         over = _record_size(record) - (LIMIT - margin)
         if over <= 0 or budget <= 0:
@@ -581,9 +606,10 @@ def _kept_shape(kept, payload):
     if choice is None:
         if payload.get('choice') is not None:
             return False
-    elif not (isinstance(choice, dict) and set(choice) == {'id', 'label', 'short'}
+    elif not (isinstance(choice, dict) and set(choice) in ({'id', 'label', 'short'}, {'id', 'label', 'short', 'meaning'})
               and choice['id'] == payload.get('choice') and isinstance(choice['id'], str)
-              and all(choice[key] is None or isinstance(choice[key], str) for key in ('label', 'short'))):
+              and all(choice[key] is None or isinstance(choice[key], str) for key in ('label', 'short'))
+              and (choice.get('meaning') is None or _meaning(choice['meaning']) is not None)):
         return False
     if 'message' in kept and not isinstance(kept['message'], str):
         return False
@@ -626,8 +652,7 @@ def _kept_matches(kept, payload, record):
     """Whether the kept answer shows what this envelope sent, as core keeps it: its public values projected through
     the record's schema (secrets as markers), and cut only as fitting cuts. Normal fitting keeps every field, the
     choice, offered labels and markers exactly, and shortens only the message, typed answers and public note text,
-    each to a prefix of itself; when nothing else could be cut, it keeps exactly core's minimal form: the choice's
-    id, every marker, and truncated. Nothing the wire didn't send is shown."""
+    each to a prefix of itself. When nothing else could be cut, it keeps only the minimal choice and secret markers."""
     try:
         schema = {'withheld_ids': record['withheld_ids'],
                   'choice_labels': record.get('choice_labels') if isinstance(record.get('choice_labels'), dict) else {},
@@ -636,6 +661,10 @@ def _kept_matches(kept, payload, record):
         request = SimpleNamespace(choice=payload.get('choice'), message=payload.get('message'),
                                   answers=payload['answers'], notes=payload['notes'])
         expected = _kept_answer(None, request, schema, float('inf'))
+        if request.choice is not None:
+            named = schema['choice_labels'].get(request.choice)
+            if not isinstance(named, dict) or 'meaning' not in named:
+                expected['choice'].pop('meaning')  # compare a pre-1.22 reservation in the shape it wrote
     except (KeyError, TypeError, AttributeError):
         return False
     if kept == expected:
@@ -643,13 +672,7 @@ def _kept_matches(kept, payload, record):
     if kept.get('truncated') is not True:
         return False
     marker = {'secret': True}
-    minimal = {**({'choice': {'id': expected['choice']['id'], 'label': None, 'short': None}}
-                  if 'choice' in expected else {}),
-               **{field: markers for field, markers in (
-                   (field, {key: value for key, value in (expected.get(field) or {}).items() if value == marker})
-                   for field in ('answers', 'notes')) if markers},
-               'truncated': True}
-    if kept == minimal:
+    if kept == _minimal_answer(expected):
         return True
 
     def prefix(value, sent):
@@ -730,20 +753,19 @@ def _rebuilt(answer, record, person=False):
     options = ({key: value for key, value in raw.items() if isinstance(key, str) and texts(value)}
                if isinstance(raw, dict) else {})
     free, noted = names('public_free_text'), names('public_notes')
-    labels = record.get('choice_labels') if isinstance(record.get('choice_labels'), dict) else {}
     rebuilt = {}
     stored = answer.get('choice') if isinstance(answer.get('choice'), dict) else {}
     choice = stored.get('id')
     allowed = record.get('choices')
-    own = (_terminal_choice(choice, stored.get('label'), stored.get('short'), _offered(record),
-                            cut=answer.get('truncated') is True) if person else None)
+    own = _read_terminal_choice(stored, record, cut=answer.get('truncated') is True) if person else None
     if own is not None:
         rebuilt['choice'] = own
     elif isinstance(choice, str) and (choice in allowed if texts(allowed) else 'choices' not in record
                                       and re.fullmatch(r'[A-Za-z0-9_:-]{1,128}', choice)):
-        named = labels.get(choice) if isinstance(labels.get(choice), dict) else {}
-        rebuilt['choice'] = {'id': choice, 'label': named.get('label') if isinstance(named.get('label'), str) else None,
-                             'short': named.get('short') if isinstance(named.get('short'), str) else None}
+        named = _offered_choice(choice, record)
+        if stored.get('meaning') != named['meaning']:
+            named['meaning'] = None
+        rebuilt['choice'] = named
         if _text(answer.get('message'), empty=False) and choice in names('message_choices'):
             rebuilt['message'] = answer['message']
     for key, value in (answer.get('answers') or {}).items() if isinstance(answer.get('answers'), dict) else ():
@@ -770,24 +792,34 @@ def _offered(record):
     return listed if isinstance(listed, list) and all(isinstance(item, str) for item in listed) else None
 
 
-def _terminal_choice(choice, label, short, listed, cut=False):
-    """A person's terminal answer whose choice no choice the prompt offered describes (Claude's plain No stops the
-    turn, where mv2's deny lets it carry on): the harness's own id and long label, with core's short label for its
-    canonical meaning ('other' has none), never with a message. Only for state person, and only against the valid
-    list of offered ids (`listed`, None when there is none): without one, an id is kept bare as before. An answer cut
-    to its minimal form (`cut`) has lost the long label, and keeps the choice without it."""
+def _terminal_choice(choice, label, short, meaning, listed, cut=False):
+    """A compact terminal-only choice, with a valid offered list to prove the ID was not offered."""
     if (listed is not None and isinstance(choice, str) and re.fullmatch(r'[A-Za-z0-9_:-]{1,128}', choice)
-            and choice not in listed and short in PROMPT_CHOICE_LABELS.values()
+            and choice not in listed and _short_label(short)
             and (label is None and cut or isinstance(label, str) and label.strip() and len(label) <= 512
                  and label.isprintable())):
-        return {'id': choice, 'label': label, 'short': short}
+        return {'id': choice, 'label': label, 'short': short, 'meaning': meaning}
     return None
 
 
+def _read_terminal_choice(stored, record, *, cut):
+    short = stored.get('short')
+    if 'meaning' not in stored:
+        # Pre-1.22, only core's distinct short labels were saved for a terminal-only choice.
+        meaning = next((name for name, label in PROMPT_CHOICE_LABELS.items() if label == short), None)
+        if meaning is None:
+            return None
+    else:
+        meaning = _meaning(stored['meaning'])
+        if meaning != 'other' and PROMPT_CHOICE_LABELS.get(meaning) != short:
+            meaning = None
+    return _terminal_choice(stored.get('id'), stored.get('label'), short, meaning, _offered(record), cut=cut)
+
+
 def _common(answer):
-    """A terminal answer kept before 1.21 in today's shape: a bare choice id becomes {id, label, short}."""
+    """Read a terminal answer whose choice was stored as a bare ID before 1.21."""
     if isinstance(answer, dict) and isinstance(answer.get('choice'), str):
-        return {**answer, 'choice': {'id': answer['choice'], 'label': None, 'short': None}}
+        return {**answer, 'choice': {'id': answer['choice'], 'label': None, 'short': None, 'meaning': None}}
     return answer
 
 
@@ -808,7 +840,7 @@ def _attributed(outcome, record, directory=None, scope=None):
         by = _caller_of(record)
         kept = record.get('answer')
         if not isinstance(kept, dict):  # a record from before 1.21: its choice, and the labels it proved public
-            kept = {**({'choice': {'id': record['choice'], 'label': None, 'short': None}}
+            kept = {**({'choice': {'id': record['choice'], 'label': None, 'short': None, 'meaning': None}}
                        if isinstance(record.get('choice'), str) else {}),
                     **({'answers': record['answers']} if isinstance(record.get('answers'), dict) and record['answers']
                        else {})} or None
@@ -828,7 +860,8 @@ def _public_schema(prompt):
             'public_notes': [q.id for q in prompt.questions if q.takes_note and not q.secret and counts[q.id] == 1],
             # A secret question's answer, or one a duplicate ID can't attribute, is never kept; a kept answer says so.
             'withheld_ids': list(dict.fromkeys(q.id for q in prompt.questions if q.secret or counts[q.id] > 1)),
-            'choice_labels': {c.id: {'label': c.label, 'short': getattr(c, 'short', None)} for c in prompt.choices},
+            'choice_labels': {c.id: {'label': c.label, 'short': c.short, 'meaning': c.meaning}
+                              for c in prompt.choices},
             'message_choices': [c.id for c in prompt.choices if c.takes_message],
             'has_secret': any(q.secret for q in prompt.questions)}
 
@@ -844,6 +877,10 @@ def _closed_schema(id, reply):
         return {}
 
 
+def _final(outcome):
+    return outcome.state in FINAL and outcome.cause != CHOICE_PENDING
+
+
 def _outcome(id, reply, record):
     if not isinstance(reply, NativeResult) or reply.state != 'ok' or not isinstance(reply.value, dict):
         return None
@@ -853,13 +890,17 @@ def _outcome(id, reply, record):
         return None
     cause = value.get('cause')
     cause = cause if isinstance(cause, str) and re.fullmatch(r'[a-z_]{1,64}', cause) else None
+    choice_pending = state == 'person' and cause == CHOICE_PENDING
+    if cause == CHOICE_PENDING and not choice_pending:
+        cause = None
     reasons = {'person': 'This prompt was answered in its terminal first; mv2 did not send its answer.',
                'sent_first': 'The answer was sent first from the agent\'s terminal connection; the harness does not confirm it took it.',
                'gone': 'The prompt closed before this answer took; nothing will be sent again.',
                'submitted': 'The answer was submitted; its outcome is pending. Read --result; do not send it again.',
                'unknown': UNKNOWN_REASON,
                'refused': 'The harness refused this answer; nothing was sent.'}
-    causes = {'interrupted': 'The prompt was interrupted before this answer took.',
+    causes = {CHOICE_PENDING: 'The person answered in the terminal. Read --result again once the harness records the choice.',
+              'interrupted': 'The prompt was interrupted before this answer took.',
               'turn_ended': 'The turn ended before this answer took.',
               'stopped': 'The agent stopped before this answer took.',
               'switched': 'The agent switched conversations before this answer took.'}
@@ -881,13 +922,19 @@ def _outcome(id, reply, record):
     return PromptResult(id=id, state=state, cause=cause or ('person' if state == 'person' else None),
                         reason=reason,
                         saved_rule=state in ('answered', 'sent_first') and record.get('saves_rule') is True,
-                        person_answer=_safe_person(value.get('person_answer'), record) if state == 'person' else None)
+                        person_answer=_safe_person(value.get('person_answer'), record)
+                        if state == 'person' and not choice_pending else None)
 
 
 REASON_LIMIT = 2048  # the most of an outcome's reason a record keeps, in characters
 
 
 def _save(directory, record, outcome):
+    """Fit and save the outcome if the record differs from its contents on entry.
+
+    Edits made by the caller before entry are part of that baseline. If those edits must reach disk,
+    the caller must ensure a write, for example by supplying a changed outcome.
+    """
     previous = record.get('result')  # what changed is judged against this, before fitting writes into the record
     as_it_was = json.loads(json.dumps(record))
     if isinstance(outcome.reason, str) and len(outcome.reason) > REASON_LIMIT:
@@ -895,8 +942,7 @@ def _save(directory, record, outcome):
     if isinstance(outcome.person_answer, dict):
         # The record's LIMIT holds mv2's kept answer and the person's together: the person's gets the room left.
         record['result'] = {key: value for key, value in asdict(outcome).items() if key not in ('by', 'answer')}
-        outcome = replace(outcome, person_answer=_fit_in(record, ('result', 'person_answer'), outcome.person_answer,
-                                                          person=True))
+        outcome = replace(outcome, person_answer=_fit_in(record, ('result', 'person_answer'), outcome.person_answer))
     stored = {key: value for key, value in asdict(outcome).items() if key not in ('by', 'answer')}
     record['result'] = stored
     while _record_size(record) > LIMIT and stored.get('reason'):  # the whole record stays within LIMIT
@@ -914,7 +960,8 @@ def _save(directory, record, outcome):
         record.update(as_it_was)
         return outcome
     changed = previous != stored
-    agent_files.write_json(directory / 'prompts' / (record['id'] + '.json'), record)
+    if record != as_it_was:
+        agent_files.write_json(directory / 'prompts' / (record['id'] + '.json'), record)
     if outcome.state in FINAL or outcome.cause in ('stopped', 'switched'):
         _discard_answer(directory, record['id'])
     if changed:
@@ -955,8 +1002,9 @@ def _discard_answer(directory, id):
 
 def _settle(root, directory, record):
     current = PromptResult(**record['result'])
-    if current.state in FINAL - {'sent_first'}:
+    if _final(current) and current.state != 'sent_first':
         return current
+    choice_pending = current.state == 'person' and current.cause == CHOICE_PENDING
     if 'input_id' in record:
         return _settle_input(root, directory, record)
     session = _session(record)
@@ -966,10 +1014,13 @@ def _settle(root, directory, record):
     except access.Denied:
         raise
     except Exception:
-        if current.state == 'sent_first':
+        if current.state == 'sent_first' or choice_pending:
             return current
         return _save(directory, record, replace(current, state='unknown', reason=UNKNOWN_REASON))
     completed = _outcome(record['id'], reply, record)
+    if choice_pending:
+        # A later read can add the choice but missing evidence can't erase the known terminal answer.
+        return _save(directory, record, completed) if completed is not None and completed.state == 'person' else current
     if current.state == 'sent_first':
         # It ends the wait, but a later explicit read can expose a cancellation or contradiction.
         # Missing/unreadable receipts cannot erase the already-qualified native send.
@@ -1216,7 +1267,7 @@ def _unanswered(root, directory, id):
     except (OSError, ValueError, RuntimeError):
         return _refused(id, 'The current launch cannot be verified; read its prompts again. Nothing was sent.', 'unconfirmed')
     if connected is None:
-        return _stopped(root, directory, id)
+        return _stopped(root, directory, id, reading_result=True)
     adapter, session, executor = connected
     if not session.native_id or not session.launch_id or not session.session_file:
         return _refused(id, 'The current conversation is not bound; nothing was sent.', 'unconfirmed')
@@ -1230,16 +1281,21 @@ def _unanswered(root, directory, id):
     return _closed(adapter, session, executor, id, found)
 
 
-def _stopped(root, directory, id):
-    """Name an unknown ID without treating a retained prompt as an attempted answer."""
+def _stopped(root, directory, id, *, reading_result=False):
+    """Explain an unattempted prompt on a stopped agent, keeping proved terminal answers for result reads."""
     known, outcome = False, None
     try:
         _, adapter, session, _ = native.context(root, directory.name, reconcile=False)
         if session.native_id and session.launch_id and session.session_file:
-            reply = effects.call(adapter, 'prompt_outcome', session, PromptAnswer(id=id),
-                                 native.NativeExecutor(session.workspace))
+            executor = native.NativeExecutor(session.workspace)
+            reply = effects.call(adapter, 'prompt_outcome', session, PromptAnswer(id=id), executor)
             schema = _closed_schema(id, reply)
             outcome = _outcome(id, reply, schema)
+            if reading_result and outcome is not None and outcome.state == 'person':
+                closure = effects.call(adapter, 'prompt_outcome', session, PromptOutcomeQuery(id=id), executor)
+                if (isinstance(closure, NativeResult) and closure.state == 'ok'
+                        and isinstance(closure.value, dict) and closure.value.get('closed') is True):
+                    return outcome
             known = outcome is not None and (outcome.state != 'unknown' or outcome.cause == 'open' or bool(schema))
     except access.Denied:
         raise
@@ -1419,7 +1475,7 @@ def answer(root, agent, id, *, choice=None, message=None, answers=None, notes=No
             outcome = _attributed(_save(directory, record, outcome), record, directory)
     except BlockingIOError:
         return _refused(id, 'The agent is changing state or another answer is in progress; nothing was sent.', 'busy')
-    if outcome.state in FINAL or not wait:
+    if _final(outcome) or not wait:
         return outcome
     while time.monotonic() < deadline:
         try:
@@ -1428,7 +1484,7 @@ def answer(root, agent, id, *, choice=None, message=None, answers=None, notes=No
             raise
         except (OSError, ValueError, RuntimeError):
             return replace(outcome, state='unknown', cause='unreadable', reason=UNKNOWN_REASON, by=None, answer=None)
-        if outcome.state in FINAL:
+        if _final(outcome):
             return outcome
         time.sleep(min(POLL, max(0, deadline - time.monotonic())))
     return outcome

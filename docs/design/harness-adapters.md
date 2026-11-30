@@ -1487,6 +1487,15 @@ The callback detail can include routing fields such as `threadId`, `turnId`,
 The bounded display fields and choice meanings use a separate presentation
 budget from the native prompt and answer.
 
+The owning terminal can stop a command even when the offered choices omit stop.
+Codex reports a known terminal decision with its meaning when the listing has
+no matching choice. Strict review, external setup, user verification and
+terminal-only MCP form submission use their own short labels. A recognized
+form submission reports choice `submit`, meaning `other` and short label
+“Submit form”. A callback that leaves the action ambiguous produces a result
+with no choice. Verification proofs and terminal-only form contents stay out
+of the result.
+
 ### Claude: a terminal-hosted bridge
 
 Claude fits the service, session and attachment model above with one piece

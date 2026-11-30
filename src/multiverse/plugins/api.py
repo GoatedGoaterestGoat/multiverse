@@ -1792,6 +1792,7 @@ class PromptResult:
     and as possibilities where not; `cause` names a known one for code: person, replaced (the agent now waits on
     another prompt, which `reason` names), interrupted, turn_ended, stopped, switched, or a refusal's
     (already_answered, not_offered, person_only, missing_answer, agent_caller, ...); an open set, None when unknown.
+    A person's answer with cause choice_pending has no answer details yet. A later prompt_result(id) can fill them in.
 
     For a retained async question (1.18), answered means the input is confirmed in the conversation's transcript,
     not that a terminal card was still open. Its reason explains that distinction. Submitted or unknown never
@@ -1800,15 +1801,20 @@ class PromptResult:
     state: str
     reason: str | None = None
     saved_rule: bool = False
-    # The person's answer, in `answer`'s shape (from 1.21: choice {id, label, short}, notes in notes, a message only
-    # with a choice that takes one), at most 64 KiB, never a secret answer. Only with transcripts.read (1.21).
+    # The person's answer, in `answer`'s shape (from 1.21: choice {id, label, short}, from 1.22 {id, label, short,
+    # meaning}; notes in notes, a message only with an offered choice that takes one), at most 64 KiB, never a secret
+    # answer. Only with transcripts.read (1.21). Where no offered choice did what the person did, the choice is the
+    # harness's own: an id the prompt didn't list, its own label, a meaning always, and core's short label for it
+    # (the harness's own for other).
     person_answer: dict | None = None
     cause: str | None = None
     # Who answered (1.21; agents.read): {"kind": "person"} in the terminal, {"kind": "mv2"} (mv2 answer or the
     # dashboard: a person through mv2) or {"kind": "plugin", "name": NAME}; None when no answer is known to have
     # taken (gone, refused, unknown).
     by: dict | None = None
-    # That answer in full (1.21; also needs transcripts.read, else None): choice {id, label, short}, message,
+    # That answer in full (1.21; also needs transcripts.read, else None): choice {id, label, short, meaning}
+    # (meaning from 1.22: an offered choice's is the one the prompt listed, possibly None, and None in a result kept
+    # before 1.22), message,
     # answers {question id: [labels]}, typed {question id: [text]}, notes {question id: text}, truncated. A secret
     # question's entry is {"secret": True} in place of its answer, which mv2 never keeps.
     answer: dict | None = None
@@ -1989,8 +1995,8 @@ class Agent:
         return self._readable(_from_core(PromptResult, found))
 
     def prompt_result(self, id):
-        """The outcome of an earlier answer_prompt() on this agent, by the prompt's id, as it stands now (1.17;
-        observe, needs agents.read). It never answers again."""
+        """The outcome of this prompt on the agent, by id (1.17; observe, needs agents.read).
+        Includes a terminal answer the harness can prove, even with no mv2 submission. It never sends an answer."""
         self._plugin._need("agents.read")
         if not isinstance(id, str) or not id:
             raise Error("prompt_result() takes a prompt's id")

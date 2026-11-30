@@ -745,7 +745,8 @@ class Relay:
             # neither its question content nor a response path belongs to mv2.
             offer = codec.Offer(value['method'], {}, 'question' if value['method'] == 'item/tool/requestUserInput'
                 else 'permission', 'Waiting in a ' + terminal_only, answerable=False,
-                reason='Answer this ' + terminal_only + ' prompt in the terminal', detail={'terminal_only': True})
+                reason='Answer this ' + terminal_only + ' prompt in the terminal', detail={'terminal_only': True},
+                response_mode=codec.mcp_mode(value['method'], params))
         else:
             offer = codec.describe(value['method'], params, item=item)
         id = str(uuid4())

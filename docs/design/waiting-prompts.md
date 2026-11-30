@@ -132,11 +132,14 @@ prompt has closed or been replaced, the answer is `gone` (or `person`), even whi
 prompt: it is never applied to the newer one or retried against it. A fresh `waiting` status, or a question still
 listed, only makes an answer eligible; the prompt's identity is what keeps a late answer off the next prompt.
 
-A sent answer is never sent again: the wait and `--result` only read. After the agent stops, an answer the in-session
-part never took is `gone`, definitely not applied; one it took without writing an outcome is `unknown`. Each answer
-through mv2 is recorded in the agent's folder before anything is sent, with who answered (the person through mv2, or
-`plugin NAME`), the prompt's kind and tool, the whole nonsecret answer (the choice, a message sent with it, the
-labels, typed text and notes, cut to fit and marked `truncated`) and the outcome; it is kept once the prompt settles.
+A sent answer is never sent again. The wait and `--result` check for new evidence and write the receipt only when
+its contents change. After the agent stops, an answer the in-session part never took is `gone`, definitely not
+applied; one it took without writing an outcome is `unknown`. A prompt answered in its terminal before the agent
+stopped is still `person`, with that answer, where the harness's record of how that prompt closed proves it; only
+one it can't prove is `gone`. Each answer through mv2 is recorded in the agent's folder before anything is sent,
+with who answered (the person through mv2, or `plugin NAME`), the prompt's kind and tool, the whole nonsecret
+answer (the choice, a message sent with it, the labels, typed text and notes, cut to fit and marked `truncated`)
+and the outcome; it is kept once the prompt settles.
 An answer given in the terminal is kept as the harness reports it. Its event, `agent.prompt`, carries only the
 prompt's ID, kind, tool, caller, state and cause: no command, path or answer text.
 
@@ -146,6 +149,23 @@ where no answer is known to have taken. `answer` holds that answer in full, from
 report: never a secret, which shows only as a marker. The person sees both everywhere a result is shown. A plugin
 sees `by` with `agents.read`, and `answer` (and the older `person_answer`, kept until the next major version) only
 with `transcripts.read` too, since answers are conversation content (the user, 2026-11-20).
+
+**What the choice did.** An answer's choice is `{id, label, short, meaning}` (from 1.22), so a plugin reads what the
+answer did without mapping labels back (asked for by a plugin author, 2026-11-29). For a choice the prompt offered,
+`meaning` and `short` are that choice's own from the listing, which core keeps with the prompt's schema; both are
+null where the harness left them null. Core can report a proved terminal pick from the harness's closed receipt
+and offered schema even when mv2 sent no answer. If the harness can only tell that the person answered, the
+result has no choice. Where none of the offered choices did what the person did in the terminal, the choice is
+the harness's own: an `id` the prompt didn't list, its own long `label`, and the `meaning` of what it did, with
+core's short label for a named meaning; an `other` one brings its own short label of at most 24
+characters, as an offered one does. Claude's plain No or Esc on a permission is such a choice: it stops the turn,
+where the offered deny lets the agent carry on, so it reads `stop`. A harness reports its own choice only with a
+meaning, never a message; one it can't name is left out, and the answer has no choice. An answer kept before 1.22
+recorded no meanings: its offered choice reads with `meaning` null, and a harness's own choice with the meaning its
+short label names, since that label is core's. A harness that can read the person's choice only later, such as
+Claude once a call the person allowed has run, reports `person` with cause `choice_pending` and no answer yet: the
+result says so, isn't final, and settles as `person` with the choice once it can be read, or without one, its reason
+saying why, once it can't.
 
 ## Events
 
@@ -220,8 +240,10 @@ The outcome comes from what Claude stores: its row for a hook's decision, when t
 the person's choice on the call's result. Rows that disagree (another decision, two for one call, a hook's and the
 person's both, another conversation's row) leave it unknown, with cause `contradicted`. The mod's events don't carry those rows, so while a prompt is open the adapter reads
 only the mod's small files; once the prompt has ended, it reads the call's rows from that
-conversation's own transcript in the launch's recorded storage, from where it ended when the prompt opened, at most 16 MiB, matching the exact tool call. Esc on a permission is stored like the person's No, so it is `person` with choice
-`deny`; `gone` with cause `interrupted` is a turn aborted with nothing stored. Claude hides from hooks that an ask
+conversation's own transcript in the launch's recorded storage, from where it ended when the prompt opened, at most 16 MiB, matching the exact tool call. Esc on a permission is stored like the person's plain No: both stop the
+turn, so it is `person` with Claude's own choice, meaning `stop`, while a No with a typed instruction is the offered
+`deny` with that message; `gone` with cause `interrupted` is a turn aborted with nothing stored. Claude hides from
+hooks that an ask
 lets hooks only deny (auto mode's fallback, an ask a plugin raised) and silently ignores an allow there, so an allow
 with no decision stored within 5 seconds is `unknown` (cause `not_taken`), saying the prompt may still wait in the
 terminal.

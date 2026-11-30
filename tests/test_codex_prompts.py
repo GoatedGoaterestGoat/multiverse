@@ -40,6 +40,70 @@ def answer(choice=None, answers=None, **values):
 
 
 class PromptCodecTest(unittest.TestCase):
+    def test_terminal_choices_describe_decisions_the_offer_cannot_express(self):
+        """Codex can send exact terminal decisions that the listing does not offer."""
+        permission = {'network': {'enabled': True}}
+        prefix = {'acceptWithExecpolicyAmendment': {'execpolicy_amendment': {'command': ['echo', 'PRIVATE_PREFIX']}}}
+        network = {'applyNetworkPolicyAmendment': {'network_policy_amendment': {
+            'host': 'private.example.invalid', 'action': 'deny'}}}
+        suggestion = {'codex_approval_kind': 'tool_suggestion', 'tool_type': 'plugin', 'suggest_type': 'enable',
+                      'suggest_reason': 'Fixture setup', 'tool_id': 'example', 'tool_name': 'Example'}
+        cases = (
+            ('command Escape', COMMAND, {'availableDecisions': ['accept']}, {'decision': 'cancel'},
+             'terminal-stop', 'Stop this turn', 'stop', None),
+            ('human command', COMMAND, {'kind': 'humanCommand', 'availableDecisions': ['accept']},
+             {'decision': 'accept'}, 'terminal-allow', 'Allow once', 'allow', None),
+            ('legacy command saves a prefix', COMMAND, {'availableDecisions': None}, {'decision': prefix},
+             'terminal-allow_always', 'Allow and save the offered command rule', 'allow_always', None),
+            ('terminal network decision', COMMAND, {'availableDecisions': ['accept']}, {'decision': network},
+             'terminal-deny_always', 'Save the offered network rule', 'deny_always', None),
+            ('file change without retained diff', FILE, {}, {'decision': 'acceptForSession'},
+             'terminal-allow_session', 'Allow for this session', 'allow_session', None),
+            ('different strict grant', PERMISSIONS, {'permissions': {'fileSystem': {'write': ['/fixture']}}},
+             {'permissions': permission, 'scope': 'turn', 'strictAutoReview': True},
+             'terminal-allow_review', 'Grant with strict review', 'other', 'Allow, strict review'),
+            ('MCP URL suggestion', MCP, {'mode': 'url'}, {'action': 'accept', 'content': None, '_meta': None},
+             'terminal-external_step', 'Continue with external setup', 'other', 'Continue setup'),
+            ('MCP tool setup', MCP, {'mode': 'form', '_meta': suggestion}, {'action': 'accept', 'content': {}},
+             'terminal-tool_setup', 'Continue with tool setup', 'other', 'Continue setup'),
+            ('MCP verification', MCP, {'mode': 'openai/userVerification'},
+             {'action': 'accept', 'content': {'credentialId': 'PRIVATE_CREDENTIAL', 'signature': 'PRIVATE_PROOF'}},
+             'terminal-verify', 'Complete user verification', 'other', 'Verify identity'),
+            ('MCP verification cancellation', MCP, {'mode': 'openai/userVerification'},
+             {'action': 'cancel', 'content': None, '_meta': {'openai/userVerificationReason': 'userCancelled'}},
+             'terminal-cancel', 'Cancel', 'dismiss', None),
+            ('legacy form decline', MCP, {'mode': 'form',
+             'requestedSchema': {'type': 'object', 'properties': {'field': {'type': 'number'}}}},
+             {'action': 'decline'}, 'terminal-decline', 'Decline', 'deny', None),
+        )
+        for name, method, arguments, result, identifier, label, meaning, short in cases:
+            with self.subTest(case=name):
+                offer = codec.describe(method, params(**arguments))
+                expected = {'choice': identifier, 'label': label, 'meaning': meaning}
+                if short is not None:
+                    expected['short'] = short
+                self.assertEqual(offer.person_answer(result), expected)
+                with self.assertRaises(ValueError):
+                    offer.response(answer(identifier))
+
+    def test_terminal_fallback_keeps_offered_ids_and_declines_to_guess(self):
+        """Optional fields cannot turn an offered decision into a new choice or make a failure an answer."""
+        offer = codec.describe(COMMAND, params(availableDecisions=['accept', 'cancel']))
+        self.assertEqual(offer.person_answer({'decision': 'cancel'}), {'choice': 'stop'})
+        self.assertIsNone(offer.person_answer({'decision': 'futureDecision'}))
+        self.assertIsNone(offer.person_answer({'decision': 'cancel', 'unrecognized': True}))
+        grant = codec.describe(PERMISSIONS, params(permissions={'network': {'enabled': True}}))
+        for strict in (False, None):
+            self.assertEqual(grant.person_answer({'permissions': {'network': {'enabled': True}},
+                             'scope': 'turn', 'strictAutoReview': strict}), {'choice': 'allow'})
+        self.assertEqual(grant.person_answer({'permissions': {}}), {'choice': 'deny'})
+        self.assertIsNone(grant.person_answer({'permissions': {}, 'scope': 'turn', 'strictAutoReview': 1}))
+        verification = codec.describe(MCP, params(mode='openai/userVerification'))
+        for reason in ('providerError', 'interrupted'):
+            self.assertIsNone(verification.person_answer({'action': 'cancel',
+                '_meta': {'openai/userVerificationReason': reason}}))
+        self.assertIsNone(verification.person_answer({'action': 'accept', 'content': {'signature': 'incomplete'}}))
+
     def test_command_decisions_keep_only_offered_shapes_and_person_only_rules(self):
         """An approval enum includes persistent rules, so copying arbitrary caller decisions could widen authority."""
         rule = {'acceptWithExecpolicyAmendment': {'execpolicy_amendment': {'command': ['echo', 'safe']}}}
@@ -339,6 +403,72 @@ class PromptRelayTest(unittest.TestCase):
 
     def result(self, id):
         return prompts.outcome(self.session, SimpleNamespace(id=id)).value
+
+    def test_terminal_stop_survives_the_scoped_callback_receipt(self):
+        """A stock terminal interruption must survive result storage even if stop was never offered."""
+        id = self.request(availableDecisions=['accept'])
+        self.assertEqual([choice['id'] for choice in prompts.catalog(self.session).value['prompts'][0]['choices']],
+                         ['allow'])
+        self.assertTrue(self.relay.terminal({'id': 7, 'result': {'decision': 'cancel'}}))
+        self.flush()
+        outcome = self.result(id)
+        self.assertEqual(outcome['state'], 'person')
+        self.assertEqual(outcome['person_answer'],
+                         {'choice': 'terminal-stop', 'label': 'Stop this turn', 'meaning': 'stop'})
+        self.assertFalse(outcome['saved_rule'])
+
+    def test_terminal_only_data_form_reports_submission_without_contents(self):
+        """A closed form receipt must retain the submit action without copying fields from an unsupported schema."""
+        schema = {'type': 'object', 'properties': {'PRIVATE_FIELD': {'type': 'string', 'format': 'password'}}}
+        data = {'PRIVATE_FIELD': 'PRIVATE_VALUE'}
+        suggestion = {'codex_approval_kind': 'tool_suggestion', 'tool_type': 'plugin', 'suggest_type': 'enable',
+                      'suggest_reason': 'Fixture setup', 'tool_id': 'example', 'tool_name': 'Example'}
+        submitted = {'choice': 'submit', 'label': 'Submit the form', 'meaning': 'other', 'short': 'Submit form'}
+        choice = {'choice': {'id': 'submit', 'label': 'Submit the form', 'meaning': 'other', 'short': 'Submit form'}}
+        cases = (('generic form', None, data, None, True),
+                 ('empty object', None, {}, None, False),
+                 ('tool suggestion with data', suggestion, data, None, False),
+                 ('submission with unknown effect', None, data, {'persist': 'always'}, False),
+                 ('malformed form content', None, 'PRIVATE_VALUE', None, False))
+        for wire, (description, metadata, content, result_meta, proves_submission) in enumerate(cases, 7):
+            with self.subTest(description=description):
+                id = self.request(MCP, wire=wire, serverName='example', mode='form',
+                                  requestedSchema=schema, _meta=metadata)
+                [listed] = prompts.catalog(self.session).value['prompts']
+                self.assertEqual((listed['answerable'], listed['choices']), (False, []))
+                self.assertTrue(self.relay.terminal({'id': wire, 'result': {'action': 'accept', 'content': content,
+                                                                            '_meta': result_meta}}))
+                self.flush()
+                stored = self.relay.files.read(id + '.result.json')
+                self.assertNotIn('PRIVATE_', json.dumps(stored))
+                self.assertEqual(stored['person_answer'], submitted if proves_submission else None)
+                receipt = prompts.outcome(self.session, SimpleNamespace(id=id))
+                outcome = core_prompts._outcome(id, receipt, core_prompts._closed_schema(id, receipt))
+                outcome = core_prompts._attributed(outcome, None)
+                expected = choice if proves_submission else None
+                self.assertEqual((outcome.state, outcome.answer, outcome.person_answer), ('person', expected, expected))
+
+        approval = codec.describe(MCP, params(mode='form'))
+        self.assertIsNone(approval.person_answer({'action': 'accept', 'content': data}))
+
+    def test_review_placeholder_keeps_the_decision_without_verification_proof(self):
+        """A terminal-only callback must report its meaning without admitting an answer or storing the proof."""
+        self.relay.request({'id': 7, 'method': MCP, 'params': params(
+            threadId=self.native, serverName='example', mode='openai/userVerification',
+            challenge='PRIVATE_CHALLENGE')}, terminal_only='review')
+        id = self.relay.by_request[prompts.request_id(7)]
+        self.flush()
+        [listed] = prompts.catalog(self.session).value['prompts']
+        self.assertEqual((listed['answerable'], listed['choices']), (False, []))
+        self.assertNotIn('PRIVATE_CHALLENGE', json.dumps(listed))
+        self.assertTrue(self.relay.terminal({'id': 7, 'result': {'action': 'accept',
+            'content': {'credentialId': 'PRIVATE_CREDENTIAL', 'signature': 'PRIVATE_PROOF'}}}))
+        self.flush()
+        outcome = self.result(id)
+        self.assertEqual(outcome['state'], 'person')
+        self.assertEqual(outcome['person_answer'], {'choice': 'terminal-verify', 'label': 'Complete user verification',
+                                                   'meaning': 'other', 'short': 'Verify identity'})
+        self.assertNotIn('PRIVATE_', json.dumps(outcome))
 
     def test_older_relay_choices_get_meanings_only_when_the_native_offer_matches(self):
         """Adding display meanings cannot break a live older relay or legitimize a changed offer."""
