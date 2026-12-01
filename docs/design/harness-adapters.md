@@ -1487,6 +1487,15 @@ The callback detail can include routing fields such as `threadId`, `turnId`,
 The bounded display fields and choice meanings use a separate presentation
 budget from the native prompt and answer.
 
+The owning terminal can stop a command even when the offered choices omit stop.
+Codex reports a known terminal decision with its meaning when the listing has
+no matching choice. Strict review, external setup, user verification and
+terminal-only MCP form submission use their own short labels. A recognized
+form submission reports choice `submit`, meaning `other` and short label
+“Submit form”. A callback that leaves the action ambiguous produces a result
+with no choice. Verification proofs and terminal-only form contents stay out
+of the result.
+
 ### Claude: a terminal-hosted bridge
 
 Claude fits the service, session and attachment model above with one piece
@@ -1849,6 +1858,72 @@ call's whole input, bounded; `display` repeats its main parts), `reason` (the
 reason Claude's permission check gave) and `permission_mode` (Claude's mode at the
 time; internal) for a permission, question or plan; `server`, `message`, `mode`
 and `schema` (the form's requested schema) for an MCP form.
+
+A person who answers in Claude's own dialog first can make choices no published
+choice describes, and Claude stores some different answers alike. So the adapter
+reads the choice from the call's stored result, Claude's fixed words, and three
+facts the mod adds to the end record: the permission mode when the prompt was
+asked (`mode_before`), the mode once its allowed call ran (`mode_after`, from
+`classic.PostToolUse`), and the mode each offered choice switches to (`modes`). A
+call that draws its progress ends its prompt as it starts running, so the mod
+replaces that end record, whole, once the mode after is known, before Claude stores
+the call's result. Claude Code 2.1.332's choices, and how each is reported:
+
+- Permission: Yes is `allow`, and a suggestion is its offered choice. Claude stores
+  only the scope, session or saved, so the adapter matches a scoped allow to the
+  offered choice of that scope whose mode fits: a mode switch when the mode after is
+  its mode, any other choice when the mode didn't change. "Yes, and switch to auto
+  mode", which Claude never offers plugins, is Claude's own `auto_mode` (`other`,
+  "Allow, auto mode"). No with typed text is `deny` with that message, and a plain
+  No or Esc is Claude's own `stop`. A note added to Yes with Tab isn't part of the
+  choice.
+- A mode the person changes while a call runs can't be told from one their answer
+  set: Claude raises no hook between its dialog's answer and the call running, and
+  its stored `permission-mode` rows are snapshots at save points, ordered against
+  nothing. So a changed mode pins a choice only for a call proved short: one that drew
+  no progress, of Bash (which draws its progress whenever it runs long) or a file tool
+  (Read, Write, Edit, MultiEdit, NotebookEdit, Glob, Grep, LS), which runs without
+  waiting; the mod records each prompt's tool for this. For any other tool (an MCP
+  tool, WebFetch, WebSearch, a subagent) and for a call that drew its progress, a
+  changed mode gives no choice, its reason saying the mode changed while the call
+  ran. A kept mode still pins the choice that kept it.
+- Plan: Claude stores every approval alike. An approval with edits then asked for
+  (the mode after is `default`) is the offered approve. One into another mode
+  ("Yes, and use auto mode", or Shift+Tab to approve with feedback) is Claude's own
+  `approve_auto`: `approve_plan`, its label naming the mode, with the feedback not
+  reported. "Tell Claude what to change" with text is `keep_planning` with the
+  message; with nothing typed, or Esc, it is `stop`.
+- Question: the person's answers. "Chat about this" is Claude's own `chat` (`other`,
+  "Chat about this"), never with Claude's own wording as the person's message. Esc
+  is `stop`.
+- MCP form: Submit is `submit` (`other`, "Submit form"), Decline is `decline`
+  (`deny`) and Esc is `cancel` (`dismiss`), from `classic.ElicitationResult`'s
+  action. The form's contents are never kept.
+
+A scoped allow or a plan approval that fits no offered choice or several, or that an
+end record without the modes (an older mod's) can't place, gives no choice: the
+outcome still says the person answered.
+
+A person's pick is read only from Claude's stored result for the prompt's own call,
+against the choices the end record keeps, whether or not mv2 answered the prompt.
+For a subagent's prompt that result is in the subagent's own transcript,
+`<session>/subagents/agent-<id>.jsonl` beside the conversation's, whose rows name
+the main session: the mod records the subagent's ID and where its new rows start,
+and the adapter reads that file only, found from the conversation's own transcript,
+never a path the record names. A main turn's end, an aborted one too, leaves a
+background subagent's prompt open, as its dialog stays in the terminal: Esc goes to
+the open dialog, never to the main turn, and denies the subagent's call (Claude
+tells the subagent to try another way, so it is `deny`). That call's end closes the
+prompt, as does stopping background agents (Ctrl+F twice) or the subagent's own stop
+(`classic.SubagentStop`). A long call the person allowed ends its prompt as it
+starts running, before Claude stores its result: until then the outcome is the
+person's with cause `choice_pending`, as the prompt's closed event says too, which
+core reads again, and once the launch ended or the conversation moved on without the
+result, it is the person's with no choice, its reason saying the pick couldn't be
+read. The pick can't be told for a prompt mv2 couldn't pair with its call (two
+identical calls asked at once), for the mode changes above, and from an end record
+without the prompt's choices (the session start's sweep writes one, and never says
+the person answered).
 
 For the prompt events ([waiting-prompts.md](waiting-prompts.md)), the mod queues
 each prompt's open once its file is written, and its end as it is decided, and

@@ -526,12 +526,24 @@ def _panel_context(loaded, root, widget, rows, plugins_on):
     return PanelContext(mv.universe(root), dict(widget or {}), agents, frozenset(plugins_on))
 
 
+def _set_event():
+    import threading
+    signal = threading.Event()
+    signal.set()
+    return signal
+
+
 @dataclass
 class ServiceContext:
-    """What a service's start() receives: the universes the host runs for, and an event set when it must stop."""
+    """What a service's start() receives: the universes the host runs for, and an event set when it must stop.
+    `caught_up` (1.22) is set once this plugin's handlers have handled every event recorded before the service
+    started, in each of its universes: those the host publishes only after it starts, from what agents staged while
+    it wasn't running, included. Set at once for a plugin with no handlers; a handler still on an event from before
+    holds it until it finishes or is given up on. Wait on it with a bound. A context made by hand is caught up."""
     universes: list
     stopping: object  # threading.Event
     log: object = None
+    caught_up: object = field(default_factory=_set_event)  # threading.Event
 
 
 class Helpers(_Points):
@@ -1078,6 +1090,25 @@ class Universe:
                 return Agent(row, self._plugin)
         raise Error(f"No agent named {reference} here")
 
+    def agent_by_id(self, id):
+        """One Agent by its full ID in this universe (1.22, needs agents.read).
+
+        Reads the recorded name, harness, task and status. An absent status is "unknown". The Agent's live is
+        None and its record leaves listing observations unset. Transcript and prompt reads work as on any
+        Agent. Use reload() for a listing snapshot. An invalid ID or a missing or damaged record raises api.Error.
+        """
+        self._plugin._need("agents.read")
+        from ..universe import agents
+        with _acting(self._plugin._loaded, "observe", self, "reading an agent by ID"):
+            properties, runtime = _call(agents.saved_by_id, self.path, id)
+        status = runtime.get("status")
+        return Agent({"id": id, "name": properties["name"], "harness": properties["harness"],
+                      "task": properties.get("task") or "", "summary": properties.get("summary") or "",
+                      "phase": properties.get("phase"), "workspace": properties.get("workspace"),
+                      "native_session_id": properties.get("native_session_id"), "universe": str(self.path),
+                      "runtime": runtime, "live": None,
+                      "status": status if isinstance(status, str) and status else "unknown"}, self._plugin)
+
     def spawn(self, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
         """Start a new agent (needs agents.control); returns it. `model` and `effort` (1.16) are that agent's own,
         used at each launch, never saved as the person's defaults."""
@@ -1310,6 +1341,21 @@ class ImageBlock:
     data: bytes
 
 
+def _sender_kind(sender):
+    """Who sent a message, from the marks mv2 saves with its sender (tools/send.py): mv2 for its own, plugin for a
+    plugin's (its command an agent ran included), agent for an agent's or a command run in an agent's session, and
+    person only for what the runtime treats as the person's own words."""
+    from ..runtime.native import _person
+    plugin = sender.get("plugin")
+    if sender.get("core") is True and not sender.get("agent_process"):
+        return "mv2"
+    if isinstance(plugin, str) and manifest.NAME.fullmatch(plugin):
+        return "plugin"
+    if sender.get("agent_id") or sender.get("agent_process"):
+        return "agent"
+    return "person" if _person(sender) else "unknown"
+
+
 @dataclass(frozen=True)
 class Message:
     """One message a one-shot run builds (1.14): role "user" or "assistant", its blocks in order."""
@@ -1347,6 +1393,22 @@ class RunError(Error):
     def __init__(self, message, *, kind="failed", retry_after=None, confirmed=True):
         super().__init__(message)
         self.kind, self.retry_after, self.confirmed = kind, retry_after, confirmed
+
+
+class AskError(Error):
+    """An agent.ask that wasn't answered (1.22). `code` is the same for every harness, the most specific that's true:
+    not_running (no harness runs for the agent: resume it), not_ready (its harness runs but isn't ready to answer
+    yet, as just after a start: try again shortly, and stop after a while, since a launch that never gets ready looks
+    the same), no_turn_yet (no finished turn to answer from yet, in this launch or in the conversation: ask after the
+    next turn), not_settled (a conversation switch is unresolved), unchecked (mv2 can't use this harness version for
+    side questions: not checked yet, or too old; an update may fix it), unsupported (the harness, or this launch of
+    it, has none); those six ask the model nothing. timeout: asked, with no answer within mv2's wait; it may still
+    come. failed: anything else. Read a code a later minor adds like failed. The message is mv2's reason, for people,
+    not for matching. An agent that's gone raises api.Error, as any read of it does: that isn't a refusal."""
+
+    def __init__(self, message, *, code="failed"):
+        super().__init__(message)
+        self.code = code
 
 
 class Harness:
@@ -1758,6 +1820,7 @@ class PromptResult:
     and as possibilities where not; `cause` names a known one for code: person, replaced (the agent now waits on
     another prompt, which `reason` names), interrupted, turn_ended, stopped, switched, or a refusal's
     (already_answered, not_offered, person_only, missing_answer, agent_caller, ...); an open set, None when unknown.
+    A person's answer with cause choice_pending has no answer details yet. A later prompt_result(id) can fill them in.
 
     For a retained async question (1.18), answered means the input is confirmed in the conversation's transcript,
     not that a terminal card was still open. Its reason explains that distinction. Submitted or unknown never
@@ -1766,15 +1829,20 @@ class PromptResult:
     state: str
     reason: str | None = None
     saved_rule: bool = False
-    # The person's answer, in `answer`'s shape (from 1.21: choice {id, label, short}, notes in notes, a message only
-    # with a choice that takes one), at most 64 KiB, never a secret answer. Only with transcripts.read (1.21).
+    # The person's answer, in `answer`'s shape (from 1.21: choice {id, label, short}, from 1.22 {id, label, short,
+    # meaning}; notes in notes, a message only with an offered choice that takes one), at most 64 KiB, never a secret
+    # answer. Only with transcripts.read (1.21). Where no offered choice did what the person did, the choice is the
+    # harness's own: an id the prompt didn't list, its own label, a meaning always, and core's short label for it
+    # (the harness's own for other).
     person_answer: dict | None = None
     cause: str | None = None
     # Who answered (1.21; agents.read): {"kind": "person"} in the terminal, {"kind": "mv2"} (mv2 answer or the
     # dashboard: a person through mv2) or {"kind": "plugin", "name": NAME}; None when no answer is known to have
     # taken (gone, refused, unknown).
     by: dict | None = None
-    # That answer in full (1.21; also needs transcripts.read, else None): choice {id, label, short}, message,
+    # That answer in full (1.21; also needs transcripts.read, else None): choice {id, label, short, meaning}
+    # (meaning from 1.22: an offered choice's is the one the prompt listed, possibly None, and None in a result kept
+    # before 1.22), message,
     # answers {question id: [labels]}, typed {question id: [text]}, notes {question id: text}, truncated. A secret
     # question's entry is {"secret": True} in place of its answer, which mv2 never keeps.
     answer: dict | None = None
@@ -1790,13 +1858,13 @@ class SendResult:
 
 
 class Agent:
-    """One agent, as the listing showed it when it was read; `reload()` reads it again."""
+    """One agent snapshot. `reload()` refreshes it from the listing."""
 
     def __init__(self, row, plugin):
         self.record, self._plugin = dict(row), plugin
         self.id, self.name = row["id"], row["name"]
         self.harness = row.get("harness")
-        self.live = row.get("live", "unknown")  # alive, ending, stopped, dormant or unknown
+        self.live = row.get("live", "unknown")  # None on a saved-record lookup
         self.status = row.get("status", "unknown")  # working, waiting, idle, disconnected or unknown
         self.phase, self.summary, self.task = row.get("phase"), row.get("summary", ""), row.get("task", "")
         self.universe = Universe(row["universe"], plugin)
@@ -1955,8 +2023,8 @@ class Agent:
         return self._readable(_from_core(PromptResult, found))
 
     def prompt_result(self, id):
-        """The outcome of an earlier answer_prompt() on this agent, by the prompt's id, as it stands now (1.17;
-        observe, needs agents.read). It never answers again."""
+        """The outcome of this prompt on the agent, by id (1.17; observe, needs agents.read).
+        Includes a terminal answer the harness can prove, even with no mv2 submission. It never sends an answer."""
         self._plugin._need("agents.read")
         if not isinstance(id, str) or not id:
             raise Error("prompt_result() takes a prompt's id")
@@ -1998,19 +2066,25 @@ class Agent:
                           str(record.get("reason") or native.get("reason") or ""), record)
 
     def ask(self, question):
-        """A side question answered from the agent's conversation, never added to it (needs messages.ask)."""
+        """A side question answered from the agent's conversation, never added to it (needs messages.ask). One it
+        doesn't answer raises AskError (1.22), whose `code` says why, the same for every harness."""
         self._plugin._need("messages.ask")
         from ..tools import ask
         with _acting(self._plugin._loaded, "spend", self.universe, "ask"):
             result = _call(ask.run, self.universe.path, agent=self.id, question=question)
         if result.get("state") != "ok":
-            raise Error(result.get("reason") or "The agent did not answer")
+            raise AskError(result.get("reason") or "The agent did not answer", code=result.get("code") or "failed")
         return (result.get("value") or {}).get("answer", "")
 
     def message(self, id):
         """One message this agent received, by its mv2 ID, as a turn event's `message` names it (1.21; needs
-        messages.read): {at, from, delivery, as_user}. `from` is the sender as mv2 records it ({name, agent_id,
-        plugin}), so a message a plugin sent as the person's names that plugin; never the text."""
+        messages.read): {at, from, delivery, as_user, text}. `text` (1.22) is the message as its sender wrote it,
+        whole, without the sender line mv2 adds when it delivers it (as agent.history() gives it). `from` is the
+        sender as mv2 records it ({name, agent_id, plugin}), so a message a plugin sent as the person's names that
+        plugin. `from` also has
+        `kind` (1.22): person, mv2, agent or plugin, or unknown for a sender mv2 can't tell (treat a kind a later
+        minor adds as unknown), and `universe`: for an agent, the path of the universe it is in, where recorded,
+        else None. A command an agent ran is that agent's (a plugin's, for a plugin's command), unnamed."""
         self._plugin._need("messages.read")
         if not isinstance(id, str) or not id:
             raise Error("message(id) takes a message's ID, as a turn event's data names it")
@@ -2025,8 +2099,13 @@ class Agent:
                     raise AgentGone(f"{self.name} is gone") from None
                 raise
         sender = found.get("from") if isinstance(found.get("from"), dict) else {}
+        kind = _sender_kind(sender)
+        universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
+        text = found.get("text")
         return {"at": found.get("at"), "delivery": found.get("delivery"), "as_user": found.get("as_user") is True,
-                "from": {key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender}}
+                "text": text if isinstance(text, str) else None,
+                "from": {**{key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender},
+                         "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}}
 
     def inbox(self):
         """Unread inbox-only messages, left unread (needs messages.read): [{at, from, text, delivery}]."""

@@ -410,7 +410,7 @@ To run the harness's own commands, such as `/compact` or `/model`, use [mv2 slas
 mv2 ask worker --question 'Which file holds the parser?'
 ```
 
-`ask` prints the answer. It answers from the agent's own conversation and adds nothing to it. When there is no answer, `ask` prints why and exits 1.
+`ask` prints the answer. It answers from the agent's own conversation and adds nothing to it. When there is no answer, `ask` prints why and exits 1. With `--json`, `code` says why for scripts, the same for every harness: `not_running`, `not_ready` (just started: try again shortly), `no_turn_yet`, `not_settled`, `unchecked` (this harness version can't answer yet: an update may fix it), `unsupported`, `timeout` (the answer may still come) or `failed`.
 
 Claude Code needs a live connection. Right after a start, a resume or `/clear`, Claude can't answer until the agent finishes its next turn.
 

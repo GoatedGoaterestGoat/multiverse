@@ -69,7 +69,8 @@ class PromptApiTest(PluginTestCase):
         from multiverse.runtime import prompts
         mine = prompts.answer(self.root, "worker", "perm-1", choice="deny", message="not now", wait=False)
         self.assertEqual((mine.by, mine.answer), ({"kind": "mv2"}, {  # the person through mv2 answer
-            "choice": {"id": "deny", "label": "Deny", "short": None}, "message": "not now"}))
+            "choice": {"id": "deny", "label": "Deny", "short": None, "meaning": None},
+            "message": "not now"}))
         long = prompts.answer(self.root, "worker", "perm-2", choice="deny", message="m" * 40_000, wait=False).answer
         self.assertEqual((len(long["message"]), "truncated" in long), (40_000, False))  # fits its record: kept whole
         record = read(self.directory / "prompts" / "perm-2.json")

@@ -817,6 +817,7 @@ PROMPT_FILE = re.compile(rf'({PROMPT_ID.pattern})\.json')
 PROMPT_BYTES = 1 << 20  # a published prompt keeps its call's input to 64 KiB, JSON-escaped
 PROMPT_KINDS = ('permission', 'question', 'plan', 'form')
 PROMPTS_SINCE = (2, 1, 319)  # the first Claude Code its answer path was checked on, live
+SUBAGENT_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 PROMPT_ROWS = 16 << 20  # how far an outcome read looks into the transcript, from where the prompt opened
 NOT_TAKEN_SECONDS = 5  # Claude records a hook's decision at once; this long without one, it didn't take it
 
@@ -1022,28 +1023,108 @@ STOP_WORDS = 'STOP what you are doing and wait for the user to tell you how to p
 REJECT_NOTE = ("\n\nNote: The user's next message may contain a correction or preference. Pay close attention \u2014 "
                "if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for "
                "future sessions.")
-STOPPED = {'choice': 'stop', 'label': 'No (the turn stopped)', 'meaning': 'stop'}  # Claude's own, none mv2 offers
+# A question's "Chat about this" (2.1.332): stored as a refusal whose "the user said" text is Claude's own, never the
+# person's words.
+CHAT_WORDS = 'The user wants to clarify these questions.'
+
+# Claude's own choices, which no choice mv2 offers describes. Each has its own id and long label, and never a message.
+STOPPED = {'choice': 'stop', 'label': 'No, or Esc (the turn stopped)', 'meaning': 'stop'}
+# Claude stores its stop alike on every dialog: a permission's plain No or Esc, a question's Esc, a plan's Esc or an
+# empty "Tell Claude what to change". The label says what the person did on that kind of prompt.
+STOP_LABELS = {'question': 'Cancelled with Esc (the turn stopped)', 'plan': 'Esc, or no change given (the turn stopped)'}
 
 
-def _person(decision, row, text=None):
-    """What the person chose, from the call's stored result (`text`, its words): their choice, or their answers to
-    its questions. A refusal with text they typed is mv2's deny with that text as its message; a plain No or Esc is
-    Claude's own stop; a refusal in words mv2 doesn't know stays a deny, its effect unread."""
+def _stopped(kind):
+    return {**STOPPED, 'label': STOP_LABELS.get(kind, STOPPED['label'])}
+CHAT = {'choice': 'chat', 'label': 'Chat about the questions instead of answering them', 'meaning': 'other',
+        'short': 'Chat about this'}
+AUTO_MODE = {'choice': 'auto_mode', 'label': 'Yes, and switch to auto mode for this session', 'meaning': 'other',
+             'short': 'Allow, auto mode'}
+# A plan approved into a mode other than default (where edits are asked for, mv2's own approval): approve_plan, as
+# mv2's is, its label naming the mode.
+PLAN_MODES = {'auto': 'Yes, and use auto mode', 'acceptEdits': 'Yes, and auto-accept edits',
+              'bypassPermissions': 'Yes, and bypass permissions', 'dontAsk': "Yes, and don't ask"}
+# How the person answered an MCP server's form (ElicitationResult's action); its contents are never kept.
+FORM_ANSWERS = {
+    'accept': {'choice': 'submit', 'label': 'Submit the form', 'meaning': 'other', 'short': 'Submit form'},
+    'decline': {'choice': 'decline', 'label': 'Decline the form', 'meaning': 'deny'},
+    'cancel': {'choice': 'cancel', 'label': 'Cancel the form (Esc)', 'meaning': 'dismiss'},
+}
+MODE = re.compile(r'[A-Za-z]{1,32}')
+# Claude raises no hook between its dialog's answer and the call running, and stores no row that orders a mode change
+# against the call (its permission-mode rows are snapshots at save points), so the mode after, read once the call
+# ran, also holds any change the person made while it ran. A changed mode is read as the person's choice only for a
+# call proved short: one that drew no progress, of a tool that draws its progress whenever it runs long (Bash) or runs
+# locally without waiting (the file tools).
+SHORT_TOOLS = ('Bash', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Glob', 'Grep', 'LS')
+
+
+def _mode(value):
+    return value if isinstance(value, str) and MODE.fullmatch(value) else None
+
+
+def _scoped(scope, end):
+    """Which choice a person's session- or always-scoped allow was. Claude stores only the scope, so the offered
+    choices of that scope (allow_session, allow_session_2, ...) are told apart by the permission modes the mod
+    recorded: one from a setMode suggestion fits when the mode after is its mode, any other when the mode didn't
+    change. Exactly one fit is that choice. With none, a session-scoped allow that switched to auto mode is Claude's
+    own "Yes, and switch to auto mode", which it never offers plugins. Anything else, or an end record with no modes,
+    is {}: the person answered, and which choice it was can't be told. Only an always-scoped allow with one offered
+    choice of that scope, none switching mode, needs no modes: Claude saves a rule only for an offered suggestion. A
+    changed mode pins nothing unless the call was proved short (SHORT_TOOLS, no progress drawn: the mod ended its
+    prompt with cause person when it did); a kept mode still pins the choice that kept it."""
+    base = 'allow_session' if scope == 'session' else 'allow_always'
+    offered = [c.get('id') for c in end.get('choices') or () if isinstance(c, dict)]
+    candidates = [c for c in offered if isinstance(c, str) and re.fullmatch(base + r'(_[0-9]+)?', c)]
+    modes = end.get('modes') if isinstance(end.get('modes'), dict) else {}
+    before, after = _mode(end.get('mode_before')), _mode(end.get('mode_after'))
+    if before is None or after is None:
+        return {'choice': candidates[0]} if scope == 'always' and len(candidates) == 1 and candidates[0] not in modes else {}
+    if after != before and (end.get('cause') == 'person' or end.get('tool') not in SHORT_TOOLS):
+        return {'unpinned': 'mode_changed'}  # the mode changed while the call may have been running
+    fits = [c for c in candidates if (_mode(modes.get(c)) == after if c in modes else after == before)]
+    if len(fits) == 1:
+        return {'choice': fits[0]}
+    if not fits and scope == 'session' and after == 'auto' and before != 'auto':
+        return dict(AUTO_MODE)
+    return {}
+
+
+def _person(decision, row, text=None, end=None):
+    """What the person chose, from the call's stored result (`text`, its words) and the prompt's end record (its
+    kind, offered choices and the modes the mod recorded): their choice, or their answers to its questions; {} when
+    they answered but which choice can't be told. A refusal with text they typed is mv2's deny with that text as its
+    message; a question's "Chat about this" and a plain No or Esc are Claude's own choices; a refusal in words mv2
+    doesn't know stays a deny, its effect unread."""
+    end = end if isinstance(end, dict) else {}
     if decision.get('decision') == 'reject' or row.get('toolDenialKind') == 'user-rejected':
         if isinstance(text, str) and text.startswith(REJECTED + SAID):
             said = text[len(REJECTED + SAID):]
             said = said[:-len(REJECT_NOTE)] if said.endswith(REJECT_NOTE) else said
+            if end.get('kind') == 'question' and said.startswith(CHAT_WORDS):
+                return dict(CHAT)
             return {'choice': 'deny', 'message': said} if said.strip() else {'choice': 'deny'}
         if isinstance(text, str) and text.startswith(REJECTED + STOP_WORDS):
-            return dict(STOPPED)
+            return _stopped(end.get('kind'))
         return {'choice': 'deny'}
     result = row.get('toolUseResult')
     answers = result.get('answers') if isinstance(result, dict) else None
     if isinstance(answers, dict) and answers:
         return {'answers': {q: v for q, v in answers.items() if isinstance(q, str) and isinstance(v, str)}}
+    if end.get('kind') == 'plan':
+        # Claude stores every approval of a plan alike (accept, session-scoped): only the mode after tells them apart.
+        after = _mode(end.get('mode_after'))
+        if after is None:
+            return {}
+        if after == 'default':
+            return {'choice': 'allow'}
+        return {'choice': f'approve_{after}', 'label': PLAN_MODES.get(after, f'Yes, and switch to {after} mode'),
+                'meaning': 'approve_plan'}
     if decision.get('grantScope') == 'session':
-        return {'choice': 'allow_session'}
-    return {'choice': 'allow_always' if decision.get('source') == 'user_permanent' else 'allow'}
+        return _scoped('session', end)
+    if decision.get('source') == 'user_permanent':
+        return _scoped('always', end)
+    return {'choice': 'allow'}
 
 
 def sent_decision(end):
@@ -1084,10 +1165,18 @@ def prompt_call_evidence(session, end):
         return None
     if os.path.realpath(path) not in own:
         return None
+    offset = source.get('offset')
+    agent = end.get('subagent')
+    if agent is not None:
+        # A subagent's rows are in its own transcript beside this conversation's: that file, found from the
+        # conversation's own, never one the record names.
+        if not isinstance(agent, str) or not SUBAGENT_ID.fullmatch(agent):
+            return None
+        path = Path(path).parent / session.native_id / 'subagents' / f'agent-{agent}.jsonl'
+        offset = end.get('subagent_offset')
     try:
         with rows_source.open_regular(path) as handle:
             size = os.fstat(handle.fileno()).st_size
-            offset = source.get('offset')
             handle.seek(offset if type(offset) is int and 0 <= offset <= size else 0)
             data = handle.read(PROMPT_ROWS)
     except (OSError, rows_source.Unreadable):
@@ -1105,8 +1194,9 @@ def prompt_call_evidence(session, end):
         if not isinstance(row, dict):
             continue
         # Another conversation's row in this file. A row with no sessionId field is taken as this session's; an
-        # explicit null names none, as the delivery evidence reader holds.
-        if 'sessionId' in row and row['sessionId'] != session.native_id:
+        # explicit null names none, as the delivery evidence reader holds. In a subagent's file, another agent's too.
+        if ('sessionId' in row and row['sessionId'] != session.native_id
+                or agent is not None and 'agentId' in row and row['agentId'] != agent):
             found['conflict'] = True
             continue
         attachment = row.get('attachment')
@@ -1125,7 +1215,7 @@ def prompt_call_evidence(session, end):
             if origin == 'hook':
                 hooks.add({'accept': 'allow', 'reject': 'deny'}.get(decision.get('decision'), decision.get('decision')))
             elif isinstance(origin, str) and origin.startswith('user') or row.get('toolDenialKind') == 'user-rejected':
-                found['person'] = _person(decision, row, words)
+                found['person'] = _person(decision, row, words, end)
     # One decision, or the rows disagree: two decisions, or a hook's and the person's both for one call. A word other
     # than allow or deny never matches the decision mv2 sent (prompt_settled), so it is never credited either.
     if len(hooks) > 1 or hooks and found['person'] is not None:
@@ -1147,8 +1237,8 @@ def closed_outcome(end):
         return {'state': 'submitted', 'cause': None}
     if how == 'refused':
         return {'state': 'refused', 'cause': 'invalid_answer'}
-    if cause == 'person':
-        return {'state': 'person', 'cause': 'person'}
+    if cause == 'person':  # a form's action is its answer; anyone else's pick is read once the call's result is stored
+        return {'state': 'person', 'cause': 'person' if end.get('kind') == 'form' else 'choice_pending'}
     if cause in ('interrupted', 'turn_ended', 'stopped'):
         return {'state': 'gone', 'cause': cause}
     return {'state': 'gone', 'cause': 'closed'}
@@ -1165,7 +1255,8 @@ def prompt_settled(end, evidence, session=None):
                 return dict(CONTRADICTED)
             return {'state': 'answered', 'saved_rule': end.get('saved_rule') is True, 'reason': None}
         if evidence and evidence['person'] is not None:
-            return {'state': 'person', 'cause': 'person', 'person_answer': evidence['person'],
+            person = {k: v for k, v in evidence['person'].items() if k != 'unpinned'}
+            return {'state': 'person', 'cause': 'person', 'person_answer': person,
                     'reason': 'The person answered it in the terminal first; mv2 did not replace their answer.'}
         if evidence and evidence['resolved']:
             return {'state': 'unknown', 'reason': "Claude finished the call but didn't record whose answer it took."}
@@ -1181,16 +1272,36 @@ def prompt_settled(end, evidence, session=None):
             "auto mode couldn't classify, for example), so this one may still be waiting in the terminal.")}
     cause = end.get('cause')
     if evidence and evidence['person'] is not None or cause == 'person':
-        person = evidence and evidence['person'] if isinstance(evidence and evidence['person'], dict) else {}
+        person = evidence['person'] if evidence and isinstance(evidence['person'], dict) else None
+        if person is None and end.get('kind') == 'form' and end.get('action') in FORM_ANSWERS:
+            person = dict(FORM_ANSWERS[end['action']])  # a form leaves no rows: its end record has the action
+        unpinned = person.pop('unpinned', None) if isinstance(person, dict) else None
+        if person is None and cause == 'person' and end.get('kind') != 'form':
+            # The person answered (their allowed call ran), and Claude hasn't stored the call's result yet: what they
+            # chose is read from it once it is, while this launch and conversation are still the prompt's.
+            current = (session is not None and session.state == 'running' and end.get('launch') == session.launch_id
+                       and end.get('session') == session.native_id)
+            if evidence is not None and not evidence['resolved'] and current:
+                return {'state': 'person', 'cause': 'choice_pending', 'person_answer': None,
+                        'reason': ("The person answered it in the terminal first; what they chose is read once Claude "
+                                   "stores the call's result. Nothing was sent.")}
+            return {'state': 'person', 'cause': 'person', 'person_answer': None, 'reason': (
+                "The person answered it in the terminal first; what they chose couldn't be read. Nothing was sent.")}
+        found = person or {}
         # Claude stores Esc on its dialog as the person's rejection, the same as a plain No: both stop the turn.
-        reason = ('The person refused it in the terminal first (No, or Esc), which stopped the turn.'
-                  if person.get('meaning') == 'stop' else
+        reason = ({'question': 'The person cancelled it in the terminal first (Esc), which stopped the turn.',
+                   'plan': 'The person stopped it in the terminal first (Esc, or no change given), which stopped the turn.'}
+                  .get(end.get('kind'), 'The person refused it in the terminal first (No, or Esc), which stopped the turn.')
+                  if found.get('meaning') == 'stop' else
                   'The person refused it in the terminal first and told the agent how to proceed.'
-                  if person.get('choice') == 'deny' and 'message' in person else
-                  'The person refused it in the terminal first.' if person.get('choice') == 'deny' else
+                  if found.get('choice') == 'deny' and 'message' in found else
+                  'The person refused it in the terminal first.' if found.get('choice') == 'deny' else
+                  "The person answered it in the terminal first; mv2 can't tell which of its choices, since the "
+                  "permission mode changed while the call ran." if unpinned == 'mode_changed' else
+                  "The person answered it in the terminal first; which of its choices they picked can't be told."
+                  if person == {} else
                   'The person answered it in the terminal first.')
-        return {'state': 'person', 'cause': 'person', 'person_answer': evidence and evidence['person'],
-                'reason': reason + ' Nothing was sent.'}
+        return {'state': 'person', 'cause': 'person', 'person_answer': person, 'reason': reason + ' Nothing was sent.'}
     if cause in ('interrupted', 'turn_ended', 'stopped'):
         return {'state': 'gone', 'cause': cause, 'reason': None}
     # Stopping the agent closed it, whatever the old mod saw last (its calls end as it stops): its launch is no
@@ -1286,6 +1397,22 @@ def bridge_of(enabled, session):
     else:
         reason = NOT_REGISTERED
     return Bridge(launched, registered, ready, reason, launch_only, final=launch_only and not enabled)
+
+
+def ask_refusal(bridge, session):
+    """The ASK_CODES code of a side question refused before Claude is asked. A launch-only one has no side questions:
+    for good when the harness setting is off (unsupported), until Claude is updated when an auto launch fell back for
+    its version (unchecked). A stopped agent isn't running. A running or starting one whose mod hasn't registered yet
+    isn't ready: mv2 sets no deadline for the registration, so it can't tell one that never will. Its launch record
+    can, though: a registration under a bridge this mv2 doesn't know, or a launch with no conversation or inbox socket
+    recorded, never becomes ready on this launch (failed), as an agent whose state mv2 can't tell isn't known to run."""
+    if bridge.launch_only:
+        return 'unsupported' if bridge.final else 'unchecked'
+    if bridge.reason == NOT_RUNNING:
+        return 'not_running'
+    reachable = bool(session.native_id and session.endpoint and session.endpoint.transport == 'unix-lines')
+    known = session.bridge is None or session.bridge in BRIDGES
+    return 'not_ready' if reachable and known and session.state in ('running', 'starting') else 'failed'
 
 
 def unavailable(bridge):
@@ -2047,12 +2174,12 @@ class ClaudeAdapter(ConfiguredAdapter):
         """
         bridge = self._bridge(session)
         if not bridge.ready:
-            return unavailable(bridge)
+            return replace(unavailable(bridge), code=ask_refusal(bridge, session))
         if not session.session_file:
-            return NativeResult('unavailable', 'No agent directory recorded')
+            return NativeResult('unavailable', 'No agent directory recorded', code='failed')
         target, token = self._inbox(session)
         if target is None:
-            return NativeResult('unavailable', token)
+            return NativeResult('unavailable', token, code='failed')
         question_id = str(uuid4())
         answer = Path(session.session_file).parent / 'claude-asks' / f'{question_id}.json'
         frame = {'type': 'user', 'priority': 'next', 'session_id': session.native_id, 'msg_id': question_id,
@@ -2075,9 +2202,11 @@ class ClaudeAdapter(ConfiguredAdapter):
                 # Claude forks the main thread's last request in this process; a new or resumed process has none
                 # until a turn ends, though the conversation it resumed is all there.
                 return NativeResult('unavailable', "This launch hasn't finished a turn yet: Claude answers side "
-                                    "questions only after one, so ask again after the agent's next response")
-            return NativeResult('error', f'Claude did not answer: {record.get("reason", "unknown reason")}')
-        return NativeResult('unknown', f'No answer within {ASK_TIMEOUT} s; the question may still be answered')
+                                    "questions only after one, so ask again after the agent's next response",
+                                    code='no_turn_yet')
+            return NativeResult('error', f'Claude did not answer: {record.get("reason", "unknown reason")}', code='failed')
+        return NativeResult('unknown', f'No answer within {ASK_TIMEOUT} s; the question may still be answered',
+                            code='timeout')
 
     def _slash_bridge(self, session):
         """(None, None) when this launch's mod runs Claude's commands for mv2, else (None, the NativeResult why not)."""

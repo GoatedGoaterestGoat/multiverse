@@ -1469,8 +1469,9 @@ class ApiTest(PluginTestCase):
             relay.in_agent_session()  # no universe given: the pane check still runs, in the current one
         self.assertEqual(checked.call_args_list[-1], mock.call(root=self.root))
 
-    def test_a_plugin_reads_one_messages_sender_by_its_id_never_its_text(self):
-        """agent.message(id) gives a turn event's message's sender as mv2 records it, without its text (1.21); else a plugin matches 'Message from' text, or reads what it may not."""
+    def test_a_plugin_reads_one_message_by_its_id_with_its_text_as_written(self):
+        """agent.message(id) gives a turn event's message's sender (1.21) and its text as written, whole and without the sender line mv2 adds when it delivers it (1.22); else a plugin cuts "Message from" lines and harness wrapping out of transcript rows."""
+        from multiverse.runtime import native
         from multiverse.universe import mailbox
         self.write_plugin("reader", {"module": "plugin", "permissions": ["agents.read", "messages.read"]},
                           {"plugin.py": "def register(mv): pass\n"})
@@ -1483,9 +1484,13 @@ class ApiTest(PluginTestCase):
                                                                      "agent_id": None}, "steer")
         worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
         found = worker.message(sent["id"])
-        self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False,
-                                 "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None}})
-        self.assertNotIn("the secret plan", repr(found))
+        self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False, "text": "the secret plan",
+                                 "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None,
+                                          "kind": "plugin", "universe": None}})
+        self.assertTrue(native.framed_text(self.root, sent).startswith("Message from plugin relay"))  # the agent's
+        long = "x" * 100_000
+        self.assertEqual(worker.message(mailbox.append_message(directory, long, {"name": "user"}, "steer")["id"])["text"],
+                         long)
         with self.assertRaises(api.Error):
             worker.message("not-a-message")
         with self.assertRaisesRegex(api.Error, "messages.read"):
@@ -1500,6 +1505,119 @@ class ApiTest(PluginTestCase):
             with self.assertRaises(api.AgentGone):
                 worker.message(sent["id"])
         self.assertFalse(directory.exists())  # and the read never made it again
+
+    def test_a_messages_sender_says_what_kind_it_is_and_an_agents_universe(self):
+        """agent.message(id) says whether a person, mv2, an agent or a plugin sent it, and an agent's universe (1.22); else a plugin guesses from which fields are set and the name "user", and searches every universe for the agent."""
+        from multiverse.universe import mailbox
+        self.write_plugin("reader", {"module": "plugin", "permissions": ["agents.read", "messages.read"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("reader")
+        directory, sub = self.agent("worker"), self.subverse("side")
+        worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
+        helper = "0" * 32
+        rows = [  # (what sent it, the sender mv2 saved, as_user, kind, universe)
+            ("the person's mv2 send", {"name": "user", "agent_id": None}, False, "person", None),
+            ("the person's send from a shell that names a universe", {"name": "user", "agent_id": None,
+                                                                    "universe": str(self.root)}, False, "person", None),
+            ("mv2's own note", {"name": "mv2", "agent_id": None, "core": True}, False, "mv2", None),
+            ("a plugin", {"name": "plugin relay", "plugin": "relay", "agent_id": None}, False, "plugin", None),
+            ("a plugin relaying the person", {"name": "plugin relay", "plugin": "relay", "agent_id": None}, True,
+             "plugin", None),
+            ("an agent here", {"agent_id": helper, "universe": str(self.root), "name": "helper"}, False, "agent",
+             str(self.root)),
+            ("an agent in a subverse", {"agent_id": helper, "universe": str(sub), "name": "helper"}, False, "agent",
+             str(sub)),
+            ("an agent's session, unnamed", {"name": "agent worker", "agent_id": None, "agent_process": True,
+                                             "labelled": True}, False, "agent", None),
+            ("a plugin an agent ran", {"name": "plugin relay, run by agent worker", "agent_id": None,
+                                       "agent_process": True, "labelled": True, "plugin": "relay"}, False, "plugin",
+             None),
+            ("named user inside an agent's session", {"name": "user", "agent_id": None, "agent_process": True,
+                                                      "labelled": True}, False, "agent", None),
+            ("a sender mv2 can't tell", {"name": "someone"}, False, "unknown", None),
+        ]
+        for label, sender, as_user, kind, universe in rows:
+            with self.subTest(label):
+                sent = mailbox.append_message(directory, "words", sender, "steer", as_user=as_user)
+                found = worker.message(sent["id"])["from"]
+                self.assertEqual((found["kind"], found["universe"]), (kind, universe))
+                self.assertEqual(found["name"], sender["name"])  # what mv2 recorded, as before
+
+    def test_an_ask_that_isnt_answered_says_why_in_a_code(self):
+        """agent.ask refuses with api.AskError and a code that is the same for every harness (1.22); else a plugin matches each harness's wording, which changes."""
+        from multiverse.harnesses import base, types
+        from multiverse.harnesses.agy import AgyAdapter
+        from multiverse.plugins.testing import _script_harness
+        from multiverse.plugins import config
+        self.write_plugin("asker", {"module": "plugin", "permissions": ["agents.read", "messages.ask"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("asker")
+        config.set_grant(self.root, "asker", "spend")
+        directory = self.agent("worker", native_id="a1b2c3d4-0000-4000-8000-000000000001")
+        outcomes = []
+
+        class Scripted:
+            def ask(self, session, question, executor):
+                if isinstance(outcomes[0], Exception):
+                    raise outcomes[0]
+                return outcomes[0]
+        _script_harness(self, Scripted, set())
+        worker = api.Plugin(loader.load(self.entry("asker"))).universe(self.root).agent("worker")
+        rows = [  # (what happened, what the adapter returned or raised, the code)
+            ("the adapter's own code", types.NativeResult("unavailable", "This agent isn't running", code="not_running"),
+             "not_running"),
+            ("no answer in time, with no code", types.NativeResult("unknown", "No answer within 120 s"), "timeout"),
+            ("a code mv2 doesn't know", types.NativeResult("unavailable", "odd", code="exploded"), "failed"),
+            ("an error with no code", types.NativeResult("error", "boom"), "failed"),
+            ("the adapter raises", RuntimeError("kaput"), "failed"),
+            ("a harness with no side questions", base.ConfiguredAdapter.ask(None, None, "q", None), "unsupported"),
+            ("agy, which has none", AgyAdapter.ask(None, None, "q", None), "unsupported"),
+        ]
+        for label, outcome, code in rows:
+            with self.subTest(label):
+                outcomes[:] = [outcome]
+                with self.assertRaises(api.AskError) as caught:
+                    worker.ask("what now?")
+                self.assertEqual(caught.exception.code, code)
+                self.assertIsInstance(caught.exception, api.Error)  # what a plugin caught before 1.22 still catches it
+        with self.subTest("a conversation switch unresolved: refused before the harness is asked"):
+            outcomes[:] = [AssertionError("the harness was asked")]
+            runtime = directory / "runtime.json"
+            facts = json.loads(runtime.read_text())
+            runtime.write_text(json.dumps({**facts, "navigation": {"state": "checking"}}))
+            try:
+                with self.assertRaises(api.AskError) as caught:
+                    worker.ask("what now?")
+                self.assertEqual(caught.exception.code, "not_settled")
+            finally:
+                runtime.write_text(json.dumps(facts))
+        with self.subTest("a switch that starts after the first check: still not_settled (lifecycle's probe)"):
+            from multiverse.runtime import native
+            outcomes[:] = [AssertionError("the harness was asked")]
+            runtime, context = directory / "runtime.json", native.context
+            facts = json.loads(runtime.read_text())
+
+            def navigating(*arguments, reconcile=False):
+                found = context(*arguments, reconcile=reconcile)
+                if not reconcile:
+                    runtime.write_text(json.dumps({**facts, "navigation": {"state": "checking"}}))
+                return found
+            try:
+                with mock.patch.object(native, "context", side_effect=navigating):
+                    with self.assertRaises(api.AskError) as caught:
+                        worker.ask("what now?")
+                self.assertEqual(caught.exception.code, "not_settled")
+            finally:
+                runtime.write_text(json.dumps(facts))
+        with self.subTest("another operation's result has no code (lifecycle's probe)"):
+            from multiverse.runtime import native
+            self.assertEqual(set(native.control(None, None, "status")), {"state", "reason", "value"})
+            usage = {"state": "ok", "reason": "", "value": {"context_tokens": 1}}
+            with mock.patch.object(native, "_operation", return_value=usage):  # only an ask is coded, at the exit
+                self.assertEqual(native.operation(self.root, "worker", "get_usage"), usage)
+        with self.subTest("answered"):
+            outcomes[:] = [types.NativeResult("ok", value={"answer": "fine"})]
+            self.assertEqual(worker.ask("what now?"), "fine")
 
     def test_an_agents_harness_home_is_its_recorded_storage(self):
         """mv.harness_info(..., agent=) gives the home the agent's launches use, from its records (session home,

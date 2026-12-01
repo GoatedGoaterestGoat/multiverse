@@ -45,18 +45,29 @@ type Open = {
   transcript?: { path: string; offset: number }   // where its call's rows will be stored
   key?: string                       // its entry in the mod's waiting map
   kind: string
+  tool?: string                      // the call's tool: whether a mode change can be read as the person's choice
+  subagent?: string                  // a subagent's prompt: its agent, whose own transcript holds the call's rows,
+  subagentOffset?: number            // and how much of that transcript there was as it asked
   input: Record<string, unknown>     // the call's whole input: an answer to questions or a plan rewrites it
   decisions: Map<string, Decision>   // what each offered choice returns
   saves: Set<string>
   questions: Question[]
   choices: Choice[]                  // as published: the end record keeps them, so a person-first outcome can say
                                      // which offered labels the person picked (never the call's input)
+  modes: Record<string, string>      // the mode each offered choice switches to, for one from a setMode suggestion
+  modeBefore?: string                // the session's permission mode as it asked, and once an allowed call ran:
+  modeAfter?: string                 // Claude stores several of its own dialog's allows alike, and these tell them
+  written?: Record<string, unknown>  // its end record as written, for adding the mode after to it
   ended?: Promise<void>
   opened?: boolean                   // its open went to core, so its end goes too
   closing?: Record<string, unknown>  // its end, kept for an open queued after it (it ended while being published)
 }
 
 const open = new Map<string, Open>()
+// Ended prompts by their call, for a mode Claude reports after the end was written (a call drawing its progress ends
+// its prompt as it starts running). The last few only: the mode comes as the call ends.
+const endedCalls = new Map<string, Open>()
+const ENDED_CALLS = 64
 let endsSincePrune = 0
 
 // Each prompt's open and end, for core's event journal, in the order the mod saw them, until a status report carries
@@ -81,10 +92,12 @@ function opened(prompt: Open) {
 
 // The state and cause prompt_result gives from the end record alone, as the adapter's prompt_settled maps it without
 // what Claude stored: closing never reads a transcript, and core puts its own record's state on an answer it sent.
-export function closedOutcome(record: { how?: unknown; cause?: unknown }): { state: string; cause: string | null } {
+// A person's close other than a form's (whose action is its answer) is choice_pending: their allowed call is running,
+// and what they chose is read from its result once Claude stores it.
+export function closedOutcome(record: { how?: unknown; cause?: unknown }, kind?: string): { state: string; cause: string | null } {
   if (record.how === 'sent') return { state: 'submitted', cause: null }
   if (record.how === 'refused') return { state: 'refused', cause: 'invalid_answer' }
-  if (record.cause === 'person') return { state: 'person', cause: 'person' }
+  if (record.cause === 'person') return { state: 'person', cause: kind === 'form' ? 'person' : 'choice_pending' }
   if (record.cause === 'interrupted' || record.cause === 'turn_ended' || record.cause === 'stopped') return { state: 'gone', cause: record.cause }
   return { state: 'gone', cause: 'closed' }
 }
@@ -146,13 +159,14 @@ function permission(suggestions: unknown, plan: boolean) {
   const choices: Choice[] = []
   const decisions = new Map<string, Decision>()
   const saves = new Set<string>()
+  const modes: Record<string, string> = {}
   const add = (choice: Choice, decision: Decision) => { choices.push(choice); decisions.set(choice.id, decision); if (choice.saves_rule) saves.add(choice.id) }
   if (plan) {
     add({ id: 'allow', label: 'Approve the plan; edits are then asked for', saves_rule: false, takes_message: false, meaning: 'approve_plan' },
       { behavior: 'allow' })
     add({ id: 'deny', label: 'Keep planning, with your feedback', saves_rule: false, takes_message: true, meaning: 'keep_planning' },
       { behavior: 'deny' })
-    return { choices, decisions, saves }
+    return { choices, decisions, saves, modes }
   }
   add({ id: 'allow', label: 'Allow once', saves_rule: false, takes_message: false, meaning: 'allow' }, { behavior: 'allow' })
   const seen = new Map<string, number>()
@@ -162,13 +176,16 @@ function permission(suggestions: unknown, plan: boolean) {
     const base = saved ? 'allow_always' : 'allow_session'
     const n = (seen.get(base) ?? 0) + 1
     seen.set(base, n)
-    add({ id: n === 1 ? base : `${base}_${n}`, label: describe(s as Record<string, unknown>), saves_rule: saved, takes_message: false,
+    const id = n === 1 ? base : `${base}_${n}`
+    add({ id, label: describe(s as Record<string, unknown>), saves_rule: saved, takes_message: false,
       ...suggestionMeaning(s as Record<string, unknown>, saved) }, { behavior: 'allow', updatedPermissions: [s] })
+    const mode = (s as { type?: unknown; mode?: unknown })
+    if (mode.type === 'setMode' && typeof mode.mode === 'string') modes[id] = mode.mode
   }
   // No "deny and stop the turn" (interrupt): Claude stores it exactly as the person's No or Esc, with no decision
   // row, so mv2 could never tell whose answer took.
   add({ id: 'deny', label: 'Deny; the agent carries on', saves_rule: false, takes_message: true, meaning: 'deny' }, { behavior: 'deny' })
-  return { choices, decisions, saves }
+  return { choices, decisions, saves, modes }
 }
 
 function questions(input: Record<string, unknown>): Question[] {
@@ -192,17 +209,26 @@ async function now($: EngineInterface): Promise<string> {
 function end($: EngineInterface, prompt: Open, record: Record<string, unknown>): Promise<void> {
   if (prompt.ended !== undefined) return prompt.ended
   if (open.get(prompt.id) === prompt) open.delete(prompt.id)
+  if (prompt.toolUseId !== undefined) {
+    endedCalls.set(prompt.toolUseId, prompt)
+    for (const key of endedCalls.keys()) { if (endedCalls.size <= ENDED_CALLS) break; endedCalls.delete(key) }
+  }
   // Now, before the caller drops its wait: the end goes in or before the status report that ends it.
-  prompt.closing = { type: 'closed', id: prompt.id, kind: prompt.kind, ...closedOutcome(record) }
+  prompt.closing = { type: 'closed', id: prompt.id, kind: prompt.kind, ...closedOutcome(record, prompt.kind) }
   if (prompt.opened) transition(prompt.session, prompt.closing)
   const base = `${prompt.folder}/${prompt.id}`
   prompt.ended = (async () => {
     try {
       // The call and where its rows go: how mv2 reads from Claude's own record whose answer took.
       // Its launch and conversation: core proves a prompt closed from this record alone (metadata only), for these.
-      await $.fs.write(`${base}.end.json`, JSON.stringify({ schema: SCHEMA, id: prompt.id, kind: prompt.kind,
-        launch: prompt.launch ?? null, session: prompt.session ?? null, tool_use_id: prompt.toolUseId ?? null, transcript: prompt.transcript ?? null, choices: prompt.choices,
-        questions: prompt.questions, ...record, at: await now($) }))
+      const written = { schema: SCHEMA, id: prompt.id, kind: prompt.kind,
+        launch: prompt.launch ?? null, session: prompt.session ?? null, tool_use_id: prompt.toolUseId ?? null, tool: prompt.tool ?? null,
+        subagent: prompt.subagent ?? null, subagent_offset: prompt.subagentOffset ?? null,
+        transcript: prompt.transcript ?? null, choices: prompt.choices,
+        questions: prompt.questions, modes: prompt.modes, mode_before: prompt.modeBefore ?? null, mode_after: prompt.modeAfter ?? null,
+        ...record, at: await now($) }
+      await $.fs.write(`${base}.end.json`, JSON.stringify(written))
+      prompt.written = written
     } catch { /* the prompt's own file still goes: its absence is the end */ }
     await remove($, [`${base}.json`])
     endsSincePrune += 1
@@ -214,13 +240,52 @@ function end($: EngineInterface, prompt: Open, record: Record<string, unknown>):
   return prompt.ended
 }
 
-// Calls and turns that ended close the prompts that belonged to them.
-export function closeKeys($: EngineInterface, keys: string[], cause: string) {
-  for (const prompt of [...open.values()]) if (prompt.key !== undefined && keys.includes(prompt.key)) void end($, prompt, { how: 'closed', cause })
+// Calls and turns that ended close the prompts that belonged to them; `facts` adds what Claude told of the end (a
+// form's action).
+export function closeKeys($: EngineInterface, keys: string[], cause: string, facts: Record<string, unknown> = {}) {
+  for (const prompt of [...open.values()]) if (prompt.key !== undefined && keys.includes(prompt.key)) void end($, prompt, { how: 'closed', cause, ...facts })
 }
 
-export function closeAll($: EngineInterface, cause: string) {
-  for (const prompt of [...open.values()]) void end($, prompt, { how: 'closed', cause })
+// classic.PostToolUse: the session's permission mode once an allowed call has run. Claude stores its own dialog's
+// allows alike (a plan's manual and auto-mode approval, a mode switch beside a rule), so which one the person chose
+// shows only in this. An end not yet written takes it; one already written (a call drawing its progress ended its
+// prompt as it started) is replaced whole, through a file of its own and a rename. The hook waits for that, so the
+// mode is in before Claude stores the call's result, the row a person's answer is read from.
+export async function observedMode($: EngineInterface, toolUseId: unknown, mode: unknown) {
+  if (typeof toolUseId !== 'string' || typeof mode !== 'string') return
+  const prompt = [...open.values()].find((p) => p.toolUseId === toolUseId) ?? endedCalls.get(toolUseId)
+  if (prompt === undefined || prompt.modeAfter !== undefined) return
+  prompt.modeAfter = mode
+  if (prompt.ended === undefined) return
+  await prompt.ended
+  if (prompt.written === undefined) return
+  const base = `${prompt.folder}/${prompt.id}`
+  let moved = false
+  try {
+    await $.fs.write(`${base}.end.part`, JSON.stringify({ ...prompt.written, mode_after: mode }))
+    moved = (await $.process.run(['mv', `${base}.end.part`, `${base}.end.json`], { timeoutMs: 10000 })).exitCode === 0
+  } catch { /* the end stays as written */ }
+  if (moved) prompt.written = { ...prompt.written, mode_after: mode }
+  else await remove($, [`${base}.end.part`])  // which allow the person chose is then unknown
+}
+
+// `mainOnly`: a main turn ended. A subagent may run on in the background with its own prompt still in the terminal,
+// which its call's end closes.
+export function closeAll($: EngineInterface, cause: string, mainOnly = false) {
+  for (const prompt of [...open.values()]) if (!mainOnly || prompt.subagent === undefined) void end($, prompt, { how: 'closed', cause })
+}
+
+// classic.SubagentStop: a subagent that stopped has no dialog left, so its open prompts close. Its call's end closes
+// one already (an Esc on its dialog, or a stop by Ctrl+F twice, ends the call); this covers a stop that doesn't.
+export function closeSubagent($: EngineInterface, agent: string): string[] {
+  const closed = [...open.values()].filter((prompt) => prompt.subagent === agent)
+  for (const prompt of closed) void end($, prompt, { how: 'closed', cause: 'stopped' })
+  return closed.map((prompt) => prompt.key).filter((key): key is string => key !== undefined)  // their waiting keys
+}
+
+// The waiting keys of open subagents' prompts, which a main turn's end leaves open.
+export function subagentKeys(): Set<string> {
+  return new Set([...open.values()].filter((p) => p.subagent !== undefined && p.key !== undefined).map((p) => p.key as string))
 }
 
 // Claude gives a hook's deny message to the model as the call's bare result, with nothing saying who wrote it, and
@@ -337,8 +402,8 @@ export async function hold<R extends object>($: EngineInterface, e: { tool_name:
   if (!agentFolder) return below
   const input = e.tool_input !== null && typeof e.tool_input === 'object' ? e.tool_input as Record<string, unknown> : {}
   const kind = e.tool_name === 'AskUserQuestion' ? 'question' : e.tool_name === 'ExitPlanMode' ? 'plan' : 'permission'
-  const { choices, decisions, saves } = kind === 'question' ? { choices: [], decisions: new Map(), saves: new Set<string>() }
-    : permission(e.permission_suggestions, kind === 'plan')
+  const { choices, decisions, saves, modes } = kind === 'question'
+    ? { choices: [], decisions: new Map(), saves: new Set<string>(), modes: {} } : permission(e.permission_suggestions, kind === 'plan')
   const asked = kind === 'question' ? questions(input) : []
   let reason: string | undefined
   if (e.agent_id !== undefined) reason = "A subagent's prompt: answer it in the terminal"
@@ -348,9 +413,17 @@ export async function hold<R extends object>($: EngineInterface, e: { tool_name:
   const id = newId()
   const launch = (await $.env.get('MV2_LAUNCH_ID')) || undefined
   const prompt: Open = { id, folder: `${agentFolder}/${FOLDER}`, answer: `${agentFolder}/prompts/${id}.answer.json`, launch,
-    session: e.session_id, toolUseId: link.toolUseId, key: link.key, kind, input, decisions, saves, questions: asked, choices }
+    session: e.session_id, toolUseId: link.toolUseId, key: link.key, kind, tool: e.tool_name, input, decisions, saves, questions: asked, choices,
+    modes, modeBefore: e.permission_mode }
   if (e.transcript_path) {
     try { prompt.transcript = { path: e.transcript_path, offset: (await $.fs.stat(e.transcript_path)).size } } catch { /* read from the start */ }
+  }
+  // A subagent's rows go to its own transcript, beside the conversation's (<session>/subagents/agent-<id>.jsonl);
+  // its hook names the conversation's. The adapter finds that file itself; this says where its new rows start.
+  if (e.agent_id !== undefined && e.transcript_path && e.session_id) {
+    prompt.subagent = e.agent_id
+    const own = `${e.transcript_path.slice(0, e.transcript_path.lastIndexOf('/'))}/${e.session_id}/subagents/agent-${e.agent_id}.jsonl`
+    try { prompt.subagentOffset = (await $.fs.stat(own)).size } catch { prompt.subagentOffset = 0 }
   }
   try { version ??= (await $.session.version()).version } catch { /* unknown: mv2 treats it as unchecked */ }
   open.set(prompt.id, prompt)
@@ -382,7 +455,8 @@ export async function form($: EngineInterface, key: string, e: { mcp_server_name
   if (!agentFolder) return
   const id = newId()
   const prompt: Open = { id, folder: `${agentFolder}/${FOLDER}`, answer: `${agentFolder}/prompts/${id}.answer.json`, key,
-    launch: (await $.env.get('MV2_LAUNCH_ID')) || undefined, session: e.session_id, kind: 'form', input: {}, decisions: new Map(), saves: new Set(), questions: [], choices: [] }
+    launch: (await $.env.get('MV2_LAUNCH_ID')) || undefined, session: e.session_id, kind: 'form', input: {}, decisions: new Map(), saves: new Set(), questions: [], choices: [],
+    modes: {} }
   open.set(prompt.id, prompt)
   try {
     await $.fs.write(`${prompt.folder}/${prompt.id}.json`, JSON.stringify({

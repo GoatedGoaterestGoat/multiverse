@@ -58,6 +58,9 @@ function world(on: On, options: Options = {}) {
   on('classic.PermissionDenied', async () => ({}))
   on('classic.Elicitation', async () => ({}))
   on('classic.ElicitationResult', async () => ({}))
+  on('classic.PostToolUse', async () => ({}))
+  on('classic.PostToolUseFailure', async () => ({}))
+  on('classic.SubagentStop', async () => ({}))
   on('session.version', async () => ({ value: { version: '2.1.319' } }))
   on('ui.log', async () => ({ value: undefined }))
   on('fs.write', async ($, e) => { files.set(e.path, e.text); touch(); return { value: undefined } })
@@ -321,6 +324,42 @@ describe('prompts for mv2', () => {
     expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'interrupted' })
   })
 
+  test("a main turn's end leaves a background subagent's prompt open; its call's end closes it, naming the subagent", async ($, on) => {
+    // A background subagent runs on after the main turn ends, its dialog still in the terminal: closed with the turn,
+    // its outcome said the turn ended though the person answered it after. Its rows are in its own transcript, which
+    // the adapter finds from the subagent's ID; the offset says where its new rows start.
+    const w = world(on)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await ask($, 'Bash', BASH, undefined, { agent_id: 'sub-1' })
+    await w.until(() => w.published().length === 1)
+    const id = w.published()[0] ?? ''
+    await $.turn.complete({ turnId: 't1', answer: '', isAborted: false } as never)
+    await w.clock.settle()
+    expect(w.ended(id)).toBeNull()
+    expect(w.reports.at(-1)?.status).toBe('waiting')  // the person still has its dialog
+    w.check.decision = 'allow'
+    await $.tool.call({ tool: 'Bash', input: BASH, tool_use_id: 'toolu_1' } as never)
+    await w.until(() => w.ended(id) !== null)
+    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'resolved', subagent: 'sub-1', subagent_offset: 4096 })
+  })
+
+  test("a subagent that stops closes its own prompts, and no one else's", async ($, on) => {
+    // Its dialog goes with it. Its call's end closes the prompt already when the person answers or stops it; a stop
+    // that never ends the call would otherwise leave the agent waiting until the next load's sweep.
+    const w = world(on)
+    await ask($, 'Bash', BASH, undefined, { agent_id: 'sub-1' })
+    await w.until(() => w.published().length === 1)
+    const id = w.published()[0] ?? ''
+    await $.classic.SubagentStop({ agent_id: 'sub-2', session_id: 's1' } as never)
+    await w.clock.settle()
+    expect(w.ended(id)).toBeNull()
+    await $.classic.SubagentStop({ agent_id: 'sub-1', session_id: 's1' } as never)
+    await w.until(() => w.ended(id) !== null)
+    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'stopped', subagent: 'sub-1' })
+    await w.clock.settle()
+    expect(w.reports.at(-1)?.status).not.toBe('waiting')  // nothing is left for the person to answer
+  })
+
   test('a prompt is paired with its own call by its input, whatever order the prompts come in', async ($, on) => {
     // A prompt names no call. Paired by order, two parallel calls of one tool could take each other's call ID: the
     // wrong prompt would close when the other call runs, and the outcome would credit the wrong answer.
@@ -370,7 +409,41 @@ describe('prompts for mv2', () => {
     expect(w.record(id)).toMatchObject({ kind: 'form', answerable: false, summary: 'docs: Pick a page' })
     await $.classic.ElicitationResult({ mcp_server_name: 'docs', elicitation_id: 'el-1', action: 'accept' } as never)
     await w.until(() => w.ended(id) !== null)
-    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'person' })
+    // How the person answered it, the only thing of a form Claude tells: the adapter reports it as their choice.
+    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'person', action: 'accept' })
+  })
+
+  test('the end record keeps the permission mode before the prompt and once its call ran, and which choice switches it', async ($, on) => {
+    // Claude stores several of its own dialog's allows alike (a session rule or the suggestion that switches mode; a
+    // plan approved into auto mode or with edits asked for): the adapter tells them apart by these modes alone.
+    const w = world(on)
+    const held = ask($, 'Bash', BASH, SESSION)
+    await w.until(() => w.published().length === 1)
+    const id = w.published()[0] ?? ''
+    await $.classic.PostToolUse({ tool_name: 'Bash', tool_use_id: 'toolu_1', permission_mode: 'acceptEdits', session_id: 's1' } as never)
+    w.check.decision = 'allow'
+    await $.tool.call({ tool: 'Bash', input: BASH, tool_use_id: 'toolu_1' } as never)
+    await held
+    // Its tool too: a mode change is read as the person's choice only for a call proved short (Bash, the file tools).
+    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'resolved', tool: 'Bash', mode_before: 'default', mode_after: 'acceptEdits',
+      modes: { allow_session_2: 'acceptEdits' } })
+  })
+
+  test('a call that ended its prompt as it started running still gets the mode once it ran', async ($, on) => {
+    // A Bash call drawing its progress ends its prompt then, as the person allowed it; the mode comes only once the
+    // call ran. It goes into the end record already written, whole, before Claude stores the call's result.
+    const w = world(on)
+    const held = ask($, 'Bash', BASH)
+    await w.until(() => w.published().length === 1)
+    const id = w.published()[0] ?? ''
+    await $.ui.mount({ plugin: 'multiverse', surface: 'terminal', component: 'ToolProgress',
+      props: { tool_use_id: 'toolu_1', kind: 'background_hint', hint: 'running' } } as never)
+    await w.until(() => w.ended(id) !== null)
+    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'person', mode_before: 'default', mode_after: null })
+    await $.classic.PostToolUse({ tool_name: 'Bash', tool_use_id: 'toolu_1', permission_mode: 'auto', session_id: 's1' } as never)
+    expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'person', mode_before: 'default', mode_after: 'auto' })
+    expect([...w.files.keys()].filter((path) => path.endsWith('.part'))).toEqual([])
+    await held
   })
 
   test("an old conversation's prompt end goes before the switch's move, though queued behind the new one's open", async ($, on) => {
@@ -516,17 +589,18 @@ describe('prompts for mv2', () => {
   test("a prompt's end carries the state and cause prompt_result gives from its end record alone", () => {
     // The same table as tests/test_claude_prompts.py's for the adapter's prompt_settled: the two must not drift, or a
     // plugin would see one outcome in the event and another from prompt_result.
-    const rows: [Record<string, unknown>, { state: string; cause: string | null }][] = [
+    const rows: [Record<string, unknown>, { state: string; cause: string | null }, string?][] = [
       [{ how: 'sent' }, { state: 'submitted', cause: null }],
       [{ how: 'refused' }, { state: 'refused', cause: 'invalid_answer' }],
-      [{ how: 'closed', cause: 'person' }, { state: 'person', cause: 'person' }],
+      [{ how: 'closed', cause: 'person' }, { state: 'person', cause: 'choice_pending' }],
+      [{ how: 'closed', cause: 'person', action: 'accept' }, { state: 'person', cause: 'person' }, 'form'],
       [{ how: 'closed', cause: 'interrupted' }, { state: 'gone', cause: 'interrupted' }],
       [{ how: 'closed', cause: 'turn_ended' }, { state: 'gone', cause: 'turn_ended' }],
       [{ how: 'closed', cause: 'stopped' }, { state: 'gone', cause: 'stopped' }],
       [{ how: 'closed', cause: 'resolved' }, { state: 'gone', cause: 'closed' }],
       [{ how: 'closed', cause: 'denied' }, { state: 'gone', cause: 'closed' }],
     ]
-    for (const [record, outcome] of rows) expect([record, closedOutcome(record)]).toEqual([record, outcome])
+    for (const [record, outcome, kind] of rows) expect([record, closedOutcome(record, kind ?? 'permission')]).toEqual([record, outcome])
   })
 
 

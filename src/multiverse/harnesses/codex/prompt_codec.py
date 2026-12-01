@@ -21,6 +21,10 @@ METHODS = {
     'item/tool/requestUserInput': 'user_input',
     'mcpServer/elicitation/request': 'mcp',
 }
+COMMAND_DECISIONS = {'accept': ('allow', 'Allow once'), 'acceptForSession': ('allow_session', 'Allow for this session'),
+                     'decline': ('deny', 'Continue without the command'), 'cancel': ('stop', 'Stop this turn')}
+FILE_DECISIONS = {**COMMAND_DECISIONS, 'decline': ('deny', 'Continue without the file changes')}
+MCP = 'mcpServer/elicitation/request'
 
 
 def text(value, *, empty=False):
@@ -76,6 +80,25 @@ def choice(identifier, label, meaning, *, short=None, saves_rule=False):
 def legacy_choices(choices):
     return tuple({key: value for key, value in item.items() if key not in ('meaning', 'short')}
                  for item in choices)
+
+
+def terminal_choice(identifier, label, meaning, *, short=None):
+    result = {'choice': 'terminal-' + identifier, 'label': label, 'meaning': meaning}
+    if short is not None:
+        result['short'] = short
+    return result
+
+
+def mcp_mode(method, params):
+    # Keep only the checked mode, even on a placeholder without request details.
+    mode = params.get('mode') if method == MCP else None
+    if mode == 'form':
+        meta = params.get('_meta')
+        if (isinstance(meta, dict) and meta.get('codex_approval_kind') == 'tool_suggestion'
+                and meta.get('tool_type') in ('connector', 'plugin') and meta.get('suggest_type') in ('install', 'enable')
+                and all(isinstance(meta.get(key), str) for key in ('suggest_reason', 'tool_id', 'tool_name'))):
+            return 'tool_suggestion'
+    return mode if mode in ('form', 'openai/form', 'openaiForm', 'url', 'openai/userVerification') else None
 
 
 def question(identifier, prompt, *, header='', options=(), free_text=True, secret=False, required=True, takes_note=False):
@@ -165,6 +188,7 @@ class Offer:
     answerable: bool = True
     reason: str | None = None
     detail: dict = field(default_factory=dict)
+    response_mode: str | None = None
 
     def display(self):
         params = self.params
@@ -303,16 +327,23 @@ class Offer:
         raise ValueError('This prompt has no supported typed response')
 
     def person_answer(self, result):
-        """Return only offered choices/labels, omitting every secret question value."""
+        """Report the observed terminal decision or question fields, with secret values omitted."""
         if not isinstance(result, dict):
             return None
+
         def canonical(value):
-            if self.method == 'mcpServer/elicitation/request' and not set(value) - {'action', 'content', '_meta'}:
+            if self.method == MCP and not set(value) - {'action', 'content', '_meta'}:
                 return {key: value.get(key) for key in ('action', 'content', '_meta')}
+            if self.method == 'item/permissions/requestApproval':
+                return permission_result(value)
             return value
-        matches = [identifier for identifier, expected in self.results.items() if canonical(result) == canonical(expected)]
-        if len(matches) == 1:
-            return {'choice': matches[0]}
+
+        observed = canonical(result)
+        if observed is None:
+            return None
+        matches = [identifier for identifier, expected in self.results.items() if observed == canonical(expected)]
+        if matches:
+            return {'choice': matches[0]} if len(matches) == 1 else None
         if self.method == 'item/tool/requestUserInput':
             values = result.get('answers')
             if not isinstance(values, dict):
@@ -333,7 +364,7 @@ class Offer:
                     if note is not None and item['takes_note']:
                         notes[item['id']] = note
             return public_answer({'answers': shown, **({'notes': notes} if notes else {})})
-        if self.kind == 'form' and result.get('action') == 'accept':
+        if self.kind == 'form' and self.answerable and result.get('action') == 'accept':
             content = result.get('content')
             if not isinstance(content, dict) or set(content) - set(self.fields):
                 return None
@@ -352,6 +383,35 @@ class Offer:
                     if len(labels) == 1:
                         shown[key] = labels
             return public_answer({'answers': shown})
+        return self.terminal_decision(observed)
+
+    def terminal_decision(self, value):
+        tool = METHODS.get(self.method)
+        if tool in ('command', 'file_change') and set(value) == {'decision'}:
+            decision = value['decision']
+            if tool == 'command':
+                try:
+                    offered = command_choice(decision, 0)
+                except (ValueError, TypeError):
+                    return None
+                if offered is not None:
+                    meaning = offered['meaning']
+                    return terminal_choice(meaning, offered['label'], meaning)
+            elif isinstance(decision, str) and decision in FILE_DECISIONS:
+                identifier, label = FILE_DECISIONS[decision]
+                return terminal_choice(identifier, label, identifier)
+        if tool == 'permissions':
+            if 'strictAutoReview' in value:
+                return terminal_choice('allow_review', 'Grant with strict review', 'other', short='Allow, strict review')
+            if not value['permissions']:
+                if value['scope'] == 'turn':
+                    return terminal_choice('deny', 'Deny permissions', 'deny')
+            elif value['scope'] == 'session':
+                return terminal_choice('allow_session', 'Grant for this session', 'allow_session')
+            else:
+                return terminal_choice('allow', 'Grant for this turn', 'allow')
+        if tool == 'mcp':
+            return mcp_terminal_decision(value, self.response_mode, form=self.kind == 'form')
         return None
 
     def question_effect(self, value):
@@ -371,6 +431,29 @@ class Offer:
                        limit=RESPONSE_BYTES)
 
 
+def command_choice(decision, number):
+    if isinstance(decision, str) and decision in COMMAND_DECISIONS:
+        identifier, label = COMMAND_DECISIONS[decision]
+        return choice(identifier, label, identifier)
+    if isinstance(decision, dict) and set(decision) == {'acceptWithExecpolicyAmendment'}:
+        amendment = object_value(decision['acceptWithExecpolicyAmendment'])
+        prefix = object_value(amendment.get('execpolicy_amendment')).get('command')
+        if not isinstance(prefix, list) or not prefix or any(not isinstance(part, str) for part in prefix):
+            raise ValueError('The native command amendment has an unsupported shape')
+        if any('\r' in part or '\n' in part for part in prefix):
+            return None  # The checked TUI hides these amendments.
+        return choice(f'allow_rule_{number}', 'Allow and save the offered command rule', 'allow_always', saves_rule=True)
+    if isinstance(decision, dict) and set(decision) == {'applyNetworkPolicyAmendment'}:
+        amendment = object_value(decision['applyNetworkPolicyAmendment'])
+        network = object_value(amendment.get('network_policy_amendment'))
+        if set(network) != {'host', 'action'} or network.get('action') not in ('allow', 'deny'):
+            raise ValueError('The native network amendment has an unsupported shape')
+        text(network.get('host'))
+        meaning = 'allow_always' if network['action'] == 'allow' else 'deny_always'
+        return choice(f'network_rule_{number}', 'Save the offered network rule', meaning, saves_rule=True)
+    raise ValueError('The native command offers an unsupported decision')
+
+
 def command(offer):
     kind = offer.params.get('kind', 'command')
     if kind == 'humanCommand':
@@ -380,36 +463,14 @@ def command(offer):
     decisions = offer.params.get('availableDecisions')
     if not isinstance(decisions, list) or not decisions or len(decisions) > 128:
         raise ValueError('Native command decisions are missing; answer it in the terminal')
-    simple = {'accept': ('allow', 'Allow once'), 'acceptForSession': ('allow_session', 'Allow for this session'),
-              'decline': ('deny', 'Continue without the command'), 'cancel': ('stop', 'Stop this turn')}
     for number, decision in enumerate(decisions):
-        saves = False
-        if isinstance(decision, str) and decision in simple:
-            identifier, label = simple[decision]
-            meaning = identifier
-        elif isinstance(decision, dict) and set(decision) == {'acceptWithExecpolicyAmendment'}:
-            amendment = object_value(decision['acceptWithExecpolicyAmendment'])
-            prefix = object_value(amendment.get('execpolicy_amendment')).get('command')
-            if (not isinstance(prefix, list) or not prefix
-                    or any(not isinstance(part, str) for part in prefix)):
-                raise ValueError('The native command amendment has an unsupported shape')
-            if any('\r' in part or '\n' in part for part in prefix):
-                continue  # The checked TUI hides these amendments.
-            identifier, label, saves = f'allow_rule_{number}', 'Allow and save the offered command rule', True
-            meaning = 'allow_always'
-        elif isinstance(decision, dict) and set(decision) == {'applyNetworkPolicyAmendment'}:
-            amendment = object_value(decision['applyNetworkPolicyAmendment'])
-            network = object_value(amendment.get('network_policy_amendment'))
-            if set(network) != {'host', 'action'} or network.get('action') not in ('allow', 'deny'):
-                raise ValueError('The native network amendment has an unsupported shape')
-            text(network.get('host'))
-            identifier, label, saves = f'network_rule_{number}', 'Save the offered network rule', True
-            meaning = 'allow_always' if network['action'] == 'allow' else 'deny_always'
-        else:
-            raise ValueError('The native command offers an unsupported decision')
+        offered = command_choice(decision, number)
+        if offered is None:
+            continue
+        identifier = offered['id']
         if identifier in offer.results:
             raise ValueError('The native command repeats an ambiguous decision')
-        offer.choices.append(choice(identifier, label, meaning, saves_rule=saves))
+        offer.choices.append(offered)
         offer.results[identifier] = {'decision': deepcopy(decision)}
     if not offer.choices:
         raise ValueError('No terminal command decision can be answered here')
@@ -497,6 +558,61 @@ def permission_profile(value):
                 else:
                     raise ValueError('The native filesystem path is unsupported')
     return {key: deepcopy(item) for key, item in value.items() if item is not None}
+
+
+def permission_result(value):
+    if set(value) - {'permissions', 'scope', 'strictAutoReview'}:
+        return None
+    scope = value.get('scope', 'turn')
+    strict = value.get('strictAutoReview')
+    if (scope not in ('turn', 'session') or strict is not None and type(strict) is not bool
+            or scope == 'session' and strict is True):
+        return None
+    try:
+        profile = permission_profile(bounded(value.get('permissions'), limit=RESPONSE_BYTES))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return {'permissions': profile, 'scope': scope, **({'strictAutoReview': True} if strict else {})}
+
+
+def mcp_terminal_decision(value, mode, *, form):
+    if set(value) != {'action', 'content', '_meta'}:
+        return None
+    action, content, meta = value['action'], value['content'], value['_meta']
+    if mode == 'openai/userVerification':
+        if (action == 'cancel' and content is None
+                and meta == {'openai/userVerificationReason': 'userCancelled'}):
+            return terminal_choice('cancel', 'Cancel', 'dismiss')
+        if (action == 'accept' and meta is None and isinstance(content, dict)
+                and set(content) == {'credentialId', 'signature'}
+                and all(isinstance(part, str) and part for part in content.values())):
+            return terminal_choice('verify', 'Complete user verification', 'other', short='Verify identity')
+        return None  # Verification failures and incomplete proofs are not choices.
+    if (mode == 'tool_suggestion' and action == 'accept' and meta is None
+            and (content is None or content == {})):
+        return terminal_choice('tool_setup', 'Continue with tool setup', 'other', short='Continue setup')
+    if content is not None:
+        if (form and mode != 'tool_suggestion' and action == 'accept' and meta is None
+                and isinstance(content, dict) and content):
+            return {'choice': 'submit', 'label': 'Submit the form', 'meaning': 'other', 'short': 'Submit form'}
+        return None
+    if action == 'cancel' and (meta is None or meta == {'codex_approval_cancellation_reason': 'user'}):
+        return terminal_choice('cancel', 'Cancel', 'dismiss')
+    if action == 'decline' and meta is None:
+        return terminal_choice('decline', 'Decline', 'deny')
+    if action != 'accept':
+        return None
+    if mode == 'url':
+        if meta is None:
+            return terminal_choice('external_step', 'Continue with external setup', 'other', short='Continue setup')
+    elif mode in ('form', 'openai/form', 'openaiForm'):
+        if meta is None:
+            return terminal_choice('allow', 'Allow once', 'allow')
+        if meta == {'persist': 'session'}:
+            return terminal_choice('allow_session', 'Allow for this session', 'allow_session')
+        if meta == {'persist': 'always'}:
+            return terminal_choice('allow_always', 'Always allow', 'allow_always')
+    return None
 
 
 def form_fields(offer, schema):
@@ -623,7 +739,8 @@ def describe(method, params, *, item=None):
     if tool == 'user_input' and isinstance(questions, list) and questions and isinstance(questions[0], dict):
         summary = questions[0].get('question') or summary
     offer = Offer(method, {}, 'question' if tool == 'user_input' else 'permission',
-                  ' '.join(summary.split())[:500] if isinstance(summary, str) else tool)
+                  ' '.join(summary.split())[:500] if isinstance(summary, str) else tool,
+                  response_mode=mcp_mode(method, params))
     try:
         offer.params = params = bounded(params)
         detail = deepcopy(params)

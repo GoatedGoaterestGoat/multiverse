@@ -65,8 +65,11 @@ RESTART_WAIT = 20.0  # seconds refresh() waits to see the host back before it sa
 # What this host's code publishes from agents' staged queues, recorded in status.json. Raise it when work that newer
 # code stages needs a host with that code: ask_older_host() asks a host recording less (or none: an mv2 from before)
 # to restart. 2: the rows Claude reports stored (TurnsStored); a host from before reads them as invalid and holds
-# the agent's queue behind them until it restarts (CTG-7).
-HOST_PROTOCOL = 2
+# the agent's queue behind them until it restarts (CTG-7). 3: it records in PROJECTED once its projection has
+# published what agents staged before it started, which a service's caught_up waits for (1.22). A bump also
+# restarts every running host that records less, once, at the next stored report, with its plugins' services.
+HOST_PROTOCOL = 3
+PROJECTED = "projected.json"  # {pid, started_at}: the supervisor run whose first projection pass is done
 TIMEOUTS_PER_EVENT = 3  # a handler out of time on one event this many times is given up on for that event
 READ_LIMIT = 500  # events one journal read returns
 PAGES_PER_POLL = 4  # reads one poll may make, so handlers ahead of a stuck one keep going
@@ -219,11 +222,91 @@ def running(root):
     return _age(recorded.get("updated_at", ""), unknown=float("inf")) <= HEARTBEAT_SECONDS
 
 
-def _project_agent_events(root, stopping):
+class _FirstPass:
+    """When this supervisor's projection has published what agents staged before it started: a complete scan finds
+    none of the agents its first complete scan found with work with work again (agents with work only after that
+    aren't waited for). Only a full scan tells: an agent's staged turns are published one prefix per job, so between
+    two jobs it has work but isn't pending. And only a complete one: a scan that couldn't list a universe or
+    schedule an agent's work can't tell what was staged, so it neither sets what is waited for nor records; such a
+    universe or agent holds the pass back until a scan reads it. Recorded once, in PROJECTED, for this supervisor
+    run; a write that fails is tried again after the next scan."""
+
+    def __init__(self, root, started):
+        self.root, self.started, self.waiting, self.done = root, started, None, False
+
+    def scanned(self, pending, complete=True):
+        if self.done or not complete:
+            return
+        if self.waiting is None:
+            self.waiting = set(pending)
+        if self.waiting & set(pending):
+            return
+        try:
+            write(host_directory(self.root) / PROJECTED, {"pid": os.getpid(), "started_at": self.started, "at": now()})
+            self.done = True
+        except (OSError, ValueError):
+            pass
+
+
+def _projected(root, supervisor):
+    """Whether this worker's supervisor has published what agents staged before it started: PROJECTED names its
+    run. A supervisor from before records a lower protocol and never says: then the journal alone decides, as does
+    a worker with no supervisor."""
+    if supervisor is None:
+        return True
+    recorded, _ = _recorded(root)
+    protocol = recorded.get("protocol")
+    if recorded.get("pid") == supervisor and (type(protocol) is not int or protocol < 3):
+        return True
+    try:
+        value = json.loads(trust.read_regular(host_directory(root) / PROJECTED, raw=True))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(value, dict) and value.get("pid") == supervisor
+            and value.get("started_at") == recorded.get("started_at") is not None)
+
+
+class _CaughtUp:
+    """Sets a service run's caught_up (1.22) once this plugin's handlers have handled (finished, raised or been given
+    up on: its cursor moved past) every event recorded before the run started, in each of its universes: those the
+    host publishes from what agents staged included. Its target in a universe is the journal's end once the
+    supervisor's first projection pass is done and nothing spilled waits to be merged. A plugin with no handlers
+    is caught up at once."""
+
+    def __init__(self, loaded, name, root, supervisor, signal):
+        self.loaded, self.name, self.root, self.supervisor, self.signal = loaded, name, root, supervisor, signal
+        self.targets, self.done = {}, set()
+        if not loaded.registrations.handlers:
+            signal.set()
+
+    def check(self, scopes):
+        if self.signal.is_set() or not _projected(self.root, self.supervisor):
+            return
+        for scope in map(Path, scopes):
+            key = str(scope)
+            if key in self.done:
+                continue
+            if not is_file_replaced(scope / "universe.json"):
+                self.done.add(key)  # removed or moved: nothing of it to wait for
+                continue
+            journal = events.journal_id(scope)
+            target = self.targets.get(key)
+            if target is None or target[0] != journal:
+                if events.spilled(scope):
+                    continue  # its spilled events take their seq when merged: the end isn't known yet
+                target = self.targets[key] = (journal, events.last_sequence(scope))
+            if _read_cursor(scope, self.name, journal) >= target[1]:
+                self.done.add(key)
+        if all(str(Path(scope)) in self.done for scope in scopes):
+            self.signal.set()
+
+
+def _project_agent_events(root, stopping, started=None):
     """Service durable turn work separately from plugin handlers and the host heartbeat."""
     from ..runtime import prompt_events
     from ..universe import agents
 
+    first = _FirstPass(root, started) if started is not None else None
     with projection_wake.receiver(root) as receiver:
         workers = ThreadPoolExecutor(max_workers=TURN_PROJECTION_WORKERS, thread_name_prefix="turn projection")
         cold = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cold turn projection")
@@ -247,10 +330,12 @@ def _project_agent_events(root, stopping):
                             job = cold.submit(_run_turn_projection, root, scope, directory, keys, stopping)
                             pending[directory] = (scope, keys, job)
                             job.add_done_callback(lambda _: projection_wake.wake(root))
+                    complete = True  # every universe listed, every agent's work scheduled: the first pass needs it
                     for scope in universes.tree(root):
                         try:
                             records = tuple(agents.record_paths(scope))
                         except Exception as error:
+                            complete = False
                             _log(root, f"could not list turn projection records in {scope} ({type(error).__name__})")
                             continue
                         for record in records:
@@ -283,8 +368,11 @@ def _project_agent_events(root, stopping):
                                     pending[directory] = (scope, keys, work)
                                     work.add_done_callback(lambda _: projection_wake.wake(root))
                             except Exception as error:
+                                complete = False  # its work, if any, waits: so does the first pass
                                 _log(root, f"could not schedule turn projection for {directory.name} "
                                            f"({type(error).__name__})")
+                    if first is not None:
+                        first.scanned(pending, complete)
                 except Exception as error:
                     _log(root, f"turn projection scan failed ({type(error).__name__})")
                 projection_wake.wait(receiver, stopping, TURN_PROJECTION_POLL_SECONDS)
@@ -413,7 +501,7 @@ def supervise(root, *, exit_when_idle=True, stopping=None):
     beat = threading.Thread(target=_beat, args=(root, beating), name="host heartbeat", daemon=True)
     beat.start()
     projection_stopping = threading.Event()
-    projection = threading.Thread(target=_project_agent_events, args=(root, projection_stopping),
+    projection = threading.Thread(target=_project_agent_events, args=(root, projection_stopping, started),
                                   name="turn event projection", daemon=True)
     projection.start()
     try:
@@ -1021,7 +1109,7 @@ def work(root, name, supervisor=None):
     if stopping.is_set():
         return 0  # stopped or drained while it loaded: nothing started yet
     failed = threading.Event()
-    services = _Services(loaded, mv, root, name, failed)
+    services = _Services(loaded, mv, root, name, failed, supervisor)
     services.start(scopes)
     refreshed, hung_calls, orphaned, reload = 0.0, False, False, False
     try:
@@ -1052,6 +1140,7 @@ def work(root, name, supervisor=None):
                         break
                 if reload:
                     break
+                services.check_caught_up(scopes)
                 _abandoned[:] = [item for item in _abandoned if loader.still_running(*item)]
                 if len(_abandoned) >= ABANDONED_PER_WORKER:
                     # Calls that never returned hold threads: a fresh worker has none (the supervisor starts it
@@ -1088,18 +1177,21 @@ def _finish_calls(loaded, draining, supervisor):
 class _Services:
     """One plugin's services in its worker: started for a set of universes, stopped, started again."""
 
-    def __init__(self, loaded, mv, root, name, failed):
+    def __init__(self, loaded, mv, root, name, failed, supervisor=None):
         self.loaded, self.mv, self.root, self.name, self.failed = loaded, mv, root, name, failed
+        self.supervisor, self.caught = supervisor, None
         self.stopping, self.threads = None, []
 
     def start(self, scopes):
         if not self.loaded.registrations.services:
             return
         self.stopping, self.threads = threading.Event(), []
+        caught_up = threading.Event()  # one per run of the services: a start after their universes changed waits again
+        self.caught = _CaughtUp(self.loaded, self.name, self.root, self.supervisor, caught_up)
         _log(self.root, f"{self.name}: services start for {', '.join(str(scope) for scope in scopes)}")
         for start_service, _ in self.loaded.registrations.services:
             context = api.ServiceContext([self.mv.universe(scope) for scope in scopes], self.stopping,
-                                         lambda text, scope=scopes[0]: self.mv.log(text, scope))
+                                         lambda text, scope=scopes[0]: self.mv.log(text, scope), caught_up)
 
             def run(start_service=start_service, context=context):
                 try:
@@ -1127,7 +1219,15 @@ class _Services:
                 if supervisor is not None and os.getppid() != supervisor:
                     break
                 thread.join(0.5 if deadline is None else max(0.0, min(0.5, deadline - time.monotonic())))
-        self.stopping, self.threads = None, []
+        self.stopping, self.threads, self.caught = None, [], None
+
+    def check_caught_up(self, scopes):
+        """After a delivery pass: tell the services once their handlers have caught up (_CaughtUp)."""
+        if self.caught is not None:
+            try:
+                self.caught.check(scopes)
+            except Exception as error:  # a read that failed: tried again next pass, never the worker's end
+                _log(self.root, f"{self.name}: could not tell whether its handlers caught up ({type(error).__name__})")
 
 
 def _running_from_copy(loaded):

@@ -507,6 +507,41 @@ class PromptTest(BaseTest):
         with self.assertRaises(ValueError):
             prompts.result(self.root, self.agent, self.prompt_id)
 
+    def test_offered_choice_meaning_survives_submission_and_comes_from_the_saved_schema(self):
+        """Choice labels can collide, so an offered meaning must be recorded and never reconstructed from its short."""
+        option = PromptChoice(id='reset', label='Reset without restarting', meaning='other', short='Stop')
+        expected = {'id': 'reset', 'label': option.label, 'short': 'Stop', 'meaning': 'other'}
+        self.immediate = NativeResult('ok', value={'state': 'answered'})
+        plugin = {'kind': 'plugin', 'name': 'helper'}
+        for caller, by in ((None, {'kind': 'mv2'}), (plugin, plugin)):
+            with self.subTest(caller=caller):
+                self.fresh(choices=(option,))
+                outcome = self.answer(choice=option.id, caller=caller)
+                self.assertEqual((outcome.state, outcome.by, outcome.answer),
+                                 ('answered', by, {'choice': expected}))
+                path = self.directory / 'prompts' / (self.prompt_id + '.json')
+                record = store.read(path)
+                self.assertEqual(record['answer']['choice'], expected)
+                schema = record['choice_labels'][option.id]
+                self.assertEqual(schema, {key: expected[key] for key in ('label', 'short', 'meaning')})
+                self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).answer, outcome.answer)
+                for damaged in (['other'], 'stop'):
+                    with self.subTest(damaged=damaged):
+                        record['answer']['choice']['meaning'] = damaged
+                        store.write(path, record)
+                        self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).answer,
+                                         {'choice': {**expected, 'meaning': None}})
+                with self.subTest(damaged='saved schema and choice agree on an unknown meaning'):
+                    schema['meaning'] = record['answer']['choice']['meaning'] = 'bogus'
+                    store.write(path, record)
+                    self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).answer,
+                                     {'choice': {**expected, 'meaning': None}})
+                record['answer']['choice'].pop('meaning')
+                schema.pop('meaning')
+                store.write(path, record)  # a pre-1.22 offered choice also may have "Stop" as its short label
+                self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).answer,
+                                 {'choice': {**expected, 'meaning': None}})
+
     def test_a_result_names_only_an_answer_that_was_given_in_one_shape_within_its_bound(self):
         """by/answer name only an answer proven sent, in one shape, within its bound; else a result misleads."""
         with self.subTest('read while mv2 is still sending it'):
@@ -545,25 +580,33 @@ class PromptTest(BaseTest):
             store.write(path, record)
             found = prompts.result(self.root, self.agent, self.prompt_id)
             self.assertEqual((found.answer, found.person_answer == found.answer),  # its label from the record
-                             ({'choice': {'id': 'deny', 'label': 'Deny', 'short': None}}, True))
-        with self.subTest('answered in the terminal'):
-            self.fresh(questions=(PromptQuestion(id='q', question='Which?', required=False, takes_note=True),))
+                             ({'choice': {'id': 'deny', 'label': 'Deny', 'short': None, 'meaning': None}}, True))
+        with self.subTest('an offered choice answered in the terminal uses the closed schema'):
+            self.fresh(choices=(PromptChoice(id='allow', label='Allow'),
+                                PromptChoice(id='deny', label='Deny', meaning='deny', takes_message=True)),
+                       questions=(PromptQuestion(id='q', question='Which?', required=False, takes_note=True),))
             self.catalog = []
             self.receipts[self.prompt_id] = NativeResult('ok', value={
                 'state': 'person', 'choices': [asdict(c) for c in self.prompt.choices],
                 'questions': [asdict(q) for q in self.prompt.questions],
-                'person_answer': {'choice': 'deny', 'message': 'not that', 'notes': {'q': 'why'}}})
+                'person_answer': {'choice': 'deny', 'meaning': 'allow', 'short': 'Wrong',
+                                  'message': 'not that', 'notes': {'q': 'why'}}})
             found = prompts.result(self.root, self.agent, self.prompt_id)
             self.assertEqual((found.by, found.answer, found.person_answer == found.answer), ({'kind': 'person'}, {
-                'choice': {'id': 'deny', 'label': 'Deny', 'short': None}, 'message': 'not that',
+                'choice': {'id': 'deny', 'label': 'Deny', 'short': 'Deny', 'meaning': 'deny'}, 'message': 'not that',
                 'notes': {'q': 'why'}}, True))
         with self.subTest("a terminal answer no offered choice describes"):
             # Claude's plain No stops the turn, where the offered deny lets the agent carry on: the harness names the
             # person's choice itself, and core's short label for its meaning goes with it, read first and read back.
             own = {'choice': 'stop', 'label': 'No (the turn stopped)', 'meaning': 'stop'}
-            expected = {'choice': {'id': 'stop', 'label': 'No (the turn stopped)', 'short': 'Stop'}}
-            for given, shown, answered_first in ((own, expected, False), (own, expected, True),
-                                                 ({**own, 'meaning': 'other'}, None, False)):  # 'other' has no short
+            expected = {'choice': {'id': 'stop', 'label': 'No (the turn stopped)', 'short': 'Stop', 'meaning': 'stop'}}
+            other = {'choice': 'reset', 'label': 'Reset the choice', 'meaning': 'other', 'short': 'Reset'}
+            expected_other = {'choice': {'id': 'reset', 'label': 'Reset the choice', 'short': 'Reset', 'meaning': 'other'}}
+            invalid = ({**other, 'short': short} for short in (None, '   ', 'x' * 25, 'new\nline'))
+            for given, shown, answered_first in (
+                    (own, expected, False), (own, expected, True), (other, expected_other, True),
+                    ({**own, 'meaning': None}, None, False), ({**own, 'meaning': 'invented'}, None, False),
+                    *((item, None, False) for item in invalid)):
                 self.fresh()
                 if answered_first:
                     self.answer(choice='allow')  # a record to keep the person's answer in
@@ -576,7 +619,12 @@ class PromptTest(BaseTest):
             self.fresh()
             self.answer(choice='allow')
             path = self.directory / 'prompts' / (self.prompt_id + '.json')
-            for stored, shown in ((expected['choice'], expected), ({**expected['choice'], 'short': 'Whatever'}, None)):
+            legacy = {key: value for key, value in expected['choice'].items() if key != 'meaning'}
+            for stored, shown in ((legacy, expected), ({**legacy, 'short': 'Whatever'}, None),
+                                  ({**expected['choice'], 'meaning': 'deny'},
+                                   {'choice': {**expected['choice'], 'meaning': None}}),
+                                  ({**expected['choice'], 'meaning': ['stop']},
+                                   {'choice': {**expected['choice'], 'meaning': None}})):
                 record = store.read(path)
                 record['result'] = {**record.get('result', {}), 'state': 'person', 'person_answer': {'choice': stored}}
                 store.write(path, record)
@@ -600,11 +648,18 @@ class PromptTest(BaseTest):
             self.receipts[self.prompt_id] = NativeResult('ok', value={'state': 'person', 'choices': None, 'questions': [],
                                                                        'person_answer': own})
             self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).answer,
-                             {'choice': {'id': 'stop', 'label': None, 'short': None}})  # bare, as before
-            # A record so full that the person's answer keeps only its minimal form: the choice and its short label.
-            fitted = prompts._fitted({'choice': expected['choice']}, 1, person=True)
-            self.assertEqual(prompts._rebuilt(fitted, {'choices': ['allow', 'deny']}, person=True),
-                             {'choice': {'id': 'stop', 'label': None, 'short': 'Stop'}, 'truncated': True})
+                             {'choice': {'id': 'stop', 'label': None, 'short': None, 'meaning': None}})  # bare, as before
+            # Dropping the own choice's long label must keep its meaning and short label.
+            for choice in (expected['choice'], expected_other['choice']):
+                fitted = prompts._fitted({'choice': choice}, 1)
+                minimal = {'choice': {**choice, 'label': None}, 'truncated': True}
+                self.assertEqual(fitted, minimal)
+                self.assertEqual(prompts._rebuilt(fitted, {'choices': ['allow', 'deny']}, person=True), minimal)
+            huge = {'choices': ['deny'], 'choice_labels': {'deny': {
+                'label': 'L' * prompts.LIMIT, 'short': 'Deny', 'meaning': 'deny'}}}
+            self.assertEqual(prompts._safe_person({'choice': 'deny'}, huge),
+                             {'choice': {'id': 'deny', 'label': None, 'short': 'Deny', 'meaning': 'deny'},
+                              'truncated': True})
         with self.subTest('a record from before answers were kept'):
             self.fresh(choices=(), questions=(PromptQuestion(id='q', question='Which?', options=(('A', ''), ('B', '')),
                                                              free_text=False),))
@@ -788,18 +843,25 @@ class PromptTest(BaseTest):
                 self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).by, {'kind': 'mv2'})
         with self.subTest('a choice is kept by its ID when nothing else can be cut'):
             label = 'o' * 24_000
-            self.fresh(choices=(PromptChoice(id='allow', label='Allow'),), questions=(
+            self.fresh(choices=(PromptChoice(id='allow', label='Allow', meaning='allow'),), questions=(
                 PromptQuestion(id='q', question='Choose one', options=((label, ''),), free_text=False),))
             self.answer(choice='allow', answers={'q': label})
             folder = self.directory / 'prompts'
             path = folder / (self.prompt_id + '.json')
             record = store.read(path)
-            self.assertEqual(record['answer'], {'choice': {'id': 'allow', 'label': None, 'short': None},
-                                                'truncated': True})
+            self.assertEqual(record['answer'], {'choice': {'id': 'allow', 'label': None, 'short': 'Allow once',
+                                                            'meaning': 'allow'}, 'truncated': True})
             record['dispatched'] = False
             store.write(path, record)
             with store.lock(self.directory / '.launch.lock'):
                 self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id).by, {'kind': 'mv2'})
+                legacy = record['answer']['choice']
+                legacy.pop('meaning')
+                legacy['short'] = None
+                record['choice_labels']['allow'].pop('meaning')
+                store.write(path, record)
+                result = prompts.result(self.root, self.agent, self.prompt_id)
+                self.assertEqual((result.by, result.answer['choice']['meaning']), ({'kind': 'mv2'}, None))
         with self.subTest("a folder put in the agent's place while proof is read supplies nothing"):
             wire = self.directory / 'prompts' / (self.prompt_id + '.answer.json')
             valid = store.read(wire)
@@ -981,7 +1043,7 @@ class PromptTest(BaseTest):
         self.receipts[old.id] = NativeResult('ok', value={'state': 'person', 'person_answer': {'choice': 'deny'}})
         outcome = prompts.answer(self.root, self.agent, old.id, choice='allow', wait=False)
         self.assertEqual((outcome.state, outcome.person_answer),
-                         ('person', {'choice': {'id': 'deny', 'label': None, 'short': None}}))
+                         ('person', {'choice': {'id': 'deny', 'label': None, 'short': None, 'meaning': None}}))
         self.assertFalse(self.sent)
         self.receipts[old.id] = NativeResult('ok', value={'state': 'person', 'choices': [], 'questions': [
             asdict(PromptQuestion(id='pick', question='Pick one', options=(('A', ''), ('B', '')))),
@@ -1010,6 +1072,66 @@ class PromptTest(BaseTest):
         self.assertEqual((unknown.state, unknown.cause), ('refused', 'unconfirmed'))
         self.assertIn('may have', unknown.reason)
         self.assertIn('Nothing was sent', unknown.reason)
+
+    def test_a_pending_terminal_choice_can_settle_on_a_later_read(self):
+        """A known terminal answer must stay attributable and readable while the harness records its choice."""
+        choice = PromptChoice(id='allow', label='Approve this call', meaning='allow')
+
+        def result():
+            return prompts.result(self.root, self.agent, self.prompt_id)
+
+        for reserved, settled in ((False, True), (True, True), (True, False)):
+            with self.subTest(reserved=reserved, settled=settled):
+                self.fresh(choices=(choice,))
+                if reserved:
+                    self.assertEqual(self.answer(choice='allow').state, 'submitted')
+                self.catalog = []
+                receipt = {'state': 'person', 'cause': 'person', 'choices': [asdict(choice)], 'questions': []}
+                self.receipts[self.prompt_id] = NativeResult('ok', value={
+                    **receipt, 'cause': 'choice_pending', 'person_answer': None})
+                pending = result()
+                self.assertEqual((pending.state, pending.cause, pending.by),
+                                 ('person', 'choice_pending', {'kind': 'person'}))
+                self.assertIsNone(pending.answer)
+                self.assertIsNone(pending.person_answer)
+                self.assertIn('choice', pending.reason)
+                if reserved:
+                    with patch.object(self.adapter, 'prompt_outcome', side_effect=OSError('Receipt unreadable')) as read:
+                        self.assertEqual(result(), pending)
+                    read.assert_called_once()
+                    for state in ('unknown', 'gone'):
+                        with self.subTest(later_receipt=state):
+                            self.receipts[self.prompt_id] = NativeResult('ok', value={'state': state})
+                            self.assertEqual(result(), pending)
+                self.receipts[self.prompt_id] = NativeResult('ok', value={
+                    **receipt, **({'person_answer': {'choice': 'allow'}} if settled else {
+                        'reason': 'The terminal choice could not be read before the launch ended.'})})
+                completed = result()
+                self.assertEqual((completed.state, completed.cause, completed.by), ('person', 'person', {'kind': 'person'}))
+                expected = {'choice': {'id': 'allow', 'label': choice.label, 'short': 'Allow once', 'meaning': 'allow'}}
+                self.assertEqual(completed.answer, expected if settled else None)
+                if reserved:
+                    reads = len(self.reads)
+                    self.assertEqual(result(), completed)
+                    self.assertEqual(len(self.reads), reads)  # the completed answer is final
+
+    def test_unchanged_unsettled_outcome_does_not_rewrite_the_prompt_record(self):
+        """Polls of the same uncertain outcome must leave the receipt alone while still checking for new evidence."""
+        self.immediate = NativeResult('ok', value={'state': 'sent_first'})
+        self.assertEqual(self.answer(choice='allow').state, 'sent_first')
+        self.receipts[self.prompt_id] = NativeResult('ok', value={'state': 'unknown', 'cause': 'contradicted'})
+        record = self.directory / 'prompts' / (self.prompt_id + '.json')
+        with patch.object(prompts.agent_files, 'write_json', wraps=prompts.agent_files.write_json) as write:
+            first = prompts.result(self.root, self.agent, self.prompt_id)
+            self.assertEqual((first.state, first.cause), ('unknown', 'contradicted'))
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[0], record)
+            self.assertEqual(store.read(record)['result']['cause'], 'contradicted')
+            reads = len(self.reads)
+            write.reset_mock()
+            self.assertEqual(prompts.result(self.root, self.agent, self.prompt_id), first)
+            self.assertEqual(len(self.reads), reads + 1)
+            write.assert_not_called()
 
     def test_exclusive_publication_and_uncertain_submission_fail_closed(self):
         """Filesystem races and an adapter failing after writing must not overwrite an answer or claim nothing was sent."""
@@ -1071,14 +1193,26 @@ class PromptTest(BaseTest):
 
     def test_wait_reads_until_a_receipt_and_never_holds_a_lock_during_sleep(self):
         """A bounded answer wait must allow the native writer and another reader to progress without submitting again."""
-        ticks = [0]
-        def sleep(seconds):
-            with store.lock(self.directory / '.launch.lock', blocking=False), \
-                    store.lock(self.directory / '.prompts.lock', blocking=False):
-                self.receipts[self.prompt_id] = NativeResult('ok', value={'state': 'answered'})
-            ticks[0] += seconds
-        with patch.object(prompts, 'time', SimpleNamespace(monotonic=lambda: ticks[0], sleep=sleep)):
-            result = prompts.answer(self.root, self.agent, self.prompt_id, choice='allow', timeout=1)
-        self.assertEqual(result.state, 'answered')
-        self.assertEqual(len(self.sent), 1)
-        self.assertEqual(ticks, [prompts.POLL])
+        for state in ('answered', 'person'):
+            with self.subTest(state=state):
+                self.fresh()
+                self.immediate = (NativeResult('ok', value={'state': 'person', 'cause': 'choice_pending'})
+                                  if state == 'person' else None)
+                if self.immediate is not None:
+                    self.receipts[self.prompt_id] = self.immediate
+                ticks, sent = [0], len(self.sent)
+
+                def sleep(seconds):
+                    with store.lock(self.directory / '.launch.lock', blocking=False), \
+                            store.lock(self.directory / '.prompts.lock', blocking=False):
+                        self.receipts[self.prompt_id] = NativeResult('ok', value={
+                            'state': state, 'person_answer': {'choice': 'deny'}})
+                    ticks[0] += seconds
+
+                with patch.object(prompts, 'time', SimpleNamespace(monotonic=lambda: ticks[0], sleep=sleep)):
+                    result = prompts.answer(self.root, self.agent, self.prompt_id, choice='allow', timeout=1)
+                self.assertEqual(result.state, state)
+                if state == 'person':
+                    self.assertEqual(result.answer['choice']['id'], 'deny')
+                self.assertEqual(len(self.sent), sent + 1)
+                self.assertEqual(ticks, [prompts.POLL])

@@ -607,8 +607,11 @@ class FakePrompts:
 
     `prompts` are the api.WaitingPrompt the harness shows, until each is answered and settled. Each answer takes the
     next outcome: a dict of what the harness reports (state, default "answered"; saved_rule, person_answer, cause) or
-    "pending" (submitted, with no outcome until settle(id, outcome)). `answers` holds each answer the harness
-    received, oldest first: {id, choice, message, answers, notes}, a secret question's answer and note masked.
+    "pending" (submitted, with no outcome until settle(id, outcome)). A person_answer reports a choice as a harness
+    does: {"choice": ID} for one the prompt offered, whose label, short and meaning core takes from the prompt, or,
+    for the harness's own, also its "label" and "meaning", and "short" for other (1.22). `answers` holds each answer
+    the harness received, oldest first: {id, choice, message, answers, notes}, a secret question's answer and note
+    masked.
 
     A prompt with requires_waiting False (1.18) is answered as core answers one: the harness returns the input, and
     core delivers it once through native.submit_input, which this fake replaces. Its outcome is then the delivery's:

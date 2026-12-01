@@ -7,7 +7,9 @@ from .transcripts import BODY_LIMIT, mapping, model_member
 
 
 class AskUnavailable(ValueError):
-    pass
+    def __init__(self, reason, *, code='failed'):
+        super().__init__(reason)
+        self.code = code
 
 
 class AskRequest(RunRequest):
@@ -92,11 +94,19 @@ def snapshot(adapter, session, *, reader=None):
             selected.append(RunRow(format='codex-jsonl', data=body))
         if provider != 'openai':
             raise AskUnavailable('The conversation has no proven standard ChatGPT provider')
-        if not turn_context or latest is None or not isinstance(latest.get('model'), str) or not latest['model']:
-            raise AskUnavailable('The Codex conversation has no recorded turn model')
+        model = latest.get('model') if latest is not None else None
+        has_model = isinstance(model, str) and bool(model)
+        if not turn_context or not has_model:
+            # Only a verified rollout containing startup metadata proves that
+            # the missing context is from before the first turn.
+            pre_turn = (not turn_context and len(selected) == len(indexes)
+                        and (latest is None or (has_model and (effort is None or isinstance(effort, str))))
+                        and all(fact.kind == 'event_msg/thread_settings_applied' for fact in view.rows[1:]))
+            raise AskUnavailable('The Codex conversation has no recorded turn model',
+                                 code='no_turn_yet' if pre_turn else 'failed')
         if effort is not None and not isinstance(effort, str):
             raise AskUnavailable('The recorded Codex effort cannot be read')
-        return AskSnapshot(messages=tuple(selected), model=latest['model'], effort=effort,
+        return AskSnapshot(messages=tuple(selected), model=model, effort=effort,
                            base_instructions=base, native_id=session.native_id, tip=view.tip,
                            history_version=view.history_version)
     raise AskUnavailable('The Codex conversation kept changing while it was read')

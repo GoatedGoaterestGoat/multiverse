@@ -550,7 +550,11 @@ So the host is a general **supervisor** for plugins' long-running work:
   runs with the code it just installed, asks it to restart when that differs
   (`restart.json`, naming the supervisor it is for, so a request left from an
   earlier one never restarts a later host). Its status also records the
-  protocol of what it publishes from agents' staged queues (`HOST_PROTOCOL`),
+  protocol of what it publishes from agents' staged queues (`HOST_PROTOCOL`;
+  3 since 1.22, when it also writes `projected.json` once its projection's
+  first pass has published what agents staged before it started, so a
+  service's `caught_up` waits for that, and a worker under a supervisor of a
+  lower protocol goes by the journal alone),
   and code that stages work an older host can't publish asks that host for the
   same restart, so an upgrade made without `mv2 update`, such as a `git pull`,
   doesn't leave an agent's events held until someone restarts the host (CTG-7).
@@ -637,7 +641,7 @@ plugin (1.13).
 
 ### Versioning
 
-- `api.VERSION` is `(1, 20)` today. Adding something raises the minor version.
+- `api.VERSION` is `(1, 22)` today. Adding something raises the minor version.
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,

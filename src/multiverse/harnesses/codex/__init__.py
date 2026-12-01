@@ -82,10 +82,11 @@ class CodexAdapter(ConfiguredAdapter):
                                 {'answer': reply.text, 'usage': dict(reply.usage), 'model': reply.model,
                                  'lost': list(reply.lost)})
         except AskUnavailable as error:
-            return NativeResult('unavailable', str(error))
+            return NativeResult('unavailable', str(error), code=error.code)
         except RunFailure as error:
+            code = error.code or ('timeout' if error.kind == 'timeout' else 'failed')
             return NativeResult('unavailable' if error.kind in ('unavailable', 'invalid_request') else 'error',
-                                error.reason)
+                                error.reason, code=code)
 
     def session_home(self, environment):
         from .storage import session_home

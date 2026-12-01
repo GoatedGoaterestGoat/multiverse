@@ -510,6 +510,55 @@ class ClaudeBridgeTest(BaseTest):
             found = mod_tag().search(frames[0]['message']['content'])
             self.assertEqual(found.groups() if found else None, ('ask', frames[0]['msg_id'], None, 'How long will this take?'))
 
+    def test_a_refused_side_question_names_its_code(self):
+        """Each way Claude's side question is refused carries its ASK_CODES code, which a plugin acts on (resume the
+        agent, ask after its next turn, give up): a wrong code goes unnoticed, since the reason beside it reads right."""
+        adapter = self.bridge()
+        agent_dir = self.work / 'agent'
+        live = SessionHandle('agent', 'claude', str(self.work), native_id=str(uuid4()), state='running',
+                             endpoint=NativeEndpoint('unix-lines', self.socket), bridge='claude-mod-v1',
+                             session_file=str(agent_dir / 'session.jsonl'))
+        plain = replace(live, native_mode={'policy': 'plain', 'mode': 'plain', 'fallback_reason': None}, endpoint=None,
+                        bridge=None)
+        fell_back = replace(plain, native_mode={'policy': 'auto', 'mode': 'plain', 'fallback_reason':
+                                                'Claude Code 2.1.270 is older than 2.1.280, which the multiverse mod needs'})
+        for case, harness, session, code in (
+                ('the harness setting is off', self.bridge(False), plain, 'unsupported'),
+                ('an auto launch fell back for its Claude version', adapter, fell_back, 'unchecked'),
+                ('the agent is stopped', adapter, replace(live, state='stopped'), 'not_running'),
+                # mv2 sets no deadline for the mod's registration: a running or starting launch without it isn't ready
+                # yet; one whose record says it never can be (another mv2's bridge, no inbox socket) failed.
+                ('the mod has not registered yet', adapter, replace(live, bridge=None), 'not_ready'),
+                ('the launch is still starting', adapter, replace(live, bridge=None, state='starting'), 'not_ready'),
+                ('the mod registered a bridge this mv2 does not know', adapter, replace(live, bridge='claude-mod-v99'), 'failed'),
+                ('no inbox socket is recorded', adapter, replace(live, bridge=None, endpoint=None), 'failed'),
+                ("mv2 can't tell the agent's state", adapter, replace(live, bridge=None, state='unknown'), 'failed'),
+                ('no agent folder is recorded', adapter, replace(live, session_file=''), 'failed'),
+                ('Claude has published no inbox key', adapter, live, 'failed')):
+            with self.subTest(case):
+                executor = Mock()
+                result = harness.ask(session, 'Why?', executor)
+                self.assertEqual((result.state == 'ok', result.code), (False, code), result.reason)
+                executor.write_lines.assert_not_called()
+        self.publish_key()
+        for case, record, code in (
+                ('Claude has no turn to answer over yet', {'answered': False, 'reason': 'nothing-to-fork'}, 'no_turn_yet'),
+                ('Claude could not answer', {'answered': False, 'reason': 'fork failed'}, 'failed'),
+                ('no answer within the wait', None, 'timeout'),
+                ('an answer', {'answered': True, 'text': 'Soon.'}, None)):
+            with self.subTest(case):
+                def answers(target, lines, record=record):
+                    question = json.loads(lines[1])['msg_id']
+                    if record is not None:
+                        (agent_dir / 'claude-asks').mkdir(parents=True, exist_ok=True)
+                        (agent_dir / 'claude-asks' / f'{question}.json').write_text(json.dumps({'id': question, **record}))
+                    return NativeResult('ok')
+                executor = Mock()
+                executor.write_lines.side_effect = answers
+                with patch('multiverse.harnesses.claude.ASK_TIMEOUT', 0.5):
+                    result = adapter.ask(live, 'Why?', executor)
+                self.assertEqual(result.code, code, result.reason)
+
     def test_resume_renders_the_system_prompt_fresh(self):
         """Resume adds --system-prompt-snapshot off right after the bootstrap, only for Claude 2.1.267 and later, unless
         the harness setting or the user's own flag says otherwise; a break goes unnoticed because a resumed agent

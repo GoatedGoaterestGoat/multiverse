@@ -433,7 +433,7 @@ def run_once(adapter, request, *, root, plugin, environment, agent_directory=Non
         supported = options(adapter, environment=environment)
         executor.check()
         if not supported.supported:
-            raise RunFailure('unavailable', supported.reason)
+            raise RunFailure('unavailable', supported.reason, code=supported.code)
         request = _request(request, supported)
         if not callable(getattr(adapter, 'check_model', None)):
             raise RunFailure('unavailable', 'The harness cannot check a run model')

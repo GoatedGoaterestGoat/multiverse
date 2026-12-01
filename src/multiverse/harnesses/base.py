@@ -258,7 +258,8 @@ class ConfiguredAdapter:
         return NativeResult('unavailable', 'Native receipt reconciliation is not implemented')
 
     def ask(self, session: SessionHandle, question: str, executor: Executor) -> NativeResult:
-        return NativeResult('unavailable', 'No isolated native side-question implementation; main conversation unchanged')
+        return NativeResult('unavailable', 'No isolated native side-question implementation; main conversation unchanged',
+                            code='unsupported')
 
     def get_usage(self, session: SessionHandle, executor: Executor | None = None) -> NativeResult:
         return NativeResult('unavailable', 'No measured native session usage collector')

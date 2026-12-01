@@ -70,7 +70,7 @@ class AnswerCommandTests(PluginTestCase):
                 mock.patch.object(tool.prompts, "answer", side_effect=answer), \
                 mock.patch.object(tool.prompts, "result", side_effect=lambda root, agent, id: reads.append(id) or
                                   PromptResult(id=id, state="person", by={"kind": "person"}, answer={
-                                      "choice": {"id": "deny", "label": "No", "short": "Deny"},
+                                      "choice": {"id": "deny", "label": "No", "short": "Deny", "meaning": "deny"},
                                       "message": "use staging",
                                       "answers": {"Database": ["SQLite"], "Token": {"secret": True}},
                                       "typed": {"Why?": ["no"]}, "notes": {"Why?": "too slow", "Key": {"secret": True}},
@@ -242,6 +242,10 @@ class AnswerCommandTests(PluginTestCase):
                               "'use staging'; answered 'Database' with SQLite; answered 'Token' secretly (not kept); "
                               "typed 'no' for 'Why?'; noted 'too slow' on 'Why?'; left a secret note on 'Key' (not "
                               "kept) (cut short).", err)
+                status, out, _ = self.mv2("--result", "perm1", "--json")
+                self.assertEqual((status, sent, reads), (1, [], ["perm1", "perm1"]))
+                self.assertEqual(json.loads(out)["answer"]["choice"],
+                                 {"id": "deny", "label": "No", "short": "Deny", "meaning": "deny"})
             with self.subTest("a quoted answer that ends its own sentence gets one full stop"):
                 for message, ends in (("not in that folder.", "folder.'"), ("Which one?", "one?'"),
                                       ("don't.", "don't.\""), ("use staging", "staging'.")):
