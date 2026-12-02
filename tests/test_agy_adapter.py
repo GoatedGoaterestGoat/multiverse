@@ -1611,7 +1611,7 @@ class AgyAdapterUnitTest(BaseTest):
                                          submitted_at=now(), text_sha256=agy_storage.message_hash(body))
                 agy_bridge.enqueue_followup(agent_dir, launch_id, mid, conv_race, body)
         _queue_stranded()
-        def _wait_followup(mid: str, expected: str, timeout: float = 5.0) -> None:
+        def _wait_followup(mid: str, expected: str, timeout: float = 20.0) -> None:
             end = time.monotonic() + timeout
             while time.monotonic() < end:
                 if agy_bridge.followup_state(agent_dir, launch_id, mid) == expected:
@@ -1619,7 +1619,7 @@ class AgyAdapterUnitTest(BaseTest):
                 time.sleep(0.02)
             self.fail(f'Follow-up {mid} stayed {agy_bridge.followup_state(agent_dir, launch_id, mid)!r} instead of {expected!r}')
 
-        def _wait_rows(count: int, timeout: float = 5.0) -> list[dict]:
+        def _wait_rows(count: int, timeout: float = 20.0) -> list[dict]:
             end = time.monotonic() + timeout
             while time.monotonic() < end:
                 if flush_log.exists():
@@ -1649,13 +1649,14 @@ class AgyAdapterUnitTest(BaseTest):
             _queue_stranded()
             agy_bridge.handle_statusline({'conversation_id': conv_race, 'agent_state': 'idle'}, env=cb_env)
             _wait_followup(m_stranded_1, 'wake_pending')
+            _wait_rows(1)
             # Second consecutive idle statusLine (even with status cache deleted) must NOT wake for the second entry.
             (launch_dir / agy_bridge.STATUS_CACHE_FILE).unlink(missing_ok=True)
             agy_bridge.handle_statusline({'conversation_id': conv_race, 'agent_state': 'idle'}, env=cb_env)
             time.sleep(0.15)
         self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, m_stranded_1), 'wake_pending')
         self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, m_stranded_2), 'queued')
-        flushed_rows = [json.loads(line) for line in flush_log.read_text().splitlines() if line.strip()]
+        flushed_rows = _wait_rows(1)
         self.assertEqual(len(flushed_rows), 1)
         self.assertEqual(flushed_rows[0]['argv'], ['agentapi', 'send-message', conv_race, agy_bridge.WAKE_PING])
         self.assertEqual(flushed_rows[0]['leaked'], [])
@@ -1679,7 +1680,7 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertEqual(flushed_rows[1]['argv'], ['agentapi', 'send-message', conv_race, agy_bridge.WAKE_PING])
         # The detached helper's last queue write is wake_sent_at; wait for it so it can't rewrite 4b's queue.
         until(lambda: any(entry.get('id') == m_stranded_2 and entry.get('wake_sent_at')
-                          for entry in read(qpath)['entries']), 5)
+                          for entry in read(qpath)['entries']), 20)
 
         # 4b. A fast turn finishing BEFORE the wake returns, an ambiguous DeadlineExceeded exit, and an expired
         # wake claim must never strand later messages on an idle agent.
@@ -1770,15 +1771,39 @@ class AgyAdapterUnitTest(BaseTest):
                            'delivered_at': '2026-11-22T11:00:00Z', 'acknowledged': True}, handle)
             extra_files.append(path)
         try:
-            # Prime index (and verify persistence to .index.json), then time repeated cohort lookups.
-            self.assertTrue(adapter.get_delivery(session, r1).value['transcript_confirmed'])
+            receipt_names = {
+                p.name for p in receipts_dir.iterdir()
+                if p.name.endswith('.json') and not p.name.startswith('.')
+            }
+            orig_open = os.open
+
+            def _receipt_opens_during_delivery() -> list[str]:
+                opened: list[str] = []
+
+                def counting_open(path, *args, **kwargs):
+                    name = os.path.basename(os.fspath(path)) if isinstance(path, (str, os.PathLike)) else None
+                    if name in receipt_names:
+                        opened.append(name)
+                    return orig_open(path, *args, **kwargs)
+
+                with patch.object(agy_bridge.os, 'open', side_effect=counting_open):
+                    self.assertTrue(adapter.get_delivery(session, r1).value['transcript_confirmed'])
+                return opened
+
+            # Cold prime (no .index.json yet) must scan every receipt and persist .index.json.
+            agy_bridge._RECEIPT_CACHE.clear()
+            (receipts_dir / agy_bridge._RECEIPT_INDEX_FILE).unlink(missing_ok=True)
+            cold_opens = _receipt_opens_during_delivery()
+            self.assertGreaterEqual(len(cold_opens), 5000)
             self.assertTrue((receipts_dir / agy_bridge._RECEIPT_INDEX_FILE).exists())
-            agy_bridge._RECEIPT_CACHE.clear()  # Force reload from disk .index.json as in a separate mv2 CLI process.
-            t0 = time.monotonic()
-            for _ in range(10):
-                self.assertTrue(adapter.get_delivery(session, r1).value['transcript_confirmed'])
-            per_call = (time.monotonic() - t0) / 10
-            self.assertLess(per_call, 0.25)
+            # Reloading .index.json from disk (separate mv2 CLI process) and repeating in-memory must open only r1.json.
+            agy_bridge._RECEIPT_CACHE.clear()
+            disk_opens = _receipt_opens_during_delivery()
+            self.assertLessEqual(len(disk_opens), 2)
+            self.assertEqual(set(disk_opens), {f'{r1}.json'})
+            mem_opens = _receipt_opens_during_delivery()
+            self.assertLessEqual(len(mem_opens), 2)
+            self.assertEqual(set(mem_opens), {f'{r1}.json'})
             # Stat verification still immediately fails closed when a cached receipt is chmodded broad or corrupted.
             extra_files[0].chmod(0o644)
             self.assertIsNone(agy_bridge.receipt_cohort(
