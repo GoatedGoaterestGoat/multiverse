@@ -797,7 +797,8 @@ def _entry(root, name, on, source, directory, found, shadowed, fingerprint=None,
             elsewhere = _recorded_elsewhere(root, name, directory)
             if elsewhere is not None:
                 # Trust would approve the recorded folder, not this one: a plugin that's on moves by going off first.
-                entry.problem = (f"{name} is on here from {elsewhere}, and {directory} is another folder; to use it, a "
+                was = "is on" if on else "was turned on"
+                entry.problem = (f"{name} {was} here from {elsewhere}, and {directory} is another folder; to use it, a "
                                  f"person reviews it, then runs mv2 plugins disable {name} and mv2 plugins enable "
                                  f"{name}")
                 return entry

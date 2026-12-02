@@ -180,6 +180,202 @@ class DiscoveryTest(PluginTestCase):
 
 
 class RegistryTest(PluginTestCase):
+    def test_an_agent_turns_a_plugin_back_on_only_from_the_persons_folder(self):
+        """When an agent turns off a plugin the person turned on from their own path, mv2 remembers the folder: an
+        agent turns it on again only from there, unedited, and only the person's own off and on moves it (the user's
+        decision of 2026-12-02). A break runs another folder's code, which nobody reviewed, in every process."""
+        from dataclasses import replace
+        from multiverse.plugins import events, registry
+        home, other = self.work / "dev", self.work / "elsewhere"
+
+        def write(where, text):
+            folder = self.write_plugin("relay", {"module": "plugin", "extends": ["events"], "events": ["agent.status"],
+                                                 "access": {"request": "act", "minimum": "observe"}},
+                                       {"plugin.py": f"def register(mv): pass  # {text}\n"}, where=where)
+            loader.reset()
+            return folder
+
+        def act(on, agent):
+            loader.reset()
+            with mock.patch.object(plugins, "from_agent", return_value=agent):
+                return plugins.set_enabled(self.root, "relay", on)
+
+        def state(agent=False):
+            loader.reset()
+            with mock.patch.object(plugins, "from_agent", return_value=agent):
+                found = [entry for entry in plugins.entries(self.root) if entry.name == "relay"]
+                plugins.listing(self.root)
+            return found[0].state if found else None
+
+        def swap():  # the person's folder is gone, and the path names another of that name
+            (home / "relay").rename(self.work / "gone")
+            write(other, "other")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+
+        def refused(agent, *said):
+            with self.assertRaises(loader.PluginError) as caught:
+                act(True, agent)
+            for text in said:
+                self.assertIn(text, str(caught.exception))
+            self.assertIsNot(config.load(self.root).enabled.get("relay"), True)
+
+        def start():
+            folder = write(home, "mine")
+            act(True, False)
+            return str(folder.resolve())
+
+        def remembered():
+            return registry.read(self.root).get("relay", {}).get("directory")
+
+        def same_folder():
+            folder = start()
+            act(False, True)
+            self.assertEqual((state(), state(True), remembered()), ("off", "off", folder))
+            self.assertEqual(events.subscribers(self.root, "agent.status"), [])  # off: remembered, never followed
+            act(True, True)
+            self.assertIn(state(), ("on", "loaded", "loading"))
+            self.assertEqual((remembered(), registry.read(self.root)["relay"].get("held")), (folder, None))
+
+        def another_folder():
+            folder = start()
+            act(False, True)
+            swap()
+            for agent in (True, False):  # by listing either way, the memory stays
+                self.assertEqual((state(agent), remembered()), ("untrusted", folder))
+                refused(agent, "was turned on here from", "a person reviews it")
+            act(False, False)  # the person's own off and on is what moves it
+            self.assertIsNone(remembered())
+            act(True, False)
+            self.assertIn(state(), ("on", "loaded", "loading"))
+            self.assertEqual(remembered(), str((other / "relay").resolve()))
+
+        def off_after_it_went():
+            folder = start()
+            swap()
+            act(False, True)
+            self.assertEqual(remembered(), folder)
+            refused(True, "a person reviews it")
+
+        def off_while_missing():
+            folder = start()
+            (home / "relay").rename(self.work / "gone")
+            act(False, True)
+            self.assertEqual(remembered(), folder)
+            write(other, "other")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+            refused(True, "a person reviews it")
+            act(False, False)
+            self.assertIsNone(remembered())
+
+        def edited():
+            start()
+            act(False, True)
+            (home / "relay" / "plugin.py").write_text("def register(mv): pass  # edited\n")
+            self.assertEqual(state(True), "changed")
+            refused(True, "changed since it was trusted")
+
+        def by_the_person():
+            start()
+            act(False, False)
+            self.assertIsNone(remembered())
+            swap()
+            act(True, True)  # nothing remembered: an agent turns a plugin on as before, at its least access
+            loader.reset()
+            self.assertEqual(loader.access_level(self.root, plugins.entry(self.root, "relay")), "observe")
+
+        def forgotten_while_missing():
+            start()
+            (home / "relay").rename(self.work / "gone")
+            act(False, False)
+            self.assertIsNone(remembered())
+
+        def another_source():  # a copy a shared source has, such as the personal plugins: an agent's on doesn't move it
+            folder = start()
+            act(False, True)
+            (home / "relay").rename(self.work / "gone")
+            write(trust.user_directory() / "plugins", "personal")
+            refused(True, "was turned on here from", "a person reviews it")
+            self.assertEqual(remembered(), folder)
+            act(True, False)  # the person's own choice of it
+            self.assertIsNone(remembered())
+
+        def both_there():  # the person's folder is still there, and their path now names another
+            folder = start()
+            act(False, True)
+            write(other, "other")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+            refused(False, "was turned on here from", "turn it off first")
+            act(True, True)
+            loader.reset()
+            self.assertEqual((str(plugins.entry(self.root, "relay").directory), remembered()), (folder, folder))
+
+        def off_by_hand():  # plugins.json edited, then listed
+            folder = start()
+            config.set_enabled(self.root, "relay", False)
+            self.assertEqual((state(), state(True), remembered()), ("off", "off", folder))
+
+        def on_again_meanwhile():  # the person's off, finishing after another process turned it on again
+            folder = start()
+            for seen in (plugins.entries(self.root), []):  # found by this process, or not
+                registry.record(self.root, seen, person=True, forget="relay")
+                self.assertEqual(remembered(), folder)
+
+        def another_plugin_changes():  # the record is written again for another plugin
+            folder = start()
+            act(False, True)
+            with mock.patch.object(registry, "lock") as held:  # nothing new: a listing never waits for a writer
+                registry.record(self.root, plugins.entries(self.root), person=True)
+            held.assert_not_called()
+            found = replace(plugins.entry(self.root, "relay"), name="second", source="bundled", on=True)
+            self.assertTrue(registry.record(self.root, [found], person=True))
+            self.assertEqual((remembered(), "second" in registry.read(self.root)), (folder, True))
+
+        def forgotten_before_an_older_listing_ends():  # the folder is back by then
+            start()
+            loader.reset()
+            before = plugins.entries(self.root)
+            (home / "relay").rename(self.work / "gone")
+            act(False, False)
+            (self.work / "gone").rename(home / "relay")
+            registry.record(self.root, before, person=True)
+            self.assertIsNone(remembered())
+
+        def on_by_default():  # a listing keeps the record of a plugin on by default, as before
+            registry.path(self.root).parent.mkdir(parents=True, exist_ok=True)
+            write(home, "mine")
+            found = replace(plugins.entry(self.root, "relay"), source="bundled", on=True)
+            for _ in range(2):
+                registry.record(self.root, [found], person=True)
+                self.assertEqual(registry.read(self.root)["relay"]["source"], "bundled")
+
+        def by_an_older_listing():  # one that read the record before the agent's off finishes after it
+            folder = start()
+            loader.reset()
+            before = plugins.entries(self.root)
+            act(False, True)
+            for person in (True, False):
+                registry.record(self.root, before, person=person)
+                self.assertEqual(remembered(), folder)
+            swap()
+            refused(True, "a person reviews it")
+
+        for case in (same_folder, another_folder, off_after_it_went, off_while_missing, edited, by_the_person,
+                     forgotten_while_missing, another_source, both_there, off_by_hand, on_again_meanwhile,
+                     on_by_default, by_an_older_listing, another_plugin_changes,
+                     forgotten_before_an_older_listing_ends):
+            with self.subTest(case.__name__), mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                try:
+                    case()
+                finally:
+                    config.set_enabled(self.root, "relay", False)
+                    for file in (registry.path(self.root), trust.user_directory() / trust.FILE,
+                                 self.root / "plugins.json"):
+                        file.unlink(missing_ok=True)
+                    for folder in (home / "relay", other / "relay", self.work / "gone",
+                                   trust.user_directory() / "plugins" / "relay"):
+                        shutil.rmtree(folder, ignore_errors=True)
+                    loader.reset()
+
     def test_the_command_a_held_back_plugin_names_works(self):
         """Whatever keeps a plugin found by path from running, the commands its message names make it run, for the
         person only, and nothing else does: mv2 told people to run a trust command that refused, or that approved a

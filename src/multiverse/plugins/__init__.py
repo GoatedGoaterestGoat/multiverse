@@ -1216,6 +1216,9 @@ def set_enabled(root, name, on, grant=None):
         except config.GrantHeld:
             raise PluginError(f"Only the person forgets a plugin's grant: ask them to run mv2 plugins disable "
                               f"{name}") from None
+        if not from_agent(root):
+            from . import registry
+            forgotten = registry.record(root, entries(root), person=True, forget=name) or forgotten
         return {"name": name, "on": False, "installed": [], "granted": None, "forgotten": forgotten}
     was_on = entry(root, name).on
     if on:
@@ -1223,6 +1226,11 @@ def set_enabled(root, name, on, grant=None):
         if found.state in ("invalid", "untrusted", "changed", "incompatible"):
             raise PluginError(found.problem)
         from . import registry
+        elsewhere = (loader._recorded_elsewhere(root, name, found.directory)
+                     if from_agent(root) and not was_on and found.directory is not None else None)
+        if elsewhere is not None:  # any source's copy: only the person's own off and on moves it
+            raise PluginError(f"{name} was turned on here from {elsewhere}, and {found.directory} is another folder; a "
+                              f"person reviews it, then runs mv2 plugins disable {name} and mv2 plugins enable {name}")
         if found.directory is not None and (found.source == "recorded"
                                             or not registry.shared(found.source, found.directory)):
             # One admitted state: its fingerprint, and the manifest read from exactly those bytes, which the grant
@@ -1248,11 +1256,12 @@ def set_enabled(root, name, on, grant=None):
             # Checked here, under the writer lock, against the switch and record as they are now, before anything
             # is written: another enable may have turned it on from elsewhere since this one looked.
             recorded = (registry.known(root) or {}).get(name, {}).get("directory")
-            if (config.load(root).enabled.get(name) is True and recorded is not None
-                    and recorded != str(admitted[0])):
-                # On from one folder, asked to be on from another: the folder (registry) and the grant (plugins.json)
-                # can't change together, so a move goes through off, which drops the record, and on again.
-                raise PluginError(f"{name} is on here from {recorded}; to turn it on from {admitted[0]}, turn it off "
+            if recorded is not None and recorded != str(admitted[0]):
+                # On from one folder (or turned off by an agent), asked to be on from another: the folder (registry)
+                # and the grant (plugins.json) can't change together, so a move goes through the person's own off,
+                # which drops the record, and on again.
+                was = "is on" if config.load(root).enabled.get(name) is True else "was turned on"
+                raise PluginError(f"{name} {was} here from {recorded}; to turn it on from {admitted[0]}, turn it off "
                                   f"first: mv2 plugins disable {name}, then mv2 plugins enable {name}")
         if on and found.manifest is not None and settings_files.install_defaults(root, found.manifest):
             installed.append(str(settings_files.path(root, name)))
@@ -1280,7 +1289,8 @@ def set_enabled(root, name, on, grant=None):
     # carries no approval here, so a later enable's choice is never undone by this one finishing.
     registry.record(root, entries(root), person=not from_agent(root),
                     approved=name if on and not preparing else None,
-                    admitted=admitted if on and not preparing else None)
+                    admitted=admitted if on and not preparing else None,
+                    forget=name if not on and not from_agent(root) else None)
     return {"name": name, "on": bool(on), "installed": installed, "granted": grant if on else None}
 
 

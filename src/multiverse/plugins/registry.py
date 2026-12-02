@@ -14,6 +14,8 @@ found it, and, when another process may lack that source, the folder it is in.
   Only the person's process adds a folder, and only turning the plugin on moves one; an agent's keeps what is there.
   The pin is made when the person turns the plugin on, for a folder nothing pinned before; after an edit,
   `mv2 plugins trust NAME` approves it.
+- A recorded folder stays while the plugin is off, unless the person turned it off: an agent that turned it off
+  turns it on again only from there (the user's decision of 2026-12-02). Off, it follows no events and never runs.
 """
 from contextlib import contextmanager, nullcontext
 import json
@@ -211,15 +213,16 @@ def writing(root, name):
 _held = threading.local()  # .files: {registry file: the plugin being turned on} whose writer lock this thread holds
 
 
-def record(root, current, *, person, approved=None, admitted=None):
+def record(root, current, *, person, approved=None, admitted=None, forget=None):
     """Bring the record in line with `current` (the universe's entries): each plugin that's on, its event patterns
     and its source. A plugin that's on but which this process can't find keeps its record. From the person's own
     process (`person`), a plugin found by a source another process may lack gets its folder recorded; from an
     agent's, folders are kept as they were. Only `approved`, the plugin the person is turning on now, is pinned at
     `admitted` ((folder, fingerprint) read when the enable was admitted), and only when nothing pinned that folder
     before. The person's listing records the folder of a plugin that's on and never recorded, pinned at what this
-    process already runs; it never pins over a pin, so an edit waits for mv2 plugins trust. Returns whether it
-    wrote; never raises."""
+    process already runs; it never pins over a pin, so an edit waits for mv2 plugins trust. A plugin that's off keeps
+    a recorded folder until `forget` names it: the plugin the person just turned off. Returns whether it wrote; never
+    raises."""
     try:
         if not person:
             approved = None  # only the person's own choice moves or pins a folder: an agent's enable is no choice
@@ -285,7 +288,8 @@ def record(root, current, *, person, approved=None, admitted=None):
             elif found.source == "recorded":
                 continue  # recorded, but its record is gone: a later listing records it again
             after[found.name] = entry
-        if after == before:
+        remembered = {name: kept for name, kept in before.items() if kept["directory"] is not None}
+        if {**remembered, **after} == before and forget is None:
             return False
         file = path(root)
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -296,10 +300,14 @@ def record(root, current, *, person, approved=None, admitted=None):
             switches = config.load(root).enabled
             fresh = read(root)
             final = {name: entry for name, entry in after.items()
-                     if switches.get(name) is not False or name in (approved, preparing)}
+                     if name in (approved, preparing) or switches.get(name) is True
+                     or switches.get(name) is None and entry["directory"] is None}
             for name, entry in fresh.items():
                 if name not in final:
-                    if switches.get(name) is True or name == preparing:  # being turned on: kept, seen or not
+                    # Being turned on: kept, seen or not. Off with a folder: kept as the record has it now, so a
+                    # listing from before the person turned it off never brings back what that forgot.
+                    if switches.get(name) is True or name == preparing or (
+                            entry["directory"] is not None and name != forget):
                         final[name] = entry
                 elif (name != approved and entry["directory"] is not None
                       and final[name]["directory"] != entry["directory"]
