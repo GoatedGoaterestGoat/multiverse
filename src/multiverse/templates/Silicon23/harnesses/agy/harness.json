@@ -6,7 +6,7 @@
     "args": [
       "--dangerously-skip-permissions"
     ],
-    "model": "gemini-4-hydrogen",
+    "model": "gemini-4-neon",
     "models": {
       "gemini-4-neon": {},
       "gemini-4-carbon": {},

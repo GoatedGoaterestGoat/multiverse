@@ -2620,8 +2620,8 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.5.18 catalog version, its new models, and the plan-only models kept from 1.5.16.
-        self.assertEqual(catalog.version, '1.5.18')
+        # 1.5.21 catalog version, the subscription models checked on 1.5.21, and the non-subscription models from 1.5.18.
+        self.assertEqual(catalog.version, '1.5.21')
         self.assertEqual((by_id['claude-sonnet-4-6'].efforts, by_id['claude-opus-4-6-thinking'].efforts), ((), ()))
         self.assertIn('gemini-4-carbon', by_id)
         self.assertIn('gemini-pro-orchestrator', by_id)

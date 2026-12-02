@@ -117,6 +117,9 @@ class PaneDisplayTest(BaseTest):
             ("dialog bar under rules", f"{rule40}\n> 1. Allow\n{rule40}\n  ↑/↓ Navigate · enter Confirm\n", True),
             ("mismatched rule widths", f"{'─' * 30}\n> hello\n{rule40}\nmv2:worker · phase working\n", True),
             ("empty prompt with esc footer", f"{rule40}\n>\n{rule40}\nesc to cancel · auto · Gemini 4 Neon · medium\n", False),
+            ("stacked default and mv2 footer",
+             f"{rule40}\n> Auto mode\n{rule40}\n? for shortcuts   auto · Gemini 4 Hydrogen · medium\nmv2:worker · phase working · bridge\n",
+             False),
         ):
             with self.subTest(harness="agy", screen=name):
                 full = CONVERSATION + end
