@@ -1,0 +1,10 @@
+{
+  "schema": 2,
+  "harnesses": {
+    "claude": {
+      "default": {
+        "budget": 150000
+      }
+    }
+  }
+}
