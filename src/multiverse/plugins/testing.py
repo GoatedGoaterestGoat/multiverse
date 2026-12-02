@@ -505,8 +505,8 @@ class FakeSlash:
     replaced, and this test's agents count as running with mv2's bridge; nothing reaches a terminal or a session.
 
     `commands` are the api.SlashCommand the harness lists. Each run takes the next answer: a dict of what the
-    harness reports (state, default "ran"; output, prompted, model, effort, session_id), "queued" (sent, with no
-    result until finish(id, answer)) or "lost" (the agent's launch ends before it runs). `requests` holds each run
+    harness reports (state, default "ran"; output, reason, prompted, model, effort, session_id), "queued" (sent, with
+    no result until finish(id, answer)) or "lost" (the agent's launch ends before it runs). `requests` holds each run
     the harness was sent, oldest first: {id, command, args}."""
 
     def __init__(self, test, commands, answers):

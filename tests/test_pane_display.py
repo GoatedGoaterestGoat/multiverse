@@ -20,7 +20,8 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # One capture set per checked release, with the lines the live pane shows; a release whose screen differs fails here,
 # not as an untidy pane. Codex's upstream screens are its own renderer's snapshots, not tmux captures.
 SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXTURES / "claude/screens-2.1.317.json"),
-           ("claude", FIXTURES / "claude/screens-2.1.318.json"), ("codex", FIXTURES / "codex/screens-0.164.0.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.318.json"), ("claude", FIXTURES / "claude/screens-2.1.334.json"),
+           ("codex", FIXTURES / "codex/screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.166.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.167.0.json"),

@@ -202,8 +202,9 @@ against the refused list again. Found in the live check on 2.1.316:
   a stored error line fails the run. It does so only for a run whose own row
   reached it under the multiverse plugin's name, when nobody else ran the
   same command meanwhile (Claude files the person's typed command as the
-  engine's): otherwise the line could be someone else's, and the run reports
-  no output. A notice stored as a system row, such as an empty session's
+  engine's): otherwise the line could be someone else's. The mod then marks
+  the run `unclear`, and mv2 says it can't tell the run's result from the
+  other one's. A notice stored as a system row, such as an empty session's
   `Error: No messages to compact`, never reaches the mod.
 - A prompt command's turn can start just after its run returns, so after a
   silent run the mod waits up to 2 s for a turn named after the command

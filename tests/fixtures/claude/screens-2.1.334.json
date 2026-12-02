@@ -1,0 +1,42 @@
+[
+ {
+  "name": "new session",
+  "note": "a new session with nothing sent yet. A real capture from claude-support's 2.1.334 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.334",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.334\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n\n\n                                                            ◐ medium · /effort\n──────────────────────────────────────────────────────────────────────────── s ─\n❯ Try \"how does <filepath> work?\"\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u\n  ⏵⏵ auto mode on (shift+tab to cycle)\n",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.334\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "draft",
+  "note": "a typed draft in the box. A real capture from claude-support's 2.1.334 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.334",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.334\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n\n\n                                                            ◐ medium · /effort\n──────────────────────────────────────────────────────────────────────────── s ─\n❯ a draft I am typing\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u\n  ⏵⏵ auto mode on (shift+tab to cycle)\n",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.334\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "shell mode",
+  "note": "the box in shell mode. A real capture from claude-support's 2.1.334 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.334",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.334\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n\n\n                                                  ctrl+y to paste deleted text\n──────────────────────────────────────────────────────────────────────────── s ─\n! Try \"how does <filepath> work?\"\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u\n  ! for shell mode\n",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.334\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "after a question",
+  "note": "idle after a question answered through mv2. A real capture from claude-support's 2.1.334 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.334",
+  "width": 80,
+  "text": " ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n⏺ Prompt dropped by a hook: Multiverse message submitted by the\n  multiverse plugin\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ Your choice is Blue.\n\n✻ Brewed for 2s · done 9:32 PM\n  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…\n──────────────────────────────────────────────────────────────────────────── s ─\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 45k · 4% used | weekly 0% left\n  ⏸ manual mode on\n",
+  "shown": " ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n⏺ Prompt dropped by a hook: Multiverse message submitted by the\n  multiverse plugin\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ Your choice is Blue.\n\n✻ Brewed for 2s · done 9:32 PM"
+ },
+ {
+  "name": "permission dialog",
+  "note": "a permission dialog, which stays whole. A real capture from claude-support's 2.1.334 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.334",
+  "width": 80,
+  "text": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir long-open\n\n  Creating directory named long-open\n  ⎿  $ mkdir long-open\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Tip: auto mode handles these prompts for you — choose \"switch to auto mode\"\n below\n Create directory named long-open\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir long-open\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n Esc to cancel · Tab to amend\n──────────────────────────────────────────────────────────────────────────── s ─\n",
+  "shown": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir long-open\n\n  Creating directory named long-open\n  ⎿  $ mkdir long-open\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Tip: auto mode handles these prompts for you — choose \"switch to auto mode\"\n below\n Create directory named long-open\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir long-open\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n Esc to cancel · Tab to amend\n──────────────────────────────────────────────────────────────────────────── s ─\n"
+ }
+]

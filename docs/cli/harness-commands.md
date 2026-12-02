@@ -29,7 +29,7 @@ Core also settles completed receipts when it next lists or resumes the agent, so
 
 If a model or effort result is still unreadable or unconfirmed, resume (including a wake) refuses rather than restoring a possibly stale setting. The refusal names the run ID: read it with `--result`, or give that setting explicitly on resume. A model command needs an explicit `--model`; an effort command needs `--effort`. Listing, sending and killing remain available.
 
-A completed command prints its output, limited to 64 KiB. A skill or prompt command reports that it expanded into a prompt; the agent's answer is its next turn. Hidden model notes are not returned. Add `--json` for the state, run ID, output and recorded changes.
+A completed command prints its output, limited to 64 KiB. A skill or prompt command reports that it expanded into a prompt; the agent's answer is its next turn. Hidden model notes are not returned. If the same command also ran at the same time, typed by a person for example, mv2 may say it can't tell the two results apart. Add `--json` for the state, run ID, output and recorded changes.
 
 If the original launch is proven stopped and no result was written, the run becomes `lost`. An unreadable receipt remains unconfirmed. Reading a result never resends the command.
 

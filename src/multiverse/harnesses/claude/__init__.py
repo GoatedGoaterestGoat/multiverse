@@ -2314,6 +2314,9 @@ class ClaudeAdapter(ConfiguredAdapter):
         # only when the session's model takes that level (Claude saves a level a model ignores, too).
         if effort is not None and model_table.takes_effort(model, effort):
             value['effort'] = effort
+        if output is None and not record['prompted'] and record.get('unclear') is True:
+            value['reason'] = (f"Command finished, but mv2 can't tell its result from another /{request.command} "
+                               'run at the same time.')
         return NativeResult('ok', 'Ran', value)
 
     # The prompts an agent waits on (`mv2 answer`). The mod publishes each open one as claude-prompts/<id>.json with

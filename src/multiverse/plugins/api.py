@@ -1720,12 +1720,13 @@ class CommandList:
 class CommandResult:
     """One run of a harness command (1.16). `state`: ran; queued (the wait ended first: it stays queued and may still
     run, so read it later with agent.slash_result(id), never run it again); refused, failed or lost (the agent stopped
-    before it ran), each with `reason`. Treat a state a later minor adds like failed."""
+    before it ran), each with `reason`. A run that worked can have a `reason` too: why its output isn't available.
+    Treat a state a later minor adds like failed."""
     id: str
     command: str
     args: str = ""
     state: str
-    output: str | None = None   # what it printed, at most 64 KiB; None when it printed nothing
+    output: str | None = None   # what it printed, at most 64 KiB; None when it printed nothing or it isn't available
     prompted: bool = False      # it expanded into a prompt: the agent's reply is a turn, not this output
     changed: tuple = ()         # what mv2 recorded because of it: "session", "model", "effort"
     reason: str | None = None

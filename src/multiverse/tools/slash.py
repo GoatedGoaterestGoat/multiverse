@@ -41,7 +41,8 @@ def cli_run(root=None, **arguments):
                          for item in found['commands']) or 'No harness commands are available.'
     if state == 'ran':
         output = '\n'.join(clean(line) for line in found['output'].splitlines()) if found.get('output') is not None else (
-            'Command expanded into a prompt; its answer is the agent\'s turn.' if found.get('prompted') else 'Command ran with no output.')
+            'Command expanded into a prompt; its answer is the agent\'s turn.' if found.get('prompted') else
+            clean(found.get('reason') or 'Command ran with no output.'))
         return output + ("\nAlso saved as the person's default for this harness." if found.get('saved_default') else '')
     if state == 'queued':
         return f"Command {found['id']} is still queued; it may still run. Read it with mv2 slash {arguments['agent']} --result {found['id']}."
