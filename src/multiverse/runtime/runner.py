@@ -175,6 +175,9 @@ class RelayPublisher:
             # Save it before transport loss makes the display unknown.
             result = {'status': 'unknown', 'native_relay': {
                 'state': 'lost', 'reason': reason, 'detail': detail, 'at': now()}}
+            previous = facts.get('native_relay')
+            if isinstance(previous, dict) and (previous.get('state') == 'ready' or previous.get('bound') is True):
+                result['native_relay']['bound'] = True  # This launch passed its initial binding before loss.
             known = facts.get('native_status_value', facts.get('status'))
             if known in ('working', 'waiting', 'idle'):
                 result['native_status_value'] = known
