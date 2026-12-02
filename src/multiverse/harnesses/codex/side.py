@@ -123,9 +123,9 @@ class LaunchConnection:
                                       or 'runtimeWorkspaceRoots' in supplied))
             if local and resets_environment and params.get('environments') is None:
                 cli = root.settings.get('navigation_cli')
-                # 0.172's remote TUI leaves the workspace roots to the server.
+                # The 0.172 and 0.173 remote TUIs leave workspace roots to the server.
                 roots_match = ('runtimeWorkspaceRoots' in supplied
-                               or self.version == (0, 172, 0)
+                               or self.version in ((0, 172, 0), (0, 173, 0))
                                and 'runtimeWorkspaceRoots' in params and params['runtimeWorkspaceRoots'] is None)
                 if (method == 'turn/start' and cwd is not None and roots_match
                         and self.owns_primary() and params['threadId'] == root.grants_native_id == root.native_id

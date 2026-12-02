@@ -928,6 +928,47 @@ their separate matched-version gates. The checks cover the local workspace
 and scripted provider; cross-OS workspaces, Bedrock and external services
 remain outside this qualification.
 
+### Codex 0.173.0 compatibility audit
+
+The [official release](https://github.com/openai/codex/releases/tag/rust-v0.173.0)
+pins source `fcff6f6317b5`. The downloaded arm64 macOS CLI's five help outputs
+match 0.172.0. Its experimental export contains 484 schemas, one added and
+ten changed. The turn start and steer shapes are unchanged. An omitted
+`additionalContext` now keeps native context. An explicit empty map clears
+it. mv2 sends no context override. The public model catalog changes only
+its release stamp. The private catalog keeps the 0.172.0 stamp used in
+copied rollouts.
+
+Built-in slash names, aliases and turn and side availability are unchanged.
+The dispatch refactor shares argument range calculation. The startup
+ownership warning and six existing renderer snapshots are byte-identical.
+The live-pane parser keeps the full screen when a customized status line
+does not prove the composer. 0.173.0 adds alignment options to native custom
+status lines. The plugin status-line allowlist still describes ordinary
+named items.
+
+The waiting-prompt callback and resolution shapes, user-item IDs, queue
+list and model and effort context retain their existing contracts. The
+offline fixtures check their independently gated 0.173.0 paths. A mixed
+or unreadable version pair still cannot authorize a matched-version
+operation. The bridge launch checks use synthetic native replies. On
+resume, Codex now replays pending prompts in the background. A successful
+`turn/start` reply can arrive first and establish normal mode. Codex
+rejects that request during review, leaving an unverified mode and any
+replayed prompt terminal-only.
+
+0.173.0 still sends the remote TUI's cwd with null roots on ordinary turn
+start. The owning terminal can pin the already verified local selection under
+the same exact grant checks as 0.172.0. The isolated navigation fixture checks
+the pin and the grants, lineage, callbacks and receipts through `/new`,
+`/clear` and owned `/resume`. Private ask and one-shot fixtures check fresh
+and replayed requests with zero tool declarations using synthetic login data.
+The private model catalog keeps the same entries with the 0.173.0 stamp.
+
+Codex enables MCP connection sharing by default and can enforce refreshed
+Guardian requirements on running threads. Live MCP sharing, external
+approval services and daemon recovery remain outside this check.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other

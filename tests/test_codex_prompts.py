@@ -744,7 +744,9 @@ class PromptRelayTest(unittest.TestCase):
                                       ('0.171.0', '0.171.0', True), ('0.171.0', '0.170.0', False),
                                       ('0.170.0', '0.171.0', False), ('0.170.1', '0.170.1', False),
                                       ('0.172.0', '0.172.0', True), ('0.172.0', '0.171.0', False),
-                                      ('0.171.0', '0.172.0', False), ('0.172.1', '0.172.1', False),
+                                      ('0.171.0', '0.172.0', False), ('0.173.0', '0.173.0', True),
+                                      ('0.173.0', '0.172.0', False), ('0.172.0', '0.173.0', False),
+                                      ('0.173.1', '0.173.1', False), ('0.172.1', '0.172.1', False),
                                       ('0.171.1', '0.171.1', False)):
             with self.subTest(prompt_versions=(cli, daemon)):
                 self.assertEqual(prompts.available(replace(self.session,
@@ -934,6 +936,25 @@ class PromptRelayTest(unittest.TestCase):
                             self.assertIsNone(case.relay.claim(candidate))
                     finally:
                         case.doCleanups()
+
+    def test_resume_replay_after_turn_start_requires_a_successful_reply(self):
+        """A replayed prompt can follow the new turn reply, while review still has no normal-turn proof."""
+        for wire, reply, answerable in (
+                ('early-replay', None, False),
+                ('normal-turn', {'result': {'turn': {'id': 'normal'}}}, True),
+                ('active-review', {'error': {'code': -32603, 'message': 'ActiveTurnNotSteerable { turn_kind: Review }'}},
+                 False)):
+            with self.subTest(wire=wire):
+                self.relay = prompts.Relay(self.connection, {'agent_directory': str(self.directory),
+                                                            'launch_id': self.launch})
+                if reply is not None:
+                    self.relay.observe('outgoing', {'id': 90, 'method': 'turn/start',
+                                                    'params': {'threadId': self.native}})
+                    self.relay.observe('incoming', {'id': 90, **reply})
+                id = self.request(wire=wire, turnId='retained-turn')
+                [listed] = prompts.catalog(self.session).value['prompts']
+                self.assertEqual((listed['id'], listed['answerable']), (id, answerable))
+                self.assertEqual(bool(listed['choices']), answerable)
 
     def test_review_intervals_and_mid_turn_rejoins_never_authorize_child_prompts(self):
         """Inline review forwards child requests through the primary, so a matching thread ID alone is insufficient."""
