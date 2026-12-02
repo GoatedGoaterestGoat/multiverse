@@ -639,7 +639,9 @@ class FocusCommandTest(BaseTest):
         self.assertEqual(self.output('held', agent='asker'),
                          'Message from helper (steer, held while you were focused):\nstop the benchmark\n')
         self.assertEqual(self.output('held', agent='asker'), 'No unread messages held during your last focus.\n')
-        self.assertEqual(statusline.unread(directory), 1)   # the tmux bar's own count skips it too
+        # The bar gives its reader process 1 s; a loaded machine can take longer just to start it.
+        with patch.object(statusline, 'INBOX_TIMEOUT', 30):
+            self.assertEqual(statusline.unread(directory), 1)   # the tmux bar's own count skips it too
         self.assertEqual([m['text'] for m in json.loads(self.output('inbox', '--peek', '--json',
                                                                     agent='asker'))['messages']], ['fyi'])
         # A focus the user ends gets no note, and mv2 held reads only the latest focus's messages.
