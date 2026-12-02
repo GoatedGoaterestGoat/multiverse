@@ -557,13 +557,15 @@ class AbandonedCallsTest(Fixture):
         host._abandoned.clear()
         self.addCleanup(host._abandoned.clear)
         with mock.patch.object(host, "HANDLER_SECONDS", 0.1):
-            self.module.SLEEP["seconds"] = 0.4  # slow, but it returns
+            held = self.module.HOLD["test"] = threading.Event()  # slow: its calls return once this is set
             self.emit(self.root, 2)
             self.assertTrue(self.deliver_until(lambda: host._read_cursor(self.root, "pair") == 2))
             self.assertEqual(len(host._abandoned), 2)  # both given up on while still running
-            time.sleep(0.6)  # both calls have returned by now
+            held.set()
+            end = time.monotonic() + 10
+            while any(loader.still_running(*item) for item in host._abandoned) and time.monotonic() < end:
+                time.sleep(0.01)
             self.assertEqual([item for item in host._abandoned if loader.still_running(*item)], [])
-            self.module.SLEEP["seconds"] = 0.0
             self.module.HOLD["test"] = threading.Event()  # now calls that never return
             for index in range(2):
                 events.emit(self.root, "agent.status", {"id": "a", "name": "w"}, data={"to": str(index)})
