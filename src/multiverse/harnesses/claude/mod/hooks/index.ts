@@ -1099,7 +1099,11 @@ export const register: Register = (on) => {
     // with source resume as a resumed launch starts (every wake, every mv2 resume), before the mod knows its
     // conversation or naming the one it knows: nothing moves, and the turn state, the wake's startup marker with it,
     // must stay as session.start leaves it.
-    if (e.source !== "clear" && (sessionId === undefined || !e.session_id || e.session_id === sessionId)) return result
+    if (e.source !== "clear" && (sessionId === undefined || !e.session_id)) return result
+    // The conversation the mod is already in: nothing moves. A wake's own start names it, and so does a start heard
+    // again, which Claude 2.1.334 sends a plugin that finished loading late. Taken as a switch, it would report the rows
+    // of a call that hasn't started yet, and the call's start would then lose its input.
+    if (sessionId !== undefined && e.session_id === sessionId) return result
     const previous = sessionId
     storedSwitchedFrom(previous)
     if (previous !== undefined) quietFlush($, previous, true)  // the old conversation's rows go before its move
