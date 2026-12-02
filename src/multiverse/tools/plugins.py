@@ -292,7 +292,7 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
                 "changed": sorted(changes), "unchecked": unchecked}
     # This universe's own copy, even when another source has a plugin of that name: while untrusted it hides
     # nothing, so looking the name up would find the other one.
-    copy = plugins.universe_copy(root, name)
+    copy, approved = plugins.universe_copy(root, name), None
     if copy is None:
         found = plugins.entry(root, name)
         from ..plugins import installer, registry
@@ -300,7 +300,15 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
         # A folder the universe records for this plugin runs at its pinned content in every process, so an edit is
         # approved here: that folder, whichever copy this process finds first.
         recorded = registry.read(root).get(name, {}).get("directory")
-        if (record is None or record["placement"] != "personal") and recorded is None:
+        # A folder found by path runs only at its approved content in every universe once one has turned it on, so its
+        # edit is approved here too, by the same saved approval.
+        if plugin_action == "trust" and record is None and recorded is None and found.directory and not registry.shared(
+                found.source, found.directory):
+            folder, pins = Path(found.directory).resolve(), trust.pins_now()
+            if pins is None:
+                raise ValueError(found.problem or f"{trust.user_directory() / trust.FILE} can't be read")
+            approved = folder if str(folder) in pins else None
+        if (record is None or record["placement"] != "personal") and recorded is None and approved is None:
             if plugin_action == "untrust" and found.directory:
                 raise ValueError(f"{name} is a {found.source} plugin, which nothing here trusts by name; to remove "
                                  f"the records mv2 keeps for its folder: mv2 plugins prune "
@@ -312,14 +320,21 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
                              f"disable {name}, or remove it with mv2 plugins remove {name}")
         if plugins.from_agent(root):
             raise ValueError(f"Only the person trusts a plugin: ask them to run mv2 plugins trust {name}")
-        copy = Path(recorded) if recorded is not None and record is None else Path(found.directory).resolve()
+        copy = (Path(recorded) if recorded is not None and record is None else
+                approved if approved is not None else Path(found.directory).resolve())
+        if plugin_action == "trust" and recorded is not None and record is None and not copy.is_dir():
+            # Approving a folder that's gone helps nothing; the plugin's own message names what does.
+            raise ValueError(f"{name} is on here from {copy}, which isn't there" + (
+                f"; to use {found.directory}, a person reviews it, then runs mv2 plugins disable {name} and "
+                f"mv2 plugins enable {name}"
+                if found.directory and Path(found.directory).resolve() != copy else ""))
     if plugin_action == "trust":
-        value = trust.trust(copy)
+        value = trust.trust(copy, exact=approved is not None)  # the very folder whose approval was checked
         after = plugins.entry(root, name)
         overrides = ([source for source, _ in after.shadowed if source != "universe"]
                      if after.source == "universe" and Path(after.directory).resolve() == copy else [])
         return {"name": name, "directory": str(copy), "fingerprint": value, "unreadable": trust.compiled(copy),
-                "overrides": overrides}
+                "overrides": overrides, "everywhere": after.source not in (None, "universe")}
     return {"name": name, "directory": str(copy), "forgotten": trust.forget(copy)}
 
 
@@ -996,8 +1011,10 @@ def text(action, result):
         lines.append(json.dumps(result["values"], indent=2, ensure_ascii=False))
         return "\n".join(lines)
     if action == "trust":
-        text = (f'Trusted this universe\'s copy of {result["name"]} ({result["directory"]}) at its current content '
+        whose = result["name"] if result.get("everywhere") else f'this universe\'s copy of {result["name"]}'
+        text = (f'Trusted {whose} ({result["directory"]}) at its current content '
                 f'({result["fingerprint"][:19]}…). Any change needs trust again.'
+                + (" This counts in every universe that uses this folder." if result.get("everywhere") else "")
                 + "".join(f' It now overrides the {source} {result["name"]}.' for source in result.get("overrides", [])))
         if result.get("unreadable"):
             text += ("\n! It ships code you cannot read as source, which runs with your permissions: "

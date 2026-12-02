@@ -283,6 +283,20 @@ def _recorded(root, directory, name=None, source=None, pinned=None):
     return paths is None or folder in paths
 
 
+def _recorded_elsewhere(root, name, directory):
+    """The folder the universe records for this plugin name, when `directory` isn't that folder; else None."""
+    from . import registry
+    from .installer import entry_path
+    recorded = (registry.known(root) or {}).get(name, {}).get("directory") if root is not None else None
+    if recorded is None:
+        return None
+    try:
+        spellings = {str(Path(directory).resolve()), os.path.abspath(directory), str(entry_path(directory))}
+    except (OSError, RuntimeError):
+        spellings = {os.path.abspath(directory)}
+    return None if recorded in spellings else recorded
+
+
 def _unreadable_registry(root, source):
     """For a plugin of a source another process may lack, verified because the universe's registry can't be read
     (nothing proves it isn't recorded): that file, else None. Trust is no remedy there: mv2 plugins trust refuses a
@@ -779,6 +793,13 @@ def _entry(root, name, on, source, directory, found, shadowed, fingerprint=None,
             if unreadable is not None:
                 entry.problem = f"{where} can't run while {unreadable} can't be read; fix it, or remove it and list " \
                                 f"the plugins again"
+                return entry
+            elsewhere = _recorded_elsewhere(root, name, directory)
+            if elsewhere is not None:
+                # Trust would approve the recorded folder, not this one: a plugin that's on moves by going off first.
+                entry.problem = (f"{name} is on here from {elsewhere}, and {directory} is another folder; to use it, a "
+                                 f"person reviews it, then runs mv2 plugins disable {name} and mv2 plugins enable "
+                                 f"{name}")
                 return entry
             entry.problem = (f"{where}, which changed since it was trusted" if trusted == "changed" else
                              f"{where}, which isn't trusted") + f"; review it, then run mv2 plugins trust {name}"

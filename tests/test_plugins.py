@@ -180,6 +180,149 @@ class DiscoveryTest(PluginTestCase):
 
 
 class RegistryTest(PluginTestCase):
+    def test_the_command_a_held_back_plugin_names_works(self):
+        """Whatever keeps a plugin found by path from running, the commands its message names make it run, for the
+        person only, and nothing else does: mv2 told people to run a trust command that refused, or that approved a
+        folder no longer there and said it worked, and both looked like a fault of the plugin."""
+        import re
+        from multiverse.plugins import registry
+        home, other = self.work / "dev", self.work / "elsewhere"
+        second = self.subverse("second")
+
+        def edit(folder, text):
+            (folder / "plugin.py").write_text(f"def register(mv): pass  # {text}\n")
+            loader.reset()
+
+        def state(root):
+            loader.reset()
+            return next(found for found in plugins.entries(root) if found.name == "relay")
+
+        def on_here(root):
+            plugins.set_enabled(root, "relay", True)
+
+        def edited_elsewhere():  # on in the other universe, and edited: this one only finds it by its path
+            on_here(second)
+            edit(home / "relay", "edited")
+
+        def edited_here():
+            on_here(self.root)
+            edit(home / "relay", "edited")
+
+        def gone():  # turned on from a folder that's gone; the path now names another plugin of that name
+            on_here(self.root)
+            self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass  # other\n"},
+                              where=other)
+            (home / "relay").rename(self.work / "gone")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+
+        def relinked():  # the recorded folder is now a link to another
+            on_here(self.root)
+            self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass  # other\n"},
+                              where=other)
+            (home / "relay").rename(self.work / "gone")
+            (home / "relay").symlink_to(other / "relay", target_is_directory=True)
+
+        rows = {"edited after another universe turned it on": (edited_elsewhere, ["trust"]),
+                "edited after this universe turned it on": (edited_here, ["trust"]),
+                "turned on from a folder that's gone": (gone, ["disable", "enable"]),
+                "its folder replaced by a link": (relinked, ["trust"])}
+        for label, (prepare, commands) in rows.items():
+            for agent in (True, False):
+                with self.subTest(label, agent=agent), mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                    self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"},
+                                      where=home)
+                    loader.reset()
+                    prepare()
+                    held = state(self.root)
+                    self.assertIn(held.state, ("changed", "untrusted"), held.problem)
+                    named = re.findall(r"mv2 plugins (\w+) relay", held.problem)
+                    self.assertEqual(named, commands, held.problem)
+                    if agent and named == ["trust"]:
+                        before = (trust.user_directory() / trust.FILE).read_text()
+                        with mock.patch.object(plugins, "from_agent", return_value=True), \
+                                self.assertRaisesRegex(ValueError, "Only the person trusts a plugin"):
+                            tool.run(self.root, plugin_action="trust", name="relay")
+                        self.assertEqual((trust.user_directory() / trust.FILE).read_text(), before)
+                        self.assertEqual(state(self.root).state, held.state)
+                    elif agent:  # an agent may turn a plugin on, at its least access: the message asks for a person
+                        self.assertIn("a person reviews it", held.problem)
+                        with self.assertRaisesRegex(ValueError, "isn't there.*a person reviews it"):
+                            tool.run(self.root, plugin_action="trust", name="relay")
+                    else:
+                        for command in named:
+                            said = tool.text(command, tool.run(self.root, plugin_action=command, name="relay")) \
+                                if command == "trust" else tool.run(self.root, plugin_action=command, name="relay")
+                        if named == ["trust"]:  # the one approval counts wherever that folder is used
+                            self.assertIn("This counts in every universe that uses this folder.", said)
+                        if not plugins.entry(self.root, "relay").on:
+                            on_here(self.root)
+                        found = state(self.root)
+                        self.assertIn(found.state, ("on", "loaded", "loading"), found.problem)
+                        self.assertEqual(Path(found.directory).resolve(), Path(held.directory).resolve())
+                        edit(Path(held.directory), "edited again")  # approved once: another edit waits again
+                        self.assertEqual(state(self.root).state, "changed")
+                for root in (self.root, second):
+                    config.set_enabled(root, "relay", False)
+                    registry.path(root).unlink(missing_ok=True)
+                (trust.user_directory() / trust.FILE).unlink(missing_ok=True)
+                for path in (home / "relay", other / "relay", self.work / "gone"):
+                    path.unlink() if path.is_symlink() else shutil.rmtree(path, ignore_errors=True)
+                loader.reset()
+        with self.subTest("trust never approves a folder that isn't there, or one nothing holds back"):
+            with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"}, where=home)
+                loader.reset()
+                with self.assertRaisesRegex(ValueError, "isn't there"):
+                    trust.trust(self.work / "nothing")
+                with self.assertRaisesRegex(ValueError, "only plugins in a universe's plugins/ need trust"):
+                    tool.run(self.root, plugin_action="trust", name="relay")
+                self.assertFalse((trust.user_directory() / trust.FILE).exists())
+        with self.subTest("a personal plugin with a saved approval: every process finds it alike, so trust refuses"):
+            personal = self.write_plugin("mine", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"},
+                                         where=trust.user_directory() / "plugins")
+            trust.trust(personal)
+            before = (trust.user_directory() / trust.FILE).read_text()
+            (personal / "plugin.py").write_text("def register(mv): pass  # edited\n")
+            loader.reset()
+            with self.assertRaisesRegex(ValueError, "only plugins in a universe's plugins/ need trust"):
+                tool.run(self.root, plugin_action="trust", name="mine")
+            self.assertEqual((trust.user_directory() / trust.FILE).read_text(), before)
+            (trust.user_directory() / trust.FILE).unlink()
+        with self.subTest("the folder approved is the one that was checked"):
+            with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                on_here(second)
+                edit(home / "relay", "edited")
+                moved = self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "x = 1\n"}, where=other)
+                real, swapped = tool.plugins.from_agent, []
+
+                def swap(root):  # between the check and the approval, the entry is put in place of another folder
+                    (home / "relay").rename(self.work / "gone")
+                    (home / "relay").symlink_to(moved, target_is_directory=True)
+                    swapped.append(True)
+                    return real(root)
+                with mock.patch.object(tool.plugins, "from_agent", side_effect=swap):
+                    with self.assertRaisesRegex(ValueError, "isn't there|another folder"):
+                        tool.run(self.root, plugin_action="trust", name="relay")
+                self.assertEqual(swapped, [True])
+                self.assertNotIn(str(moved.resolve()), trust.pins_now())
+                config.set_enabled(second, "relay", False)
+                registry.path(second).unlink(missing_ok=True)
+                (trust.user_directory() / trust.FILE).unlink(missing_ok=True)
+                (home / "relay").unlink()
+                for folder in (moved, self.work / "gone"):
+                    shutil.rmtree(folder)
+                self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"}, where=home)
+                loader.reset()
+        with self.subTest("with approvals that can't be read, no command is named that can't help"):
+            with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                (trust.user_directory() / trust.FILE).write_text("{")
+                held = state(self.root)
+                self.assertNotIn("mv2 plugins trust relay", held.problem)
+                with self.assertRaisesRegex((ValueError, OSError), trust.FILE):
+                    tool.run(self.root, plugin_action="trust", name="relay")
+                self.assertEqual((trust.user_directory() / trust.FILE).read_text(), "{")
+                (trust.user_directory() / trust.FILE).unlink()
+
     def test_a_trust_map_that_isnt_there_pins_nothing(self):
         """A missing trusted-plugins.json is no pins, though its lock stays (untrust leaves one): read as unsure, every
         path plugin was stuck untrusted with a remedy that refuses, and the plugin host held back every event."""

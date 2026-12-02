@@ -508,9 +508,14 @@ def verify(directory):
     return ("trusted", value) if record.get("fingerprint") == value else ("changed", None)
 
 
-def trust(directory):
-    """Trust the plugin at `directory` as it is now; returns its fingerprint."""
-    directory = Path(directory).resolve()
+def trust(directory, *, exact=False):
+    """Trust the plugin at `directory` as it is now; returns its fingerprint. Raises ValueError when it isn't there,
+    or with `exact` when it now leads to another folder than the one named."""
+    named, directory = directory, Path(directory).resolve()
+    if exact and str(directory) != str(named):
+        raise ValueError(f"{named} now leads to another folder, {directory}, so nothing was trusted")
+    if not directory.is_dir():
+        raise ValueError(f"{directory} isn't there, so nothing was trusted")
     before = signature(directory)
     value, raw = fingerprint_with(directory)
     if signature(directory) == before:
