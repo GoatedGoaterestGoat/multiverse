@@ -306,6 +306,17 @@ def doctor(root, universe_for):
     return found_problems
 
 
+def _settled(root, current, seen):
+    """(entries, names of those loading) that belong together. `seen` is loader.generation() from before `current` was
+    read: a load that ended since reads as neither loading nor ended, so they are read again."""
+    for tries in range(10):  # loads that keep ending never hold a list up
+        running = {found.name for found in current if found.usable and found.loaded is None and loader.loading(found)}
+        now = loader.generation()
+        if now == seen or tries == 9:
+            return current, running
+        seen, current = now, entries(root)
+
+
 def listing(root, wait=loader.REFRESH_WAIT):
     """Every plugin this universe sees, for `mv2 plugins` and the dashboard's Plugins screen.
 
@@ -317,6 +328,7 @@ def listing(root, wait=loader.REFRESH_WAIT):
     check refuses reads `unusable` here as it does in doctor. A plugin that is off is never imported here; its
     own settings screen or fields (settings `own_view`) come from settings_view(), on request."""
     from . import host, installer, registry
+    seen = loader.generation()
     current, started = entries(root), set()
     if _record(root, current):  # before anything loads: a path plugin first pinned here runs from its pinned copy
         current = entries(root)
@@ -347,7 +359,9 @@ def listing(root, wait=loader.REFRESH_WAIT):
         except PluginError:
             pass  # its entry says why
     if checks:
+        seen = loader.generation()
         current = entries(root)
+    current, running = _settled(root, current, seen)
     recent = loader.errors()
     stopped = host.left_stopped(root)
     from . import packages
@@ -355,7 +369,7 @@ def listing(root, wait=loader.REFRESH_WAIT):
     result = []
     for found in current:
         manifest = found.manifest
-        state = "loading" if found.usable and found.loaded is None and loader.loading(found) else found.state
+        state = "loading" if found.name in running else found.state
         problem, waiting = found.problem, _waiting_old_file(root, found)
         if waiting and found.on and state in ("on", "loaded", "loading"):
             # The plugin's real settings wait in its old file: it is off here until that is converted (compaction

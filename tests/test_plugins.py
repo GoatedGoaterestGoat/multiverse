@@ -1641,6 +1641,47 @@ class SettingsTest(PluginTestCase):
 
 
 class LoadingTest(PluginTestCase):
+    def test_a_load_that_ends_while_the_plugins_are_listed_is_never_read_as_on(self):
+        """The list reads a plugin's state, then whether it is loading; a load that ended in between read as plain "on",
+        as if it had never failed, or had not been loaded. It shows only on a busy machine."""
+        real, read = loader.loading, plugins.entries
+
+        def ended(found):
+            until = time.monotonic() + 20
+            while real(found) and time.monotonic() < until:
+                time.sleep(0.01)
+            return real(found)
+
+        def ends_after(root):
+            found = read(root)
+            for entry in found:
+                ended(entry)
+            return found
+
+        def state(name):
+            return {item["name"]: item["state"] for item in plugins.listing(self.root)}[name]
+
+        for when, patch in (("as it is asked about", (loader, "loading", ended)),
+                            ("just after the states are read", (plugins, "entries", ends_after))):
+            for end, ending in (("failed", "raise RuntimeError('broken')"), ("loaded", "def register(mv): pass")):
+                with self.subTest(end, when=when):
+                    name = f"{end}-{patch[1]}"
+                    self.write_plugin(name, {"module": "plugin", "extends": ["dashboard.action"]},
+                                      {"plugin.py": "import time\ntime.sleep(1)\n" + ending + "\n"})
+                    self.enable(name)
+                    loader.active(self.root, wait=0)
+                    self.assertEqual(state(name), "loading")
+                    with mock.patch.object(*patch):
+                        self.assertEqual(state(name), end)
+        with self.subTest("nothing is read again when no load ended"), mock.patch.object(
+                plugins, "entries", side_effect=read) as reads:
+            plugins.listing(self.root)
+            self.assertEqual(reads.call_count, 1)
+        with self.subTest("loads that keep ending never hold the list up"), mock.patch.object(
+                loader, "generation", side_effect=range(1000)) as asked:
+            self.assertTrue(plugins.listing(self.root))
+            self.assertLess(asked.call_count, 20)
+
     def test_bootstrap_lines_are_bounded(self):
         """A plugin's bootstrap lines are bounded in count and length and refused if they hold any line separator;
         a break goes unnoticed because the extra text silently enters every agent's bootstrap, costing context or
