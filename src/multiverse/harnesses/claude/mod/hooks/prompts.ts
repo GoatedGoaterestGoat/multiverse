@@ -14,7 +14,9 @@ import { PRUNE_EVERY, prune, remove } from './prune'
 
 export const FOLDER = 'claude-prompts'
 const SCHEMA = 1
-// A wait looks for the answer and the prompt's own file every 0.2 s for a minute; the hook then looks again.
+// A wait looks for the answer and the prompt's own file every 0.2 s for a minute; the hook then looks again. On a busy
+// machine those pauses run long, so a wait is stopped at WAIT_LIMIT_MS, and the hook looks again then too.
+const WAIT_LIMIT_MS = 75000
 const WAITER = 'i=0; while [ $i -lt 300 ]; do [ -f "$1" ] && exit 0; [ -f "$2" ] || exit 2; sleep 0.2; i=$((i+1)); done; exit 1'
 const DETAIL_LIMIT = 65536
 // End records answer outcomes, a late answer's "already answered" included: they are kept as prune.ts keeps the
@@ -367,9 +369,12 @@ async function wait($: EngineInterface, prompt: Open, signal: AbortSignal | unde
   const base = `${prompt.folder}/${prompt.id}`
   while (open.get(prompt.id) === prompt) {
     let code: number
+    const began = await $.clock.now()
     try {
-      code = (await $.process.run(['/bin/sh', '-c', WAITER, 'sh', prompt.answer, `${base}.json`], { timeoutMs: 75000 })).exitCode
+      code = (await $.process.run(['/bin/sh', '-c', WAITER, 'sh', prompt.answer, `${base}.json`], { timeoutMs: WAIT_LIMIT_MS })).exitCode
     } catch {
+      // Claude ends a wait at its limit with an error too, as an Esc does: the dialog is still open, so hold it again.
+      if (!signal?.aborted && await $.clock.now() - began >= WAIT_LIMIT_MS) continue
       // Esc ends the hook's dispatch and kills its wait: nothing is shown for it.
       await end($, prompt, { how: 'closed', cause: 'interrupted' })
       return undefined

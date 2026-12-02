@@ -3,7 +3,7 @@
 // wait process, which ends when its answer file appears or its prompt file goes, or throws when the test presses Esc.
 import type { On } from 'claude-code'
 import { describe, expect, mock, onTestEnd, test } from './kit'
-import { closedOutcome, suggestionMeaning } from '../hooks/prompts'
+import { closedOutcome, hold, suggestionMeaning } from '../hooks/prompts'
 
 const FOLDER = '/agent/claude-prompts'
 const ID = /^\/agent\/claude-prompts\/([0-9a-f-]{36})\.json$/
@@ -35,6 +35,7 @@ function world(on: On, options: Options = {}) {
   const waiters: (() => void)[] = []
   const touch = () => { for (const wake of waiters.splice(0)) wake() }
   let escaped = false
+  let expired = false  // the next wait ends at its time limit
   // What the permission check answers; the kit's own tool.call runs it too.
   const check = { decision: 'ask' }
   const lost = { left: options.lose ?? 0, taken: 0 }
@@ -106,6 +107,7 @@ function world(on: On, options: Options = {}) {
       try {
         for (;;) {
           if (escaped) throw new Error('$.process.run(/bin/sh) aborted')
+          if (expired) { expired = false; throw new Error('$.process.run(/bin/sh) aborted: still running after 75000ms') }
           if (files.has(answer)) return ok(0)
           if (!files.has(prompt)) return ok(2)
           await new Promise<void>((wake) => waiters.push(wake))
@@ -138,6 +140,7 @@ function world(on: On, options: Options = {}) {
       touch()
     },
     escape: () => { escaped = true; touch() },
+    expire: async () => { await clock.advance(75000); expired = true; touch() },
     // Until the mod has published a prompt (or written its end record).
     until: async (test: () => boolean) => { for (let i = 0; i < 200 && !test(); i++) await new Promise<void>((wake) => { waiters.push(wake); void clock.settle().then(wake) }) },
   }
@@ -278,6 +281,56 @@ describe('prompts for mv2', () => {
     w.escape()
     expect(await second).toEqual({})
     expect(w.ended(id)).toMatchObject({ how: 'closed', cause: 'interrupted' })
+  })
+
+  // A busy machine stretches the wait past its limit, which Claude ends with an error, as it does on Esc. Taken for an
+  // Esc, the prompt is dropped while its dialog is still open, and nobody can answer it through mv2 (seen live).
+  test('a wait that runs out of time holds the prompt again, and an Esc after it still closes it', async ($, on) => {
+    const w = world(on)
+    const held = ask($, 'Bash', BASH, SESSION)
+    await w.until(() => w.published().length === 1)
+    const id = w.published()[0] ?? ''
+    await w.expire()
+    await w.clock.settle()
+    expect(w.published()).toEqual([id])
+    expect(w.ended(id)).toBe(null)
+    w.answer(id, { choice: 'allow' })
+    expect(await held).toMatchObject({ decision: { behavior: 'allow' } })
+    const second = ask($, 'Bash', BASH, SESSION)
+    await w.until(() => w.published().length === 1 && w.published()[0] !== id)
+    const next = w.published()[0] ?? ''
+    await w.expire()
+    await w.clock.settle()
+    w.escape()
+    expect(await second).toEqual({})
+    expect(w.ended(next)).toMatchObject({ how: 'closed', cause: 'interrupted' })
+  })
+
+  test('a wait that reaches its limit after its hook was cancelled closes the prompt', async () => {
+    // Called with a stand-in engine: the kit can't cancel a hook.
+    const cancel = new AbortController()
+    const files = new Map<string, string>()
+    let at = 0
+    let waits = 0
+    const engine = {
+      env: { get: async (name: string) => ({ MV2_AGENT_DIR: '/agent', MV2_LAUNCH_ID: 'launch-1' } as Record<string, string>)[name] },
+      clock: { now: async () => at },
+      session: { version: async () => ({ version: '2.1.334' }) },
+      fs: { write: async (path: string, text: string) => { files.set(path, text) }, list: async () => [],
+        read: async () => { throw new Error('no such file') }, stat: async () => ({ size: 0 }) },
+      process: { run: async (argv: string[]) => {
+        if (argv[0] !== '/bin/sh') return { exitCode: 0 }
+        if (++waits > 3) throw new Error('waited again')  // in no time at all, so a retry without end stops here
+        at += 75000
+        cancel.abort()
+        throw new Error('$.process.run(/bin/sh) aborted: still running after 75000ms')
+      } },
+    }
+    const below = {}
+    expect(await hold(engine as never, { tool_name: 'Bash', tool_input: BASH, session_id: 's1' }, below, { toolUseId: 'toolu_1', key: 'k' },
+      cancel.signal, () => {})).toBe(below)
+    const ended = [...files].find(([path]) => path.endsWith('.end.json'))
+    expect([waits, JSON.parse(ended?.[1] ?? 'null')]).toMatchObject([1, { how: 'closed', cause: 'interrupted' }])
   })
 
   test('an answer core removed before the mod took it is never acted on', async ($, on) => {
