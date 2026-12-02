@@ -46,6 +46,7 @@ from . import transcripts as agy_transcripts
 
 
 MIN_BRIDGE_VERSION = (1, 5, 17)  # hook injectSteps (PreInvocation/PostInvocation userMessage) proven here
+MIN_RELATIVE_SANDBOX_DENY_VERSION = (1, 5, 22)  # workspace-relative permissions.deny enforced in OS sandbox here
 BRIDGE = agy_bridge.BRIDGE
 MODES = {'steer': 'steer', 'follow-up': 'follow-up'}
 LAUNCH_ONLY = 'This agent is launch-only'
@@ -513,13 +514,37 @@ def _is_valid_sandbox_file_path(path_str: str) -> bool:
 
 
 def _is_valid_ask_file_path(path_str: str) -> bool:
-    """True when `path_str` is a non-glob path enforced by Antigravity 1.5.16's `permissions.ask` matcher."""
+    """True when `path_str` is a non-glob path enforced by Antigravity's `permissions.ask` matcher."""
     if not path_str or '\x00' in path_str or '\n' in path_str or '\r' in path_str:
         return False
     if path_str.startswith(('~', '$')):
         return False
     if any(ch in path_str for ch in _GLOB_CHARS):
         return False
+    return True
+
+
+def _is_valid_relative_sandbox_deny_path(path_str: str, workspace: Path | None) -> bool:
+    """True when `path_str` is an absolute or clean workspace-relative non-glob, non-symlink path (agy >= 1.5.22)."""
+    if not _is_valid_ask_file_path(path_str):
+        return False
+    if os.path.isabs(path_str):
+        return True
+    parts = Path(path_str).parts
+    if not parts or '..' in parts:
+        return False
+    if workspace is None:
+        return False
+    cur = workspace
+    for part in parts:
+        if part in ('', '.'):
+            continue
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return False
+        except OSError:
+            return False
     return True
 
 
@@ -1166,6 +1191,7 @@ def _format_permission_refusal(
     *,
     sandbox_on: bool = True,
     expand_tilde: bool = True,
+    relative_deny_ok: bool = False,
 ) -> str:
     """Build an actionable LaunchRefused reason naming each unsupported deny/ask rule and its source file."""
     unique = list(dict.fromkeys(refused))
@@ -1177,24 +1203,30 @@ def _format_permission_refusal(
     )
     tilde_hint = '' if expand_tilde else ' (and no unexpanded ~ in launch-only mode)'
     if has_deny and sandbox_on:
-        deny_part = (
-            f'Antigravity 1.5.16 needs an absolute path with no glob{tilde_hint} for permissions.deny '
-            '(its OS sandbox rejects non-absolute or globbed deny rules and fails every sandboxed command)'
-        )
+        if relative_deny_ok:
+            deny_part = (
+                f'Antigravity needs an absolute or workspace-relative path with no glob or symlink{tilde_hint} '
+                'for permissions.deny (its OS sandbox ignores globbed deny rules, and mv2 refuses symlink or .. deny paths)'
+            )
+        else:
+            deny_part = (
+                f'Antigravity 1.5.16 needs an absolute path with no glob{tilde_hint} for permissions.deny '
+                '(its OS sandbox rejects non-absolute or globbed deny rules and fails every sandboxed command)'
+            )
         lead = f'{deny_part} and a non-glob path for permissions.ask' if has_ask else deny_part
     elif has_deny and has_ask:
         lead = (
-            f'Antigravity 1.5.16 ignores globs and unexpandable paths{tilde_hint} in permissions.deny and '
+            f'Antigravity ignores globs and unexpandable paths{tilde_hint} in permissions.deny and '
             'permissions.ask (use an absolute or workspace-relative path with no glob)'
         )
     elif has_deny:
         lead = (
-            f'Antigravity 1.5.16 ignores globs and unexpandable paths{tilde_hint} in permissions.deny '
+            f'Antigravity ignores globs and unexpandable paths{tilde_hint} in permissions.deny '
             '(use an absolute or workspace-relative path with no glob)'
         )
     else:
         lead = (
-            f'Antigravity 1.5.16 ignores globs and unexpandable paths{tilde_hint} in permissions.ask '
+            f'Antigravity ignores globs and unexpandable paths{tilde_hint} in permissions.ask '
             '(use an absolute or workspace-relative path with no glob)'
         )
     return (
@@ -1218,6 +1250,7 @@ def _process_person_rule(
     extra_sensitive: Sequence[Path] | None,
     sandbox_on: bool = True,
     expand_tilde: bool = True,
+    relative_deny_ok: bool = False,
 ) -> str | None:
     """Expand leading `~` / `~/` (when bridged); enforce allow drops, personal ignores, and deny/harness-ask refusals."""
     prepared = _prepare_permission_rule(item, home_dir, expand_tilde=expand_tilde)
@@ -1242,13 +1275,20 @@ def _process_person_rule(
         return rule_text
     if key == 'deny':
         if sandbox_on:
-            # With exebox on, plain agy 1.5.16 rejects any non-absolute or globbed deny rule from personal or --settings.
+            # With exebox on, agy < 1.5.22 rejects non-absolute or globbed deny rules; agy >= 1.5.22 enforces
+            # workspace-relative non-glob non-symlink deny rules in both file tools and sandboxed shell commands
+            # while still ignoring globs and symlinks.
             if prepared is None:
                 if refused is not None:
                     refused.append(('permissions.deny', item, source))
                 return None
             rule_text, file_path, is_file_rule = prepared
-            if is_file_rule and (file_path is None or not _is_valid_sandbox_file_path(file_path)):
+            valid_deny = (
+                _is_valid_relative_sandbox_deny_path(file_path, workspace)
+                if relative_deny_ok
+                else _is_valid_sandbox_file_path(file_path)
+            ) if file_path is not None else False
+            if is_file_rule and not valid_deny:
                 if refused is not None:
                     refused.append(('permissions.deny', item, source))
                 return None
@@ -1271,7 +1311,7 @@ def _process_person_rule(
                 refused.append(('permissions.deny', item, source))
             return None
         return rule_text
-    # key == 'ask': plain Antigravity 1.5.16 enforces absolute and workspace-relative non-glob ask rules without
+    # key == 'ask': Antigravity enforces absolute and workspace-relative non-glob ask rules without
     # passing ask to exebox, and silently ignores globs / unexpandable / malformed ask rules.
     if prepared is None:
         if from_personal:
@@ -1300,6 +1340,7 @@ def _validate_plain_permissions(
     sandbox_on: bool,
     personal_source: str,
     override_source: str,
+    relative_deny_ok: bool = False,
 ) -> None:
     """Refuse launch-only (`plain`) launches when personal or harness `--settings` deny/ask rules would cripple or fail."""
     refused: list[tuple[str, str, str]] = []
@@ -1313,6 +1354,7 @@ def _validate_plain_permissions(
                         workspace=workspace, dropped=None, invalid=None,
                         ignored_personal=None, refused=refused, extra_sensitive=None,
                         sandbox_on=sandbox_on, expand_tilde=False,
+                        relative_deny_ok=relative_deny_ok,
                     )
     if isinstance(override, Mapping):
         for key in ('deny', 'ask'):
@@ -1325,9 +1367,12 @@ def _validate_plain_permissions(
                             workspace=workspace, dropped=None, invalid=None,
                             ignored_personal=None, refused=refused, extra_sensitive=None,
                             sandbox_on=sandbox_on, expand_tilde=False,
+                            relative_deny_ok=relative_deny_ok,
                         )
     if refused:
-        raise LaunchRefused(_format_permission_refusal(refused, sandbox_on=sandbox_on, expand_tilde=False))
+        raise LaunchRefused(_format_permission_refusal(
+            refused, sandbox_on=sandbox_on, expand_tilde=False, relative_deny_ok=relative_deny_ok,
+        ))
 
 
 def _merge_permissions(personal: Mapping[str, object], override: object, allow_rules: Sequence[str], *,
@@ -1338,14 +1383,15 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                        sandbox_on: bool = True,
                        personal_source: str = '~/.gemini/antigravity-cli/settings.json',
                        override_source: str = 'harness.json --settings',
-                       extra_sensitive: Sequence[Path] | None = None) -> dict | None:
-    """Layer personal, harness `--settings`, and mv2 `allow_rules` with Antigravity 1.5.16 sandbox safety.
+                       extra_sensitive: Sequence[Path] | None = None,
+                       relative_deny_ok: bool = False) -> dict | None:
+    """Layer personal, harness `--settings`, and mv2 `allow_rules` with Antigravity sandbox safety.
 
     Every rule expands leading `~` / `~/` against `home_dir` before exclusion checks run.
     - `allow`: protected credential paths go to `dropped`; unsupported/malformed allow rules go to `invalid`.
-    - `deny`: when `sandbox_on` is True, non-absolute, globbed, unexpandable or malformed deny rules (personal or
-      harness) raise `LaunchRefused` naming each rule and source file, because exebox rejects them and breaks every
-      sandboxed command; when `sandbox_on` is False (`--dangerously-skip-permissions` / `--sandbox=false`), absolute
+    - `deny`: when `sandbox_on` is True, globbed, unexpandable, symlink or malformed deny rules (and non-absolute
+      deny rules when `not relative_deny_ok`, i.e. agy < 1.5.22 or unknown version) raise `LaunchRefused` naming each
+      rule and source file; when `sandbox_on` is False (`--dangerously-skip-permissions` / `--sandbox=false`), absolute
       and workspace-relative non-glob deny rules stay enforced while globbed/unexpandable rules are left out with a
       notice for personal settings and raise `LaunchRefused` for harness `--settings`.
     - `ask`: absolute and workspace-relative non-glob rules stay enforced; globs, unexpandable paths and malformed
@@ -1366,7 +1412,7 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                     item, key, home_dir, source=personal_source, from_personal=True,
                     workspace=workspace, dropped=dropped, invalid=invalid,
                     ignored_personal=ignored_personal, refused=refused, extra_sensitive=extra_sensitive,
-                    sandbox_on=sandbox_on, expand_tilde=True,
+                    sandbox_on=sandbox_on, expand_tilde=True, relative_deny_ok=relative_deny_ok,
                 )
                 if cleaned is not None and cleaned not in kept:
                     kept.append(cleaned)
@@ -1388,7 +1434,7 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                         item, key, home_dir, source=override_source, from_personal=False,
                         workspace=workspace, dropped=dropped, invalid=invalid,
                         ignored_personal=ignored_personal, refused=refused, extra_sensitive=extra_sensitive,
-                        sandbox_on=sandbox_on, expand_tilde=True,
+                        sandbox_on=sandbox_on, expand_tilde=True, relative_deny_ok=relative_deny_ok,
                     )
                     if cleaned is not None and cleaned not in existing:
                         existing.append(cleaned)
@@ -1396,7 +1442,9 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
             else:
                 perms[key] = value
     if refused:
-        raise LaunchRefused(_format_permission_refusal(refused, sandbox_on=sandbox_on, expand_tilde=True))
+        raise LaunchRefused(_format_permission_refusal(
+            refused, sandbox_on=sandbox_on, expand_tilde=True, relative_deny_ok=relative_deny_ok,
+        ))
     if allow_rules:
         allow = list(perms.get('allow') or ())
         for rule in allow_rules:
@@ -1416,7 +1464,8 @@ def _settings_config(base: dict, allow_rules: Sequence[str] = (),
                      sandbox_on: bool = True,
                      personal_source: str = '~/.gemini/antigravity-cli/settings.json',
                      override_source: str = 'harness.json --settings',
-                     extra_sensitive: Sequence[Path] | None = None) -> str:
+                     extra_sensitive: Sequence[Path] | None = None,
+                     relative_deny_ok: bool = False) -> str:
     merged = dict(base)
     merged['statusLine'] = {
         'type': 'command',
@@ -1428,7 +1477,7 @@ def _settings_config(base: dict, allow_rules: Sequence[str] = (),
         home_dir=home_dir, workspace=workspace, dropped=dropped, invalid=invalid,
         ignored_personal=ignored_personal, sandbox_on=sandbox_on,
         personal_source=personal_source, override_source=override_source,
-        extra_sensitive=extra_sensitive,
+        extra_sensitive=extra_sensitive, relative_deny_ok=relative_deny_ok,
     )
     if perms is not None:
         merged['permissions'] = perms
@@ -1709,11 +1758,18 @@ class AgyAdapter(ConfiguredAdapter):
                     personal_permissions = _load_personal_permissions(sandbox_env)
                 except ValueError:
                     personal_permissions = {}
+            has_deny = bool(
+                (isinstance(personal_permissions, Mapping) and personal_permissions.get('deny'))
+                or (isinstance(user_settings.get('permissions'), Mapping) and user_settings['permissions'].get('deny'))
+            )
+            cli_version = agy_version(argv[0], path=exe_path) if (sandbox_on and has_deny) else None
+            relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
             _validate_plain_permissions(
                 personal_permissions, user_settings.get('permissions'),
                 home_dir=home_dir, workspace=workspace_root, sandbox_on=sandbox_on,
                 personal_source=personal_settings_source,
                 override_source=user_settings_sources.get('permissions', 'harness.json --settings'),
+                relative_deny_ok=relative_deny_ok,
             )
             if prompt_arg is not None:
                 argv.append(prompt_arg)
@@ -1730,6 +1786,8 @@ class AgyAdapter(ConfiguredAdapter):
         dropped_rules: list[str] = []
         invalid_rules: list[str] = []
         ignored_personal: list[tuple[str, str]] = []
+        cli_version = agy_version(argv[0], path=exe_path) if sandbox_on else None
+        relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
         launch_files['settings.json'] = _settings_config(
             user_settings, allow_rules, personal_permissions,
             home_dir=home_dir, workspace=workspace_root,
@@ -1738,6 +1796,7 @@ class AgyAdapter(ConfiguredAdapter):
             personal_source=personal_settings_source,
             override_source=user_settings_sources.get('permissions', 'harness.json --settings'),
             extra_sensitive=extra_sensitive,
+            relative_deny_ok=relative_deny_ok,
         )
         if dropped_rules:
             unique_dropped = list(dict.fromkeys(dropped_rules))

@@ -171,7 +171,7 @@ def _classify_row(row: dict, *, turn_open: bool) -> tuple[str, str, str | None, 
         status = str(row.get('status') or '').upper()
         stop = None
         ends_turn = False
-        if status in ('CANCELLED', 'INTERRUPTED'):
+        if status in ('CANCELED', 'CANCELLED', 'INTERRUPTED'):
             stop = 'interrupted'
             ends_turn = True
         elif not has_tools and status == 'DONE':
@@ -260,6 +260,7 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
     turn_open = False
     last_step_index: int | None = None
     last_was_tool_call = False
+    last_was_canceled_tool = False
     offset = 0
     chain = ''
     before_sig = _signature(info)
@@ -317,15 +318,17 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
                 else:
                     step_index = parsed.get('step_index')
                     ref = f'step-{step_index}' if type(step_index) is int and step_index >= 0 else None
-                    # An omitted step index directly after a PLANNER_RESPONSE with tool_calls (an Esc-cancelled
-                    # tool call whose GENERIC step was never logged) ends the prior open turn before the next
-                    # incoming SYSTEM_MESSAGE or hook-injected SYSTEM_SDK USER_INPUT prompt.
+                    # A canceled/interrupted GENERIC tool row (logged since 1.5.22) or an omitted step index
+                    # directly after a PLANNER_RESPONSE with tool_calls (pre-1.5.22 Esc-canceled tool) ends the
+                    # prior open turn only when the next incoming row is a new SYSTEM_MESSAGE or hook-injected
+                    # SYSTEM_SDK USER_INPUT prompt (not if another MODEL row continues the turn).
                     if (turn_open and (
                             parsed.get('type') == 'SYSTEM_MESSAGE'
                             or (parsed.get('type') == 'USER_INPUT' and parsed.get('source') == 'SYSTEM_SDK')
-                    ) and last_was_tool_call
+                    ) and (last_was_canceled_tool or (
+                            last_was_tool_call
                             and type(step_index) is int and last_step_index is not None
-                            and step_index > last_step_index + 1):
+                            and step_index > last_step_index + 1))):
                         turn_open = False
                     created_at = parsed.get('created_at')
                     at = created_at if storage.moment(created_at) is not None else None
@@ -336,6 +339,11 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
                         last_step_index = step_index
                     tools = parsed.get('tool_calls')
                     last_was_tool_call = (kind == 'PLANNER_RESPONSE' and isinstance(tools, list) and len(tools) > 0)
+                    row_status = str(parsed.get('status') or '').upper()
+                    if kind == 'GENERIC' and row_status in ('CANCELED', 'CANCELLED', 'INTERRUPTED'):
+                        last_was_canceled_tool = True
+                    elif kind in ('PLANNER_RESPONSE', 'GENERIC') or label in ('prompt', 'command', 'compaction'):
+                        last_was_canceled_tool = False
                     fact = RowFact(
                         position=position, ref=ref, kind=kind, label=label,
                         source=source, stop=stop, ends_turn=ends_turn,

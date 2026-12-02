@@ -1881,10 +1881,11 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertNotIn('settings.json', auto_bad.launch_files)
         # Even when auto falls back to plain on corrupt personal settings, an invalid harness --settings deny refuses.
         team_settings.write_text(json.dumps({'permissions': {'deny': ['write_file(prod.env)']}}))
-        with self.assertRaises(LaunchRefused) as err_corrupt_plain:
-            AgyAdapter.configured('agy', {'args': ['--settings', str(team_settings)]}).spawn(LaunchContext(
-                'spawn', self._values(task='hi'), environment={'HOME': str(personal_home)},
-            ))
+        with patch.object(agy, 'agy_version', return_value=(1, 5, 21)):
+            with self.assertRaises(LaunchRefused) as err_corrupt_plain:
+                AgyAdapter.configured('agy', {'args': ['--settings', str(team_settings)]}).spawn(LaunchContext(
+                    'spawn', self._values(task='hi'), environment={'HOME': str(personal_home)},
+                ))
         self.assertIn('write_file(prod.env)', str(err_corrupt_plain.exception))
         self.assertIn(str(team_settings), str(err_corrupt_plain.exception))
         with self.assertRaisesRegex(ValueError, 'personal settings'):
@@ -2620,8 +2621,8 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.5.21 catalog version, the subscription models checked on 1.5.21, and the non-subscription models from 1.5.18.
-        self.assertEqual(catalog.version, '1.5.21')
+        # 1.5.22 catalog version, the subscription models checked on 1.5.22, and the non-subscription models from 1.5.18.
+        self.assertEqual(catalog.version, '1.5.22')
         self.assertEqual((by_id['claude-sonnet-4-6'].efforts, by_id['claude-opus-4-6-thinking'].efforts), ((), ()))
         self.assertIn('gemini-4-carbon', by_id)
         self.assertIn('gemini-pro-orchestrator', by_id)
@@ -4004,7 +4005,8 @@ class AgyAdapterUnitTest(BaseTest):
         for ignored_rule in ('write_file(~/docs/*)', 'read_file(~otheruser/docs)', 'read_file($HOME/docs)', 'read_file('):
             self.assertIn(ignored_rule, ask_notices[0])
 
-        # Harness --settings file with unsupported deny and ask rules refuses up front naming every rule and file.
+        # Harness --settings file with unsupported deny and ask rules refuses up front naming every rule and file
+        # (pinned to 1.5.21 where relative deny rules break the sandbox; 1.5.22+ relative deny behavior tested below).
         bad_rules_file = self.work / 'bad-agy-rules.json'
         bad_rules_file.write_text(json.dumps({
             'permissions': {
@@ -4020,80 +4022,115 @@ class AgyAdapterUnitTest(BaseTest):
             },
         }))
         bad_file_adapter = AgyAdapter.configured('agy', {'args': ['--settings', str(bad_rules_file)]})
-        with self.assertRaises(LaunchRefused) as err_file:
-            bad_file_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
-        msg_file = str(err_file.exception)
-        self.assertIn('absolute path with no glob', msg_file)
-        self.assertIn(str(bad_rules_file), msg_file)
-        for bad_rule in (
-            'read_file(~/private/**)', 'write_file(build/**)', 'write_file(.env)',
-            'read_file(~otheruser/.ssh)', 'read_file($HOME/secret)', 'read_file(',
-            'write_file(~/docs/*)', 'read_file(~otheruser/docs)',
-        ):
-            self.assertIn(bad_rule, msg_file)
-
-        # Inline harness.json --settings unsupported deny names harness.json --settings.
-        inline_bad_adapter = AgyAdapter.configured('agy', {'args': [
-            '--settings', '{{"permissions": {{"deny": ["write_file(.env)"]}}}}',
-        ]})
-        with self.assertRaises(LaunchRefused) as err_inline:
-            inline_bad_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
-        self.assertIn('write_file(.env)', str(err_inline.exception))
-        self.assertIn('harness.json --settings', str(err_inline.exception))
-
-        # Personal settings.json unsupported deny refuses (even in auto mode) naming personal settings.json.
-        ag2_personal.write_text(json.dumps({
-            'trustedWorkspaces': [str(self.work.resolve())],
-            'permissions': {'deny': ['read_file(~/private/**)', 'write_file(.env)']},
-        }))
-        personal_deny_adapter = AgyAdapter.configured('agy', {})
-        with self.assertRaises(LaunchRefused) as err_personal:
-            personal_deny_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
-        self.assertIn('read_file(~/private/**)', str(err_personal.exception))
-        self.assertIn('write_file(.env)', str(err_personal.exception))
-        self.assertIn(str(ag2_personal), str(err_personal.exception))
-
-        # Resume also refuses up front with LaunchRefused.
-        ag2_conv = str(uuid4())
-        ag2_conv_dir = ag2_home / '.gemini' / 'antigravity-cli' / 'conversations'
-        ag2_conv_dir.mkdir(parents=True, exist_ok=True)
-        (ag2_conv_dir / f'{ag2_conv}.db').write_bytes(b'SQLite format 3\x00')
-        ag2_agy_home = os.path.realpath(ag2_home / '.gemini' / 'antigravity-cli')
-        ag2_session = SessionHandle(ag2_values['agent_id'], 'agy', str(self.work),
-                                    native_id=ag2_conv, home=ag2_agy_home)
-        with self.assertRaises(LaunchRefused) as err_resume:
-            bad_file_adapter.resume(ag2_session, LaunchContext('resume', ag2_values, environment=ag2_env))
-        self.assertIn('read_file(~/private/**)', str(err_resume.exception))
-        self.assertIn(str(bad_rules_file), str(err_resume.exception))
-
-        # Plain / launch-only path (inbox_bridge: False and too-old-bridge auto fallback) runs the same deny/ask
-        # refusal check before returning (including unexpanded ~/ deny rules, since launch-only writes no launch file).
-        plain_bad_file = AgyAdapter.configured('agy', {'inbox_bridge': False, 'args': ['--settings', str(bad_rules_file)]})
-        with self.assertRaises(LaunchRefused) as err_plain_file:
-            plain_bad_file.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
-        self.assertIn('read_file(~/private/**)', str(err_plain_file.exception))
-        self.assertIn(str(bad_rules_file), str(err_plain_file.exception))
-        plain_personal_only = AgyAdapter.configured('agy', {'inbox_bridge': False})
-        with self.assertRaises(LaunchRefused) as err_plain_personal:
-            plain_personal_only.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
-        self.assertIn('write_file(.env)', str(err_plain_personal.exception))
-        self.assertIn(str(ag2_personal), str(err_plain_personal.exception))
-        tilde_only_file = self.work / 'tilde-deny-rules.json'
-        tilde_only_file.write_text(json.dumps({'permissions': {'deny': ['read_file(~/private)']}}))
-        plain_tilde = AgyAdapter.configured('agy', {'inbox_bridge': False, 'args': ['--settings', str(tilde_only_file)]})
-        ag2_clean_home = self.work / 'ag2-clean-home'
-        ag2_clean_home.mkdir(parents=True, exist_ok=True)
-        with self.assertRaises(LaunchRefused) as err_plain_tilde:
-            plain_tilde.spawn(LaunchContext(
-                'spawn', ag2_values, 'gemini-3.8-flash-low',
-                environment={'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)},
-            ))
-        self.assertIn('read_file(~/private)', str(err_plain_tilde.exception))
-        self.assertIn('launch-only', str(err_plain_tilde.exception))
-        with patch.object(agy, 'bridge_problem', return_value='Antigravity CLI is too old'):
-            with self.assertRaises(LaunchRefused) as err_old_bridge:
+        with patch.object(agy, 'agy_version', return_value=(1, 5, 21)):
+            with self.assertRaises(LaunchRefused) as err_file:
                 bad_file_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
-        self.assertIn('read_file(~/private/**)', str(err_old_bridge.exception))
+            msg_file = str(err_file.exception)
+            self.assertIn('absolute path with no glob', msg_file)
+            self.assertIn(str(bad_rules_file), msg_file)
+            for bad_rule in (
+                'read_file(~/private/**)', 'write_file(build/**)', 'write_file(.env)',
+                'read_file(~otheruser/.ssh)', 'read_file($HOME/secret)', 'read_file(',
+                'write_file(~/docs/*)', 'read_file(~otheruser/docs)',
+            ):
+                self.assertIn(bad_rule, msg_file)
+
+            # Inline harness.json --settings unsupported deny names harness.json --settings.
+            inline_bad_adapter = AgyAdapter.configured('agy', {'args': [
+                '--settings', '{{"permissions": {{"deny": ["write_file(.env)"]}}}}',
+            ]})
+            with self.assertRaises(LaunchRefused) as err_inline:
+                inline_bad_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
+            self.assertIn('write_file(.env)', str(err_inline.exception))
+            self.assertIn('harness.json --settings', str(err_inline.exception))
+
+            # Personal settings.json unsupported deny refuses (even in auto mode) naming personal settings.json.
+            ag2_personal.write_text(json.dumps({
+                'trustedWorkspaces': [str(self.work.resolve())],
+                'permissions': {'deny': ['read_file(~/private/**)', 'write_file(.env)']},
+            }))
+            personal_deny_adapter = AgyAdapter.configured('agy', {})
+            with self.assertRaises(LaunchRefused) as err_personal:
+                personal_deny_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
+            self.assertIn('read_file(~/private/**)', str(err_personal.exception))
+            self.assertIn('write_file(.env)', str(err_personal.exception))
+            self.assertIn(str(ag2_personal), str(err_personal.exception))
+
+            # Resume also refuses up front with LaunchRefused.
+            ag2_conv = str(uuid4())
+            ag2_conv_dir = ag2_home / '.gemini' / 'antigravity-cli' / 'conversations'
+            ag2_conv_dir.mkdir(parents=True, exist_ok=True)
+            (ag2_conv_dir / f'{ag2_conv}.db').write_bytes(b'SQLite format 3\x00')
+            ag2_agy_home = os.path.realpath(ag2_home / '.gemini' / 'antigravity-cli')
+            ag2_session = SessionHandle(ag2_values['agent_id'], 'agy', str(self.work),
+                                        native_id=ag2_conv, home=ag2_agy_home)
+            with self.assertRaises(LaunchRefused) as err_resume:
+                bad_file_adapter.resume(ag2_session, LaunchContext('resume', ag2_values, environment=ag2_env))
+            self.assertIn('read_file(~/private/**)', str(err_resume.exception))
+            self.assertIn(str(bad_rules_file), str(err_resume.exception))
+
+            # Plain / launch-only path (inbox_bridge: False and too-old-bridge auto fallback) runs the same deny/ask
+            # refusal check before returning (including unexpanded ~/ deny rules, since launch-only writes no launch file).
+            plain_bad_file = AgyAdapter.configured('agy', {'inbox_bridge': False, 'args': ['--settings', str(bad_rules_file)]})
+            with self.assertRaises(LaunchRefused) as err_plain_file:
+                plain_bad_file.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
+            self.assertIn('read_file(~/private/**)', str(err_plain_file.exception))
+            self.assertIn(str(bad_rules_file), str(err_plain_file.exception))
+            plain_personal_only = AgyAdapter.configured('agy', {'inbox_bridge': False})
+            with self.assertRaises(LaunchRefused) as err_plain_personal:
+                plain_personal_only.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
+            self.assertIn('write_file(.env)', str(err_plain_personal.exception))
+            self.assertIn(str(ag2_personal), str(err_plain_personal.exception))
+            tilde_only_file = self.work / 'tilde-deny-rules.json'
+            tilde_only_file.write_text(json.dumps({'permissions': {'deny': ['read_file(~/private)']}}))
+            plain_tilde = AgyAdapter.configured('agy', {'inbox_bridge': False, 'args': ['--settings', str(tilde_only_file)]})
+            ag2_clean_home = self.work / 'ag2-clean-home'
+            ag2_clean_home.mkdir(parents=True, exist_ok=True)
+            with self.assertRaises(LaunchRefused) as err_plain_tilde:
+                plain_tilde.spawn(LaunchContext(
+                    'spawn', ag2_values, 'gemini-3.8-flash-low',
+                    environment={'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)},
+                ))
+            self.assertIn('read_file(~/private)', str(err_plain_tilde.exception))
+            self.assertIn('launch-only', str(err_plain_tilde.exception))
+            with patch.object(agy, 'bridge_problem', return_value='Antigravity CLI is too old'):
+                with self.assertRaises(LaunchRefused) as err_old_bridge:
+                    bad_file_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
+            self.assertIn('read_file(~/private/**)', str(err_old_bridge.exception))
+
+        # On Antigravity 1.5.22+, clean workspace-relative deny rules (e.g. .env) are enforced by both file tools and
+        # sandboxed shell commands and are accepted with the OS sandbox on, while globs, .. traversal, symlinks and
+        # unexpandable paths are still refused (and unknown / < 1.5.22 versions still refuse relative deny rules).
+        rel_only_adapter = AgyAdapter.configured('agy', {'args': [
+            '--settings', '{{"permissions": {{"deny": ["read_file(.env)", "write_file(.env)"]}}}}',
+        ]})
+        rel_clean_env = {'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)}
+        with patch.object(agy, 'agy_version', return_value=(1, 5, 22)):
+            rel_cmd = rel_only_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=rel_clean_env))
+            self.assertEqual(
+                json.loads(rel_cmd.launch_files['settings.json'])['permissions']['deny'],
+                ['read_file(.env)', 'write_file(.env)'],
+            )
+            rel_plain = AgyAdapter.configured('agy', {'inbox_bridge': False, 'args': [
+                '--settings', '{{"permissions": {{"deny": ["write_file(.env)"]}}}}',
+            ]}).spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=rel_clean_env))
+            self.assertEqual(rel_plain.native_mode['mode'], 'plain')
+            # Globs, .. traversal and workspace symlinks still refuse on 1.5.22+.
+            sym_target = self.work / 'real-secret.txt'
+            sym_target.write_text('secret\n')
+            sym_link = self.work / 'link.env'
+            sym_link.symlink_to(sym_target)
+            for still_bad in ('read_file(secret/**)', 'write_file(../outside)', 'read_file(link.env)'):
+                with self.subTest(v1522_refused=still_bad):
+                    bad_1522 = AgyAdapter.configured('agy', {'args': [
+                        '--settings', f'{{{{"permissions": {{{{"deny": ["{still_bad}"]}}}}}}}}',
+                    ]})
+                    with self.assertRaises(LaunchRefused) as err_1522:
+                        bad_1522.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=rel_clean_env))
+                    self.assertIn(still_bad, str(err_1522.exception))
+        with patch.object(agy, 'agy_version', return_value=None):
+            with self.assertRaises(LaunchRefused):
+                rel_only_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=rel_clean_env))
 
         # Sandbox-off CLI flags (--dangerously-skip-permissions / --sandbox=false) disable exebox while CoversPath
         # still enforces absolute and workspace-relative non-glob deny rules: personal relative deny works, personal
@@ -4139,11 +4176,12 @@ class AgyAdapterUnitTest(BaseTest):
         settings_sandbox_false = AgyAdapter.configured('agy', {'args': [
             '--settings', '{{"sandbox": {{"enabled": false}}, "permissions": {{"deny": ["write_file(.env)"]}}}}',
         ]})
-        with self.assertRaises(LaunchRefused):
-            settings_sandbox_false.spawn(LaunchContext(
-                'spawn', ag2_values, 'gemini-3.8-flash-low',
-                environment={'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)},
-            ))
+        with patch.object(agy, 'agy_version', return_value=(1, 5, 21)):
+            with self.assertRaises(LaunchRefused):
+                settings_sandbox_false.spawn(LaunchContext(
+                    'spawn', ag2_values, 'gemini-3.8-flash-low',
+                    environment={'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)},
+                ))
 
         # End-to-end lifecycle refusal: task-bearing spawn saves startup-task-*.md without reserving the name or
         # touching tmux; promptless spawn refuses without saving a task file; wake stays retryable in the mailbox.
@@ -4171,7 +4209,7 @@ class AgyAdapterUnitTest(BaseTest):
 
             refused_promptless = spawn_tool.cli_run(self.root, name='ag2-denied-idle', harness='agy', json=True)
             self.assertFalse(refused_promptless['ok'])
-            self.assertIn('write_file(.env)', refused_promptless['error'])
+            self.assertIn('read_file(~/private/**)', refused_promptless['error'])
             ag2_backend.create.assert_not_called()
             self.assertFalse(list((self.root / 'state').glob('startup-task-*.md')))
 
@@ -4295,6 +4333,121 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertEqual(agy_bridge.handle_hook('Stop', {'conversationId': conv_id, 'fullyIdle': True}, env=env), {})
         delivered = [json.loads(line)['text'] for line in flush_log.read_text().splitlines() if line.strip()]
         self.assertEqual(delivered, [agy_bridge.WAKE_PING])
+
+    def test_canceled_tool_and_response_rows_close_the_turn(self):
+        """Antigravity 1.5.22 logs CANCELED/INTERRUPTED GENERIC and PLANNER_RESPONSE steps; canceled tool rows close
+        the turn only when no MODEL row continues it and never falsely mark an in-progress turn finished."""
+        from multiverse.runtime import transcripts as core_transcripts
+
+        home = self.work / '.gemini' / 'antigravity-cli'
+        adapter = AgyAdapter.configured('agy', {})
+
+        def write_log(conv_id, rows):
+            log = home / 'brain' / conv_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            return SessionHandle('agent-1', 'agy', str(self.work), native_id=conv_id, home=os.path.realpath(home))
+
+        # 1. Canceled/interrupted GENERIC at EOF does NOT set ends_turn (so core won't mark a running multi-tool turn finished).
+        for status in ('CANCELED', 'INTERRUPTED'):
+            conv_eof = str(uuid4())
+            agent_dir = self.root / 'state' / 'agents' / f'eof-{status.lower()}'
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            write(agent_dir / 'properties.json', {
+                'id': agent_dir.name, 'name': agent_dir.name, 'harness': 'agy',
+                'native_session_id': conv_eof, 'native_session_home': os.path.realpath(home),
+                'workspace': str(self.work),
+            })
+            write(agent_dir / 'runtime.json', {'launch_id': str(uuid4()), 'state': 'running'})
+            sess_eof = write_log(conv_eof, [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:00Z', 'content': 'run two tools'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:01Z', 'tool_calls': [{'name': 't1', 'args': {}}, {'name': 't2', 'args': {}}]},
+                {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': status,
+                 'created_at': '2026-12-02T10:00:02Z', 'content': 'Step was canceled'},
+            ])
+            view_eof = adapter.transcript_view(sess_eof)
+            self.assertEqual((view_eof.rows[2].label, view_eof.rows[2].stop, view_eof.rows[2].ends_turn),
+                             ('tool_result', None, False))
+            turns_eof = core_transcripts.turns(self.root, agent_dir)
+            self.assertEqual(len(turns_eof.turns), 1)
+            self.assertFalse(turns_eof.turns[0].finished)
+
+        # 2. When a canceled/interrupted GENERIC is followed by a MODEL row (second tool result or model reply with tools),
+        #    the turn stays open and a subsequent hook-injected steer remains mid_turn (one turn, never split).
+        for status in ('CANCELED', 'INTERRUPTED'):
+            conv_cont = str(uuid4())
+            sess_cont = write_log(conv_cont, [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:00Z', 'content': 'run two tools'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:01Z', 'tool_calls': [{'name': 't1', 'args': {}}, {'name': 't2', 'args': {}}]},
+                {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': status,
+                 'created_at': '2026-12-02T10:00:02Z', 'content': 'Step was canceled'},
+                {'step_index': 3, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:03Z', 'content': 'second tool ok'},
+                {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:04Z', 'tool_calls': [{'name': 't3', 'args': {}}]},
+                {'step_index': 5, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:05Z', 'content': '<USER_REQUEST>\nmid-turn steer\n</USER_REQUEST>'},
+            ])
+            view_cont = adapter.transcript_view(sess_cont)
+            self.assertEqual((view_cont.rows[5].label, view_cont.rows[5].source), ('mid_turn', 'plugin'))
+
+            # Also when PLANNER_RESPONSE directly follows the canceled tool (no second GENERIC).
+            conv_cont2 = str(uuid4())
+            sess_cont2 = write_log(conv_cont2, [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:00Z', 'content': 'run tool'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:01Z', 'tool_calls': [{'name': 't1', 'args': {}}]},
+                {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': status,
+                 'created_at': '2026-12-02T10:00:02Z', 'content': 'Step was canceled'},
+                {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:03Z', 'tool_calls': [{'name': 't2', 'args': {}}]},
+                {'step_index': 4, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2026-12-02T10:00:04Z', 'content': '<USER_REQUEST>\nstill mid-turn\n</USER_REQUEST>'},
+            ])
+            view_cont2 = adapter.transcript_view(sess_cont2)
+            self.assertEqual((view_cont2.rows[4].label, view_cont2.rows[4].source), ('mid_turn', 'plugin'))
+
+        # 3. When the turn actually stops after CANCELED/INTERRUPTED GENERIC or PLANNER_RESPONSE, the next
+        #    hook-injected USER_INPUT opens a fresh prompt turn.
+        conv_end = str(uuid4())
+        sess_end = write_log(conv_end, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:00Z', 'content': 'run sleep'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:01Z', 'tool_calls': [{'name': 'run_command', 'args': {}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'CANCELED',
+             'created_at': '2026-12-02T10:00:02Z', 'content': 'Step was canceled'},
+            {'step_index': 3, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:03Z', 'content': '<USER_REQUEST>\nnext after canceled tool\n</USER_REQUEST>'},
+            {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:04Z', 'tool_calls': [{'name': 'run_command', 'args': {}}]},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'INTERRUPTED',
+             'created_at': '2026-12-02T10:00:05Z', 'content': 'Step interrupted'},
+            {'step_index': 6, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:06Z', 'content': '<USER_REQUEST>\nnext after interrupted tool\n</USER_REQUEST>'},
+            {'step_index': 7, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'CANCELED',
+             'created_at': '2026-12-02T10:00:07Z', 'content': ''},
+            {'step_index': 8, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:08Z', 'content': '<USER_REQUEST>\nnext after canceled response\n</USER_REQUEST>'},
+            {'step_index': 9, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'INTERRUPTED',
+             'created_at': '2026-12-02T10:00:09Z', 'content': ''},
+            {'step_index': 10, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-02T10:00:10Z', 'content': '<USER_REQUEST>\nnext after interrupted response\n</USER_REQUEST>'},
+        ])
+        view_end = adapter.transcript_view(sess_end)
+        self.assertEqual((view_end.rows[3].label, view_end.rows[3].source), ('prompt', 'plugin'))
+        self.assertEqual((view_end.rows[6].label, view_end.rows[6].source), ('prompt', 'plugin'))
+        self.assertEqual((view_end.rows[7].label, view_end.rows[7].stop, view_end.rows[7].ends_turn),
+                         ('response', 'interrupted', True))
+        self.assertEqual((view_end.rows[8].label, view_end.rows[8].source), ('prompt', 'plugin'))
+        self.assertEqual((view_end.rows[9].label, view_end.rows[9].stop, view_end.rows[9].ends_turn),
+                         ('response', 'interrupted', True))
+        self.assertEqual((view_end.rows[10].label, view_end.rows[10].source), ('prompt', 'plugin'))
 
 
 class AgyTmuxLaunchTest(TerminalBase):
