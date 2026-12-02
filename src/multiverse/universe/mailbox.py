@@ -464,6 +464,34 @@ def _delivery_confirmed(state):
     return False
 
 
+def outcome(message, state, directory):
+    """What the saved records say became of a message: {state, at}, the same for every harness. Reads no conversation
+    and settles nothing. `failed` is only a definite failure that left the agent no copy; anything unsure is
+    `unknown`."""
+    def answer(name, at=None):
+        return {'state': name, 'at': at if _dated(at) else None}
+
+    if _delivery_confirmed(state):
+        return answer('confirmed', state.get('transcript_confirmed_at'))  # proof outlasts a dismissal or a later try
+    old = message.get('schema') != 2  # listed in the inbox whatever became of a try to deliver it
+    tried = state.get('submission_state') not in (None, 'manual') or any(
+        state.get(key) for key in ('attempts', 'native_receipt', 'last_receipt'))
+    if message.get('delivery') == 'inbox-only' or old and not tried:
+        return answer('inbox')
+    if _dated(state.get('inbox_copy_read_at')):
+        return answer('read', state['inbox_copy_read_at'])
+    copy, unsure = inbox_copy(message, state) or _failed_copy(message, state), old
+    if copy:
+        retired = cache(lambda: _retired_targets(directory))
+        if _copy_in_lineage(message, state, retired):
+            return answer('waiting')  # the inbox shows it, so it must not be sent again
+        unsure = retired() is None  # nothing proves the agent can no longer read the copy
+    if _dated(state.get('dismissed_at')):
+        return answer('dismissed', state['dismissed_at'])
+    failed = state.get('submission_state') in ('failed', 'cancelled', 'launch-only')
+    return answer('failed' if failed and not unsure else 'unknown')
+
+
 def _failed_copy(message, state):
     """Expose definite native failures without reopening accepted or confirmed input."""
     if (state.get('failed_inbox_copy') is not True or message.get('schema') != 2

@@ -42,7 +42,10 @@ BOOTSTRAP_CHARACTERS = 300
 
 
 class Error(ValueError):
-    """An operation a plugin asked for could not be done; the message says why."""
+    """An operation a plugin asked for could not be done; the message says why. `message_id` (1.23) is the mv2 ID of
+    the message when agent.send() raises after saving it, else None."""
+
+    message_id = None
 
 
 class Gone(Error, OSError):
@@ -1856,6 +1859,8 @@ class SendResult:
     state: str
     reason: str = ""
     record: dict = field(default_factory=dict)
+    # The message's mv2 ID (1.23), for agent.message(id) later, in any process; None when nothing was saved.
+    id: str | None = None
 
 
 class Agent:
@@ -2053,18 +2058,27 @@ class Agent:
 
         steer and follow-up wake a stopped or dormant agent; inbox-only never does. They reach a focused agent too,
         as the person's do (1.20): a focus holds only agents' messages, so one sent inside an agent's session (a
-        command of this plugin's that an agent runs) is held as that agent's, and as_user does nothing there."""
+        command of this plugin's that an agent runs) is held as that agent's, and as_user does nothing there.
+
+        `SendResult.id` (1.23) is the message's mv2 ID, for agent.message(id). When this raises after mv2 saved the
+        message, the error's `message_id` is it."""
         self._plugin._need("messages.send")
         if type(as_user) is not bool:
             raise Error("send(..., as_user=True or False)")
         from ..tools import send
         sender = {"name": f"plugin {self._plugin.name}", "plugin": self._plugin.name, "agent_id": None}
+        saved = []
         with _acting(self._plugin._loaded, "act", self.universe, "send"):
-            record = _call(send.run, self.universe.path, agent=self.id, text=text, sender=sender, delivery=delivery,
-                           as_user=as_user)
+            try:
+                record = _call(send.run, self.universe.path, agent=self.id, text=text, sender=sender,
+                               delivery=delivery, as_user=as_user, _saved=saved.append)
+            except Error as error:
+                error.message_id = saved[0] if saved else None
+                raise
         native = record.get("native_delivery") or {}
         return SendResult(bool(record.get("ok", True)), record.get("delivery", delivery), str(record.get("state", "")),
-                          str(record.get("reason") or native.get("reason") or ""), record)
+                          str(record.get("reason") or native.get("reason") or ""), record,
+                          saved[0] if saved else None)
 
     def ask(self, question):
         """A side question answered from the agent's conversation, never added to it (needs messages.ask). One it
@@ -2079,8 +2093,18 @@ class Agent:
 
     def message(self, id):
         """One message this agent received, by its mv2 ID, as a turn event's `message` names it (1.21; needs
-        messages.read): {at, from, delivery, as_user, text}. `text` (1.22) is the message as its sender wrote it,
-        whole, without the sender line mv2 adds when it delivers it (as agent.history() gives it). `from` is the
+        messages.read): {at, from, delivery, as_user, text, outcome}.
+
+        `outcome` (1.23) is {state, at}: what mv2's saved records say became of it, the same for every harness and
+        whoever sent it. `state` is confirmed (seen in the agent's conversation, at `at` when known); waiting (not
+        seen there, but an unread copy is in the agent's inbox); read (not seen there, but the agent read its copy
+        in the inbox); inbox (sent to the inbox only); dismissed (someone closed it without proof: it may have
+        arrived); failed (definitely not delivered, and no copy is waiting); or unknown (mv2 can't tell: never take
+        it as not delivered). Only a failed message may be sent again. Treat a state a later minor adds as unknown.
+        It reads only what is saved: `mv2 deliver AGENT --check` looks for new proof.
+
+        `text` (1.22) is the message as its sender wrote it, whole, without the sender line mv2 adds when it
+        delivers it (as agent.history() gives it). `from` is the
         sender as mv2 records it ({name, agent_id, plugin}), so a message a plugin sent as the person's names that
         plugin. `from` also has
         `kind` (1.22): person, mv2, agent or plugin, or unknown for a sender mv2 can't tell (treat a kind a later
@@ -2094,7 +2118,7 @@ class Agent:
             if not self.directory.is_dir():
                 raise AgentGone(f"{self.name} is gone")
             try:
-                found, _ = _call(mailbox.message_record, self.directory, id)
+                found, tracking = _call(mailbox.message_record, self.directory, id)
             except Error:
                 if not self.directory.is_dir():  # removed meanwhile: gone, and never made again by this read
                     raise AgentGone(f"{self.name} is gone") from None
@@ -2105,6 +2129,7 @@ class Agent:
         text = found.get("text")
         return {"at": found.get("at"), "delivery": found.get("delivery"), "as_user": found.get("as_user") is True,
                 "text": text if isinstance(text, str) else None,
+                "outcome": mailbox.outcome(found, tracking, self.directory),
                 "from": {**{key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender},
                          "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}}
 

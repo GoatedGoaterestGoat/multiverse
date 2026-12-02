@@ -1628,6 +1628,7 @@ class ApiTest(PluginTestCase):
         worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
         found = worker.message(sent["id"])
         self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False, "text": "the secret plan",
+                                 "outcome": {"state": "unknown", "at": None},
                                  "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None,
                                           "kind": "plugin", "universe": None}})
         self.assertTrue(native.framed_text(self.root, sent).startswith("Message from plugin relay"))  # the agent's
@@ -1648,6 +1649,164 @@ class ApiTest(PluginTestCase):
             with self.assertRaises(api.AgentGone):
                 worker.message(sent["id"])
         self.assertFalse(directory.exists())  # and the read never made it again
+
+    def test_a_plugin_sees_later_whether_a_message_reached_the_agent(self):
+        """send() gives the message's ID however the send ends, and agent.message(id) says from mv2's saved records
+        whether it reached the agent, with anything unsure as unknown; a break makes a plugin resend what the agent
+        already has, or take a dismissed or failed message for one that arrived (1.23)."""
+        from multiverse.runtime import native
+        from multiverse.universe import mailbox
+        self.write_plugin("courier", {"module": "plugin", "permissions": ["agents.read", "messages.read",
+                                                                          "messages.send"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("courier")
+        directory = self.agent("worker")
+        worker = api.Plugin(loader.load(self.entry("courier"))).universe(self.root).agent("worker")
+        when, later = "2026-12-02T10:00:00+00:00", "2026-12-02T11:00:00+00:00"
+        proof = {"transcript_confirmed": True}
+        rows = [  # (what mv2 saved, how it was sent, the outcome)
+            ("nothing yet", "steer", {}, ("unknown", None)),
+            ("waiting", "steer", {"submission_state": "pending"}, ("unknown", None)),
+            ("being handed over", "steer", {"submission_state": "submitting"}, ("unknown", None)),
+            ("taken, not seen in the conversation", "follow-up", {"submission_state": "accepted"}, ("unknown", None)),
+            ("unsure", "steer", {"submission_state": "unknown"}, ("unknown", None)),
+            ("can no longer be checked", "steer", {"submission_state": "accepted", "uncheckable_reported_at": when},
+             ("unknown", None)),
+            ("seen in the conversation", "steer", {"submission_state": "accepted", "native_receipt": proof,
+                                                   "transcript_confirmed_at": when}, ("confirmed", when)),
+            ("seen, by a record with no time", "steer", {"submission_state": "accepted", "native_receipt": proof},
+             ("confirmed", None)),
+            ("seen after it was dismissed", "steer", {"submission_state": "accepted", "native_receipt": proof,
+                                                      "transcript_confirmed_at": later, "dismissed_at": when},
+             ("confirmed", later)),
+            ("an older try was seen, the last failed", "steer",
+             {"submission_state": "failed", "attempts": [{"state": "native_queued", "value": proof},
+                                                         {"state": "error"}]}, ("confirmed", None)),
+            ("refused, its copy waiting in the inbox", "steer",
+             {"submission_state": "failed", "attempts": [{"state": "error"}]}, ("waiting", None)),
+            ("refused, with no copy kept", "steer", {"submission_state": "failed", "attempts": [
+                {"state": "error"}], "failed_inbox_copy": False}, ("failed", None)),
+            ("lost when the agent stopped, its copy waiting", "steer",
+             {"submission_state": "cancelled", "failed_inbox_copy": True}, ("waiting", None)),
+            ("lost when the agent stopped, with no copy kept", "steer", {
+                "submission_state": "cancelled", "failed_inbox_copy": False}, ("failed", None)),
+            ("no connection, for good", "steer", {"submission_state": "launch-only", "attempts": [
+                {"state": "unavailable", "value": {"launch_only": True, "final": True}}]}, ("failed", None)),
+            ("refused, and its copy read from the inbox", "steer",
+             {"submission_state": "failed", "attempts": [{"state": "error"}], "failed_inbox_copy": True,
+              "inbox_copy_read_at": when}, ("read", when)),
+            ("lost, and its copy read from the inbox", "steer",
+             {"submission_state": "cancelled", "failed_inbox_copy": True, "inbox_copy_read_at": when}, ("read", when)),
+            ("unsure, and its copy read from the inbox", "follow-up",
+             {"submission_state": "unknown", "inbox_copy_read_at": when}, ("read", when)),
+            ("its copy read, then dismissed", "steer", {"submission_state": "launch-only", "attempts": [
+                {"state": "unavailable", "value": {"launch_only": True, "final": True}}],
+                "inbox_copy_read_at": when, "dismissed_at": later}, ("read", when)),
+            ("its copy read, then seen in the conversation", "follow-up",
+             {"submission_state": "accepted", "native_receipt": proof, "transcript_confirmed_at": later,
+              "inbox_copy_read_at": when}, ("confirmed", later)),
+            ("refused, then dismissed, its copy still waiting", "steer", {
+                "submission_state": "failed", "attempts": [{"state": "error"}], "dismissed_at": when},
+             ("waiting", None)),
+            ("refused with no copy kept, then dismissed", "steer", {
+                "submission_state": "failed", "attempts": [{"state": "error"}], "failed_inbox_copy": False,
+                "dismissed_at": when}, ("dismissed", when)),
+            ("unsure, then dismissed", "steer", {"submission_state": "unknown", "dismissed_at": when},
+             ("dismissed", when)),
+            ("seen, at a time that isn't one", "steer", {"submission_state": "accepted", "native_receipt": proof,
+                                                         "transcript_confirmed_at": "soon"}, ("confirmed", None)),
+            ("times that aren't times", "steer", {"submission_state": "unknown", "dismissed_at": 3,
+                                                  "transcript_confirmed_at": "soon"}, ("unknown", None)),
+            ("for its inbox only", "inbox-only", {}, ("inbox", None))]
+        for label, delivery, saved, outcome in rows:
+            with self.subTest(label):
+                sent = mailbox.append_message(directory, "hello", {"name": "user"}, delivery)
+                if saved:
+                    mailbox.update_message(directory, sent["id"], **saved)
+                if "failed_inbox_copy" in saved:  # an older mv2 kept none
+                    mailbox.update_message(directory, sent["id"], failed_inbox_copy=saved["failed_inbox_copy"])
+                self.assertEqual(worker.message(sent["id"])["outcome"], dict(zip(("state", "at"), outcome)))
+        def outcome(sent, **saved):
+            mailbox.update_message(directory, sent["id"], **saved)
+            return worker.message(sent["id"])["outcome"]["state"]
+
+        with self.subTest("an inbox-only message sent on as a follow-up: its copy waits until it's seen"):
+            sent = mailbox.append_message(directory, "framed", {"name": "user"}, "follow-up", inbox_only_text="hello")
+            self.assertEqual([outcome(sent, submission_state=state) for state in ("accepted", "unknown", "failed")],
+                             ["waiting"] * 3)
+            self.assertEqual(outcome(sent, inbox_copy_read_at=when), "read")
+        for label, retired, expected in (("no longer this conversation's, so no copy is shown", {"old"}, "failed"),
+                                         ("whose conversation can't be told", None, "unknown"),
+                                         ("this conversation's", set(), "waiting")):
+            with self.subTest("refused", label=label), mock.patch.object(mailbox, "_retired_targets",
+                                                                        return_value=retired):
+                sent = mailbox.append_message(directory, "hello", {"name": "user"}, "steer", target_session="old")
+                self.assertEqual(outcome(sent, submission_state="failed", attempts=[{"state": "error"}]), expected)
+        for saved, expected in (({}, "inbox"), ({"submission_state": "manual"}, "inbox"),
+                                ({"submission_state": "accepted"}, "unknown"),
+                                ({"submission_state": "unknown"}, "unknown"),
+                                ({"submission_state": "failed"}, "unknown"),
+                                ({"submission_state": "cancelled"}, "unknown"),
+                                ({"attempts": [{"state": "native_queued"}]}, "unknown"),
+                                ({"submission_state": "accepted", "native_receipt": proof}, "confirmed"),
+                                ({"submission_state": "failed", "dismissed_at": when}, "dismissed")):
+            with self.subTest("a message from before mv2 kept a format number", saved=saved):
+                for delivery in ("follow-up", "steer"):
+                    self.assertEqual(mailbox.outcome({"id": "a", "text": "hello", "delivery": delivery}, saved,
+                                                     directory)["state"], expected)
+        with self.subTest("an old follow-up with its try in native-delivery.json"):
+            sent = mailbox.append_message(directory, "hello", {"name": "user"}, "follow-up")
+            lines = (directory / "inbox.jsonl").read_text().splitlines()
+            (directory / "inbox.jsonl").write_text("".join(
+                json.dumps({key: value for key, value in json.loads(line).items()
+                            if key != "schema" or json.loads(line)["id"] != sent["id"]}) + "\n" for line in lines))
+            (directory / "native-delivery.json").write_text(json.dumps({sent["id"]: [{"state": "native_queued"}]}))
+            self.assertEqual(worker.message(sent["id"])["outcome"]["state"], "unknown")
+            (directory / "native-delivery.json").unlink()
+        with self.subTest("a failed send: the agent's inbox still has it, so it isn't called failed"), \
+                mock.patch.object(native, "send_or_wake", side_effect=RuntimeError("no")):
+            result = worker.send("only once", delivery="steer")
+            self.assertIn("only once", [message["text"] for message in worker.inbox()])
+            self.assertEqual(worker.message(result.id)["outcome"]["state"], "waiting")
+        with self.subTest("a send refused after it was saved: the error names the message"):
+            from multiverse.plugins import access as levels
+            with mock.patch.object(native, "send_or_wake", side_effect=levels.Denied("too little access")), \
+                    self.assertRaises(api.AccessDenied) as caught:
+                worker.send("saved first", delivery="steer")
+            self.assertEqual(worker.message(caught.exception.message_id)["text"], "saved first")
+        with self.subTest("a send refused before it was saved: the error names none"), \
+                self.assertRaises(api.Error) as caught:
+            worker.send("hello", delivery="sideways")
+        self.assertIsNone(caught.exception.message_id)
+        for label, receipt in (("taken", {"state": "native_queued", "reason": "queued"}),
+                               ("refused", {"state": "unavailable", "reason": "no"}),
+                               ("unsure", {"state": "unknown", "reason": "maybe"})):
+            with self.subTest("the ID of a send that ends", how=label), \
+                    mock.patch.object(native, "send_or_wake", return_value=receipt):
+                result = worker.send("hello", delivery="steer")
+                self.assertEqual(worker.message(result.id)["text"], "hello")
+        with self.subTest("the ID of a send that raises"), \
+                mock.patch.object(native, "send_or_wake", side_effect=RuntimeError("no")):
+            self.assertEqual(worker.message(worker.send("hello again", delivery="steer").id)["text"], "hello again")
+        with self.subTest("the ID of an inbox-only send"):
+            result = worker.send("for later", delivery="inbox-only")
+            self.assertEqual((worker.message(result.id)["text"], worker.message(result.id)["outcome"]["state"]),
+                             ("for later", "inbox"))
+        with self.subTest("the ID of a send a focus holds"):
+            from multiverse.tools import send as send_tool
+            with mock.patch.object(send_tool.focus, "holds", return_value=True), mock.patch.object(
+                    send_tool.focus, "hold", side_effect=lambda folder, save: ({"id": "f"}, save("f"))):
+                held = worker.send("while you wait", delivery="steer")
+            self.assertEqual((held.state, worker.message(held.id)["text"],
+                              worker.message(held.id)["outcome"]["state"]), ("held", "while you wait", "inbox"))
+        with self.subTest("mv2's own result still names no message"):
+            self.assertNotIn("id", result.record)
+            self.assertNotIn("id", held.record)
+        with self.subTest("reading changes nothing"):
+            before = {path: path.read_bytes() for path in directory.iterdir() if path.is_file()}
+            worker.message(result.id)
+            self.assertEqual({path: path.read_bytes() for path in directory.iterdir() if path.is_file()}, before)
+        self.assertIsNone(api.SendResult(True, "steer", "ok").id)  # made by hand, as a plugin's own test may
 
     def test_a_messages_sender_says_what_kind_it_is_and_an_agents_universe(self):
         """agent.message(id) says whether a person, mv2, an agent or a plugin sent it, and an agent's universe (1.22); else a plugin guesses from which fields are set and the name "user", and searches every universe for the agent."""
