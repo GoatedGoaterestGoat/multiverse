@@ -27,19 +27,27 @@ def queued_note(directory, command):
             'End your current turn to receive them.') if count else None
 
 
-def running_for_delivery_advice(directory):
-    """Observe only for readable failure advice, without changing delivery evidence."""
+def delivery_advice_state(directory, *, root=None):
+    """Observe whether the agent is running and, for a delivery check, whether it can wake."""
     from ..runtime import native
     from ..store import read, retry_missing
     from ..universe import agents
     try:
         properties = retry_missing(lambda: read(directory / 'properties.json'))
-        return native.observe(properties, agents.runtime(directory))['live'] == 'alive'
+        facts = agents.runtime(directory)
+        live = native.observe(properties, facts)['live']
+        cannot_wake = (root is not None and live in ('stopped', 'dormant')
+                       and native.wake_unavailable(root, directory, properties, facts))
+        return live == 'alive', cannot_wake
     except (OSError, ValueError, KeyError, RuntimeError):
-        return False
+        return False, False
 
 
-def failure_reason(reason, text='', *, preserve_details=False):
+def running_for_delivery_advice(directory):
+    return delivery_advice_state(directory)[0]
+
+
+def failure_reason(reason, text='', *, preserve_details=False, launch_only=False):
     reason = str(reason or 'the session could not accept the message')
     if text:
         # Replace whole reflected values once. Short conversational tokens are
@@ -65,7 +73,7 @@ def failure_reason(reason, text='', *, preserve_details=False):
     if 'plain' in lower or 'bridge mode' in lower:
         return 'this running session does not support messaging'
     if 'binding' in lower or 'bound' in lower:
-        return 'the session is still starting'
+        return 'this launch does not support messaging' if launch_only else 'the session is still starting'
     # Identifiers in transport exceptions belong in --json, never the summary.
     reason = re.sub(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', 'the session', reason, flags=re.I)
     reason = re.sub(r'\b(?:thread|turn|msg|message|launch)[_-][a-zA-Z0-9_-]{6,}\b', 'the session', reason)
@@ -79,7 +87,8 @@ def failure_reason(reason, text='', *, preserve_details=False):
 
 
 def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, retry=False,
-                   accepted=False, text='', running=False, restart_reported=False, failed_inbox=None):
+                   accepted=False, text='', running=False, restart_reported=False, failed_inbox=None,
+                   cannot_wake=False):
     state = receipt.get('state')
     value = receipt.get('value')
     value = value if isinstance(value, dict) else {}
@@ -131,7 +140,8 @@ def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, 
                     f'Saved; after repairing the journal, run mv2 deliver {name} --{"check" if check else "retry"}.')
         # A file path is actionable evidence, not an opaque native identifier.
         why = (clean(reason) if value.get('pre_submission_failure') is True else
-               failure_reason(reason, text, preserve_details=value.get('wake_refused') is True or value.get('check_error') is True))
+               failure_reason(reason, text, preserve_details=value.get('wake_refused') is True or value.get('check_error') is True,
+                              launch_only=value.get('launch_only') is True))
         if value.get('read_inbox') is True:
             return f'Not delivered to {name}: {why}.'
         if value.get('launch_only') is True and value.get('final') is False:
@@ -148,8 +158,12 @@ def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, 
                     f"or run mv2 kill {name} to close its verified terminal, then mv2 deliver {name} --retry or --dismiss.")
         if refused:
             if check:
-                action = (f'After the restart, run mv2 deliver {name} --retry.' if restart_reported else
-                          f'Fix the reason, then run mv2 deliver {name} --retry or --dismiss.')
+                if cannot_wake:
+                    action = (f'Have {name} run mv2 inbox.' if failed_inbox == 'waiting' else
+                              f'This harness cannot wake the agent with a message. Run mv2 deliver {name} --dismiss.')
+                else:
+                    action = (f'After the restart, run mv2 deliver {name} --retry.' if restart_reported else
+                              f'Fix the reason, then run mv2 deliver {name} --retry or --dismiss.')
                 return f'{name}: message not delivered: {why}. {action}'
             return (f"Not delivered to {name}: {why}. Saved; fix the reason, "
                     f"then mv2 deliver {name} --retry or --dismiss.")
@@ -195,14 +209,14 @@ def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, 
     return f'Sent to {name}; it reads this at its next pause.'
 
 
-def delivery_line(name, receipt, *, failed_inbox=None, **kwargs):
+def delivery_line(name, receipt, *, failed_inbox=None, cannot_wake=False, **kwargs):
     if failed_inbox == 'read' and receipt.get('state') in ('error', 'unavailable'):
         return f'{name}: message already read in the inbox.'
-    line = _delivery_line(name, receipt, failed_inbox=failed_inbox, **kwargs)
+    line = _delivery_line(name, receipt, failed_inbox=failed_inbox, cannot_wake=cannot_wake, **kwargs)
     value = receipt.get('value') or {}
     if failed_inbox == 'waiting':
         line += f" It is waiting in {name}'s inbox."
-        if (receipt.get('state') in ('error', 'unavailable')
+        if (not cannot_wake and receipt.get('state') in ('error', 'unavailable')
                 and not any(value.get(key) for key in
                             ('dismissed', 'outside_lineage', 'check_error', 'repair_journal', 'read_inbox'))):
             line += ' A retry submits it as a prompt if it is still unread.'

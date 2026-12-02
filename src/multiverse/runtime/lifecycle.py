@@ -310,6 +310,8 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
                 try:
                     delivery_problem, paused_count = mailbox.delivery_indicators(path.parent, properties['name'],
                         is_final=native.launch_only_filter(scope, path.parent, properties, facts, observation['live']),
+                        wake_unavailable=lambda: observation['live'] in ('stopped', 'dormant')
+                            and native.wake_unavailable(scope, path.parent, properties, facts),
                         observed_missing=observed_missing,
                         paused_native_id=properties.get('native_session_id') if paused else None,
                         paused_launch_id=paused.get('launch_id') if paused else None,

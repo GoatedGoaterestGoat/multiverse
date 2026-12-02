@@ -30,7 +30,7 @@ from ..store import exists_replaced, lock, now, read, retry_missing, write
 from ..terminal.tmux import owned, observe, observation_key
 from ..terminal.recovery import Unreachable
 from ..universe import agents, records
-from ..universe.mailbox import cancel_delivery_messages, end_startup_messages, failed_copy_read, inbox, inbox_fallback, message_record, update_message
+from ..universe.mailbox import cancel_delivery_messages, end_startup_messages, failed_copy_read, failed_inbox_status, inbox, inbox_fallback, message_record, update_message
 
 
 def environment(command):
@@ -823,6 +823,20 @@ def _launch_only_delivery(adapter, session, delivery):
     return capability if capability and capability.mechanism == 'launch-only' else None
 
 
+def _can_wake(adapter, session):
+    capability = effects.call(adapter, 'capabilities', session).get('wake')
+    return capability is not None and capability.state == 'supported'
+
+
+def wake_unavailable(root, directory, properties, facts):
+    """Observe whether the current harness can restart a stopped agent with input."""
+    try:
+        adapter = harnesses.load(root, properties['harness'])
+        return not _can_wake(adapter, SessionHandle.from_records(properties, facts, directory))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return False  # An unreadable capability is not proof that wake is unsupported.
+
+
 def launch_only_receipt(adapter, session, message, tracking, live):
     """Classify final refusal without writes, inference, or native operations."""
     state = tracking.get('submission_state', 'pending')
@@ -838,8 +852,7 @@ def launch_only_receipt(adapter, session, message, tracking, live):
     capability = _launch_only_delivery(adapter, session, message.get('delivery'))
     if capability is None or live not in ('alive', 'stopped', 'dormant'):
         return None
-    wake = effects.call(adapter, 'capabilities', session).get('wake')
-    if live in ('stopped', 'dormant') and wake is not None and wake.state == 'supported':
+    if live in ('stopped', 'dormant') and _can_wake(adapter, session):
         return None
     return {'state': 'unavailable', 'ok': False, 'reason': capability.reason,
             'value': {'launch_only': True, 'final': True}}
@@ -892,6 +905,8 @@ def finalize_launch_only(root, directory, message_id):
                                       observe(executor.properties, executor.facts)['live'])
         if receipt is None:
             return None
+        if failed_inbox_status(directory, message, tracking) == 'waiting':
+            return {**receipt, 'value': {'read_inbox': True}}
         update_message(directory, message_id, submission_state='launch-only', final_reason='launch-only',
                        last_receipt=receipt)
         return receipt
@@ -1181,6 +1196,11 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
                 receipt = {**receipt, 'state': 'unknown', 'reason': 'Previous submission was interrupted; acceptance unknown'}
                 update_message(directory, message_id, submission_state='unknown')
             return {**receipt, 'reused': True, 'ok': receipt['state'] not in ('error', 'unavailable', 'unknown')}
+        keep_inbox = retry and failed_inbox_status(directory, message, tracking) == 'waiting'
+        if keep_inbox:
+            if launch_only := _launch_only_delivery(adapter, session, selected_mode):
+                return {'state': 'unavailable', 'ok': False, 'reason': launch_only.reason,
+                        'value': {'read_inbox': True}}
         if executor.facts.get('native_refusal'):
             receipt = {'state': 'error', 'ok': False, 'reason': executor.facts['native_refusal']['message']}
             update_message(directory, message_id, submission_state='failed', attempts=[*previous, receipt])
@@ -1244,8 +1264,10 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
         receipt = {**attempt, **result.to_dict(), 'ok': result.state not in ('unavailable', 'error', 'unknown')}
         state = {'native_queued': 'accepted', 'ok': 'accepted', 'pending': 'pending',
                  'unavailable': 'failed', 'error': 'failed', 'unknown': 'unknown'}[result.state]
-        final = (state == 'failed' and isinstance(result.value, dict)
-                 and result.value.get('launch_only') is True and result.value.get('final') is not False)
+        launch_only = state == 'failed' and isinstance(result.value, dict) and result.value.get('launch_only') is True
+        if launch_only and keep_inbox:
+            receipt['value'] = {**result.value, 'final': False, 'read_inbox': True}
+        final = launch_only and not keep_inbox and result.value.get('final') is not False
         if final:
             state = 'launch-only'
             receipt['value'] = {**result.value, 'final': True}
@@ -1323,11 +1345,12 @@ def send_or_wake(root, reference, message_id, retry=False, *, new_message=False)
                 _, tracking = message_record(directory, message_id)
                 if tracking.get('dismissed_at') or _manual_fallback(directory, message, tracking):
                     return _dismissed_receipt(message_id)
-        capability = effects.call(adapter, 'capabilities', session).get('wake') if wake else None
-        if wake and (capability is None or capability.state != 'supported'):
+        if wake and not _can_wake(adapter, session):
             launch_only = _launch_only_delivery(adapter, session, message['delivery']) is not None
             receipt = {'state': 'unavailable', 'ok': False, 'reason': 'This harness cannot wake with an interactive resume prompt',
                        'value': {'launch_only': launch_only, 'final': launch_only, 'wake_refused': True}}
+            if retry and failed_inbox_status(directory, message, tracking) == 'waiting':
+                return {**receipt, 'value': {'read_inbox': True}}
             update_message(directory, message_id, submission_state='launch-only' if launch_only else 'failed',
                            attempts=[*tracking.get('attempts', []), receipt],
                            **({'final_reason': 'launch-only'} if launch_only else {}))

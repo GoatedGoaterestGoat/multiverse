@@ -107,6 +107,12 @@ class PiLaunchTest(PluginTestCase):
                 if not bridge:
                     self.assertNotIn('--retry', problem)
 
+        with patch.object(mailbox, '_retired_targets', return_value={self.native}):
+            self.assertNotIn('mv2 inbox', mailbox.delivery_problem(self.directory, 'worker'))
+        mailbox.inbox(self.directory, limit=1)
+        problem = inspect.cli_run(self.root, agent='worker', json=True)['delivery_problem']
+        self.assertEqual(problem, '1 message not delivered: mv2 deliver worker --retry or --dismiss')
+
     def test_invalid_operation_or_session_is_refused_before_start(self):
         """Pi accepts several alternative selectors silently, so a successful launch can lose the saved target."""
         context = self.context(model='selected')

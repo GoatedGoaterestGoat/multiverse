@@ -342,7 +342,7 @@ def _accepted_queued(identifier, state, native_id, launch_id, held):
             or isinstance(queued_id, str) and bool(queued_id))
 
 
-def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None,
+def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None, observed_missing=None,
                         paused_native_id=None, paused_launch_id=None, paused_message_ids=None):
     """Count failures and accepted, unconfirmed receipts in the current paused queue in one inbox read.
 
@@ -368,6 +368,7 @@ def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None
             return None, 0
         _, _, messages = _messages(agent_dir)
         failures = inbox_failures = paused = 0
+        cannot_wake = bool(failed and wake_unavailable and wake_unavailable())
         retired = cache(lambda: _retired_targets(agent_dir))
         for _, message in messages:
             if message.get('schema') != 2 or message.get('delivery') not in ('steer', 'follow-up'):
@@ -377,7 +378,7 @@ def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None
                 failures += 1
                 state = states[identifier]
                 value = _last_receipt_value(state)
-                if (isinstance(value, dict) and value.get('read_inbox') is True
+                if ((cannot_wake or isinstance(value, dict) and value.get('read_inbox') is True)
                         and _failed_inbox_status(message, state, retired) == 'waiting'):
                     inbox_failures += 1
             if identifier in queued:
@@ -389,12 +390,14 @@ def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None
         return None, paused
     summary = f'{failures} {"message" if failures == 1 else "messages"} not delivered'
     retry = f'mv2 deliver {name} --retry or --dismiss'
+    no_wake = (f'This harness cannot wake the agent with a message. '
+               f'Run mv2 deliver {name} --dismiss to clear the delivery warnings.')
     if not inbox_failures:
-        return f'{summary}: {retry}', paused
+        return (f'{summary}. {no_wake}' if cannot_wake else f'{summary}: {retry}'), paused
     saved = 'message' if inbox_failures == 1 else 'messages'
     problem = f'{summary}. Have {name} run mv2 inbox to read {inbox_failures} saved {saved}.'
     if failures > inbox_failures:
-        problem += f' For the other {failures - inbox_failures}, run {retry}.'
+        problem += ' ' + (no_wake if cannot_wake else f'For the other {failures - inbox_failures}, run {retry}.')
     return problem, paused
 
 
@@ -513,7 +516,8 @@ def _failed_copy(message, state):
             or state.get('submission_state') not in ('failed', 'cancelled') or _delivery_confirmed(state)):
         return False
     value = _last_receipt_value(state)
-    return not (isinstance(value, dict) and value.get('launch_only') is True)
+    return (not isinstance(value, dict) or value.get('launch_only') is not True
+            or value.get('read_inbox') is True)
 
 
 def _retired_targets(directory):

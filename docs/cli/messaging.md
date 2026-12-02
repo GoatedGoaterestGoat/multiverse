@@ -158,7 +158,14 @@ retry and no longer counts as a delivery problem in list, inspect or doctor.
 `--check` also reports failures and exits nonzero while any checked
 message failed. A damaged session journal or unloadable harness gives each affected message its own error; the remaining messages are still checked. Record errors name their file. Back up and repair a damaged `sessions.jsonl`, or restore an intact copy, before retrying. A submission needs its authoritative journal even when the saved message targets the current session; mv2 cannot assume that a torn transition left that pointer current. Reading an already saved failure does not need that transition proof. It does not resend them. List, inspect and doctor show how many
 messages were not delivered. They point to `mv2 inbox` for messages the agent
-needs to read there and give retry or dismiss advice for the other failures.
+needs to read there, including when a stopped agent's harness cannot wake it.
+For other failures, they suggest retrying or dismissing if the agent is running
+or its harness can wake it. For a stopped agent whose harness cannot wake it,
+`mv2 deliver NAME --dismiss` clears the delivery warnings and leaves any unread
+copies in the inbox.
+
+`mv2 deliver NAME --check` gives the same inbox or dismiss advice for a
+recorded failure when the stopped agent's harness cannot wake it.
 
 Older definite refusals receive the same classification when list, inspect and
 doctor count failures; reading does not rewrite the ledger. If `deliver --retry`
@@ -173,6 +180,8 @@ history as `launch-only`, but is not counted as a failure to retry and does not
 make doctor report a problem. Resend with `--delivery inbox-only` for manual
 reading, or attach. A new send to a stopped agent still wakes it when its harness
 supports that; a failed wake remains retryable when consumption is ruled out.
+A delivery check or a refused retry leaves the original unread copy in the
+inbox unless the harness confirms it received the message.
 
 A plain launch caused by an automatic fallback is temporary: fix its cause, then
 resume with a working bridge and run `mv2 deliver NAME --retry`. The same applies
