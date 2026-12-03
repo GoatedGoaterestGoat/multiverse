@@ -563,7 +563,8 @@ class TrustForkTest(PluginTestCase):
 
         def by_mv2(root, new):
             said = move.cli_run(self.root, target=root.name, destination=str(new.parent.parent), subverse=True)
-            self.assertIn(f"mv2 -u {new} plugins trust guard", said)
+            again = f"mv2 -u {new} plugins trust guard"
+            self.assertIn(f"Review the plugins you trusted there, then trust them again: {again}", said)
 
         def by_hand(root, new):
             root.rename(new)
@@ -640,6 +641,33 @@ class TrustForkTest(PluginTestCase):
             root.symlink_to(new)
             self.assertEqual(label(new), "stand-in")
             root.unlink()
+        for left in ("nothing", "no plugin.json", "a broken one", "another plugin", "a link to nothing"):
+            with self.subTest("moved with a copy nobody can trust again", left=left):
+                root = universe(f"left-{left}".replace(" ", "-").replace(".", "-"))
+                copy = root / "plugins" / "guard"
+                if left == "no plugin.json":
+                    (copy / "plugin.json").unlink()
+                elif left == "a broken one":
+                    (copy / "plugin.json").write_text("{")
+                elif left == "another plugin":
+                    data = json.loads((copy / "plugin.json").read_text())
+                    (copy / "plugin.json").write_text(json.dumps({**data, "name": "another"}))
+                else:
+                    shutil.rmtree(copy)
+                    if left == "a link to nothing":
+                        copy.symlink_to(self.work / "not-there")
+                new = there / "subverses" / root.name
+                said = move.cli_run(self.root, target=root.name, destination=str(there), subverse=True)
+                self.assertEqual(said, f"Moved subverse {root.name} to {new}.")
+                with self.assertRaises(LaunchRefused) as refused:
+                    launch(new)
+                self.assertNotIn("plugins trust guard", str(refused.exception))
+                config.set_enabled(new, "guard", False)
+        with self.subTest("a move that is done is said, whatever the listing after it meets"):
+            root = universe("listed")
+            with mock.patch.object(loader, "entries", side_effect=OSError("no disk")):
+                said = move.cli_run(self.root, target="listed", destination=str(there), subverse=True)
+            self.assertEqual(said, f"Moved subverse listed to {there / 'subverses' / 'listed'}.")
         with self.subTest("moved without its copy"):
             root = universe("without")
             new = there / "subverses" / "without"

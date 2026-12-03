@@ -18,11 +18,9 @@ def cli_run(root=None, *, target, destination, subverse=False, json=False):
         return record
     where = record.get("universe")
     if subverse:
-        from ..plugins import loader
-        again = [f"mv2 -u {shlex.quote(where)} plugins trust {found.name}" for found in loader.entries(where)
-                 if found.on and found.state == "changed"]
+        again = _trust_again(where)
         return f"Moved subverse {record.get('name') or target} to {where}." + (
-            f" Plugins you trusted there need it again before agents start: {'; '.join(again)}" if again else "")
+            f" Review the plugins you trusted there, then trust them again: {'; '.join(again)}" if again else "")
     from pathlib import Path
     from ..store import read
     try:
@@ -30,6 +28,16 @@ def cli_run(root=None, *, target, destination, subverse=False, json=False):
     except (OSError, ValueError, TypeError):
         name = None
     return f"Moved {record.get('name') or target} to {name} ({where})." if name else f"Moved {record.get('name') or target} to {where}."
+
+
+def _trust_again(where):
+    """The commands that trust the plugins of a universe that moved again, for copies that are there to review."""
+    try:
+        from ..plugins import loader
+        return [f"mv2 -u {shlex.quote(where)} plugins trust {found.name}" for found in loader.entries(where)
+                if found.on and found.state == "changed" and loader.reviewable(found.directory, found.name)]
+    except Exception:  # it moved: whatever the listing meets, that is said
+        return []
 
 
 def run(root=None, *, target, destination, subverse=False, json=False):  # `json`: presentation only

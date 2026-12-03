@@ -743,8 +743,7 @@ def _lost(root):
                     trust.universe_of(old) != identity or old.parent.resolve() == here):
                 was, new = trust.when_trusted(path), here / old.name
                 name = was.name if was is not None else old.name
-                again = (f"Review it and run mv2 plugins trust {name}" if (new / manifests.FILE).is_file()
-                         else "Put it back")
+                again = f"Review it and run mv2 plugins trust {name}" if reviewable(new, name) else "Put it back"
                 found[name] = ("universe", new, was, f"{name}'s trusted copy, {new}, was trusted at {old}, before this "
                                f"universe moved. No other copy is used in its place. {again}, or give it up with mv2 "
                                f"plugins prune {shlex.quote(path)} to use another copy")
@@ -783,6 +782,14 @@ def _also_taken(places, root, linked):
     if others:
         return f"back the trust of {len(others)} other universes, so it has to be trusted there again"
     return "it from any other universe that uses that folder" if linked else None
+
+
+def reviewable(directory, name):
+    """Whether plugin `name` is there, with a plugin.json that can be read: what mv2 plugins trust NAME takes."""
+    try:
+        return manifests.load(directory).name == name
+    except (manifests.ManifestError, OSError):
+        return False
 
 
 def _what_happened(place, path, name):
