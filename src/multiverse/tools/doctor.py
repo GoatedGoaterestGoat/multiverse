@@ -71,8 +71,8 @@ def check(root, notes=None):
                                                      required=required, unused=unused):
                         if (problem, problem) not in found:
                             found.append((problem, problem))
-            if unused:
-                idle.setdefault(tuple(required), set()).update(unused)
+            for name in unused:
+                idle.setdefault(tuple(required), {}).setdefault(name, []).append(str(scope))
             used.update(name for name, agents_here in by_harness.items() if agents_here)
             unsure = unsure or any(item.get('damaged') for _, item in listed)  # its harness may not be known
             addresses = Counter(item.get('id', directory.name) for directory, item in listed)
@@ -125,9 +125,12 @@ def check(root, notes=None):
         if notes is not None:
             notes.extend(_plugin_notes(scope))
     for required, names in idle.items():  # information, said once for the whole tree
-        if notes is not None and (names := sorted(names - used)):
+        if notes is not None:
+            # Agents of another universe use a definition of their own: there, the name alone would be unclear.
+            names = [f'{name} in {", ".join(where)}' if name in used else name for name, where in sorted(names.items())]
             notes.append(f'Harnesses that cannot verify required launch plugins {", ".join(required)}: '
-                         f'{", ".join(names)}. ' + ('' if unsure else 'Doctor found no agent using them. ') + 'Use connected Claude.')
+                         f'{", ".join(names)}. ' + ('' if unsure else 'Doctor found no agent using them. ')
+                         + 'Use connected Claude.')
     found.extend((problem, problem) for problem in _plugin_host(root))
     return found + delivery_advice
 

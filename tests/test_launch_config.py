@@ -2,6 +2,7 @@
 from contextlib import chdir
 from dataclasses import replace
 import os
+from pathlib import Path
 import shutil
 import sys
 from types import MappingProxyType
@@ -471,8 +472,9 @@ class LaunchConfigTest(BaseTest):
             self.assertIn('Doctor found no agent using them', note)
             subverse.run(self.root, name='beside')  # with the same definitions: said once for the whole tree
             with patch.dict(harnesses.BUILTINS, {'unused': PlanAdapter}):
-                self.assertEqual([note], [each for each in doctor.run(self.root)['notes']
-                                          if 'cannot verify required launch plugins' in each])
+                [once] = [each for each in doctor.run(self.root)['notes']
+                          if 'cannot verify required launch plugins' in each]
+                self.assertIn(f"{self.name} in {self.root / 'subverses' / 'beside'}", once)
                 saved_record = properties.read_bytes()
                 properties.write_text('{')  # whose harness can't be told
                 [unsure] = [each for each in doctor.run(self.root)['notes']
@@ -485,6 +487,19 @@ class LaunchConfigTest(BaseTest):
                             if 'cannot verify required launch plugins' in each]
             self.assertNotIn('Doctor found no agent using them', unsure)  # the agents couldn't be listed
             shutil.rmtree(self.root / 'subverses' / 'beside')
+            with self.subTest('one an agent uses in another universe is still unused here'):
+                below = Path(subverse.run(self.root, name='needs')['universe'])
+                requirements.change(self.root, 'guard', False)
+                requirements.change(below, 'guard', True)
+                with patch.dict(harnesses.BUILTINS, {'unused': PlanAdapter}):
+                    report = doctor.run(self.root)
+                self.assertFalse([problem for problem in report['problems'] if 'cannot verify required' in problem])
+                [note] = [each for each in report['notes'] if 'cannot verify required launch plugins' in each]
+                self.assertIn(f'{self.name} in {below}', note)  # the parent's agents use another definition
+                self.assertNotIn(f'unused in {below}', note)  # nobody's anywhere: its name is enough
+                requirements.change(below, 'guard', False)
+                requirements.change(self.root, 'guard', True)
+                shutil.rmtree(below)
             (unused / 'harness.json').write_text('{')  # any other fault of its definition still counts
             self.assertTrue([problem for problem in doctor.run(self.root)['problems'] if str(unused) in problem])
             shutil.rmtree(unused)
