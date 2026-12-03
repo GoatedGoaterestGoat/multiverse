@@ -379,6 +379,9 @@ def _message_age(sent_at, *, at=None):
     return f'sent {amount} {unit}{"s" if amount != 1 and unit != "min" else ""} ago'
 
 
+LAUNCH_LOCK_BUSY = "The agent's launch lock is busy. Retry shortly."
+
+
 @contextmanager
 def _snapshot_lock(directory):
     # UI measurements must never wait behind a long native operation. A read
@@ -387,7 +390,7 @@ def _snapshot_lock(directory):
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError('Native session identity is updating; retry shortly') from None
+            raise ValueError(LAUNCH_LOCK_BUSY) from None
         try:
             yield
         finally:

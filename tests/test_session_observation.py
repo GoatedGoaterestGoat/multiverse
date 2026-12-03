@@ -95,7 +95,7 @@ class SessionObservationTest(BaseTest):
             with lock(self.directory / '.launch.lock'), patch.object(harnesses, 'load', return_value=adapter):
                 result = native.usage_snapshot(self.root, self.properties, self.facts)
             self.assertEqual(result['state'], 'error')
-            self.assertIn('updating; retry', result['reason'])
+            self.assertEqual(result['reason'], "The agent's launch lock is busy. Retry shortly.")
             measured.assert_not_called()
         for error in (ValueError('damaged native evidence'), ValueError()):
             with self.subTest('a failed observation while listing', error=error):
