@@ -33,7 +33,7 @@ scripts/linux-tests.sh --commit HEAD --python 3.11      # a commit, as committed
 `scripts/linux-tests.sh` runs `tests/run.py` in Docker:
 - **The image:** Ubuntu 24.04 with tmux, git and a system `python3`, and Python 3.11 or 3.13 (the default) from uv. The tests run as a user who isn't root. The first run builds the image, in about a minute, and later runs reuse it.
 - **The copy:** a clean copy of the checkout's working tree, uncommitted changes included, or of a commit with `--commit`. Submodules come too.
-- **What stays out:** nothing git ignores goes in, so no `.venv` and never the checkout's `.multiverse`. No `MV2_*` variable goes in either.
+- **What stays out:** nothing git ignores goes in, so no `.venv` and never the checkout's `.multiverse`. No `MV2_*` variable goes in either, and none of the tags macOS puts on files, such as quarantine.
 - **The result:** its exit code is the suite's.
 
 Run it:

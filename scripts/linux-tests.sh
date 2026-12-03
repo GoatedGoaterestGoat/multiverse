@@ -123,7 +123,10 @@ uv sync --frozen --quiet --python "$python"
 for name in $(compgen -e | grep "^MV2_" || true); do unset "$name"; done
 exec .venv/bin/python tests/run.py "$@"'
 set +e
-tar -C "$copy" -cf - . | docker run --rm --interactive --init --volume mv2-linux-tests-uv:/home/tester/.cache/uv \
+# Only the files: macOS's tar also writes their tags, as ._ files the tests would read and as attributes.
+# COPYFILE_DISABLE, which other tars ignore, and --no-xattrs leave both out.
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$copy" -cf - . \
+    | docker run --rm --interactive --init --volume mv2-linux-tests-uv:/home/tester/.cache/uv \
     "$image" bash -c "$inner" bash "$python" ${runner_args[@]+"${runner_args[@]}"}
 status=$?
 exit "$status"
