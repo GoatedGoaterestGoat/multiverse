@@ -34,7 +34,15 @@ ignored for the storage recorded at spawn, as Codex names an ignored `CODEX_HOME
 transcript: a message to this session whose receipt the mod wrote, context the
 mod reported after the agent last moved to this session, or the session in
 Claude's prompt history (`history.jsonl`, which Claude prunes too, so its absence
-proves nothing). When a launch carrying a wake prompt exits during startup, core
+proves nothing). Only `/exit`, `/clear`, `/compact` or `/model` typed there, or another
+name of one, is no conversation, but Claude removes old lines one by one, so an
+earlier prompt may be gone. They are ignored only when every line has a time, in order,
+the file begins before the conversation did, and mv2's inbox records don't name the
+session. The conversation began when the agent was made, if it has the agent's own ID
+and every launch, from the first on, recorded the same Claude home and that it carried no
+task or message, or with the one
+`/clear` that led to it, in that home. Otherwise they count. This changes only the note.
+When a launch carrying a wake prompt exits during startup, core
 asks `startup_prompt_evidence(session, prompt, since, environment)`: Claude says
 True when the session's transcript has a user row with that prompt from the
 launch's start on, False when the transcript is missing or complete without one

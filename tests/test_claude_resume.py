@@ -1,6 +1,8 @@
 """Claude resume: a session that was never used has no transcript, so it restarts under its own ID."""
+import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 from unittest.mock import patch
@@ -10,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from multiverse.universe import agents
 from multiverse.runtime import lifecycle
 from multiverse import harnesses
-from multiverse.harnesses.claude import FRESH_NOTES, NEVER_USED
+from multiverse.harnesses.claude import CONVERSATION_MISSING, FRESH_NOTES, NEVER_USED
 from multiverse.harnesses.types import LaunchContext, SessionHandle
 from multiverse.store import read, write
 from test_multiverse import BaseTest, TerminalBase, until
@@ -171,6 +173,32 @@ class ClaudeResumeLaunchTest(TerminalBase):
             self.assertFalse(runtime['native_mode'] and runtime['native_mode'].get('fallback_reason'))
             self.assertEqual(runtime['launch_notices'], [NEVER_USED])
             self.assertNotEqual(runtime['state'], 'failed')
+            self.stop_agent(agent)
+        with self.subTest('an agent that only got /exit, with the records a real launch keeps'):
+            def typed(session, text, at):
+                with (self.storage / 'history.jsonl').open('a') as stream:
+                    stream.write(json.dumps({'display': text, 'timestamp': at * 1000, 'sessionId': session}, separators=(',', ':')) + '\n')
+            self.storage.mkdir(parents=True, exist_ok=True)
+            typed('another', 'older', time.time() - 60)
+            agent, directory = self.launch('exited', '')
+            typed(agent['id'], '/exit', time.time() + 1)
+            for path in (directory / 'launches').glob('*/request.json'):
+                self.assertEqual((read(path)['task_launch'], read(path)['resume_message_id']), (False, None))
+            for text, note in (('/model', NEVER_USED), ('fix it', CONVERSATION_MISSING)):
+                typed(agent['id'], text, time.time() + 2)
+                argv, runtime = self.restart(agent, directory)
+                self.assertEqual(argv[argv.index('--session-id') + 1], agent['id'])
+                self.assertEqual(runtime['launch_notices'], [note])
+            self.stop_agent(agent)
+        with self.subTest("a task at launch that Claude's history doesn't list, then /exit, and the conversation is gone"):
+            agent, directory = self.launch('tasked', 'do the work')
+            typed(agent['id'], '/exit', time.time() + 1)
+            self.stop_agent(agent)
+            shutil.rmtree(self.storage / 'projects')
+            (directory / 'seen.json').unlink()
+            lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
+            until(lambda: (directory / 'seen.json').exists())
+            self.assertEqual(read(directory / 'runtime.json')['launch_notices'], [CONVERSATION_MISSING])
             self.stop_agent(agent)
         with self.subTest('a used agent'):
             agent, directory = self.launch('used', 'do the work')

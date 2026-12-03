@@ -261,7 +261,7 @@ def had_conversation(session, environment):
     directory = Path(session.session_file).parent if session.session_file else None
     return bool((directory and (_stored_message(directory, session.native_id)
                                 or _context_since_move(directory, session.native_id)))
-                or _typed_prompt(session.native_id, environment))
+                or _typed_prompt(session.native_id, environment) and not _only_commands(session, environment))
 
 
 def _stored_message(directory, native_id):
@@ -330,6 +330,54 @@ def _typed_prompt(native_id, environment):
     except (OSError, Unreadable):
         return False
     return False
+
+
+# Typed alone, these start no conversation.
+NO_MESSAGE = ('/exit', '/quit', '/clear', '/new', '/reset', '/compact', '/model')
+
+
+def _only_commands(session, environment):
+    """Whether only such commands were typed into this session. Claude removes old lines one by one, so this is known
+    only where its history file begins before the conversation did."""
+    last = None
+    try:
+        began = _began(session, environment)
+        with open_regular(claude_home(environment) / 'history.jsonl') as stream:
+            for row in map(json.loads, stream):
+                at = row['timestamp'] / 1000
+                mine = row.get('sessionId') == session.native_id
+                if (not (at < began if last is None else last <= at)
+                        or mine and (at < began or row['display'].split(' ')[0] not in NO_MESSAGE)):
+                    return False
+                last = at
+        return True
+    except (OSError, Unreadable, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def _began(session, environment):
+    """When this conversation began, with this agent and in the Claude home that is read now. Raises or gives None
+    when that can't be told."""
+    directory, home = Path(session.session_file).parent, os.path.realpath(claude_home(environment))
+    if session.native_id in _record(directory / 'inbox-state.json'):
+        return None
+    moves = [row for row in map(json.loads, _record(directory / 'sessions.jsonl').splitlines())
+             if session.native_id in (row['from'], row['to'])]
+    if moves:
+        fresh = len(moves) == 1 and moves[0]['reason'] == 'clear' and moves[0]['to'] == session.native_id
+        return moment(moves[0]['at']).timestamp() if fresh and moves[0]['home'] == home else None
+    created = moment(read(directory / 'properties.json')['created_at']).timestamp()
+    requests = [launch / 'request.json' for launch in (directory / 'launches').iterdir()]
+    kept = abs(min(path.stat().st_mtime for path in requests) - created) < 300  # the launch that made the agent
+    made = [read(path) for path in requests]
+    homes = {os.path.realpath(claude_home(request['env'])) if request['env'].get('HOME') else None for request in made}
+    # A task or a message may have been its prompt, whether Claude lists it or not.
+    quiet = all(request.get('task_launch') is False and request['resume_message_id'] is None for request in made)
+    return created if session.native_id == session.agent_id and kept and quiet and homes == {home} else None
+
+
+def _record(path):
+    return path.read_text() if path.exists() else ''
 
 
 BODY_LIMIT = 16 << 20  # a row over this comes without its data

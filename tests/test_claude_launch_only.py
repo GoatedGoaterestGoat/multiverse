@@ -1,7 +1,7 @@
 """What Claude's records tell about a conversation mv2 can't see: whether a resume that starts fresh lost one, whether a
 failed wake's prompt arrived, and that an unreadable folder never counts as absence."""
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -66,6 +66,95 @@ class ClaudeFreshResumeNoticeTest(BaseTest):
         for name in ('inbox-state.json', 'runtime.json', 'sessions.jsonl'):
             (self.agent_dir / name).unlink(missing_ok=True)
         (self.storage / 'history.jsonl').unlink(missing_ok=True)
+
+    def commands_alone(self):
+        """Only commands that start no conversation were typed, and no older line of it can be gone."""
+        made, native, other = 1_790_000_000, str(uuid4()), str(uuid4())
+        history, requests = self.storage / 'history.jsonl', []
+        session = replace(self.session(native), agent_id=native)
+        stamp = lambda seconds: datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+        here = {'HOME': str(self.work), 'CLAUDE_CONFIG_DIR': str(self.storage)}
+
+        def say(lines, *, before=((-50, 'older', other),), agent=session, launches=((2, here),), created=stamp(made), moves=None, raw='', inbox=None, usage=None, request=None):
+            self.forget()
+            shutil.rmtree(self.agent_dir / 'launches', ignore_errors=True)
+            history.parent.mkdir(parents=True, exist_ok=True)
+            history.write_text(raw + ''.join(json.dumps({'display': text, 'pastedContents': {}, **({} if at is None else {'timestamp': (made + at) * 1000}),
+                'project': str(self.work), 'sessionId': of}, separators=(',', ':')) + '\n' for at, text, of in (*before, *lines)))
+            write(self.agent_dir / 'properties.json', {'id': agent.agent_id, 'created_at': created})
+            for number, (at, env) in enumerate(launches):
+                folder = self.agent_dir / 'launches' / str(number)
+                folder.mkdir(parents=True)
+                if env is not None:
+                    write(folder / 'request.json', {'argv': ['claude'], 'env': env, 'unset_env': [], **({'task_launch': False, 'resume_message_id': None} if request is None else request[number])})
+                    os.utime(folder / 'request.json', (made + at, made + at))
+            if moves:
+                (self.agent_dir / 'sessions.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in moves))
+            if inbox:
+                write(self.agent_dir / 'inbox-state.json', inbox)
+            if usage:
+                write(self.agent_dir / 'runtime.json', usage)
+            launch = self.resumed(agent)
+            self.assertIn('--session-id', launch.argv)
+            self.assertNotIn('--resume', launch.argv)
+            return self.notice(agent)
+
+        def moved(**values):
+            return {'schema': 1, 'at': stamp(made + 10), 'from': other, 'to': native, 'reason': 'clear', 'home': os.path.realpath(self.storage), **values}
+        for command in ('/exit', '/quit', '/clear', '/clear a name', '/new', '/reset', '/compact', '/compact keep it', '/model', '/model haiku'):
+            with self.subTest('a command alone', command=command):
+                self.assertEqual(say([(5, command, native)]), NEVER_USED)
+        never, missing = NEVER_USED, CONVERSATION_MISSING
+        exit_ = [(20, '/exit', native)]
+        fresh = replace(session, agent_id=str(uuid4()))
+        for label, expected, words in (
+                ('several commands', never, {'lines': [(5, '/model', native), *exit_]}),
+                ('other lines between', never, {'lines': [(5, 'theirs', other), *exit_, (30, 'theirs', other)]}),
+                ('a command and a prompt', missing, {'lines': [(5, 'fix it', native), *exit_]}),
+                ('a prompt after it', missing, {'lines': [*exit_, (25, 'fix it', native)]}),
+                ('another command', missing, {'lines': [(5, '/review', native)]}),
+                ('a prompt that starts like one', missing, {'lines': [(5, '/exiting is hard', native)]}),
+                ('more lines in one prompt', missing, {'lines': [(5, '/model\nfix it', native)]}),
+                ('not text', missing, {'lines': [(5, None, native)]}),
+                ("its prompt's line gone, the later /exit kept", missing, {'lines': exit_, 'before': ((7, 'theirs', other),)}),
+                ('a history file newer than the agent', missing, {'lines': exit_, 'before': ()}),
+                ('it begins at the same moment', missing, {'lines': exit_, 'before': ((0, 'theirs', other),)}),
+                ('no time on the first line', missing, {'lines': exit_, 'before': ((None, 'theirs', other),)}),
+                ('no time on a later line', missing, {'lines': [(None, 'theirs', other), *exit_]}),
+                ('no time on its own line', missing, {'lines': [(None, '/exit', native)]}),
+                ('an unreadable line', missing, {'lines': exit_, 'raw': '{"trunc\n'}),
+                ('a line that is no object', missing, {'lines': exit_, 'raw': '[]\n'}),
+                ('a clock that went back', missing, {'lines': [(40, 'theirs', other), *exit_]}),
+                ('a line of it from before it began', missing, {'lines': [(-20, '/exit', native)]}),
+                ('an adopted agent: no home in its first launch', missing, {'lines': exit_, 'launches': ((2, {}), (900, here))}),
+                ('its first launch is not kept', missing, {'lines': exit_, 'launches': ((900, here),)}),
+                ('no launch kept', missing, {'lines': exit_, 'launches': ()}),
+                ('a launch without a request', missing, {'lines': exit_, 'launches': ((2, here), (3, None))}),
+                ('another home in between', missing, {'lines': exit_, 'launches': ((2, here), (900, {**here, 'CLAUDE_CONFIG_DIR': '/elsewhere'}), (950, here))}),
+                ('the default home at first', missing, {'lines': exit_, 'launches': ((2, {'HOME': str(self.work)}), (900, here))}),
+                ('a conversation that is not its own', missing, {'lines': exit_, 'agent': fresh}),
+                ('no time of creation', missing, {'lines': exit_, 'created': None}),
+                ('mv2 sent it something', missing, {'lines': exit_, 'inbox': {str(uuid4()): {'target_session': native, 'attempts': []}}}),
+                ('a task at its launch', missing, {'lines': exit_, 'request': [{'task_launch': True, 'resume_message_id': None}]}),
+                ('whether it got a task is not recorded', missing, {'lines': exit_, 'request': [{'resume_message_id': None}]}),
+                ('woken by a message', missing, {'lines': exit_, 'request': [{'task_launch': False, 'resume_message_id': str(uuid4())}]}),
+                ('whether a message woke it is not recorded', missing, {'lines': exit_, 'request': [{'task_launch': False}]}),
+                ('woken by a message later', missing, {'lines': exit_, 'launches': ((2, here), (900, here)), 'request': [{'task_launch': False, 'resume_message_id': None}, {'task_launch': False, 'resume_message_id': str(uuid4())}]}),
+                ('a /clear, then woken by a message', missing, {'lines': exit_, 'agent': fresh, 'moves': [moved()], 'inbox': {str(uuid4()): {'target_session': native, 'attempts': []}}}),
+                ('it has had context', missing, {'lines': exit_, 'usage': {'usage': {'context': {'tokens': 9}, 'reported_at': stamp(made + 50)}}}),
+                ('begun by a /clear', never, {'lines': exit_, 'agent': fresh, 'moves': [moved()]}),
+                ('begun by a /clear, in a file that begins after the agent was made', never, {'lines': exit_, 'before': ((5, 'theirs', other),), 'agent': fresh, 'moves': [moved()]}),
+                ('left by a /clear', missing, {'lines': exit_, 'moves': [moved(**{'from': native, 'to': other})]}),
+                ('a /clear, and a prompt after it', missing, {'lines': [(15, 'fix it', native), *exit_], 'agent': fresh, 'moves': [moved()]}),
+                ('a /clear, in a file that begins after it', missing, {'lines': exit_, 'before': ((11, 'theirs', other),), 'agent': fresh, 'moves': [moved()]}),
+                ('a /clear in another home', missing, {'lines': exit_, 'agent': fresh, 'moves': [moved(home='/elsewhere')]}),
+                ('a /resume', missing, {'lines': exit_, 'agent': fresh, 'moves': [moved(reason='resume')]}),
+                ('a /clear, and back to it later', missing, {'lines': exit_, 'agent': fresh, 'moves': [moved(), moved(**{'from': native, 'to': other}), moved(reason='resume')]}),
+                ('its own, left and come back to', missing, {'lines': exit_, 'moves': [moved(**{'from': native, 'to': other}), moved(reason='resume')]}),
+                ('a journal that cannot be read', missing, {'lines': exit_, 'agent': fresh, 'moves': [moved(), []]})):
+            # A launch record without a home must not be read as this process's home.
+            with self.subTest(label), patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.storage)}):
+                self.assertEqual(say(**words), expected)
 
     def test_fresh_resume_reports_lost_or_unused_conversation(self):
         """A fresh resume says whether the saved conversation is missing or was never used, from receipts, Claude's
@@ -168,6 +257,7 @@ class ClaudeFreshResumeNoticeTest(BaseTest):
             self.assertEqual(self.notice(self.session(native)), NEVER_USED)  # /clear, then stopped before a message
             write(self.agent_dir / 'runtime.json', {'usage': {'context': {'tokens': 1200}, 'reported_at': '2026-10-17T12:00:00+00:00'}})
             self.assertEqual(self.notice(self.session(native)), CONVERSATION_MISSING)
+        self.commands_alone()
         with self.subTest('damaged records'):
             self.forget()
             native = str(uuid4())
