@@ -115,7 +115,7 @@ def _running(directories):
 
 def _plugin_name(directory):
     try:
-        manifest = json.loads((directory / '.claude-plugin/plugin.json').read_text())
+        manifest = json.loads(native_settings.text(directory / '.claude-plugin/plugin.json'))
         name = manifest.get('name')
     except (OSError, ValueError, RecursionError, AttributeError):
         return None

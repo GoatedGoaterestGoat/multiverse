@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -1878,13 +1879,70 @@ class ClaudeLaunchTest(PluginTestCase):
         with self.subTest('a managed file is read once, so it cannot change in between'):
             managed = self.work / 'managed.json'
             managed.write_text('{}')
-            real, reads = Path.read_text, []
+            real, reads = native_settings.text, []
             def once(path, *words, **options):
                 reads.extend([path] * (path == managed))
                 return real(path, *words, **options)
-            with patch.object(native_settings, 'managed_settings_files', return_value=[managed]), patch.object(Path, 'read_text', once):
+            with patch.object(native_settings, 'managed_settings_files', return_value=[managed]), patch.object(native_settings, 'text', once):
                 self.assertIsNotNone(native_settings.in_force({}, self.work, self.work / 'plain'))
             self.assertEqual(len(reads), 1)
+
+    def test_a_settings_file_that_is_a_pipe_is_never_waited_on(self):
+        """An agent can write the project's files; a pipe in place of one made a person's doctor and spawn wait for ever."""
+        from multiverse.harnesses.claude import weaker
+        home, pipe = self.work / 'pipe-home', self.work / 'a-pipe'
+        (self.workspace / '.claude').mkdir()
+        (self.work / 'git').mkdir()
+        home.mkdir()
+        os.mkfifo(pipe)
+        local, managed, common = self.workspace / '.claude/settings.local.json', self.work / 'managed.json', self.work / 'git/commondir'
+        (self.workspace / '.git').write_text(f'gitdir: {self.work / "git"}\n')
+        self.enterContext(patch.object(native_settings, 'managed_settings_files', return_value=[managed]))
+
+        def answer(call):
+            """The call's answer. A call that waits on the pipe is let go and fails."""
+            found = []
+            thread = threading.Thread(target=lambda: found.append(call()), daemon=True)
+            thread.start()
+            thread.join(5)
+            waited = thread.is_alive()
+            while thread.is_alive():
+                with contextlib.suppress(OSError):
+                    os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+                thread.join(0.1)
+            self.assertFalse(waited, 'it waited on the pipe')
+            return found[0]
+        for path in (home / 'settings.json', self.workspace / '.claude/settings.json', local, managed, common):
+            for kind, target in (('pipe', pipe), ('folder', self.work), ('device', '/dev/null')):
+                with self.subTest(path=path.name, kind=kind):
+                    path.unlink(missing_ok=True)
+                    path.symlink_to(target)
+                    self.assertIsNone(answer(lambda: native_settings.in_force({}, home, self.workspace)))
+                    self.assertIsNone(answer(lambda: native_settings.person_policy({}, home, self.workspace)))
+                    self.assertEqual(answer(lambda: native_settings.unreadable(home, self.workspace)), str(path) if path != common else os.path.realpath(common.parent) + '/commondir')
+                    self.assertEqual(answer(lambda: weaker._read(path)), {})
+            path.unlink(missing_ok=True)
+        with self.subTest('a plugin folder'):
+            (self.work / 'folder/.claude-plugin').mkdir(parents=True)
+            (self.work / 'folder/.claude-plugin/plugin.json').symlink_to(pipe)
+            self.assertIsNone(answer(lambda: claude_proof._plugin_name(self.work / 'folder')))
+        with self.subTest('an instructions file'):
+            (self.workspace / 'rules.md').write_text('rules')
+            adapter = self.configure(args=['--append-system-prompt-file', 'rules.md', '--append-system-prompt-file', str(pipe)])  # two are joined
+            def refusal():
+                try:
+                    return self.run_one(adapter)
+                except LaunchRefused as error:
+                    return str(error)
+            self.assertIn('cannot be read', answer(refusal))
+        with self.subTest('line endings read as before'):
+            (self.work / 'lines.md').write_bytes(b'one\r\ntwo\n')
+            self.assertEqual(native_settings.text(self.work / 'lines.md'), 'one\ntwo\n')
+        with self.subTest('a link to a real file is followed'):
+            (self.work / 'real.json').write_text('\ufeff{"disableAllHooks": true}', encoding='utf-8')
+            local.symlink_to(self.work / 'real.json')
+            self.assertTrue(native_settings.in_force({}, home, self.workspace)['hooks_off'])
+            local.unlink()
 
     def test_doctor_finds_a_bad_definition_without_starting_anything(self):
         """doctor is how a person finds a definition that an update now refuses; it must name the file and the fix,

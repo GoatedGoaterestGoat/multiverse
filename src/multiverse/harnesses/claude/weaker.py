@@ -160,7 +160,7 @@ def _read(path):
     """This file's sandbox and permissions, as far as they have Claude's shape. One that can't be read proves nothing,
     and no required plugin is proved beside it."""
     try:
-        content = json.loads(path.read_text(encoding='utf-8-sig'))
+        content = json.loads(native_settings.text(path, 'utf-8-sig'))
     except (OSError, ValueError, RecursionError):
         return {}
     content = {key: dict(content[key]) for key in ('sandbox', 'permissions')

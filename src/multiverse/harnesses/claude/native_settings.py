@@ -5,6 +5,7 @@ every source into one object, checks what it can, and asks Claude to load a copy
 """
 import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 
+from ...store import open_regular
 from ..launch_config import launch_executable, managed_environment, merge_native_settings
 from ..types import LaunchRefused
 from .launch import filled, local_path
@@ -221,9 +223,15 @@ def managed_settings_files():
     return [base / 'managed-settings.json', *extra]
 
 
+def text(path, encoding='utf-8'):
+    """A regular file's text, also through a link. A pipe there is never waited on: it can't be read, as a folder can't."""
+    with io.TextIOWrapper(open_regular(path), encoding=encoding) as stream:
+        return stream.read()
+
+
 def _text(path):
     try:
-        return path.read_text(encoding='utf-8')
+        return text(path)
     except UnicodeDecodeError:
         raise ValueError(str(path)) from None
 
@@ -278,7 +286,7 @@ def unreadable(home, workspace, sources=None):
         return getattr(error, 'filename', None) or str(error)
     for path in (*files, *managed_settings_files()):
         try:
-            content = json.loads(path.read_text(encoding='utf-8-sig'))
+            content = json.loads(text(path, 'utf-8-sig'))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, RecursionError):
@@ -300,7 +308,7 @@ def in_force(settings, home, workspace, sources=None):
         files = [(path, False) for path in settings_files(home, workspace, sources)]
         for path, managed in (*files, (None, False), *((path, True) for path in managed_settings_files())):
             try:
-                content = settings if path is None else json.loads(path.read_text(encoding='utf-8-sig'))
+                content = settings if path is None else json.loads(text(path, 'utf-8-sig'))
             except FileNotFoundError:
                 continue
             if not isinstance(content, dict):
@@ -332,7 +340,7 @@ def person_policy(settings, home, workspace, sources=None):
     Returns None when a file that may hold a sandbox cannot be read."""
     def layered(found, path):
         try:
-            content = json.loads(path.read_text(encoding='utf-8-sig'))
+            content = json.loads(text(path, 'utf-8-sig'))
         except FileNotFoundError:
             return found
         if not isinstance(content, dict):

@@ -1818,7 +1818,7 @@ class ClaudeAdapter(ConfiguredAdapter):
     def _instructions(self, path, context):
         found = launch_flags.local_path(path, context.values.get('workspace') or os.getcwd())
         try:
-            return found.read_text()
+            return native_settings.text(found)
         except (OSError, UnicodeError):
             raise LaunchRefused(f'{self._definition(context)}: --append-system-prompt-file {found} cannot be read') from None
 

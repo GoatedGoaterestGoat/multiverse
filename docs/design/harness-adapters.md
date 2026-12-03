@@ -1803,7 +1803,8 @@ A plain launch proves none. Once the terminal exists, `finalize_launch_argv` cha
 only mv2's own variable in the settings.
 
 When those files can't be read, a plugin that could loosen a sandbox refuses the launch,
-which names the file.
+which names the file. Anything but a regular file, or a link to one, counts as one that
+can't be read. A pipe there is never waited on.
 
 A plugin that would open a sandbox refuses the launch, which names the plugin. The
 sandbox may be the person's, in the definition or in Claude's user, project, local or
