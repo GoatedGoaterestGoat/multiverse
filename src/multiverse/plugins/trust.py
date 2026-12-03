@@ -557,9 +557,15 @@ def when_trusted(path):
     when that can't be told."""
     from . import manifest
     try:
-        return manifest.load(cache_directory(_records()[str(path)]["fingerprint"]))
-    except (KeyError, TypeError, ValueError, OSError, manifest.ManifestError):
+        return manifest_now(cache_directory(_records()[str(path)]["fingerprint"]))
+    except (KeyError, TypeError, ValueError, OSError, RecursionError, manifest.ManifestError):
         return None
+
+
+def manifest_now(directory):
+    """The manifest in `directory`, read so that a pipe put there is never waited on."""
+    from . import manifest
+    return manifest.load_bytes(directory, read_regular(Path(directory) / manifest.FILE, raw=True))
 
 
 def trust(directory, *, exact=False, place=None):

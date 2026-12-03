@@ -699,6 +699,34 @@ class TrustForkTest(PluginTestCase):
                 self.assertIn("Plugin guard can't be in this launch", said[-1])
                 self.assertNotIn("plugins trust guard", " ".join(said))
                 config.set_enabled(new, "guard", False)
+        for what in ("unreadable", "a pipe", "a folder", "a device"):
+            with self.subTest("mv2's own copy of a trusted plugin is never waited on", plugin_json=what):
+                root = universe(f"saved-{what}".replace(" ", "-"))
+                folder = root / "plugins" / "guard"
+                (folder / "plugin.py").write_text(f"LABEL = {what!r}\ndef register(mv): pass\n")  # a copy of its own
+                tool.run(root, plugin_action="trust", name="guard")
+                record = json.loads(pins.read_text())["plugins"][str(folder.resolve())]
+                file = trust.cache_directory(record["fingerprint"]) / "plugin.json"
+                file.parent.chmod(0o700)
+                if what == "unreadable":
+                    file.chmod(0)
+                else:
+                    file.unlink()
+                    {"a pipe": os.mkfifo, "a folder": os.mkdir,
+                     "a device": lambda path: path.symlink_to("/dev/null")}[what](file)
+                said = []
+                thread = threading.Thread(target=lambda: said.append(trust.when_trusted(folder.resolve())), daemon=True)
+                thread.start()
+                thread.join(20)
+                waiting = thread.is_alive()
+                if waiting:  # let it go, and keep later rows from waiting on it
+                    os.close(os.open(file, os.O_RDWR | os.O_NONBLOCK))
+                    file.unlink()
+                self.assertFalse(waiting)
+                self.assertEqual(said, [None])
+                with self.assertRaisesRegex(LaunchRefused, "Plugin guard can't be in this launch"):
+                    launch(root)
+                config.set_enabled(root, "guard", False)
         with self.subTest("a move that is done is said, whatever the listing after it meets"):
             root = universe("listed")
             with mock.patch.object(loader, "entries", side_effect=OSError("no disk")):
