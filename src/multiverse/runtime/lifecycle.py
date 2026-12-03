@@ -18,7 +18,7 @@ from shlex import quote
 from .. import display, harnesses, source, universe
 from ..harnesses.types import LaunchContext, SessionHandle, NativeResult, BridgeUnavailable, LaunchRefused, ModelCheck, RestartRequired
 from ..store import exists_replaced, retry_missing, existing_lock, lock, missing_records, now, read, uid, write
-from ..terminal.tmux import Tmux, observe, observation_key, owned, status_setup
+from ..terminal.tmux import ChildInspectionTimeout, Tmux, observe, observation_key, owned, status_setup
 from ..universe import agents, blocked, catalog, focus, mailbox, records, storage as storage_records
 from ..universe.agents import check_available_name, directory, runtime, update_runtime
 from ..universe.mailbox import message_record, update_message
@@ -1743,8 +1743,13 @@ def kill(root, reference, *, attachment_only=False):
         # Older launches may have inherited remain-on-exit=off.
         if backend is not None:
             backend.run('set-option', '-p', '-t', pane, 'remain-on-exit', 'on')
+        stop_at = now()
+        previous_status = None
+
         def begin_stop(current):
-            changes = {'state': 'ending', 'ending_at': now()}
+            nonlocal previous_status
+            previous_status = current.get('status')
+            changes = {'state': 'ending', 'ending_at': stop_at}
             # Keep the observed wait until the exit is proven. Cancellation
             # can fail, and a live prompt must still be available in that case.
             if current.get('status') != 'waiting':
@@ -1797,6 +1802,13 @@ def kill(root, reference, *, attachment_only=False):
             raise ValueError('Outdated launch; refusing to kill a replacement')
         return latest
 
+    def signal_child(signum):
+        try:
+            backend.signal_child(properties, current(), signum)
+        except ChildInspectionTimeout:
+            # Retry the whole ownership check, including the launch and pane.
+            backend.signal_child(properties, current(), signum)
+
     unknown_exit = ('Native exit not confirmed: process state unknown; terminal retained. '
                     f"Run mv2 kill {properties.get('name') or agent_dir.name} again")
 
@@ -1815,11 +1827,11 @@ def kill(root, reference, *, attachment_only=False):
 
     try:
         if observe(properties, current())['live'] in ('alive', 'ending'):
-            backend.signal_child(properties, current(), signal.SIGTERM)
+            signal_child(signal.SIGTERM)
             try:
                 wait_for_exit(STOP_GRACE)
             except TimeoutError:
-                backend.signal_child(properties, current(), signal.SIGKILL)
+                signal_child(signal.SIGKILL)
                 wait_for_exit(KILL_GRACE)
         attachments.wait(agent_dir, launch_id, TEARDOWN_TIMEOUT)
         with lock(agent_dir / '.launch.lock'):
@@ -1845,7 +1857,31 @@ def kill(root, reference, *, attachment_only=False):
             'state': cancellation.state if cancellation else 'ok',
             'reason': cancellation.reason if cancellation else '',
             **{key: value for key, value in details.items() if key != 'cancelled_message_ids'}}}
+    except ChildInspectionTimeout as error:
+        name = quote(properties.get('name') or agent_dir.name)
+        retry = f'mv2 stop {name}' + (' --attachment-only' if attachment_only else '')
+        problem = f'{error}. Run {retry} again to finish stopping the agent'
+
+        def leave_running(latest):
+            if latest.get('state') != 'ending' or latest.get('ending_at') != stop_at or 'exit_code' in latest:
+                return None  # The runner finished or a newer stop took over.
+            state = facts.get('state', 'running')
+            if state == 'ending':
+                # A retry may start from an earlier incomplete stop.
+                state = 'starting' if latest.get('startup_checked') is False else 'running'
+            changes = {'state': state, 'ending_at': None, 'error': f'Kill incomplete: {problem}'}
+            if latest.get('deferred_stop_status') in ('idle', 'working'):
+                changes['status'] = latest['deferred_stop_status']
+            elif latest.get('status') == 'unknown' and previous_status is not None:
+                changes['status'] = previous_status
+            return changes
+
+        with lock(agent_dir / '.launch.lock'):
+            current()
+            agents.mutate_runtime(agent_dir, launch_id, leave_running)
+        raise RuntimeError(problem) from None
     except Exception as error:
-        if runtime(agent_dir).get('launch_id') == launch_id:
+        latest = runtime(agent_dir)
+        if latest.get('launch_id') == launch_id and latest.get('ending_at') == stop_at:
             update_runtime(agent_dir, launch_id, error=f'Kill incomplete: {error}')
         raise

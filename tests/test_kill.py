@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import threading
 import time
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from multiverse.universe import agents, records, relocate, templates
 from multiverse.runtime import attachments, lifecycle
 from multiverse.runtime import native
 from multiverse.store import read, write
-from multiverse.terminal.tmux import Tmux
+from multiverse.terminal.tmux import ChildInspectionTimeout, Tmux
 from test_multiverse import TerminalBase, until
 
 
@@ -315,6 +316,125 @@ class KillTest(TerminalBase):
                     self.assertNotEqual(facts['exit_code'], -signal.SIGKILL, 'killed before its grace ran out')
                     self.assertEqual(next(directory.glob('launches/*/finished')).read_text(), 'clean')
                     self.assertGreaterEqual(waited, 3)
+
+    def test_slow_parent_lookup_keeps_stop_retryable(self):
+        """A timed-out parent lookup may be retried, but must never signal without proof or strand a live agent."""
+        script = self.root / 'harnesses/fake/worker.py'
+        # Exercise the same escalation after a successful retry at either stage.
+        # The child cannot race the grace period by exiting on SIGTERM.
+        script.write_text('import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n' + script.read_text())
+        run, send_signal = subprocess.run, os.kill
+        for stage, offset in (('SIGTERM', 0), ('SIGKILL', 1)):
+            with self.subTest(stage=stage):
+                launched, directory = self.start('slow-' + stage.lower())
+                facts = until(lambda: (current := agents.runtime(directory)).get('pid_started') and current)
+                agents.update_runtime(directory, facts['launch_id'], status='idle')
+                pid = facts['pid']
+                attempts, signals = [], []
+                timeout_count = 2
+
+                def slow_parent(argv, *args, **kwargs):
+                    if argv == ['ps', '-p', str(pid), '-o', 'ppid='] and 'env' not in kwargs:
+                        attempts.append(argv)
+                        if offset < len(attempts) <= offset + timeout_count:
+                            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+                    return run(argv, *args, **kwargs)
+
+                def record_signal(target, number):
+                    if target == pid and number != 0:
+                        signals.append((number, len(attempts)))
+                    return send_signal(target, number)
+
+                with patch('multiverse.terminal.tmux.subprocess.run', side_effect=slow_parent), \
+                        patch('multiverse.terminal.tmux.os.kill', side_effect=record_signal), \
+                        patch.object(lifecycle, 'STOP_GRACE', .1):
+                    with self.assertRaisesRegex(RuntimeError, f'lookup timed out.*mv2 stop slow-{stage.lower()} again'):
+                        lifecycle.terminal_action(self.root, launched['id'], 'stop')
+                    self.assertEqual(len(attempts), offset + 2)
+                    self.assertEqual(signals, [(signal.SIGTERM, 1)] if offset else [])
+                    retained = agents.runtime(directory)
+                    self.assertEqual(retained['state'], facts['state'])
+                    self.assertEqual(retained['status'], 'idle')
+                    self.assertIsNone(retained.get('ending_at'))
+                    self.assertEqual(self.live(launched), 'alive')
+                    native.context(self.root, launched['id'])[3].check_session()  # The delivery guard also accepts it.
+                    self.assertIn(facts['tmux']['pane'], self.backend.snapshot()[0])
+
+                    # A single timeout is retried. Both signals need their own successful ownership read.
+                    attempts.clear()
+                    signals.clear()
+                    timeout_count = 1
+                    self.assertEqual(lifecycle.kill(self.root, launched['id'])['state'], 'dormant')
+                    self.assertEqual(len(attempts), 3)
+                    term_lookup = 1 if offset else 2
+                    self.assertEqual(signals, [(signal.SIGTERM, term_lookup), (signal.SIGKILL, 3)])
+                    self.assertEqual(agents.runtime(directory)['exit_code'], -signal.SIGKILL)
+
+    def test_two_stops_can_finish_the_same_launch(self):
+        """Both callers should see a stopped agent when their verified signals target the same launch."""
+        script = self.root / 'harnesses/fake/worker.py'
+        script.write_text('import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n' + script.read_text())
+        launched, directory = self.start('two-stops')
+        until(lambda: agents.runtime(directory).get('pid_started'))
+        first_term = threading.Event()
+        let_first_finish = threading.Event()
+        outcomes = []
+        original = Tmux.signal_child
+
+        def signal_then_wait(backend, properties, facts, number):
+            original(backend, properties, facts, number)
+            if threading.current_thread() is first and number == signal.SIGTERM:
+                first_term.set()
+                if not let_first_finish.wait(20):
+                    raise TimeoutError('Second stop did not finish')
+
+        def stop_first():
+            try:
+                outcomes.append(lifecycle.kill(self.root, launched['id'])['state'])
+            except Exception as error:
+                outcomes.append(error)
+
+        first = threading.Thread(target=stop_first)
+        with patch.object(Tmux, 'signal_child', signal_then_wait), patch.object(lifecycle, 'STOP_GRACE', .1):
+            first.start()
+            try:
+                self.assertTrue(first_term.wait(10), 'First stop did not signal the child')
+                self.assertEqual(lifecycle.kill(self.root, launched['id'])['state'], 'dormant')
+            finally:
+                let_first_finish.set()
+                first.join(20)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(outcomes, ['dormant'])
+        self.assertEqual(self.live(launched), 'dormant')
+
+    def test_timed_out_stop_keeps_exit_and_newer_stop_records(self):
+        """A timeout rollback must never overwrite an exit already recorded or another stop's state."""
+        launched, directory = self.start('protected-stop')
+        saved = until(lambda: (current := agents.runtime(directory)).get('pid_started') and current)
+        for changes in ({'exit_code': 0}, {'ending_at': '2099-01-01T00:00:00+00:00'}):
+            with self.subTest(changes=changes):
+                attempts = []
+
+                def busy(_properties, facts, _number):
+                    attempts.append(facts['ending_at'])
+                    if len(attempts) == 2:
+                        agents.update_runtime(directory, saved['launch_id'], **changes)
+                    raise ChildInspectionTimeout('Native process ownership lookup timed out')
+
+                try:
+                    with patch.object(Tmux, 'signal_child', side_effect=busy):
+                        with self.assertRaisesRegex(RuntimeError, 'lookup timed out'):
+                            lifecycle.kill(self.root, launched['id'])
+                    self.assertEqual(len(attempts), 2)
+                    latest = agents.runtime(directory)
+                    self.assertEqual(latest['state'], 'ending')
+                    self.assertEqual(latest['ending_at'], changes.get('ending_at', attempts[0]))
+                    for key, expected in changes.items():
+                        self.assertEqual(latest[key], expected)
+                    self.assertEqual(latest.get('error'), saved.get('error'))
+                finally:
+                    write(directory / 'runtime.json', saved)
+        self.assertEqual(lifecycle.kill(self.root, launched['id'])['state'], 'dormant')
 
     def test_resume_race_never_tears_down_replacement_launch(self):
         """A kill racing a resume never tears down the replacement launch; fragile because it is a race, and the
