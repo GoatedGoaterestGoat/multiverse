@@ -14,6 +14,7 @@ from multiverse.harnesses.types import LaunchRefused
 from multiverse.plugins import config, harness, leftovers, loader, trust
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.tools import move, plugins as tool
+from multiverse.universe import templates
 
 
 class TrustForkTest(PluginTestCase):
@@ -664,6 +665,15 @@ class TrustForkTest(PluginTestCase):
                     launch(new)
                 self.assertNotIn("plugins trust guard", str(refused.exception))
                 config.set_enabled(new, "guard", False)
+        with self.subTest("a subverse that moved along is named too"):
+            outer = self.subverse("outer")
+            inner = templates.create(outer / "subverses" / "inner", "inner", workdir=self.work / "project")
+            write(inner / "plugins")
+            tool.run(inner, plugin_action="trust", name="guard")
+            config.set_enabled(inner, "guard", True)
+            new = there / "subverses" / "outer"
+            said = move.cli_run(self.root, target="outer", destination=str(there), subverse=True)
+            self.assertIn(f"mv2 -u {new / 'subverses' / 'inner'} plugins trust guard", said)
         for where in ("there", "moved"):
             with self.subTest("a pipe at plugin.json is never waited on", where=where):
                 root = universe(f"pipe-{where}")
@@ -762,6 +772,30 @@ class TrustForkTest(PluginTestCase):
                 self.assertFalse(trust.keep_place(place))
             self.assertNotIn(str(own.resolve()), json.loads(pins.read_text())["plugins"])
             pins.write_bytes(kept)
+        with self.subTest("nor over one that now trusts other files"):
+            older(own)
+
+            def trusted_otherwise(directory):
+                found = real(directory)
+                data = json.loads(pins.read_text())
+                data["plugins"][str(own.resolve())]["fingerprint"] = "sha256:" + "0" * 64
+                pins.write_text(json.dumps(data))
+                return found
+            kept = pins.read_bytes()
+            with mock.patch.object(trust, "verify", trusted_otherwise):
+                self.assertFalse(trust.keep_place(place))
+            self.assertNotIn("places", record(own))
+            pins.write_bytes(kept)
+        with self.subTest("event types are added once, and only to the files they are of"):
+            value = record(own)["fingerprint"]
+            data = json.loads(pins.read_text())
+            data["plugins"][str(own.resolve())].pop("events")
+            pins.write_text(json.dumps(data))
+            self.assertFalse(trust.keep_events(own, "sha256:" + "0" * 64, ["agent.status"]))
+            self.assertNotIn("events", record(own))
+            self.assertTrue(trust.keep_events(own, value, ["agent.status"]))
+            self.assertFalse(trust.keep_events(own, value, ["agent.exit"]))
+            self.assertEqual(record(own)["events"], ["agent.status"])
         with self.subTest("not while its files differ"):
             older(own)
             self.write_plugin("own", {"description": "edited"}, where=plugins_folder)

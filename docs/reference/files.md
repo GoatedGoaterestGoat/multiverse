@@ -98,7 +98,7 @@ Subverses don't inherit the file. `mv2 plugins enable`, `disable` and `grant` an
 | --- | --- |
 | `schema` | Always `1`. |
 | `enabled` | Plugin name to `true` (on) or `false` (off). |
-| `access` | Plugin name to the access level granted here: `observe`, `spend` or `act`. A plugin that is on with none recorded has what it asks for. |
+| `access` | Plugin name to the access level granted here: `observe`, `spend` or `act`. A plugin that is on with none recorded has what it asks for, or the least if it is a new personal install. |
 | `access_ceiling` | No plugin here has more than this level: `observe` makes the universe read-only for plugins. `null` (the default) sets no ceiling. |
 | `required` | The plugins no agent here may start without, written by `mv2 plugins require`: `{"universe": ID, "plugins": [names]}`. The ID says whose list it is, because a new subverse copies its parent's. |
 | `theme` | The plugin whose dashboard colors to use, or `null`. |

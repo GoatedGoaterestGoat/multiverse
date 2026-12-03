@@ -737,16 +737,8 @@ def _lost(root):
     known = {place for record in pins.values() for place in trust.places_of(record)} | set(pins)
     for path, record in pins.items():
         kept = trust.places_of(record)
-        for old in (Path(place) for place, owner in kept.items() if owner is not None and owner == identity):
-            # It moved when its old place is another universe's now, or nobody's, or leads here; else this is a copy.
-            if old.parent != here and str(here / old.name) not in known and (
-                    trust.universe_of(old) != identity or old.parent.resolve() == here):
-                was, new = trust.when_trusted(path), here / old.name
-                name = was.name if was is not None else old.name
-                again = f"Review it and run mv2 plugins trust {name}" if reviewable(new, name) else "Put it back"
-                found[name] = ("universe", new, was, f"{name}'s trusted copy, {new}, was trusted at {old}, before this "
-                               f"universe moved. No other copy is used in its place. {again}, or give it up with mv2 "
-                               f"plugins prune {shlex.quote(path)} to use another copy")
+        if identity is not None and (moved := _moved(path, kept, here, identity, known)) is not None:
+            found[moved[0]] = moved[1]
         # Where this universe has it: the folder itself, the link it was trusted through, or one that leads to it.
         places = [Path(each) for each in (path, *kept, links.get(path)) if each is not None]
         place = next((each for each in places if str(each.parent) in bases), Path(path))
@@ -767,6 +759,21 @@ def _lost(root):
                        f"{back}{again}, or give it up with {installed or f'mv2 plugins prune {shlex.quote(path)}'}{also} "
                        "to use another copy")
     return found
+
+
+def _moved(path, kept, here, identity, known):
+    """(name, as in _lost) of the copy trusted at `path` in a place of `kept` that this universe, `identity`, had before
+    it moved; None when there is none. A copy of a universe whose old place is still its own was never trusted."""
+    for old in (Path(place) for place, owner in kept.items() if owner == identity):
+        if old.parent != here and str(here / old.name) not in known and (
+                trust.universe_of(old) != identity or old.parent.resolve() == here):
+            was, new = trust.when_trusted(path), here / old.name
+            name = was.name if was is not None else old.name
+            again = f"Review it and run mv2 plugins trust {name}" if reviewable(new, name) else "Put it back"
+            return name, ("universe", new, was, f"{name}'s trusted copy, {new}, was trusted at {old}, before this "
+                          f"universe moved. No other copy is used in its place. {again}, or give it up with mv2 plugins "
+                          f"prune {shlex.quote(path)} to use another copy")
+    return None
 
 
 EDITED, GONE, RELINKED, RENAMED = ("changed since it was trusted", "is gone", "now leads to another folder",
@@ -1027,7 +1034,7 @@ def entry(root, name):
 
 def access_level(root, found, *, observed=False):
     """The access level plugin `found` has in universe `root`: None where it is off; else the level granted there
-    (none recorded: what it requests), never above its request, capped by the universe's access_ceiling and by
+    (none recorded: ungranted()), never above its request, capped by the universe's access_ceiling and by
     MV2_EFFECTS for this process.
 
     Decided from one read of plugins.json, whether it is on included, not from what `found` was read with: a

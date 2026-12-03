@@ -349,6 +349,14 @@ class InstallerTest(PluginTestCase):
             record.write_bytes(before)
         with self.subTest("an install from before this update keeps what it has"):
             data = json.loads(record.read_text())
+            for odd in ("yes", False, None, 0):  # only a missing mark means an older install
+                data["plugins"]["wide"]["least"] = odd
+                record.write_text(json.dumps(data))
+                self.assertEqual(level(other), "observe")
+            release("2.1.0")
+            plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
+            self.assertEqual(level(other), "observe")
+            data = json.loads(record.read_text())
             data["plugins"]["wide"].pop("least")
             record.write_text(json.dumps(data))
             self.assertEqual(level(other), "act")

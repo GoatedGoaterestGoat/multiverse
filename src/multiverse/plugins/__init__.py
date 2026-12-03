@@ -1121,7 +1121,7 @@ def from_agent(root=None):
 
 def _grant_for(root, found, grant):
     """The grant to record when `found` is turned on here: `grant` checked against what the plugin asks for, or,
-    from an agent, at most its minimum. None records nothing (it has what it requests)."""
+    from an agent, at most its minimum. None records nothing (loader.ungranted)."""
     if found.manifest is None:
         return grant
     wanted = found.manifest.access

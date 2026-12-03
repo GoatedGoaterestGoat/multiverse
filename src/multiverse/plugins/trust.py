@@ -230,18 +230,23 @@ def copy_events(value):
 def keep_events(directory, value, events):
     """Keep `events` with the pin of `directory` when it still pins `value` and keeps no types yet (a pin made
     before they were kept): written under the trust lock; True when it wrote."""
-    directory = Path(directory).resolve()
-    path = user_directory() / FILE
+    return _complete(Path(directory).resolve(), lambda record: "events" not in record
+                     and record.get("fingerprint") == value, events=sorted(events))
+
+
+def _complete(directory, still, **fields):
+    """Add `fields` to the record of `directory` while `still(record)`, decided and written under the trust lock; True
+    when it wrote."""
     with lock(user_directory() / ".trusted-plugins.lock"):
         try:
             records = _records(strict=True)
         except MapUnreadable:
             return False
         record = records.get(str(directory))
-        if not isinstance(record, dict) or record.get("fingerprint") != value or "events" in record:
+        if not isinstance(record, dict) or not still(record):
             return False
-        records[str(directory)] = {**record, "events": sorted(events)}
-        write(path, {"schema": 1, "plugins": records})
+        records[str(directory)] = {**record, **fields}
+        write(user_directory() / FILE, {"schema": 1, "plugins": records})
     return True
 
 
@@ -287,18 +292,7 @@ def keep_place(entry):
     if not isinstance(record, dict) or verify(directory)[0] != "trusted":
         return False
     places = _with_place(record, entry)
-    if places == places_of(record):
-        return False
-    with lock(user_directory() / ".trusted-plugins.lock"):
-        try:
-            records = _records(strict=True)
-        except MapUnreadable:
-            return False
-        if records.get(str(directory)) != record:
-            return False
-        records[str(directory)] = {**record, "places": places}
-        write(user_directory() / FILE, {"schema": 1, "plugins": records})
-    return True
+    return places != places_of(record) and _complete(directory, lambda now: now == record, places=places)
 
 
 def _remember(directory, value_signature, value):

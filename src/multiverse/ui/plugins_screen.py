@@ -448,7 +448,8 @@ class PluginsScreen(ModalScreen):
 
     def turn_on(self, item):
         """Turn the plugin on, first asking which access to grant where it can work with less than it asks for. Under a
-        cap too, even with one level left: no grant means all it asks for, once the cap is gone."""
+        cap too, even with one level left: no grant means all it asks for, once the cap is gone, except for a new
+        personal install."""
         offered = levels(item)
         if offered is None:
             self.switch(item["name"], True)

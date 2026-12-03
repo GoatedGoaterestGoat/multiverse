@@ -797,7 +797,8 @@ The grant:
    enable` asks on a terminal or takes `--grant`, the dashboard's Plugins
    screen asks, and `mv2 plugins grant` changes it. Only these record a grant,
    in `plugins.json` (`access`), with no inheritance. A plugin that is on with
-   no grant recorded has its request, so no universe needs a migration write.
+   no grant recorded has its request, so no universe needs a migration write,
+   except a new personal install, which has its minimum (`loader.ungranted`).
    Without a terminal, `enable` records the minimum. From an agent
    (`MV2_AGENT_ID` or `MV2_AGENT_DIR` set), `enable` records at most the
    minimum and `grant` never raises one; both print the command a person runs.
