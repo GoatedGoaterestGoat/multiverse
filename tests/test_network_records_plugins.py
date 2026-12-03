@@ -69,7 +69,8 @@ class NetworkPluginRecordsTest(PluginTestCase):
             (journal / "seq", "10\n", lambda: events._counter(journal), 10, None),
         ]
         descriptor_reads = {directory / "properties.json", journal / events.ID, journal / "seq",
-                            trust.user_directory() / trust.FILE, config.path(self.root)}
+                            trust.user_directory() / trust.FILE, trust.user_directory() / trust.FINGERPRINTS,
+                            config.path(self.root)}
         for path, value, read, recovered, absent in cases:
             with self.subTest(path=path.name):
                 method = "os.open" if path in descriptor_reads else "read_text"

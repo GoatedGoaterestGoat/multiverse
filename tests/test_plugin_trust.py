@@ -8,6 +8,7 @@ import py_compile
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from unittest import mock
 
@@ -54,6 +55,51 @@ class TrustTest(PluginTestCase):
         loaded = loader.load(self.entry("local"))
         self.assertFalse(self.marker.exists(), "the trusted plugin.py, not the planted bytecode, must run")
         self.assertIn("plugin-cache", loaded.module.__file__)
+
+    def test_a_pipe_in_place_of_a_file_of_mv2s_is_never_waited_on(self):
+        """mv2 plugins, doctor and spawn read these files; a plain open waits on a pipe for ever, with nothing said."""
+        trust.trust(self.directory)
+        value = trust.fingerprint(self.directory)
+        copy = trust.cached(self.directory, value)
+        copy.chmod(0o700)
+        home = trust.user_directory()
+        memos, scan, installs = home / trust.FINGERPRINTS, home / loader.INSTALLED, home / installer.RECORD
+        rows = {"memos": (memos, trust._fingerprints, {}),
+                "memos, to prune": (memos, lambda: leftovers._cache(memos.name)[0], None),
+                "scan, to prune": (scan, lambda: leftovers._cache(scan.name)[0], None),
+                "scan": (scan, lambda: sorted(loader._installed_remembered()), sorted(loader._scan_installed())),
+                "scan, to write": (scan, lambda: loader._write_installed(scan, {}, "python", [{"used": 1}]), None),
+                "installs": (installs, installer.Place().records, installer.InstallError),
+                "a copy's list": (copy / trust.LISTED, lambda: trust._copy_intact(copy, value), False)}
+        kinds = {"a pipe": os.mkfifo, "a folder": os.mkdir, "a link to a pipe": lambda path: path.symlink_to(self.pipe)}
+        self.pipe = self.work / "pipe"
+        os.mkfifo(self.pipe)
+        for name, (file, call, expected) in rows.items():
+            for kind, make in kinds.items():
+                with self.subTest(name, kind=kind):
+                    file.unlink(missing_ok=True)
+                    make(file)
+                    said = []
+
+                    def use():
+                        try:
+                            said.append(call())
+                        except Exception as error:
+                            said.append(type(error))
+                    thread = threading.Thread(target=use, daemon=True)
+                    thread.start()
+                    thread.join(10)
+                    waiting = thread.is_alive()
+                    if waiting:  # let it go
+                        os.close(os.open(file, os.O_RDWR | os.O_NONBLOCK))
+                        thread.join(10)
+                    file.rmdir() if file.is_dir() else file.unlink(missing_ok=True)
+                    self.assertFalse(waiting)
+                    self.assertEqual(said, [expected])
+        with self.subTest("a link to a file is still read"):
+            (self.work / "kept").write_text('{"a": 1}')
+            memos.symlink_to(self.work / "kept")
+            self.assertEqual(trust._fingerprints(), {"a": 1})
 
     def test_an_edited_trusted_copy_never_runs(self):
         """A trusted copy whose files were edited after it was made is refused, never run, until it is made again

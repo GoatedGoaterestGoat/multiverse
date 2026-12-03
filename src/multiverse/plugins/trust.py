@@ -24,7 +24,7 @@ import shutil
 import tempfile
 import time
 
-from ..store import lock, now, read, retry_missing, write
+from ..store import lock, now, read_unblocked, retry_missing, write
 
 FILE = "trusted-plugins.json"
 CACHE = "plugin-cache"
@@ -144,7 +144,7 @@ def current(directory):
 
 def _fingerprints():
     try:
-        data = retry_missing(lambda: read(user_directory() / FINGERPRINTS))
+        data = retry_missing(lambda: read_unblocked(user_directory() / FINGERPRINTS))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -425,7 +425,7 @@ def _copy_intact(target, value):
     target = Path(target)
     present = _present(target)
     try:
-        listed = json.loads((target / LISTED).read_text())
+        listed = read_unblocked(target / LISTED)
     except FileNotFoundError:
         listed = None
     except (OSError, ValueError):

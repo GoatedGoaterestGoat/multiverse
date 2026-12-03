@@ -413,10 +413,10 @@ def _installed_remembered():
     Up to INSTALLED_KEPT signatures are kept per Python executable, the least recently used dropped, so processes
     whose sys.path differs do not make each other scan and rewrite in turn. The newest stays in the entry's own
     fields, which older mv2 reads; the others are in its `recent`, which it ignores."""
-    from ..store import read
+    from ..store import read_unblocked
     path, key, signature = trust.user_directory() / INSTALLED, sys.executable, _environment_signature()
     try:
-        data = retry_missing(lambda: read(path))
+        data = retry_missing(lambda: read_unblocked(path))
         entry = data.get("environments", {}).get(key)
     except (OSError, ValueError, AttributeError):
         data, entry = {}, None
@@ -458,11 +458,11 @@ def _write_installed(path, data, key, entries):
     """Write this Python's scan, under the file's lock, into what the file holds now: another Python's scan written
     since, or an entry mv2 plugins prune removed since `data` was read, is kept as it is (`data` is used only when
     the file can't be read now)."""
-    from ..store import lock, read, write
+    from ..store import lock, read_unblocked, write
     try:
         with lock(path.with_name(f".{INSTALLED}.lock")):
             try:
-                data = read(path)
+                data = read_unblocked(path)
             except FileNotFoundError:
                 data = {}
             except (OSError, ValueError):

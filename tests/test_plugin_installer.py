@@ -716,7 +716,7 @@ class InstallerTest(PluginTestCase):
         # Known by its pin alone: the record no longer names it and its marker is gone.
         installer.Place().save({})
         (target / installer.MARKER).unlink()
-        real, missed = installer.read, []
+        real, missed = installer.read_unblocked, []
 
         pin_map = trust.user_directory() / trust.FILE
         with self.subTest("trusted-plugins.json there but damaged, then read cleanly again"):
@@ -749,7 +749,7 @@ class InstallerTest(PluginTestCase):
                     missed.append(path)
                     raise FileNotFoundError(2, "No such file or directory", str(path))
                 return real(path)
-            with mock.patch.object(installer, "read", record_missing_once):
+            with mock.patch.object(installer, "read_unblocked", record_missing_once):
                 self.assertEqual(self.state(), "untrusted")  # the record is there: retried, so still verified
             self.assertTrue(missed)
             self.assertTrue(installer.Place().writes.exists())  # seen: from now on its lock says it was written

@@ -42,6 +42,12 @@ def open_regular(path, mode='rb'):
         raise
 
 
+def read_unblocked(path):
+    """read(path), but a special file there is never waited on: OSError for anything but a regular file."""
+    with open_regular(path) as handle:
+        return json.loads(handle.read().decode())
+
+
 # Explicit opt-in for read operations on replaced records, not for generic read() or writes.
 MISSING_ATTEMPTS = 5
 MISSING_BUDGET = .05

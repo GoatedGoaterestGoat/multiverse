@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from . import manifest as manifests, trust
-from ..store import lock, now, read, retry_missing, write
+from ..store import lock, now, read, read_unblocked, retry_missing, write
 
 RECORD = "plugin-installs.json"
 STAGING = "plugin-staging"
@@ -338,13 +338,13 @@ def read_map(path, written):
     missing then is Uncertain, never plain absence. Otherwise absence is the plain answer, read once and never
     waited for."""
     try:
-        found = read(path)
+        found = read_unblocked(path)
     except FileNotFoundError:
         # Absent unless something says otherwise: its writers' lock, or the file itself seen there now.
         if not (written.exists() or path.exists()):
             raise
         try:
-            found = retry_missing(lambda: read(path), path=path)
+            found = retry_missing(lambda: read_unblocked(path), path=path)
         except FileNotFoundError:
             raise Uncertain(f"{path} is missing though it was written before: restore it") from None
     if not written.exists():  # written before its writers' lock existed (this branch's early installs): now it does
