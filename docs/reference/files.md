@@ -154,6 +154,8 @@ A plugin's items, such as the compaction plugin's `compaction`, are keys in `ite
 ## harnesses/NAME/harness.json
 
 Each directory under `harnesses/` is a harness you can pass to `spawn --harness NAME`. See [Harnesses](../use/harnesses.md).
+Use a regular file or a symlink to a regular file for `harness.json`. mv2
+reports a pipe or directory at that path as unreadable.
 
 ### Schema 2
 

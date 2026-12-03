@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from ..store import retry_missing
+from ..store import open_replaced
 from .agy import AgyAdapter
 from .claude import ClaudeAdapter
 from .codex import CodexAdapter
@@ -20,7 +20,8 @@ def load(root: Path, name: str) -> HarnessAdapter:
         raise ValueError('Invalid harness name')
     path = root / 'harnesses' / name / 'harness.json'
     try:
-        config = json.loads(retry_missing(path.read_text))
+        with open_replaced(path) as stream:
+            config = json.loads(stream.read().decode('utf-8'))
     except FileNotFoundError as error:
         raise ValueError(f'Unknown harness {name!r}; configuration not found: {path}') from None
     except (OSError, ValueError, RecursionError) as error:
