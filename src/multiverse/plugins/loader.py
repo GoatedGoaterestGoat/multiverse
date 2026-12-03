@@ -208,6 +208,7 @@ class Entry:
     problem: str | None = None
     shadowed: list = field(default_factory=list)  # [(source, directory)]
     loaded: Loaded | None = None
+    least: bool = False  # it has its least access where no grant is recorded (installer.least)
     as_trusted: tuple = ()  # (the manifest a person trusted, or None when that can't be told), for a copy edited since
 
     @property
@@ -731,10 +732,24 @@ def _lost(root):
     except OSError:
         pass
     found = {}
+    here = Path(root).resolve() / "plugins"
+    identity = trust.universe_of(here / "any")
+    known = {place for record in pins.values() for place in trust.places_of(record)} | set(pins)
     for path, record in pins.items():
-        kept = record.get("place") if isinstance(record, dict) else None
+        kept = trust.places_of(record)
+        for old in (Path(place) for place, owner in kept.items() if owner is not None and owner == identity):
+            # It moved when its old place is another universe's now, or nobody's, or leads here; else this is a copy.
+            if old.parent != here and str(here / old.name) not in known and (
+                    trust.universe_of(old) != identity or old.parent.resolve() == here):
+                was, new = trust.when_trusted(path), here / old.name
+                name = was.name if was is not None else old.name
+                again = (f"Review it and run mv2 plugins trust {name}" if (new / manifests.FILE).is_file()
+                         else "Put it back")
+                found[name] = ("universe", new, was, f"{name}'s trusted copy, {new}, was trusted at {old}, before this "
+                               f"universe moved. No other copy is used in its place. {again}, or give it up with mv2 "
+                               f"plugins prune {shlex.quote(path)} to use another copy")
         # Where this universe has it: the folder itself, the link it was trusted through, or one that leads to it.
-        places = [Path(each) for each in (path, kept, links.get(path)) if isinstance(each, (str, Path))]
+        places = [Path(each) for each in (path, *kept, links.get(path)) if each is not None]
         place = next((each for each in places if str(each.parent) in bases), Path(path))
         source = "recorded" if path in recorded else bases.get(str(place.parent))
         was = trust.when_trusted(path)
@@ -745,9 +760,10 @@ def _lost(root):
         again = f" (or review it and run mv2 plugins trust {name})" if what == EDITED else ""
         installed = (leftovers._installed(path) or "").rpartition("remove it with ")[2]
         back, also = "Put it back as it was", ""
-        if str(place) != path and source == "universe" and not installed:  # a link here, to a folder others may use
+        if str(place) != path and source == "universe":  # a link here
             back = "Put the link back" if what in (GONE, RELINKED, RENAMED) else back
-            also = f", which also takes {_also_taken(path)},"
+        if not installed and (taken := _also_taken([path, *kept], here.parent, str(place) != path)):
+            also = f", which also takes {taken},"
         found[name] = (source, place, was, f"{name}'s trusted copy, {place}, {what}. No other copy is used in its place. "
                        f"{back}{again}, or give it up with {installed or f'mv2 plugins prune {shlex.quote(path)}'}{also} "
                        "to use another copy")
@@ -758,15 +774,15 @@ EDITED, GONE, RELINKED, RENAMED = ("changed since it was trusted", "is gone", "n
                                    "has another name now")
 
 
-def _also_taken(path):
-    """What giving up the trust of the folder at `path` takes besides this universe's."""
-    root = Path(path).parent.parent
-    try:
-        name = trust.read_regular(root / "universe.json")["name"] if Path(path).parent.name == "plugins" else None
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        name = None
-    return (f"back the trust of universe {name} ({root}), so it has to be trusted there again" if isinstance(name, str)
-            else "it from any other universe that uses that folder")
+def _also_taken(places, root, linked):
+    """What giving up the trust of a folder found at `places` takes besides that of the universe at `root`; None when it
+    takes nothing else."""
+    others = sorted({str(Path(place).parent.parent) for place in places if trust.universe_of(place)} - {str(root)})
+    if len(others) == 1:
+        return f"back the trust of universe {others[0]}, so it has to be trusted there again"
+    if others:
+        return f"back the trust of {len(others)} other universes, so it has to be trusted there again"
+    return "it from any other universe that uses that folder" if linked else None
 
 
 def _what_happened(place, path, name):
@@ -868,6 +884,11 @@ def _entries_uncached(root, checks=True, pins=None, sources=None):
     for name, (source, place, was, problem, now) in lost.items():
         result[name] = Entry(name, "changed", settings.is_on(name), source, place, now or was, problem,
                              shadowed=shadowed.get(name, []), as_trusted=(was,))
+    from . import installer
+    for name, found in result.items():
+        if found.source == "personal" and found.directory is not None and _managed(found.directory, pins):
+            marked = installer.least()
+            found.least = marked is None or name in marked
     for name in set(edited) & set(result) - set(lost):
         result[name].as_trusted = (trust.when_trusted(Path(result[name].directory).resolve()),)
     for name, (source, directory, problem) in invalid.items():
@@ -1006,9 +1027,15 @@ def access_level(root, found, *, observed=False):
     if not settings.is_on(found.name, found.manifest.default if found.source == "bundled" else "off"):
         return None
     request = found.manifest.access.request
-    granted = settings.access.get(found.name, request)
+    granted = settings.access.get(found.name, ungranted(found))
     return levels.lowest(*(level for level in (granted, request, settings.ceiling, levels.process_ceiling())
                            if level is not None))
+
+
+def ungranted(found):
+    """The level `found` has where no grant is recorded: what it requests, or the least it can work with when mv2 plugins
+    install placed it, until a person picks one there."""
+    return found.manifest.access.minimum if found.least else found.manifest.access.request
 
 
 def limits(root, found):
@@ -1020,7 +1047,7 @@ def limits(root, found):
     request = found.manifest.access.request
     settings = config.load(root, observed=True) if root is not None else config.Config()
     found_limits = [("MV2_EFFECTS", levels.process_ceiling()), ("access_ceiling", settings.ceiling),
-                    ("grant", settings.access.get(found.name))]
+                    ("grant", settings.access.get(found.name, ungranted(found)))]
     return [(what, level) for what, level in found_limits
             if level is not None and levels.rank(level) < levels.rank(request)]
 

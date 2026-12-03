@@ -941,6 +941,8 @@ def text(action, result):
                 lines.append("  required: no agent here starts without it")
             for override in item.get("overrides", []):
                 lines.append(f'  overrides the {override["source"]} {item["name"]} ({override["directory"]})')
+            lines += [f'  {shadow["directory"]} is a link to {shadow["leads"]}, which nobody trusted, so it isn\'t used'
+                      for shadow in item["shadowed"] if "leads" in shadow]
             if item["problem"]:
                 lines.append(f"  ! {item['problem']}")
             for error in item["errors"][-3:]:

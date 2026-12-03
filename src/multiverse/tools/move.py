@@ -1,4 +1,6 @@
 """Move a stopped agent, or a subverse whose agents are all stopped, to another universe."""
+import shlex
+
 from ..universe import relocate
 from .. import universe
 
@@ -16,7 +18,11 @@ def cli_run(root=None, *, target, destination, subverse=False, json=False):
         return record
     where = record.get("universe")
     if subverse:
-        return f"Moved subverse {record.get('name') or target} to {where}."
+        from ..plugins import loader
+        again = [f"mv2 -u {shlex.quote(where)} plugins trust {found.name}" for found in loader.entries(where)
+                 if found.on and found.state == "changed"]
+        return f"Moved subverse {record.get('name') or target} to {where}." + (
+            f" Plugins you trusted there need it again before agents start: {'; '.join(again)}" if again else "")
     from pathlib import Path
     from ..store import read
     try:

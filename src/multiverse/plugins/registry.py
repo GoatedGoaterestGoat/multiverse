@@ -229,6 +229,7 @@ def record(root, current, *, person, approved=None, admitted=None, forget=None):
         before = read(root)
         if person:
             _keep_proved_events(current)  # first, so what it proves is recorded below
+            _keep_places(root, current)
         approvals = _approvals()
         after = {}
         unpinned = {}  # name: the record this listing found to be of a shared package, exactly as it read it
@@ -390,6 +391,17 @@ def _keep_proved_events(current):
                 trust.keep_events(folder, value, kinds)
         except (OSError, ValueError):
             continue
+
+
+def _keep_places(root, current):
+    """Complete the trust records of this universe's own copies (trust.keep_place): the person's listing alone."""
+    from . import trust
+    for found in current:
+        if found.source == "universe" and found.directory is not None:
+            try:
+                trust.keep_place(Path(root).resolve() / "plugins" / Path(found.directory).name)
+            except (OSError, ValueError, RuntimeError):
+                continue
 
 
 def _same_folder(directory, recorded):

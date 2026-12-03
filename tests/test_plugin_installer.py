@@ -295,6 +295,73 @@ class InstallerTest(PluginTestCase):
                     call()
             self.assertTrue((target / "plugin.json").is_file())  # the universe's is untouched
 
+    def test_an_install_gives_other_universes_only_the_least_access(self):
+        """A personal install is found in every universe, and one may turn the name on already, with no grant, which meant
+        all it asks for. It is the least until a person picks there; a break hands access to a universe nobody looked at,
+        or lets an agent raise it, or takes away what an older install has."""
+        from multiverse.plugins import config
+        folder = self.work / "sources" / "wide"
+        folder.mkdir(parents=True)
+
+        def release(version):
+            (folder / "plugin.json").write_text(json.dumps({
+                "schema": 1, "name": "wide", "version": version, "api": "1.13", "module": "plugin",
+                "access": {"request": "act", "minimum": "observe", "why": "it looks"}}))
+            (folder / "plugin.py").write_text(CODE)
+
+        def level(root):
+            loader.reset()
+            return loader.access_level(root, plugins.entry(root, "wide"))
+
+        other = self.subverse("other")
+        config.set_enabled(other, "wide", True)
+        release("1.0.0")
+        shown = plugins.install_preview(str(folder), self.root)
+        plugins.install_confirm(shown["key"], self.root)
+        self.assertEqual(level(other), "observe")
+        self.assertEqual(config.load(other).access, {})  # nothing is written in a universe nobody chose for
+        shown = plugins.entry_access(other, "wide")
+        self.assertEqual((shown["level"], shown["granted"]), ("observe", None))
+        self.assertIn(("grant", "observe"), [(item["by"], item["level"]) for item in shown["limited_by"]])
+        self.assertIn("mv2 plugins grant wide act", loader.raise_hint(other, "wide", "act"))
+        with self.subTest("an agent never raises it"), mock.patch.object(plugins, "from_agent", return_value=True):
+            for raising in (lambda: plugins.set_grant(other, "wide", "act"),
+                            lambda: plugins.set_enabled(other, "wide", True, grant="act")):
+                with self.assertRaises(plugins.PluginError):
+                    raising()
+            self.assertEqual(level(other), "observe")
+        with self.subTest("kept through an update"):
+            release("2.0.0")
+            plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
+            self.assertEqual((plugins.entry(other, "wide").manifest.version, level(other)), ("2.0.0", "observe"))
+        with self.subTest("a person picks there"):
+            plugins.set_grant(other, "wide", "spend")
+            self.assertEqual(level(other), "spend")
+            config.forget(other, "wide")
+            config.set_enabled(other, "wide", True)
+        record = trust.user_directory() / installer.RECORD
+        with self.subTest("a record that can't be read gives no more"):
+            before = record.read_bytes()
+            record.write_text("{")
+            self.assertIn(level(other), ("observe", None))
+            record.unlink()
+            self.assertIn(level(other), ("observe", None))
+            record.write_bytes(before)
+        with self.subTest("an install from before this update keeps what it has"):
+            data = json.loads(record.read_text())
+            data["plugins"]["wide"].pop("least")
+            record.write_text(json.dumps(data))
+            self.assertEqual(level(other), "act")
+            release("3.0.0")  # and through its updates
+            plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
+            self.assertEqual((plugins.entry(other, "wide").manifest.version, level(other)), ("3.0.0", "act"))
+        with self.subTest("gone with the install"):
+            plugins.remove_installed("wide")
+            hand = self.home / ".multiverse" / "plugins" / "wide"
+            hand.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(folder, hand)  # put in place by hand: its access is as it was
+            self.assertEqual(level(other), "act")
+
     def test_a_plugin_already_turned_on_gets_only_the_access_a_person_picks(self):
         """plugins.json may turn a plugin on before it is installed, with no grant recorded, which means all it asks for:
         install asks for a level, or records the least where nobody can be asked, before its files arrive; a break

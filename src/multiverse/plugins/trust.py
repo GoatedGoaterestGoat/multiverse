@@ -245,11 +245,60 @@ def keep_events(directory, value, events):
     return True
 
 
-def _pin_record(value, events):
+def _pin_record(value, events, before, entry):
     record = {"fingerprint": value, "trusted_at": now()}
     if events is not None:
         record["events"] = sorted(events)  # the approved copy's event types: the journal reads them, never hashes
+    if places := _with_place(before, entry):
+        record["places"] = places
     return record
+
+
+def places_of(record):
+    """{entry of a universe's plugins/: that universe's ID, or None} where a trust record's copy was trusted: the folder
+    itself, or a link that leads to it. Kept so that a link or a universe that moved is noticed."""
+    record = record if isinstance(record, dict) else {}
+    one, places = record.get("place"), record.get("places")  # `place`: one link, as it was written at first
+    return {**({one: None} if isinstance(one, str) else {}), **(places if isinstance(places, dict) else {})}
+
+
+def _with_place(record, entry):
+    owner = universe_of(entry)
+    linked = str(Path(entry).resolve()) != str(entry)
+    return {**places_of(record), **({str(entry): owner} if owner is not None or linked else {})}
+
+
+def universe_of(entry):
+    """The ID of the universe whose plugins/ `entry` is in; None when it is in none, or that can't be told."""
+    folder = Path(entry).parent
+    try:
+        found = read_regular(folder.parent / "universe.json") if folder.name == "plugins" else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    identity = found.get("id") if isinstance(found, dict) else None
+    return identity if isinstance(identity, str) and identity else None
+
+
+def keep_place(entry):
+    """Complete the record of the copy at `entry`, in a universe's plugins/, made before records kept places: only while
+    its files are exactly those trusted, so it approves nothing. Returns whether it wrote."""
+    directory = Path(entry).resolve()
+    record = _records().get(str(directory))
+    if not isinstance(record, dict) or verify(directory)[0] != "trusted":
+        return False
+    places = _with_place(record, entry)
+    if places == places_of(record):
+        return False
+    with lock(user_directory() / ".trusted-plugins.lock"):
+        try:
+            records = _records(strict=True)
+        except MapUnreadable:
+            return False
+        if records.get(str(directory)) != record:
+            return False
+        records[str(directory)] = {**record, "places": places}
+        write(user_directory() / FILE, {"schema": 1, "plugins": records})
+    return True
 
 
 def _remember(directory, value_signature, value):
@@ -522,7 +571,7 @@ def when_trusted(path):
 def trust(directory, *, exact=False, place=None):
     """Trust the plugin at `directory` as it is now; returns its fingerprint. Raises ValueError when it isn't there, has
     no plugin.json that can be read, or was trusted as another plugin, or with `exact` when it now leads to another
-    folder than the one named. `place`: the link that leads to it, recorded so that a link moved later is noticed."""
+    folder than the one named. `place`: its entry in a universe's plugins/, which may be a link."""
     from . import manifest
     named, directory = directory, Path(directory).resolve()
     if exact and str(directory) != str(named):
@@ -544,8 +593,7 @@ def trust(directory, *, exact=False, place=None):
     path = user_directory() / FILE
     with lock(user_directory() / ".trusted-plugins.lock"):
         records = _records(strict=True)
-        records[str(directory)] = {**_pin_record(value, events),
-                                   **({"place": str(place)} if place and str(place) != str(directory) else {})}
+        records[str(directory)] = _pin_record(value, events, records.get(str(directory)), place or directory)
         write(path, {"schema": 1, "plugins": records})
     prune_cache()
     return value
@@ -558,7 +606,7 @@ def pin(directory, value, events=None):
     directory = Path(directory).resolve()
     with lock(user_directory() / ".trusted-plugins.lock"):
         records = _records(strict=True)
-        records[str(directory)] = _pin_record(value, events)
+        records[str(directory)] = _pin_record(value, events, records.get(str(directory)), directory)
         write(user_directory() / FILE, {"schema": 1, "plugins": records})
 
 
@@ -575,7 +623,7 @@ def pin_first(directory, value, events=None):
             return False
         if str(directory) in records:
             return False
-        records[str(directory)] = _pin_record(value, events)
+        records[str(directory)] = _pin_record(value, events, None, directory)
         write(path, {"schema": 1, "plugins": records})
         return True
 

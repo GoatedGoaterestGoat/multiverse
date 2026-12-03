@@ -396,7 +396,9 @@ def listing(root, wait=loader.REFRESH_WAIT):
                 "provides": _provides(found),
                 "access": _access_here(root, found),
                 "settings": None,
-                "shadowed": [{"source": source, "directory": str(directory)} for source, directory in found.shadowed],
+                "shadowed": [{"source": source, "directory": str(directory), **({"leads": str(directory.resolve())}
+                              if source == "universe" and directory.is_symlink() and trust.state(directory) == "untrusted"
+                              else {})} for source, directory in found.shadowed],
                 # A trusted universe copy that takes the place of another source's plugin says so: a cloned
                 # repository's plugin never replaces a built-in one silently.
                 "overrides": [{"source": source, "directory": str(directory)} for source, directory in found.shadowed
@@ -1168,7 +1170,7 @@ def set_grant(root, name, level):
     try:
         # From an agent, compared with the grant recorded now and written in one locked step: a person who lowers
         # it meanwhile is never overwritten.
-        config.set_grant(root, name, level, no_raise_from=wanted.request if from_agent(root) else None)
+        config.set_grant(root, name, level, no_raise_from=loader.ungranted(found) if from_agent(root) else None)
     except config.WouldRaise as error:
         raise PluginError(f"An agent can't raise a plugin's access ({error}). A person runs: "
                           f"mv2 plugins grant {name} {level}") from None

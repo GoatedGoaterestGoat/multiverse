@@ -12,7 +12,7 @@ from multiverse import plugins
 from multiverse.harnesses.types import LaunchRefused
 from multiverse.plugins import config, harness, leftovers, loader, trust
 from multiverse.plugins.testing import PluginTestCase
-from multiverse.tools import plugins as tool
+from multiverse.tools import move, plugins as tool
 
 
 class TrustForkTest(PluginTestCase):
@@ -238,14 +238,17 @@ class TrustForkTest(PluginTestCase):
             place.parent.unlink()
             place.parent.mkdir()
 
-        for change in (removed, leads_elsewhere, a_folder_instead, folder_gone, plugins_replaced):
+        def gone_through_plugins(place):  # plugins/ itself is the link, and stays
+            shutil.rmtree(place)
+
+        for change in (removed, leads_elsewhere, a_folder_instead, folder_gone, plugins_replaced, gone_through_plugins):
             with self.subTest("a link to a folder that another universe trusted too", change=change.__name__):
                 lender = self.subverse(f"lender-{change.__name__}".replace("_", "-"))
                 lent = write("lent", lender / "plugins")
                 config.set_enabled(lender, "lent", True)
                 tool.run(lender, plugin_action="trust", name="lent")
                 ours, kept = self.root / "plugins", self.root / "plugins-kept"
-                if change is plugins_replaced:  # plugins/ itself is the link
+                if change in (plugins_replaced, gone_through_plugins):  # plugins/ itself is the link
                     ours.rename(kept)
                     ours.symlink_to(lender / "plugins")
                 else:
@@ -259,21 +262,21 @@ class TrustForkTest(PluginTestCase):
                     with self.assertRaises(LaunchRefused) as refused:
                         launch()
                     said = str(refused.exception)
-                    self.assertEqual("Put the link back" in said, change is not folder_gone, said)
+                    self.assertEqual("Put the link back" in said, change not in (folder_gone, gone_through_plugins), said)
                     for part in (f"mv2 plugins prune {lent.resolve()}", "plugins disable lent",
-                                 f"which also takes back the trust of universe {lender.name} ({lender.resolve()}), so it "
+                                 f"which also takes back the trust of universe {lender.resolve()}, so it "
                                  "has to be trusted there again"):
                         self.assertIn(part, said)
                     self.assertNotIn("remove the link", said)
                     loader.reset()
                     own = plugins.entry(lender, "lent")  # trusted from here, it is still the lender's own
-                    self.assertEqual((own.state, own.source), ("changed", "universe") if change is folder_gone else
-                                     (own.state if own.usable else "not usable", "universe"))
+                    gone = change in (folder_gone, gone_through_plugins)
+                    self.assertEqual((own.source, own.usable, own.state == "changed"), ("universe", not gone, gone))
                     leftovers.remove(leftovers.find([lent]))
                     self.assertEqual(label("lent"), "stand-in")  # given up, for both
                     launch()
                 finally:
-                    if change is plugins_replaced:
+                    if change in (plugins_replaced, gone_through_plugins):
                         ours.rmdir() if not ours.is_symlink() else ours.unlink()
                         kept.rename(ours)
                     elif (ours / "lent").is_symlink():
@@ -282,6 +285,28 @@ class TrustForkTest(PluginTestCase):
                         shutil.rmtree(ours / "lent", ignore_errors=True)
                     self.enable("lent", False)
                     shutil.rmtree(checkout / "lent")
+        with self.subTest("one folder, trusted through links in two universes and by its own"):
+            lender, second = self.subverse("owner"), self.subverse("second")
+            owned = write("many", lender / "plugins")
+            for root in (lender, second, self.root):
+                (root / "plugins").mkdir(exist_ok=True)
+                if root is not lender:
+                    (root / "plugins" / "many").symlink_to(owned)
+                tool.run(root, plugin_action="trust", name="many")
+                config.set_enabled(root, "many", True)
+            code(owned)  # the owner edits it and trusts it again: it forgets no link
+            tool.run(lender, plugin_action="trust", name="many")
+            self.assertEqual(set(json.loads(pins.read_text())["plugins"][str(owned.resolve())]["places"]), {
+                str(root.resolve() / "plugins" / "many") for root in (lender, second, self.root)})
+            write("many", checkout, "stand-in")
+            for root in (second, self.root):
+                (root / "plugins" / "many").unlink()
+                loader.reset()
+                self.assertEqual(plugins.entry(root, "many").state, "changed")
+            with self.assertRaisesRegex(LaunchRefused, "takes back the trust of 2 other universes"):
+                launch()
+            self.assertTrue(plugins.entry(lender, "many").usable)
+            self.enable("many", False)
         with self.subTest("trusted through a link here, the folder nobody's: prune, and whom that concerns"):
             folder = linked("shared")
             target_gone(folder)
@@ -358,7 +383,7 @@ class TrustForkTest(PluginTestCase):
             folder = in_the_universe("through")
             data = json.loads(pins.read_text())
             for record in data["plugins"].values():
-                record.pop("place", None)
+                record.pop("places", None)
             pins.write_text(json.dumps(data))
             write("through", checkout, "stand-in")
             self.assertEqual(label("through"), "own")
@@ -429,7 +454,7 @@ class TrustForkTest(PluginTestCase):
         def as_main_wrote_it():  # a trust record keeps no link there
             data = json.loads(pins.read_text())
             for record in data["plugins"].values():
-                record.pop("place", None)
+                record.pop("places", None)
             pins.write_text(json.dumps(data))
 
         for change in (target_gone, broken, no_manifest, code):
@@ -451,6 +476,23 @@ class TrustForkTest(PluginTestCase):
                     for link in (loop, folder):
                         link.unlink()
                     self.enable(name, False)
+        with self.subTest("a record with one link, as it was written at first, means that one"):
+            folder = linked("single")
+            data = json.loads(pins.read_text())
+            record = data["plugins"][str(folder.resolve())]
+            [record["place"]] = record.pop("places")
+            pins.write_text(json.dumps(data))
+            write("single", checkout, "stand-in")
+            self.assertEqual(label("single"), "own")
+            folder.unlink()
+            with self.assertRaisesRegex(LaunchRefused, f"single's trusted copy, {folder}, is gone"):
+                launch()
+            folder.symlink_to(forks / "single")
+            approve("single")  # and is kept as the list is written
+            places = json.loads(pins.read_text())["plugins"][str(folder.resolve())]["places"]
+            self.assertEqual(set(places), {str(folder)})
+            folder.unlink()
+            self.enable("single", False)
         with self.subTest("a link to nothing, or in the personal folder, was never a trusted copy"):
             (self.root / "plugins" / "nothing").symlink_to(self.work / "not-there")
             write("nothing", checkout, "stand-in")
@@ -470,7 +512,7 @@ class TrustForkTest(PluginTestCase):
             folder = linked("older")
             data = json.loads(pins.read_text())
             for record in data["plugins"].values():
-                record.pop("place", None)
+                record.pop("places", None)
             pins.write_text(json.dumps(data))
             write("older", checkout, "stand-in")
             deleted(folder)
@@ -488,3 +530,202 @@ class TrustForkTest(PluginTestCase):
             loader.reset()
             [line] = [line for line in plugins.problems(self.root) if line.startswith("sets")]
             self.assertTrue(line.endswith(f"(in {self.root})"), line)
+
+    def test_a_universe_that_moved_asks_for_its_plugins_to_be_trusted_again(self):
+        """Trust goes by a folder's path, so in a moved universe nothing is trusted and another copy of a plugin is there
+        to run. A break runs it without a word, and mv2 move itself is one way to get there."""
+        checkout = self.work / "checkout"
+        patcher = mock.patch.object(loader, "CHECKOUT", checkout)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        pins = self.home / ".multiverse" / trust.FILE
+
+        def write(where, label="own"):
+            return self.write_plugin("guard", {"module": "plugin", "api": "1.23", "extends": ["launch"],
+                                               "permissions": ["harness.claude"]},
+                                     {"plugin.py": f"LABEL = {label!r}\ndef register(mv): pass\n"}, where=where)
+
+        def universe(name):
+            root = self.subverse(name)
+            write(root / "plugins")
+            tool.run(root, plugin_action="trust", name="guard")
+            config.set_enabled(root, "guard", True)
+            return root
+
+        def label(root):
+            loader.reset()
+            found = plugins.entry(root, "guard")
+            return loader.load(found).module.LABEL if found.usable else found.state
+
+        def launch(root, family="claude"):
+            loader.reset()
+            return harness.launch_plan(harness.LaunchInfo(root, "a", "w", "spawn", family, family, (2, 1, 334), True))
+
+        def by_mv2(root, new):
+            said = move.cli_run(self.root, target=root.name, destination=str(new.parent.parent), subverse=True)
+            self.assertIn(f"mv2 -u {new} plugins trust guard", said)
+
+        def by_hand(root, new):
+            root.rename(new)
+
+        def leaving_a_link(root, new):
+            root.rename(new)
+            root.symlink_to(new)
+
+        def replaced(root, new):  # another universe is in its old place now
+            root.rename(new)
+            (root / "plugins").mkdir(parents=True)
+            (root / "universe.json").write_text(json.dumps({"id": "00000000-0000-4000-8000-000000000000", "name": "x"}))
+
+        write(checkout, "stand-in")
+        there = self.subverse("there")
+        (there / "subverses").mkdir(exist_ok=True)
+        for how in (by_mv2, by_hand, leaving_a_link, replaced):
+            with self.subTest(how.__name__):
+                root = universe(how.__name__.replace("_", "-"))
+                new = there / "subverses" / root.name
+                self.assertEqual(label(root), "own")
+                how(root, new)
+                self.assertEqual(label(new), "changed")
+                with self.assertRaises(LaunchRefused) as refused:
+                    launch(new)
+                said, old, here = str(refused.exception), root / "plugins" / "guard", new / "plugins" / "guard"
+                for part in (f"{here}, was trusted at {old}, before this universe moved", "mv2 plugins trust guard",
+                             f"mv2 plugins prune {old}"):
+                    self.assertIn(part, said)
+                [told] = [line for line in plugins.problems(new) if line.startswith("guard")]
+                self.assertIn(told.rstrip("."), said)
+                self.assertEqual(launch(new, "codex").broken, {})  # as trusted, it is Claude's alone
+                tool.run(new, plugin_action="trust", name="guard")
+                self.assertEqual(label(new), "own")
+                launch(new)
+                (here / "plugin.py").write_text("LABEL = 'edited'\n")  # its own record counts from now on
+                data = json.loads(pins.read_text())
+                data["plugins"][str(old)] = data["plugins"].pop(str(old))  # whichever the list names last
+                pins.write_text(json.dumps(data))
+                with self.assertRaisesRegex(LaunchRefused, "changed since it was trusted"):
+                    launch(new)
+                config.set_enabled(new, "guard", False)
+        with self.subTest("given up where it was"):
+            root = universe("given-up")
+            new = there / "subverses" / "given-up"
+            root.rename(new)
+            leftovers.remove(leftovers.find([root / "plugins" / "guard"]))
+            self.assertEqual(label(new), "stand-in")
+            launch(new)
+        with self.subTest("a copy of a universe that is still there was never trusted"):
+            root = universe("copied")
+            copy = there / "subverses" / "copied"
+            shutil.copytree(root, copy)
+            self.assertEqual((label(root), label(copy)), ("own", "stand-in"))
+            launch(copy)
+        with self.subTest("a record from before, with no universe in it, is no refusal by itself"):
+            root = universe("before")
+            data = json.loads(pins.read_text())
+            data["plugins"][str((root / "plugins" / "guard").resolve())].pop("places")
+            pins.write_text(json.dumps(data))
+            new = there / "subverses" / "before"
+            root.rename(new)
+            self.assertEqual(label(new), "stand-in")
+            launch(new)
+        with self.subTest("nor is one whose universe cannot be told any more"):
+            root = universe("no-id")
+            new = there / "subverses" / "no-id"
+            root.rename(new)
+            (new / "universe.json").write_text("{")
+            self.assertEqual(label(new), "stand-in")
+            data = json.loads(pins.read_text())
+            data["plugins"][str((root / "plugins" / "guard"))]["places"] = {str(root / "plugins" / "guard"): None}
+            pins.write_text(json.dumps(data))  # nor then, when neither is known
+            root.symlink_to(new)
+            self.assertEqual(label(new), "stand-in")
+            root.unlink()
+        with self.subTest("moved without its copy"):
+            root = universe("without")
+            new = there / "subverses" / "without"
+            root.rename(new)
+            shutil.rmtree(new / "plugins" / "guard")
+            with self.assertRaises(LaunchRefused) as refused:
+                launch(new)
+            self.assertNotIn("plugins trust guard", str(refused.exception))
+            self.assertIn("before this universe moved", str(refused.exception))
+
+    def test_a_persons_listing_completes_older_trust_records(self):
+        """A record from before this update names neither its universe nor the link that leads to the copy, so a move of
+        either goes unnoticed. The person's own mv2 fills both in while the files are exactly those trusted. A break
+        leaves updated universes unguarded, or lets an agent's mv2, or files nobody trusted, change the trust list."""
+        pins, forks = self.home / ".multiverse" / trust.FILE, self.work / "forks"
+        plugins_folder = self.root / "plugins"
+        plugins_folder.mkdir()
+
+        def record(folder):
+            return json.loads(pins.read_text())["plugins"][str(folder.resolve())]
+
+        def older(folder):
+            data = json.loads(pins.read_text())
+            data["plugins"][str(folder.resolve())].pop("places", None)
+            pins.write_text(json.dumps(data))
+            loader.reset()
+
+        def listing(agent=False):
+            loader.reset()
+            with mock.patch.object(plugins, "from_agent", return_value=agent):
+                plugins.listing(self.root)
+
+        identity = trust.universe_of(plugins_folder / "any")
+        self.assertTrue(identity)
+        own = self.write_plugin("own", where=plugins_folder)
+        target = self.write_plugin("linked", where=forks)
+        (plugins_folder / "linked").symlink_to(target)
+        for name, folder in (("own", own), ("linked", target)):
+            tool.run(self.root, plugin_action="trust", name=name)
+            self.enable(name)
+            complete = record(folder)
+            self.assertEqual(complete["places"], {str(plugins_folder.resolve() / name): identity})
+            older(folder)
+            before = pins.read_bytes()
+            listing(agent=True)
+            self.assertEqual(pins.read_bytes(), before)  # an agent's mv2 never writes it
+            listing()
+            self.assertEqual(record(folder), complete)  # the same fingerprint and date, and what was missing
+            before = pins.read_bytes()
+            listing()
+            self.assertEqual(pins.read_bytes(), before)  # once
+        with self.subTest("nor over a record changed meanwhile"):
+            older(own)
+            real = trust.verify
+
+            def meanwhile(directory):
+                found = real(directory)
+                if Path(directory) == own.resolve():
+                    data = json.loads(pins.read_text())
+                    data["plugins"].pop(str(own.resolve()))  # a person untrusts it
+                    pins.write_text(json.dumps(data))
+                return found
+            place = plugins_folder.resolve() / "own"
+            kept = pins.read_bytes()
+            with mock.patch.object(trust, "verify", meanwhile):
+                self.assertFalse(trust.keep_place(place))
+            self.assertNotIn(str(own.resolve()), json.loads(pins.read_text())["plugins"])
+            pins.write_bytes(kept)
+        with self.subTest("not while its files differ"):
+            older(own)
+            self.write_plugin("own", {"description": "edited"}, where=plugins_folder)
+            before = pins.read_bytes()
+            listing()
+            self.assertEqual(pins.read_bytes(), before)
+        with self.subTest("nor for a link that leads to what nobody trusted, and the listing says so"):
+            older(target)
+            other = self.write_plugin("linked", {"description": "other"}, where=self.work / "other")
+            (plugins_folder / "linked").unlink()
+            (plugins_folder / "linked").symlink_to(other)
+            self.write_plugin("linked", where=self.home / ".multiverse" / "plugins")  # what runs instead
+            before = pins.read_bytes()
+            listing()
+            self.assertEqual(pins.read_bytes(), before)
+            said = tool.text("list", tool.run(self.root, plugin_action="list"))
+            self.assertIn(f"{plugins_folder / 'linked'} is a link to {other.resolve()}, which nobody trusted", said)
+        with self.subTest("a trust list that is damaged or read only is left alone"):
+            pins.write_text("{")
+            listing()
+            self.assertEqual(pins.read_text(), "{")

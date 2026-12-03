@@ -365,6 +365,15 @@ def _pins():
         raise InstallError(str(error)) from None
 
 
+def least():
+    """The names of personal installs that have the least access where no grant is recorded; None when that can't be told,
+    so every install does."""
+    try:
+        return {name for name, record in Place().records(sure=True).items() if record.get("least") is True}
+    except InstallError:
+        return None
+
+
 def managed_personal(candidates=None):
     """(directories, certain): the personal plugin directories the installer placed, by any of its three marks
     (its record, its pin in trusted-plugins.json, the marker inside the plugin), so losing the others never
@@ -724,7 +733,9 @@ def confirm(key, root=None, grant=None):
                     "location": summary["location"], "ref": summary["ref"], "path": summary["path"],
                     "commit": summary["commit"], "follows": summary["follows"], "branch": summary["branch"],
                     "version": summary["version"], "fingerprint": summary["fingerprint"], "powers": summary["powers"],
-                    "installed_at": own.get("installed_at", stamp) if own else stamp, "updated_at": stamp}
+                    "installed_at": own.get("installed_at", stamp) if own else stamp, "updated_at": stamp,
+                    # Where no grant is recorded it has the least access. One installed before this rule keeps its own.
+                    **({"least": True} if not own or own.get("least") else {})}
                 where.save(records)
             except BaseException as error:
                 try:  # put back exactly what was there: the old folder, its pin, and no record of the new one

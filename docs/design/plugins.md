@@ -1516,10 +1516,12 @@ is about consent and blast radius:
      for are refused until a person puts it back, trusts it again, turns it off, or
      gives it up (`prune`, `remove`). So it is for a copy `mv2 plugins install` placed,
      and for a recorded folder where another copy would run; and while the trust list
-     can't be read, for any copy that may have been trusted. A link's place is kept in
-     its trust record (`place`, optional: without it, only a link that is gone or leads
-     elsewhere goes unnoticed). One record serves every universe
-     that uses the folder, so a refusal for a link says whose trust `prune` takes too.
+     can't be read, for any copy that may have been trusted. Its trust record keeps the
+     `places` it was trusted at (the folder, or links to it) and the ID of the universe of
+     each, so a link or a universe that moved is noticed. They are optional: a record
+     without them refuses nothing by itself, an older mv2 ignores them, and the person's
+     listing completes it while the files are exactly those trusted. One record serves
+     every universe that uses the folder, so a refusal says whose trust `prune` takes too.
      An agent can remove a link, so removing it is no way out.
      `trust` refuses a folder whose `plugin.json` can't be read or names another
      plugin than was trusted there, since another copy would then run.
