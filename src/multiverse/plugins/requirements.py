@@ -217,8 +217,29 @@ def chain(root):
     return found
 
 
-def required_for(root):
-    """The plugins every launch in this universe must have, sorted. LaunchRefused as for required_by()."""
+def damaged(root):
+    """[what is wrong, naming the file] of the plugins.json of this universe and of those above it that can't be used:
+    nobody can tell which plugins are on there, or required. A missing file is none."""
+    return [f"{config.path(folder)} can't be used ({problem.removeprefix(f'{config.path(folder)}: ')})"
+            for folder in chain(root) if (problem := config.load(folder, observed=True).problem)]
+
+
+def unusable(root, off=None):
+    """Why no agent may start in `root` while a plugins.json, its own or one above it, can't be used; None when all can,
+    or the launch is made with MV2_PLUGINS=off, which starts agents without plugins (the user's decision of 2026-12-02).
+    `off`: whether it was, where that was decided elsewhere; by default, this process decides."""
+    from . import loader
+    if (loader.safe_mode() if off is None else off) or not (found := damaged(root)):
+        return None
+    return (f"{'. '.join(found)}. mv2 can't tell which plugins agents need, so the agent was not started. Fix the file, "
+            "or move it away to start over, which turns off the plugins it listed")
+
+
+def required_for(root, off=None):
+    """The plugins every launch in this universe must have, sorted. Core asks before any harness starts. LaunchRefused as
+    for required_by(), and when no agent may start there at all (unusable())."""
+    if why := unusable(root, off):
+        raise LaunchRefused(why)
     return tuple(sorted(required_by(root)))
 
 

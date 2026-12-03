@@ -28,6 +28,7 @@ class AgentTable(DataTable):
                 column = event.style.meta.get("column", -1)
                 if 0 <= column < len(self.ordered_columns):
                     field = str(self.ordered_columns[column].key.value)
+                    self.app.draft.failed = False
                     self.app.draft.focus_column(field)
                     self.app.populate_table()
             return
@@ -51,6 +52,7 @@ class AgentTable(DataTable):
             event.stop()
             event.prevent_default()
             if not self.app.operating:
+                self.app.draft.failed = False
                 self.app.draft.paste(event.text)
                 self.app.populate_table()
 

@@ -18,7 +18,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Label, Static
 
-from ..display import clean
+from ..display import clean, sentence
 from ..plugins import access as plugin_access, loader, packages as plugin_packages, requirements
 from ..plugins.settings import DELETE
 from .columns import COLUMNS
@@ -70,16 +70,15 @@ def file_stamp(path):
 
 
 def levels(item):
-    """The access levels a person may grant this plugin when turning it on here, highest first; empty when there is
-    nothing to choose (it asks for what it needs at least, or the universe allows no more)."""
+    """The access levels a person may grant this plugin when turning it on here, highest first: None when there is
+    nothing to choose (it needs all it asks for), empty when a cap here leaves less than it needs."""
     found = item.get("access") if isinstance(item.get("access"), dict) else {}
     order = plugin_access.LEVELS
     request, minimum, ceiling = found.get("request"), found.get("minimum"), found.get("ceiling")
-    if request not in order or minimum not in order:
-        return []
+    if request not in order or minimum not in order or order.index(request) <= order.index(minimum):
+        return None
     top = min(order.index(request), order.index(ceiling)) if ceiling in order else order.index(request)
-    allowed = order[order.index(minimum):top + 1]
-    return list(reversed(allowed)) if len(allowed) > 1 else []
+    return list(reversed(order[order.index(minimum):top + 1]))
 
 
 def access_line(item):
@@ -186,6 +185,7 @@ class PluginsScreen(ModalScreen):
         # current records (one per update: a second failed reread never lets the first go).
         self.held, self.stale = None, set()
         self.hold_note = None  # (text, "held" or "stale"): the status line last shown about a hold, and whose
+        self.width = 0  # the table's, when its names were last cut to it
         self.reads = 0  # list reads started: only the latest shows what it read
         self.note = None  # a status line a plugin screen left
 
@@ -208,14 +208,18 @@ class PluginsScreen(ModalScreen):
 
     def follow(self):
         """Read the list again when a plugin finished loading (or failed to), plugins.json changed from outside
-        (a grant, an access_ceiling, a plugin turned on or off), or a secret was set or cleared anywhere (another
-        terminal's mv2 plugins secret), since it was read. Never while a chooser or a screen of its own is open on
-        top, or a change it started is under way: the next tick catches up."""
+        (a grant, an access_ceiling, a plugin turned on or off), a secret was set or cleared anywhere (another
+        terminal's mv2 plugins secret), or the table's width changed (names are cut to it), since it was read. Never
+        while a chooser or a screen of its own is open on top, or a change it started is under way: the next tick
+        catches up."""
         if self.busy or self.opening or self.app.screen is not self:
             return
         stamp, secrets_stamp = self.read_stamp(), self.read_secrets_stamp()
-        if loader.generation() != self.generation or stamp != self.stamp or secrets_stamp != self.secrets_stamp:
+        width = self.query_one("#plugins-table", DataTable).size.width
+        if (loader.generation() != self.generation or stamp != self.stamp or secrets_stamp != self.secrets_stamp
+                or (self.items and width != self.width)):
             self.generation, self.stamp, self.secrets_stamp = loader.generation(), stamp, secrets_stamp
+            self.width = width  # before the read, so a slow one isn't started again by the next tick
             self.load()
 
     def read_stamp(self):
@@ -361,11 +365,20 @@ class PluginsScreen(ModalScreen):
             self.release_note("stale")
         keep = keep or (self.selected() or {}).get("name")
         table.clear()
-        for item in self.items:
+        for column in table.ordered_columns:  # clear() keeps the widest they have been
+            column.content_width = len(str(column.label))
+        states = [state_text(item) + (" · required" if item.get("required") else "") for item in self.items]
+        # A narrow terminal cuts a long name, not a state: the details have the whole name. 10: Here and the padding;
+        # 2: the scroll bar, which comes only after this, where the rows reach the table's half of the dialog.
+        self.width = table.size.width
+        bar = 2 if len(states) + 2 > table.parent.size.height // 2 else 0
+        room = max(7, (self.width or 200) - 10 - bar - max(map(len, states), default=5))
+        for item, state in zip(self.items, states):
+            name = clean(item["name"])
             # Text, not str: a plugin's words are never Rich markup.
             table.add_row(*(Text(cell) for cell in (
-                clean(item["name"]), "on" if item["on"] else "off",
-                state_text(item) + (" · required" if item.get("required") else ""), clean(item.get("version") or "—"),
+                name if len(name) <= room else name[:room - 1] + "…", "on" if item["on"] else "off",
+                state, clean(item.get("version") or "—"),
                 str(len(item.get("errors") or ())) if item.get("errors") else "")), key=item["name"])
         if keep and any(item["name"] == keep for item in self.items):
             table.move_cursor(row=[item["name"] for item in self.items].index(keep), animate=False)
@@ -434,24 +447,39 @@ class PluginsScreen(ModalScreen):
             self.turn_on(item)
 
     def turn_on(self, item):
-        """Turn the plugin on, first asking which access to grant where it can work with less than it asks for."""
+        """Turn the plugin on, first asking which access to grant where it can work with less than it asks for. Under a
+        cap too, even with one level left: no grant means all it asks for, once the cap is gone."""
         offered = levels(item)
-        if not offered:
+        if offered is None:
             self.switch(item["name"], True)
             return
-        name, why = item["name"], (item.get("access") or {}).get("why")
+        name, why, request = item["name"], item["access"].get("why"), item["access"]["request"]
+        if not offered:
+            self.left_off(name)
+            return
+        capped = "" if offered[0] == request else f"It asks for {request}; at most {offered[0]} is allowed here. "
 
         def chosen(level):
             if level is None:  # Esc: it stays off, and no grant is recorded
-                self.busy = False
+                self.left_off(name)
                 return
             self.switch(name, True, level)
 
         rows = [(level, f"{level.capitalize()}: {plugin_access.MEANING[level]}"
-                 + (" (what it asks for)" if index == 0 else "")) for index, level in enumerate(offered)]
+                 + (" (what it asks for)" if level == request else "")) for level in offered]
         self.app.push_screen(ChoiceScreen(f"Turn on {name} here", rows, description=clean(
-            (f"{why} " if why else "") + f"Choose the access {name} gets in this universe; it uses only what fits. "
-            "Esc leaves it off.")), chosen)
+            (f"{sentence(why)} " if why else "") + capped + f"Choose the access {name} gets in this universe; it uses "
+            "only what fits. Esc leaves it off.")), chosen)
+
+    @work(group="plugins-toggle", exit_on_error=False)
+    async def left_off(self, name):
+        """Say why the plugin stays off: its access question was closed without an answer, or a cap leaves no level."""
+        try:
+            said = await asyncio.to_thread(self.service.not_granted, self.root, name)
+        except Exception as error:  # it went away meanwhile, or can't be read
+            said = str(error)
+        self.busy = False
+        self.error(said)
 
     @work(group="plugins-toggle", exit_on_error=False)
     async def switch(self, name, on, grant=None):

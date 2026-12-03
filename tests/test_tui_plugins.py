@@ -1343,12 +1343,15 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                                                  "why": "observe shows the plan; act installs it"}},
                           {"plugin.py": GRANTED})
         self.write_plugin("plain", {"module": "plugin"}, {"plugin.py": GRANTED})  # no access: act, nothing to choose
+        self.write_plugin("needy", {"module": "plugin", "api": "1.13",
+                                    "access": {"request": "act", "minimum": "spend"}}, {"plugin.py": GRANTED})
 
         def found(name):
             return next(item for item in plugins.listing(self.root) if item["name"] == name)
 
         async with self.dashboard() as d:
             shown = await d.open_plugins()
+            status = lambda: str(shown.query_one(".cerror", Static).render())
 
             async def select(name):
                 table = shown.query_one("#plugins-table", DataTable)
@@ -1365,11 +1368,15 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 choices = d.screen.query_one("#choices", OptionList)
                 self.assertEqual([choices.get_option_at_index(index).id for index in range(choices.option_count)],
                                  ["act", "spend", "observe"])
-                self.assertIn("observe shows the plan", str(d.screen.query_one("#dialog-description").render()))
+                self.assertIn("Observe shows the plan; act installs it. Choose the access",
+                              str(d.screen.query_one("#dialog-description").render()))
                 await d.press("escape")
                 await d.until(lambda: d.screen is shown and not shown.busy, "the Plugins screen again")
                 self.assertFalse(found("watcher")["on"])
                 self.assertIsNone(found("watcher")["access"]["granted"])
+                # In core's words, which mv2 plugins enable uses too, the plugin's own reason included.
+                self.assertEqual(status(), "watcher wasn't turned on: it needs at least observe access, which wasn't "
+                                           "granted (observe shows the plan; act installs it)")
             with self.subTest("the level chosen is the one recorded"):
                 await d.press("space")
                 await d.until(lambda: isinstance(d.screen, ChoiceScreen) and d.screen.query("#choices"), "the access chooser")
@@ -1377,6 +1384,7 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: found("watcher")["on"] and not shown.busy, "watcher to be on")
                 self.assertEqual((found("watcher")["access"]["granted"], found("watcher")["access"]["level"]),
                                  ("spend", "spend"))
+                self.assertNotIn("wasn't turned on", status())
                 await d.until(lambda: "Access here: spend (it asks for act" in str(
                     shown.query_one("#plugin-details").render()), "the access line")
             with self.subTest("a plugin with nothing to choose turns on at once"):
@@ -1385,6 +1393,94 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: found("plain")["on"] and not shown.busy, "plain to be on")
                 self.assertIs(d.screen, shown)
                 self.assertIsNone(found("plain")["access"]["granted"])
+            with self.subTest("a universe that allows less than the plugin needs leaves it off, and says so"):
+                config = self.root / "plugins.json"
+                config.write_text(json.dumps({**json.loads(config.read_text()), "access_ceiling": "observe"}))
+                await d.until(lambda: next(item for item in shown.items if item["name"] == "needy")["access"]["ceiling"]
+                              == "observe", "the ceiling on the open screen")
+                before = config.read_bytes()
+                await select("needy")
+                await d.press("space")
+                await d.until(lambda: "needy wasn't turned on" in status() and not shown.busy, "the reason")
+                self.assertIs(d.screen, shown)  # nothing to choose between
+                for part in ("at least spend access", "access_ceiling", "raise or remove it"):
+                    self.assertIn(part, status())
+                self.assertFalse(found("needy")["on"])
+                self.assertEqual(config.read_bytes(), before)
+            with self.subTest("one already on with less than it needs says so in its details"):
+                data = json.loads(config.read_text())
+                data.pop("access_ceiling")
+                config.write_text(json.dumps({**data, "enabled": {**data["enabled"], "needy": True},
+                                              "access": {**data.get("access", {}), "needy": "observe"}}))
+                await d.until(lambda: "needy is on but held back below its minimum" in str(
+                    shown.query_one("#plugin-details").render()), "needy's problem in the details")
+                self.assertIn("mv2 plugins grant needy spend", str(shown.query_one("#plugin-details").render()))
+
+
+class CappedGrantTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
+    async def test_space_asks_for_access_under_a_cap_too_and_records_only_what_was_picked(self):
+        """Where access_ceiling or MV2_EFFECTS leaves a plugin less than it asks for, Space still asks, records the
+        level picked, and with no level left leaves it off with the reason; kept because a question skipped under a
+        cap records no grant, so lifting the cap later hands the plugin access nobody chose."""
+        for name, minimum in (("one", "observe"), ("none", "spend"), ("fixed", "act")):
+            self.write_plugin(name, {"module": "plugin", "api": "1.13",
+                                     "access": {"request": "act", "minimum": minimum}}, {"plugin.py": GRANTED})
+        config = self.root / "plugins.json"
+
+        def found(name):
+            return next(item for item in plugins.listing(self.root) if item["name"] == name)
+
+        for cap in ("access_ceiling", "MV2_EFFECTS"):
+            data = {"schema": 1, "enabled": {}, **({"access_ceiling": "observe"} if cap == "access_ceiling" else {})}
+            config.write_text(json.dumps(data))
+            before = config.read_bytes()
+            with mock.patch.dict(os.environ, {"MV2_EFFECTS": "observe"} if cap == "MV2_EFFECTS" else {}):
+                async with self.dashboard() as d:
+                    shown = await d.open_plugins()
+                    status = lambda: str(shown.query_one(".cerror", Static).render())
+
+                    async def space(name):
+                        table = shown.query_one("#plugins-table", DataTable)
+                        table.move_cursor(row=[item["name"] for item in shown.items].index(name), animate=False)
+                        await d.settle()
+                        await d.press("space")
+
+                    for answer in ("escape", "enter"):
+                        with self.subTest(cap=cap, answer=answer):
+                            await space("one")
+                            await d.until(lambda: isinstance(d.screen, ChoiceScreen) and d.screen.query("#choices"),
+                                          "the access question")
+                            choices = d.screen.query_one("#choices", OptionList)
+                            rows = [choices.get_option_at_index(index) for index in range(choices.option_count)]
+                            self.assertEqual([row.id for row in rows], ["observe"])
+                            self.assertNotIn("what it asks for", str(rows[0].prompt))  # it asks for act
+                            self.assertIn("asks for act; at most observe is allowed here",
+                                          str(d.screen.query_one("#dialog-description").render()))
+                            await d.press(answer)
+                            await d.until(lambda: d.screen is shown and not shown.busy and (
+                                "one wasn't turned on" in status() if answer == "escape" else found("one")["on"]),
+                                "the answer")
+                            if answer == "escape":
+                                self.assertEqual(config.read_bytes(), before)
+                            self.assertEqual(found("one")["access"]["granted"],
+                                             None if answer == "escape" else "observe")
+                    with self.subTest(cap=cap, left="no level"):
+                        before = config.read_bytes()
+                        await space("none")
+                        await d.until(lambda: "none wasn't turned on" in status() and not shown.busy, "the reason")
+                        self.assertIs(d.screen, shown)
+                        self.assertIn(cap, status())
+                        self.assertEqual(config.read_bytes(), before)
+                    if cap == "MV2_EFFECTS":  # one process's cap: what it needs is all it asks for, so Space is the yes
+                        with self.subTest("nothing to choose"):
+                            await space("fixed")
+                            await d.until(lambda: found("fixed")["on"] and not shown.busy, "fixed to be on")
+                            self.assertIs(d.screen, shown)
+            with self.subTest(cap=cap, then="the cap is lifted"):
+                data = json.loads(config.read_text())
+                data.pop("access_ceiling", None)
+                config.write_text(json.dumps(data))
+                self.assertEqual(found("one")["access"]["level"], "observe")
 
 
 class GrantedPermissionTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
@@ -1535,6 +1631,61 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             await d.until(lambda: details().startswith(name) and (notice in details()) is required
                           and state().endswith(" · required") is required, f"{name}: required {required}")
 
+        long = "guard-with-a-long-name"
+        self.write_plugin(long, {"extends": ["launch"], "permissions": ["harness.claude"], "module": "plugin"},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable(long)
+        plugins.set_required(self.root, long, True)
+        async with self.dashboard(size=(120, 36)) as d:
+            shown = await d.open_plugins()
+            table = shown.query_one("#plugins-table", DataTable)
+
+            def row():
+                area = table.region
+                texts = [strip.crop(area.x, area.right).text
+                         for strip in d.app.screen._compositor.render_strips()[area.y:area.bottom]]
+                return next((" ".join(text.split()) for text in texts if "guard-" in text), "")
+
+            for width, whole in ((120, True), (40, False), (120, True)):
+                with self.subTest("a long name leaves the label in view", width=width):
+                    await d.pilot.resize_terminal(width, 30)
+                    await d.until(lambda: "on on · required" in row() and (long in row()) is whole, "the whole label")
+            with self.subTest("a resize while a question is open"):
+                shown.busy = True
+                await d.pilot.resize_terminal(40, 30)
+                await d.settle()
+                reads = shown.reads
+                shown.follow()
+                await d.settle()  # a read starts in a worker
+                self.assertEqual(shown.reads, reads)  # none while it's busy
+                shown.busy = False  # as when the question closes
+                await d.until(lambda: "on on · required" in row(), "the whole label")
+            with self.subTest("a read after a resize that fails keeps a row held"):
+                shown.stale.add(long)
+                with mock.patch.object(shown.service, "listing", side_effect=OSError("denied")) as read:
+                    await d.pilot.resize_terminal(100, 30)
+                    await d.until(lambda: read.called and "denied" in str(shown.query_one(".cerror", Static).render()),
+                                  "the failed read")
+                self.assertEqual(shown.stale, {long})
+                shown.load()
+                await d.until(lambda: not shown.stale, "a read that works")
+            with self.subTest("no read without a new width"):
+                with mock.patch.object(shown.service, "listing", wraps=shown.service.listing) as read:
+                    await d.pilot.resize_terminal(100, 34)
+                    for _ in range(3):
+                        shown.follow()
+                        await d.settle()
+                self.assertEqual(read.call_count, 0)
+        for number in range(30):
+            self.write_plugin(f"many-{number:02d}", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"})
+        async with self.dashboard(size=(40, 24)) as d:
+            shown = await d.open_plugins()
+            table = shown.query_one("#plugins-table", DataTable)
+            with self.subTest("beside a scroll bar"):
+                await d.until(lambda: len(shown.items) > 30 and table.show_vertical_scrollbar, "the scroll bar")
+                table.move_cursor(row=[item["name"] for item in shown.items].index(long), animate=False)
+                await d.until(lambda: "on on · required" in row(), "the whole label")
+        plugins.set_required(self.root, long, False)
         async with self.dashboard() as d:
             shown = await d.open_plugins()
             await shows(d, shown, "guard", False)

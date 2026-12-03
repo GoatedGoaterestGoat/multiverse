@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 import json
 import os
+from shlex import quote
 import socket
 import sys
 from unittest.mock import Mock, patch
@@ -235,7 +236,7 @@ class PiLaunchTest(PluginTestCase):
         self.assertTrue(any('settings.resume_args:' in problem and 'persistent Pi conversation' in problem
                             for _, problem in problems), problems)
 
-    def extension_plugin(self, name, environment):
+    def extension_plugin(self, name, environment, *, needs_bridge=False):
         code = f"""from multiverse.plugins import api
 def register(mv):
     @mv.launch.contribute('pi')
@@ -244,10 +245,26 @@ def register(mv):
 """
         directory = self.write_plugin(name, {
             'module': 'plugin', 'extends': ['launch', 'statusline'], 'permissions': ['harness.pi'],
-            'harnesses': {'pi': [{'extension': 'extension.ts'}]}, 'statusline': {name: {}},
+            'harnesses': {'pi': [{'extension': 'extension.ts', 'needs_bridge': needs_bridge}]}, 'statusline': {name: {}},
         }, {'plugin.py': code, 'extension.ts': '// fixture'})
         self.enable(name)
         return str(directory / 'extension.ts')
+
+    def test_only_an_explicit_bridge_opt_out_names_the_plugins_that_need_it(self):
+        """Pi normally runs plain, and --no-extensions still loads explicit plugin and bridge paths."""
+        extension = self.extension_plugin('guard', {}, needs_bridge=True)
+        for declared in (None, False, True):
+            with self.subTest(inbox_bridge=declared), patch.object(harness, 'version_of', return_value=(0, 84, 3)):
+                settings = {} if declared is None else {'inbox_bridge': declared}
+                command = self.adapter(args=['--no-extensions'], **settings).spawn(self.context())
+                if declared is False:
+                    [problem] = command.plugins['problems']
+                    self.assertIn('plugin guard', problem)
+                    self.assertIn('settings.inbox_bridge = false', problem)
+                else:
+                    self.assertNotIn('problems', command.plugins)
+                self.assertEqual(extension in command.argv, declared is True)
+                self.assertEqual(command.control_endpoint is not None, declared is True)
 
     def candidate(self, *, bridge=True):
         broken = self.extension_plugin('broken', {'BROKEN_ENV': '1', 'SHARED_ENV': 'same', 'BASE_ENV': 'keep'})
@@ -264,11 +281,12 @@ def register(mv):
     def diagnostic(path, problem='extension factory failed'):
         return f'Error: Failed to load extension "{path}": {problem}\n\n{pi_launch._HINT}\n'
 
-    def test_only_complete_owned_pre_input_failures_prove_a_retry(self):
-        """A generic startup exit or an already used session must never submit the initial input again."""
+    def test_only_complete_owned_pre_input_failures_name_the_plugins(self):
+        """A late, generic or incomplete Pi error cannot prove which plugin stopped the launch."""
         adapter, command, broken, good, person = self.candidate(bridge=False)
-        data = command.startup_retry.data
-        evidence = {'argv': list(command.argv), 'exit_code': 1, 'plugins': command.plugins}
+        data = command.startup_failure
+        self.assertIsNone(command.startup_retry)
+        evidence = {'argv': list(command.argv), 'exit_code': 1, 'agent_dir': str(self.directory)}
         for error, exit_code in (
             ('unrelated exception\n' + pi_launch._HINT, 1),
             (self.diagnostic(broken).splitlines()[0], 1),
@@ -277,131 +295,98 @@ def register(mv):
             (self.diagnostic(broken), 2),
         ):
             with self.subTest(error=error, exit_code=exit_code):
-                self.assertIsNone(adapter.startup_replacement({**evidence, 'text': error, 'exit_code': exit_code}, data))
-        self.assertIsNone(adapter.startup_replacement({**evidence, 'text': self.diagnostic(broken)},
-                                                       {**data, 'version': [0, 84, 4]}))
+                self.assertIsNone(adapter.startup_failure({**evidence, 'text': error, 'exit_code': exit_code}, data))
+        self.assertIsNone(adapter.startup_failure({**evidence, 'text': self.diagnostic(broken)},
+                                                   {**data, 'version': [0, 84, 4]}))
         conflict = self.diagnostic(broken, f'Tool "collision" conflicts with {good}')
-        replacement = adapter.startup_replacement({**evidence, 'text': conflict}, data)
-        self.assertEqual({name for name, row in replacement.plugins['plugins'].items() if row['state'] == 'skipped'},
-                         {'broken', 'good'})
-        self.assertIn('person.ts', replacement.argv)
+        reason = adapter.startup_failure({**evidence, 'text': conflict}, data)
+        self.assertIn('plugins broken, good', reason)
+        self.assertIn('Fix the listed extensions', reason)
+        for name in ('broken', 'good'):
+            self.assertIn(f'mv2 -u {quote(str(self.root))} plugins disable {name}', reason)
         self.session.write_text('{"type":"session"}\n{"type":"message"}\n')
-        self.assertIsNone(adapter.startup_replacement({**evidence, 'text': conflict}, data))
+        self.assertIsNone(adapter.startup_failure({**evidence, 'text': conflict}, data))
 
-    def test_runner_retries_the_selected_pi_plan_once(self):
-        """Omitting just an extension would leak the omitted plugin's environment, instructions and status items."""
-        adapter, command, broken, good, person = self.candidate()
-        # Simulate an earlier candidate's proof. It must not transfer if a
-        # requirement has been removed and permits a replacement to start.
-        command = replace(command, proved_plugins=('broken',))
+    def test_runner_only_diagnoses_its_pi_launch_before_binding(self):
+        """Bridge registration, partial output and a staged successor cannot prove a pre-input refusal."""
+        adapter, command, broken, _, person = self.candidate()
         request = lifecycle._request(list(command.argv), {'MV2_LAUNCH_ID': self.launch.name}, command,
                                      asdict(command.control_endpoint), None)
-        properties = {'id': self.directory.name, 'native_session_id': None}
-        facts = {'launch_id': self.launch.name, 'state': 'running', 'pid': 101, 'startup_delivery': 'waiting',
-                 'plugins': command.plugins}
-        write(self.directory / 'properties.json', properties)
+        write(self.directory / 'properties.json', {'id': self.directory.name, 'native_session_id': None})
         write(self.launch / 'request.json', request)
         request = read(self.launch / 'request.json')
+        facts = {'launch_id': self.launch.name, 'state': 'running', 'pid': 101, 'startup_delivery': 'waiting',
+                 'plugins': command.plugins}
         write(self.directory / 'runtime.json', facts)
-        items = self.directory / 'status-items'
-        items.mkdir()
-        (items / 'good.txt').write_text('kept')
-        (items / 'broken.txt').write_text('left out')
         backend = Mock()
         diagnostic = self.diagnostic(broken, f'Flag "--collision" conflicts with {person}')
         backend.run.return_value = diagnostic
-        child = Mock(pid=101)
+        child, start = Mock(pid=101), Mock()
         child.poll.return_value = 1
 
-        def start(selected):
-            self.assertEqual(read(self.launch / 'request.json'), selected)
-            self.assertNotIn('proved_plugins', selected)
-            self.assertNotIn(broken, selected['argv'])
-            self.assertIn(good, selected['argv'])
-            self.assertIn('person.ts', selected['argv'])
-            self.assertIn(str(PiAdapter.package / 'extension.ts'), selected['argv'])
-            self.assertEqual(selected['control_endpoint'], request['control_endpoint'])
-            self.assertEqual(selected['env'], {'MV2_LAUNCH_ID': self.launch.name, 'GOOD_ENV': '1',
-                                               'SHARED_ENV': 'same', 'BASE_ENV': 'keep'})
-            self.assertEqual((self.launch / pi_launch.BOOTSTRAP_FILE).read_text(), self.bootstrap.render({'broken'}))
-            record = agents.runtime(self.directory)
-            self.assertEqual(record['plugins']['plugins']['broken']['state'], 'skipped')
-            self.assertEqual(record['plugins']['plugins']['good']['state'], 'loaded')
-            self.assertEqual([item['plugin'] for item in record['plugins']['status_items']], ['good'])
-            self.assertEqual([path.name for path in items.iterdir()], ['good.txt'])
-            self.assertIn(broken, record['startup_retry']['output'])
-            row = {'name': 'worker', 'harness': 'pi', 'live': 'dormant', 'runtime': record}
-            with patch.object(inspect, 'facts', return_value=row), patch.object(inspect, 'run', return_value=''):
-                summary = inspect.cli_run(self.root, agent=self.directory.name, json=True)
-            self.assertEqual([note for note in summary['notices'] if 'plugin broken' in note],
-                             ['Restarting Pi without plugin broken. Pi refused its extension before starting the conversation.'])
-            return Mock(pid=102)
+        def inspect_failure():
+            return runner.retry_startup(self.launch, request, adapter, child, .1, start, native_id=None)
 
         with patch('multiverse.terminal.tmux.owned', return_value=(backend, '%1')):
-            for extra in ({'native_bridge': 'pi-socket-v1'}, {'startup_delivery': 'ready'}):
+            for extra in ({'native_bridge': 'pi-socket-v1'}, {'startup_delivery': 'ready'}, {'launch_id': 'replacement'}):
                 write(self.directory / 'runtime.json', {**facts, **extra})
-                blocked = Mock()
-                self.assertIsNone(runner.retry_startup(self.launch, request, adapter, child, .1, blocked, native_id=None))
-                blocked.assert_not_called()
+                self.assertIsNone(inspect_failure())
             write(self.directory / 'runtime.json', facts)
-            # A hidden earlier error might belong to the base launch rather than the named plugin.
             for prefix in ('Warning: earlier\n' * runner.OUTPUT_LINES, 'x' * runner.OUTPUT_BYTES + '\n'):
                 backend.run.return_value = prefix + diagnostic
-                blocked = Mock()
-                self.assertIsNone(runner.retry_startup(self.launch, request, adapter, child, .1, blocked, native_id=None))
-                blocked.assert_not_called()
+                self.assertIsNone(inspect_failure())
             backend.run.return_value = diagnostic
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bound:
                 bound.bind(request['control_endpoint']['address'])
-                blocked = Mock()
-                self.assertIsNone(runner.retry_startup(self.launch, request, adapter, child, .1, blocked, native_id=None))
-                blocked.assert_not_called()
+                self.assertIsNone(inspect_failure())
             (self.work / 'pi.sock').unlink()
-            requirements.change(self.root, 'broken', True)
             before = (self.directory / 'runtime.json').read_bytes()
-            blocked = Mock()
-            with self.assertRaisesRegex(ValueError, 'required launch plugins broken'):
-                runner.retry_startup(self.launch, request, adapter, child, .1, blocked, native_id=None)
-            blocked.assert_not_called()
+            with self.assertRaisesRegex(runner.StartupInputRefused, r'plugin broken .* Fix the listed extensions'):
+                inspect_failure()
             self.assertEqual((self.directory / 'runtime.json').read_bytes(), before)
             self.assertEqual(read(self.launch / 'request.json'), request)
-            requirements.change(self.root, 'broken', False)
-            selected, _ = runner.retry_startup(self.launch, request, adapter, child, .1, start, native_id=None)
-            self.assertIsNone(runner.retry_startup(self.launch, selected, adapter, child, .1, start, native_id=None))
+            start.assert_not_called()
         write(self.directory / 'runtime.json', {**facts, 'native_bridge': 'pi-socket-v1'})
         child.poll.return_value = None
         self.assertTrue(runner.wait_startup_candidate(self.directory, self.launch.name, child,
                                                       runner.time.monotonic(), bridge_ready=True))
         child.wait.assert_not_called()
 
-    def test_replacement_child_gets_the_selected_environment(self):
-        """The runner can publish a correct replacement record and still pass the discarded environment to Pi."""
+    def test_refused_pi_start_keeps_the_wake_and_starts_no_replacement(self):
+        """An extension failure before input must neither lose the waiting wake nor start Pi without the plugin."""
         from multiverse.runtime import registration
 
         self.session_handle()
         _, command, broken, _, _ = self.candidate(bridge=False)
+        write(self.directory / 'properties.json', {'name': 'worker', 'harness': 'pi', 'id': self.directory.name,
+                                                   'native_session_id': self.native})
+        message = mailbox.append_message(self.directory, 'keep this wake', {'kind': 'person'}, delivery='follow-up')
+        mailbox.update_message(self.directory, message['id'], submission_state='submitting',
+                               wake_launch_id=self.launch.name)
         request = lifecycle._request(list(command.argv),
             {'MV2_UNIVERSE': str(self.root), 'MV2_CLI': '/bin/mv2', 'MV2_LAUNCH_ID': self.launch.name},
-            command, None, None)
-        write(self.directory / 'properties.json', {'harness': 'pi', 'id': self.directory.name,
-                                                   'native_session_id': self.native})
+            command, None, message['id'])
         write(self.launch / 'request.json', request)
         write(self.directory / 'runtime.json', {'launch_id': self.launch.name, 'state': 'running',
                                                 'plugins': command.plugins})
         backend = Mock()
         backend.run.return_value = self.diagnostic(broken)
-        first, second = Mock(pid=101), Mock(pid=102)
-        for child in (first, second):
-            child.poll.return_value = child.wait.return_value = 1
+        child = Mock(pid=101)
+        child.poll.return_value = child.wait.return_value = 1
         with patch.object(runner.sys, 'argv', ['runner', str(self.launch)]), \
                 patch.object(registration, 'wait_for_release'), \
                 patch.object(runner, 'process_started', return_value=None), \
-                patch.object(runner, 'launch_diagnostic', return_value={}), \
                 patch.object(lifecycle, '_event'), \
                 patch('multiverse.terminal.tmux.owned', return_value=(backend, '%1')), \
-                patch.object(runner.subprocess, 'Popen', side_effect=(first, second)) as popen:
+                patch.object(runner.subprocess, 'Popen', return_value=child) as popen:
             self.assertEqual(runner.main(), 1)
-        before, after = (call.kwargs['env'] for call in popen.call_args_list)
-        self.assertEqual(before['BROKEN_ENV'], '1')
-        self.assertNotIn('BROKEN_ENV', after)
-        self.assertEqual(after['GOOD_ENV'], '1')
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.kwargs['env']['BROKEN_ENV'], '1')
+        record = agents.runtime(self.directory)
+        self.assertEqual(record['state'], 'failed')
+        self.assertIn('plugin broken', record['error'])
+        self.assertEqual(record['plugins']['plugins']['broken']['state'], 'loaded')
+        saved, tracking = mailbox.message_record(self.directory, message['id'])
+        self.assertEqual(saved['text'], 'keep this wake')
+        self.assertEqual(tracking['submission_state'], 'failed')
+        self.assertEqual(mailbox.failed_inbox_status(self.directory, saved, tracking), 'waiting')

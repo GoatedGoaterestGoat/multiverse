@@ -17,6 +17,17 @@ mv2 spawn --name tester --harness claude --model sonnet --task-file brief.md --w
 | `--model` | Model ID or alias; passed to the harness unless a subset or effort requires validation |
 | `--effort` | Set effort for this agent only; supported by Claude and Codex, with a refusal for unsupported harnesses or levels. Give `--model` too when the launch has no recorded or configured model. `default` leaves effort unset when the subset permits it |
 | `--wait`, `--wait-timeout SECONDS` | Return only once the agent can receive messages or has failed. The timeout defaults to 60 s |
+| `--accept-weaker-limits` | Accept weaker limits from a required plugin for this spawn or resume |
+
+If your settings weaken a required plugin's limits, `spawn` and `resume`
+show what changed and ask whether to continue once. Press Ctrl-C or
+Ctrl-D at the question to cancel the launch. Without a terminal, or with
+`--json`, mv2 refuses and names `--accept-weaker-limits`.
+A spawn stopped by the confirmation leaves the name free and saves no task.
+Repeat the command with its task to try again.
+An agent, plugin, or message that starts a session shows a warning and
+continues. The flag has no effect on those launches. `mv2 inspect`
+shows the warning from the last launch.
 
 A harness can [narrow its model and effort choices](../use/harnesses.md#narrow-the-available-choices). Those choices apply to both spawn and resume. Without a subset or a recorded or requested effort, spawn, resume and wake pass the model spelling unchanged to the harness, including choices saved by older mv2 versions. The harness decides whether it can use that model. A subset or effort choice still requires model validation.
 

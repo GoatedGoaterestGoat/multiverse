@@ -48,9 +48,9 @@ class HangMarkTest(PluginTestCase):
         return [found.name for found in loader.active(self.root)]
 
     def test_a_hang_record_is_shared_and_cleared(self):
-        """A plugin's hang record makes a new process skip it quickly and say why in its launch plan, and goes on
-        load, on a file change or on expiry; a break goes unnoticed because the plugin is left out of every
-        short-lived spawn for good while launches still succeed (PR #20 review 4 and 5)."""
+        """A plugin's hang record makes a new process skip it quickly and refuse launches saying why, and goes on
+        load, on a file change or on expiry; a break refuses every launch for good, or makes each wait the whole
+        limit again (PR #20 review 4 and 5)."""
         record = trust.user_directory() / loader.LOAD_TIMEOUTS
         self.delay.write_text("hang")
         with mock.patch.object(loader, "LOAD_SECONDS", 0.3), self.assertRaises(loader.PluginError):
@@ -61,11 +61,10 @@ class HangMarkTest(PluginTestCase):
             start = time.monotonic()
             self.assertNotIn("steady", self.in_a_new_process())  # a fresh record: left out, as meant
             self.assertLess(time.monotonic() - start, loader.KNOWN_SLOW_WAIT + 0.4)
-            plan = harness.launch_plan(harness.LaunchInfo(self.root, "a", "w", "spawn", "claude", "claude",
-                                                          (2, 1, 300), True))
-            self.assertEqual(plan.plugins["steady"]["state"], "skipped")
-            self.assertIn("still loading", plan.plugins["steady"]["reason"])
-            self.assertTrue(any("plugin steady was left out" in problem for problem in plan.problems), plan.problems)
+            with self.assertRaises(harness.BrokenPlugins) as refused:
+                harness.launch_plan(harness.LaunchInfo(self.root, "a", "w", "spawn", "claude", "claude",
+                                                       (2, 1, 300), True))
+            self.assertIn("still loading", refused.exception.broken["steady"])
         with self.subTest("changed files are waited for in full again"):
             path = Path(directory) / "plugin.py"
             text, status = path.read_text(), path.stat()

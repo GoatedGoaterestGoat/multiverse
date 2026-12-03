@@ -1343,7 +1343,8 @@ class RegistryTest(PluginTestCase):
                                      {"plugin.py": "def register(mv):\n    pass\n"},
                                      where=trust.user_directory() / "plugins")
             directory.rename(directory.with_name("relay-away"))  # the person's folder, gone for a moment
-            plugins.set_enabled(self.root, "relay", True)  # an agent's enable, finding the personal one
+            with self.assertRaisesRegex(plugins.PluginError, "is gone"):
+                plugins.set_enabled(self.root, "relay", True)  # an agent's enable, finding the personal one
             self.assertEqual(registry.read(self.root)["relay"]["directory"], str(directory.resolve()))
             directory.with_name("relay-away").rename(directory)
             shutil.rmtree(mine)
@@ -1409,7 +1410,7 @@ class ConfigTest(PluginTestCase):
                 for name in ("deft", "tool"):
                     found = plugins.entry(self.root, name)
                     self.assertEqual((found.on, loader.access_level(self.root, found)), (False, None), name)
-                self.assertIn("every plugin is off here until it is repaired", plugins.problems(self.root)[0])
+                self.assertIn("every plugin is off there until it is repaired", plugins.problems(self.root)[0])
                 path.unlink()  # missing, not damaged: the defaults
                 loader.reset()
                 self.assertTrue(plugins.entry(self.root, "deft").on)
@@ -1430,7 +1431,7 @@ class ConfigTest(PluginTestCase):
                 with self.assertRaisesRegex(ValueError, "enabled.a"):
                     config.set_enabled(self.root, "b", True)
                 self.assertEqual(path.read_text(), text)
-                self.assertIn("plugins.json cannot be used", plugins.problems(self.root)[0])
+                self.assertIn("plugins.json can't be used", plugins.problems(self.root)[0])
 
 
 CHECKED = """

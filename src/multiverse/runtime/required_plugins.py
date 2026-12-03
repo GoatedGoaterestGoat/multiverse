@@ -1,27 +1,35 @@
 """Admission for a prepared command and the runner's selected launch request."""
 from collections.abc import Mapping
 from dataclasses import replace
+from hashlib import sha256
+import json
 
-from ..errors import LaunchRefused
+from ..display import weakened_limit_lines
+from ..errors import LaunchRefused, WeakenedLimits
+
+
+LIMIT_FIELDS = ('plugin', 'what', 'by', 'keep')
 
 
 class Refused(LaunchRefused):
     """A launch does not meet its universe's plugin requirements."""
 
 
-def _required(root):
+def _required(root, request=None):
     from ..plugins.requirements import required_for
 
+    from ..plugins.loader import safe_mode
+
+    # Only the caller decides on MV2_PLUGINS=off. The runner has the environment of its tmux server, so it goes by what
+    # the request says, and never by its own.
+    off = request.get('plugins_off') is True if isinstance(request, Mapping) else safe_mode()
     try:
-        names = required_for(root)
+        names = required_for(root, off)
     except LaunchRefused as error:
         raise Refused(str(error)) from None
-    if names:
-        from ..plugins.loader import safe_mode
-
-        if safe_mode():
-            raise Refused(f'Required launch plugins {", ".join(names)} are disabled by MV2_PLUGINS. '
-                          'Unset MV2_PLUGINS and retry.')
+    if names and off:
+        raise Refused(f'Required launch plugins {", ".join(names)} are disabled by MV2_PLUGINS. '
+                      'Unset MV2_PLUGINS and retry.')
     return names
 
 
@@ -83,11 +91,49 @@ def select(root, command, *, family=None):
 
 def check_request(root, request):
     """Recheck current policy against evidence for this exact selected request."""
-    _check(root, _required(root), request.get('proved_plugins'), request.get('plugins'),
+    names = _required(root, request)
+    _check(root, names, request.get('proved_plugins'), request.get('plugins'),
            proof_problems=request.get('plugin_proof_problems'), family=request.get('harness_family'),
            mode=request.get('native_mode'))
+    if request.get('weakened_limits'):
+        return _limits(names, request['weakened_limits'], request.get('weaker_limits_policy'),
+                       request.get('native_mode'))
+    return []
 
 
-def check_retry(root):
+def launch_limits(root, command, policy):
+    """Confirm or report only the proved, required contributions in this candidate."""
+    if not command.weakened_limits:
+        return []
+    names = _required(root)
+    _check(root, names, command.proved_plugins, command.plugins, proof_problems=command.plugin_proof_problems,
+           mode=command.native_mode)
+    return _limits(names, [vars(warning) for warning in command.weakened_limits], policy, command.native_mode)
+
+
+def _limits(names, warnings, policy, mode):
+    if not names:
+        return []
+    problem = 'Could not read a warning about weaker required-plugin limits. Check the harness and retry.'
+    if not isinstance(warnings, (tuple, list)) or any(not isinstance(row, Mapping) for row in warnings):
+        raise LaunchRefused(problem)
+    affected = [warning for warning in warnings if warning.get('plugin') in names]
+    if not affected:
+        return []
+    fields = (*LIMIT_FIELDS, 'fingerprint')
+    if any(not all(isinstance(row.get(key), str) and row[key].strip() for key in fields) for row in affected):
+        raise LaunchRefused(problem)
+    rows = sorted({tuple(row[key] for key in fields) for row in affected})
+    shown = [dict(zip(LIMIT_FIELDS, row)) for row in rows]
+    if isinstance(policy, dict) and policy.get('ask') is True:
+        native_mode = mode.get('mode') if isinstance(mode, Mapping) else None
+        facts = json.dumps([policy.get('target'), native_mode, rows], ensure_ascii=True)
+        fingerprint = sha256(facts.encode('ascii')).hexdigest()
+        if policy.get('confirmation') != fingerprint:
+            raise WeakenedLimits(weakened_limit_lines(shown), fingerprint)
+    return shown
+
+
+def check_retry(root, request):
     """A startup replacement currently carries no adapter proof of its own."""
-    _check(root, _required(root), (), retry=True)
+    _check(root, _required(root, request), (), retry=True)

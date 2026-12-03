@@ -7,16 +7,17 @@ from types import MappingProxyType
 from unittest.mock import Mock, patch
 
 from multiverse import harnesses, plugins
+from multiverse.errors import WeakenedLimits
 from multiverse.harnesses.base import ConfiguredAdapter
 from multiverse.harnesses.launch_config import merge_native_settings
 from multiverse.harnesses.types import (BridgeUnavailable, CommandSpec, LaunchRefused, ModelCheck, NativeEndpoint,
-                                        SharedServiceSpec, StartupRetrySpec)
+                                        SharedServiceSpec, StartupRetrySpec, WeakenedLimit)
 from multiverse.plugins import requirements
 from multiverse.runtime import lifecycle, native, required_plugins
 from multiverse.store import read, write
-from multiverse.tools import doctor, inspect
-from multiverse.universe import agents, mailbox
-from test_multiverse import BaseTest
+from multiverse.tools import doctor, inspect, resume, spawn
+from multiverse.universe import agents, mailbox, templates
+from test_multiverse import BaseTest, TerminalBase, until
 
 
 class PlanAdapter(ConfiguredAdapter):
@@ -87,6 +88,22 @@ class SelectionAdapter(ConfiguredAdapter):
         return command
 
 
+class PluginsOffTerminalTest(TerminalBase):
+    def test_plugins_off_reaches_the_runner_under_a_server_started_without_it(self):
+        """A running tmux server has its own environment, so the caller's MV2_PLUGINS=off never reached the pane and its
+        runner refused the launch the caller had let through."""
+        lifecycle.start(self.root, name='first', harness='fake', socket_path=self.socket)  # starts the server
+        (self.root / 'plugins.json').write_text('{')
+        with self.assertRaisesRegex(ValueError, 'Fix the file'):
+            lifecycle.start(self.root, name='refused', harness='fake', socket_path=self.socket)
+        with patch.dict(os.environ, {'MV2_PLUGINS': 'off'}):
+            started = lifecycle.start(self.root, name='off', harness='fake', socket_path=self.socket)
+        directory = agents.directory(self.root, started['id'])
+        seen = directory / 'seen.json'
+        until(lambda: seen.exists() or agents.runtime(directory).get('state') == 'failed', seconds=20)
+        self.assertTrue(seen.exists(), agents.runtime(directory))
+
+
 class LaunchConfigTest(BaseTest):
     def setUp(self):
         super().setUp()
@@ -108,6 +125,170 @@ class LaunchConfigTest(BaseTest):
 
     def start(self, **options):
         return lifecycle.start(self.root, harness=self.name, socket_path=self.socket, **options)
+
+    def test_weaker_limits_need_fresh_confirmation_for_the_current_plan(self):
+        """A yes to one warning must not cover a changed native value or a later launch."""
+        warnings = [WeakenedLimit('guard', 'Extra write access.', 'project/settings.json', 'first',
+                                 'Remove the added write entry.')]
+        requirements.change(self.root, 'guard', True)
+
+        def command(adapter, context):
+            return CommandSpec((sys.executable,), proved_plugins=('guard',), weakened_limits=tuple(warnings))
+
+        with patch.object(PlanAdapter, '_launch_command', command):
+            with self.assertRaises(WeakenedLimits) as pending:
+                self.start(name='person', task='keep this task', ask_weaker_limits=True)
+            self.backend.create.assert_not_called()
+            self.assertEqual(list(agents.record_paths(self.root)), [])
+            self.assertIn('Remove the added write entry.', pending.exception.lines[0])
+            warnings[0] = replace(warnings[0], fingerprint='changed')
+            with self.assertRaises(WeakenedLimits) as changed:
+                self.start(name='person', ask_weaker_limits=True,
+                           weaker_limits_confirmation=pending.exception.fingerprint)
+            self.assertNotEqual(changed.exception.fingerprint, pending.exception.fingerprint)
+            launch = self.start(name='person', ask_weaker_limits=True,
+                                weaker_limits_confirmation=changed.exception.fingerprint)
+            stored = launch['runtime']['weakened_limits']
+            self.assertEqual(stored, [{'plugin': 'guard', 'what': 'Extra write access.',
+                                      'by': 'project/settings.json', 'keep': 'Remove the added write entry.'}])
+            self.assertIn(changed.exception.lines[0], launch['notices'])
+            self.assertIn(changed.exception.lines[0], inspect.cli_run(self.root, agent='person', json=True)['notices'])
+            with (patch.object(lifecycle, 'observe', return_value={'live': 'dormant'}),
+                  self.assertRaises(WeakenedLimits)):
+                resume.run(self.root, agent='person', ask_weaker_limits=True)
+            for run, arguments in ((spawn.run, {'name': 'explicit', 'harness': self.name}),
+                                   (resume.run, {'agent': 'person'})):
+                with self.subTest(run=run.__module__):
+                    launch = run(self.root, ask_weaker_limits=True, accept_weaker_limits=True, **arguments)
+                    self.assertEqual(launch['runtime']['weakened_limits'], stored)
+            with patch.object(lifecycle.agent_identity, 'runs_in_agent', return_value=True):
+                automatic = self.start(name='automatic', ask_weaker_limits=True)
+            self.assertEqual(automatic['runtime']['weakened_limits'], stored)
+
+    def test_weaker_limits_cli_never_reads_json_input_and_cancel_leaves_no_agent(self):
+        """A script must get a usable refusal without blocking, and a decline must release the reservation."""
+        requirements.change(self.root, 'guard', True)
+        warning = WeakenedLimit('guard', 'Extra write access.', 'settings.json', 'write', 'Remove the entry.')
+        command = CommandSpec((sys.executable,), proved_plugins=('guard',), weakened_limits=(warning,))
+        with (patch.object(PlanAdapter, '_launch_command', return_value=command),
+              patch.object(sys.stdin, 'isatty', return_value=True),
+              patch.object(sys.stdout, 'isatty', return_value=True),
+              patch('builtins.input') as answer):
+            result = spawn.cli_run(self.root, name='person', harness=self.name, json=True)
+            self.assertEqual(result['code'], 'confirmation_required')
+            self.assertIn('--accept-weaker-limits', result['error'])
+            answer.assert_not_called()
+            with (patch.object(sys.stdin, 'isatty', return_value=False),
+                  self.assertRaisesRegex(ValueError, '--accept-weaker-limits')):
+                spawn.cli_run(self.root, name='person', harness=self.name)
+            answer.assert_not_called()
+            answer.return_value = ''
+            for interrupted in (None, EOFError, KeyboardInterrupt):
+                with self.subTest(interrupted=interrupted):
+                    answer.side_effect = interrupted
+                    with self.assertRaisesRegex(ValueError, 'Launch cancelled'):
+                        spawn.cli_run(self.root, name='person', harness=self.name)
+                    self.assertEqual(list(agents.record_paths(self.root)), [])
+            self.backend.create.assert_not_called()
+            answer.side_effect = None
+            answer.return_value = 'yes'
+            started = spawn.cli_run(self.root, name='person', harness=self.name)
+            self.assertIn('Plugin guard has weaker limits.', started)
+            answer.assert_called()
+            script = spawn.cli_run(self.root, name='scripted', harness=self.name, json=True, accept_weaker_limits=True)
+            self.assertIn('Plugin guard has weaker limits.', script['notices'][0])
+            with patch.object(PlanAdapter, '_launch_command', return_value=replace(command, proved_plugins=())):
+                denied = spawn.cli_run(self.root, name='denied', harness=self.name, json=True, accept_weaker_limits=True)
+            self.assertIn('Could not verify required launch plugins guard', denied['error'])
+
+    def test_weaker_limits_follow_inherited_requirements(self):
+        """A subverse cannot skip a parent's requirement, and ordinary plugin warnings are outside this check."""
+        below = templates.create(self.root / 'subverses' / 'below', 'below', workdir=self.work)
+        proof = CommandSpec((sys.executable,), proved_plugins=('guard',), weakened_limits=(
+            WeakenedLimit('guard', 'Extra write access.', 'settings.json', 'exact', 'Remove the entry.'),
+            WeakenedLimit('other', 'An ordinary note.', 'other.json', 'other', 'Review this file.'),
+        ))
+        self.assertEqual(required_plugins.launch_limits(below, proof, None), [])
+        requirements.change(self.root, 'guard', True)
+        self.assertEqual([row['plugin'] for row in required_plugins.launch_limits(below, proof, None)], ['guard'])
+
+    def test_wakes_warn_without_asking_even_when_confirmation_is_enabled(self):
+        """A wake must keep its warning without waiting for an answer from the person who sent it."""
+        worker = self.start(name='worker')
+        directory = agents.directory(self.root, worker['id'])
+        message = mailbox.append_message(directory, 'saved wake', {'kind': 'person'}, delivery='steer')
+        requirements.change(self.root, 'guard', True)
+        warning = WeakenedLimit('guard', 'Extra write access.', 'settings.json', 'write', 'Remove the entry.')
+        command = CommandSpec((sys.executable,), proved_plugins=('guard',), weakened_limits=(warning,))
+        with (patch.object(PlanAdapter, '_launch_command', return_value=command),
+              patch.object(lifecycle.agent_identity, 'runs_in_agent', return_value=False)):
+            for wake in ({'resume_prompt': 'interactive wake'}, {'resume_message_id': message['id']}):
+                with self.subTest(wake=wake):
+                    launch = self.start(resume=worker['id'], ask_weaker_limits=True, **wake)
+                    self.assertIn('Plugin guard has weaker limits.', launch['notices'][0])
+                    request = read(directory / 'launches' / launch['runtime']['launch_id'] / 'request.json')
+                    self.assertNotIn('weaker_limits_policy', request)
+
+    def test_damaged_plugin_switches_refuse_launches_before_preparation(self):
+        """A custom adapter can skip plugin planning, and a refused wake must keep its input."""
+        worker = self.start(name='worker')
+        directory = agents.directory(self.root, worker['id'])
+        message = mailbox.append_message(directory, 'keep this wake', {'kind': 'person'}, delivery='steer')
+        mailbox.update_message(directory, message['id'], submission_state='pending')
+        below = templates.create(self.root / 'subverses' / 'below', 'below', workdir=self.work)
+        for scope in (self.root, below):
+            write(scope / 'harnesses' / 'custom' / 'harness.json',
+                  {'schema': 1, 'spawn': [sys.executable], 'resume': [sys.executable]})
+        switches = self.root / 'plugins.json'
+        switches.write_text('{')
+        self.backend.create.reset_mock()
+        for path, launch in (
+            ('custom spawn', lambda: lifecycle.start(self.root, name='custom-agent', harness='custom')),
+            ('inherited custom spawn', lambda: lifecycle.start(below, name='custom-child', harness='custom')),
+            ('resume', lambda: self.start(resume=worker['id'])),
+            ('wake', lambda: self.start(resume=worker['id'], resume_message_id=message['id'])),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, r'plugins\.json.*Fix the file') as refused:
+                    launch()
+                self.assertIn(str(switches), str(refused.exception))
+        self.backend.create.assert_not_called()
+        saved, tracking = mailbox.message_record(directory, message['id'])
+        self.assertEqual(saved['text'], 'keep this wake')
+        self.assertEqual(tracking['submission_state'], 'pending')
+        with patch.dict(os.environ, {'MV2_PLUGINS': 'off'}):
+            allowed = lifecycle.start(self.root, name='safe-mode', harness='custom')
+        self.assertEqual(allowed['harness'], 'custom')
+        self.assertEqual(switches.read_text(), '{')
+        with self.subTest('nothing of a refused launch is loaded, and its task is kept'), \
+                patch.object(harnesses, 'load') as load, self.assertRaisesRegex(ValueError, 'Fix the file'):
+            lifecycle.start(self.root, name='unloaded', harness='custom', task='keep this task')
+        load.assert_not_called()
+        self.assertIn('keep this task', [file.read_text() for file in (self.root / 'state').glob('startup-task-*')])
+        # The pane's runner doesn't get the caller's environment: what the caller chose is in the request.
+        launch = agents.directory(self.root, allowed['id']) / 'launches' / allowed['runtime']['launch_id']
+        request = read(launch / 'request.json')
+        unchosen = {key: value for key, value in request.items() if key != 'plugins_off'}
+        with self.subTest('the runner follows the caller with every plugin off'):
+            self.assertIs(request['plugins_off'], True)
+            self.assertEqual(required_plugins.check_request(self.root, request), [])
+            required_plugins.check_retry(self.root, request)
+        with self.subTest('and refuses for a caller who did not choose that'):
+            for check in (required_plugins.check_request, required_plugins.check_retry):
+                for environment in ({}, {'MV2_PLUGINS': 'off'}):  # whatever the pane's own environment says
+                    with patch.dict(os.environ, environment), self.assertRaisesRegex(ValueError, 'Fix the file'):
+                        check(self.root, unchosen)
+        switches.unlink()
+        requirements.change(self.root, 'sandbox', True)
+        with self.subTest('a required plugin refuses all the same'):
+            for check in (required_plugins.check_request, required_plugins.check_retry):
+                with self.assertRaisesRegex(ValueError, 'sandbox are disabled by MV2_PLUGINS'):
+                    check(self.root, request)
+        requirements.change(self.root, 'sandbox', False)
+        with self.subTest('a launch with plugins on says nothing of it'):
+            on = lifecycle.start(self.root, name='plugins-on', harness='custom')
+            launch = agents.directory(self.root, on['id']) / 'launches' / on['runtime']['launch_id']
+            self.assertNotIn('plugins_off', read(launch / 'request.json'))
 
     def test_required_plugins_need_proof_and_refused_wakes_keep_their_input(self):
         """A loaded plugin record could let a wake start without its required contribution."""
@@ -195,6 +376,24 @@ class LaunchConfigTest(BaseTest):
         self.assertEqual((launch / 'task.md').read_text(), 'keep the task')
         self.assertFalse((launch / 'request.json').exists())
         self.assertFalse((launch / 'ready').exists())
+
+    def test_invalid_plain_plan_is_only_reported_when_the_connection_fails(self):
+        """The plain candidate can be refused even though the connected command is usable."""
+        plan = PlanAdapter._launch_command
+        reason = 'Plugin guard needs a live connection. Fix it before starting the agent.'
+
+        def connected_only(adapter, context):
+            return replace(plan(adapter, context), fallback=None, fallback_refusal=reason)
+
+        with patch.object(PlanAdapter, '_launch_command', connected_only):
+            with self.assertRaisesRegex(RuntimeError, 'Plugin guard needs a live connection'):
+                self.start(name='plain-refused')
+            with patch.object(native, 'start_shared_service', return_value=NativeEndpoint('unix-websocket', '/native')):
+                chosen = self.start(name='connected')
+        directory = agents.directory(self.root, chosen['id'])
+        request = read(directory / 'launches' / chosen['runtime']['launch_id'] / 'request.json')
+        self.assertIsNone(request['fallback'])
+        self.assertEqual(request['fallback_refusal'], reason)
 
     def test_required_plugin_diagnostics_follow_the_selected_candidate(self):
         """A fallback or a request recheck could report the primary candidate's reason."""
@@ -446,9 +645,11 @@ class LaunchConfigTest(BaseTest):
             self.backend.create.assert_called_once()
 
     def test_adapter_refusal_keeps_its_own_source(self):
-        """The offending settings may be in a native file, and doctor should show that same file."""
+        """Several definitions can refuse because of the same native file, which doctor should name once."""
         native_file = self.work / 'personal-settings.json'
         reason = f'{native_file}: change the unsupported permission mode'
+        child = templates.create(self.root / 'subverses' / 'child', 'child', workdir=self.work)
+        write(child / self.definition.relative_to(self.root), read(self.definition))
         with patch.object(PlanAdapter, '_launch_command', side_effect=LaunchRefused(reason)):
             with self.assertRaises(ValueError) as failure:
                 self.start(name='bad-personal-settings')

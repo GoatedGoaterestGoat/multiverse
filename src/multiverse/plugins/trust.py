@@ -19,6 +19,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shlex
 import shutil
 import tempfile
 import time
@@ -508,14 +509,33 @@ def verify(directory):
     return ("trusted", value) if record.get("fingerprint") == value else ("changed", None)
 
 
-def trust(directory, *, exact=False):
-    """Trust the plugin at `directory` as it is now; returns its fingerprint. Raises ValueError when it isn't there,
-    or with `exact` when it now leads to another folder than the one named."""
+def when_trusted(path):
+    """The manifest of the plugin a person trusted at `path` (as the trust list names it), from mv2's copy of it; None
+    when that can't be told."""
+    from . import manifest
+    try:
+        return manifest.load(cache_directory(_records()[str(path)]["fingerprint"]))
+    except (KeyError, TypeError, ValueError, OSError, manifest.ManifestError):
+        return None
+
+
+def trust(directory, *, exact=False, place=None):
+    """Trust the plugin at `directory` as it is now; returns its fingerprint. Raises ValueError when it isn't there, has
+    no plugin.json that can be read, or was trusted as another plugin, or with `exact` when it now leads to another
+    folder than the one named. `place`: the link that leads to it, recorded so that a link moved later is noticed."""
+    from . import manifest
     named, directory = directory, Path(directory).resolve()
     if exact and str(directory) != str(named):
         raise ValueError(f"{named} now leads to another folder, {directory}, so nothing was trusted")
     if not directory.is_dir():
         raise ValueError(f"{directory} isn't there, so nothing was trusted")
+    try:
+        name, was = manifest.load(directory).name, when_trusted(directory)
+    except manifest.ManifestError as error:
+        raise ValueError(f"{error}, so nothing was trusted") from None
+    if was is not None and was.name != name:
+        raise ValueError(f"{directory} was trusted as {was.name} and now says {name}, so nothing was trusted: put the "
+                         f"name back, or run mv2 plugins prune {shlex.quote(str(directory))} first")
     before = signature(directory)
     value, raw = fingerprint_with(directory)
     if signature(directory) == before:
@@ -524,7 +544,8 @@ def trust(directory, *, exact=False):
     path = user_directory() / FILE
     with lock(user_directory() / ".trusted-plugins.lock"):
         records = _records(strict=True)
-        records[str(directory)] = _pin_record(value, events)
+        records[str(directory)] = {**_pin_record(value, events),
+                                   **({"place": str(place)} if place and str(place) != str(directory) else {})}
         write(path, {"schema": 1, "plugins": records})
     prune_cache()
     return value

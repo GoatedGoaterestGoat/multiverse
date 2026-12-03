@@ -5,10 +5,10 @@ the adapter applies the parts its harness understands (Claude plugin
 directories and settings, Pi extensions, Codex entries) and returns the
 plan's record, which lifecycle stores as runtime.json `plugins`. Nothing a
 plugin returns is an argv fragment: each family has fixed fields, merged by
-fixed rules. A plugin that fails, conflicts or does not fit this harness's
-version is left out of that launch with the reason, and the launch goes on.
-What mv2 and the harness definition set always stays; two plugins that want
-different values are both left out, so a plugin's name never decides.
+fixed rules. An enabled plugin that should be in the launch and can't be
+refuses it; one that does not fit this harness's version stays out with the
+reason. What mv2 and the harness definition set always stays; two plugins that
+want different values refuse the launch, so a plugin's name never decides.
 """
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -22,8 +22,8 @@ import shutil
 import subprocess
 import sys
 
-from . import agent_files, loader
-from .manifest import LATER_CORE_ITEMS
+from . import access as levels, agent_files, loader
+from .manifest import LATER_CORE_ITEMS, NAMED_LAUNCHES
 from ..errors import LaunchRefused
 from ..store import is_file_replaced
 
@@ -84,7 +84,7 @@ class Contribution:
     claude_settings: dict = field(default_factory=dict)
     # Both are the plugin's outcome, shown as the plugin's (the launch's plugins record, mv2 inspect, the inspector's
     # Plugins line), never in the harness's own mode or fallback reason.
-    problem: str | None = None  # the plugin cannot do its job in this launch
+    problem: str | None = None  # the plugin cannot do its job in this launch, which is refused with this reason
     mode: str | None = None     # how the launch runs for this plugin, e.g. "without compaction"
 
 
@@ -102,8 +102,17 @@ class LaunchPlan:
     status_items: list = field(default_factory=list)  # {"name", "plugin", "claude", "tmux"}
     plugins: dict = field(default_factory=dict)  # name -> {"version", "state", "reason"?, "informational"?, "added"?}
     error: str | None = None  # why no plugin could be considered at all
-    # The plugins left out because they broke or conflicted, whose bootstrap lines go too (with_bootstrap).
+    # Those a person turned on whose launch parts are all for other harnesses: name -> what is recorded. Apart from
+    # `plugins`, since nothing of theirs is left out of this launch: their status lines, say, stay.
+    elsewhere: dict = field(default_factory=dict)
+    # The plugins the launch goes on without though something holds them back, whose bootstrap lines go too
+    # (with_bootstrap).
     omitted: set = field(default_factory=set)
+    # What refuses the launch: name -> why this plugin can't be in it, and (names, why) of those that can't be in it
+    # together. Never recorded: a plan with any is never returned.
+    broken: dict = field(default_factory=dict)
+    clashes: list = field(default_factory=list)
+    unread: dict = field(default_factory=dict)  # those of `broken` that only this harness's unreadable version keeps out
     # name -> the Offer of each plugin in this plan, for an adapter that proves it against its command. Never recorded.
     offers: dict = field(default_factory=dict)
     # The person's own settings.native_settings this plan uses: {"applied": True, "sha256": ...}, never the values.
@@ -111,26 +120,28 @@ class LaunchPlan:
 
     def record(self):
         """runtime.json's `plugins`: what each plugin added to this launch, or why it added nothing, and the
-        launch's plugin problems (a plugin left out because it broke) and mode outcomes, which mv2 inspect and the
+        launch's plugin problems (a plugin its access here holds back, say) and mode outcomes, which mv2 inspect and the
         inspector show as the plugins'. The harness's own native_mode never carries them."""
-        return {"plugins": self.plugins, "status_items": self.status_items,
+        return {"plugins": {**self.elsewhere, **self.plugins}, "status_items": self.status_items,
                 **({"problems": list(self.problems)} if self.problems else {}),
                 **({"modes": [dict(item) for item in self.modes]} if self.modes else {}),
                 **({"native_settings": dict(self.native_settings)} if self.native_settings else {}),
                 **({"error": self.error} if self.error else {})}
 
-    def skip(self, name, reason, failure=True):
-        """Leave a plugin out of this launch. A failure is a problem of the launch; a plugin that only doesn't fit
-        it (a version, a plain launch) is recorded as informational."""
+    def skip(self, name, reason, failure=True, starts=False):
+        """A plugin that isn't in this launch. With a failure the launch is refused (the user's decision of
+        2026-12-02), or, when it `starts` all the same, has this as a problem. A plugin that only doesn't fit it (a
+        version, a plain launch) is recorded as informational."""
         entry = self.plugins.setdefault(name, {})
         entry.update(state="skipped", reason=reason)
-        if failure:
-            # Shown where the launch's own problems are, not only in runtime.json: a session that runs without a
-            # plugin it relies on says so.
+        if not failure:
+            entry["informational"] = True
+        elif starts:
+            # Shown where the launch's own problems are, not only in runtime.json.
             self.omitted.add(name)
             self.problems.append(f"plugin {name} was left out: {reason}")
         else:
-            entry["informational"] = True
+            self.broken[name] = reason
 
 
 def native_settings_hash(settings):
@@ -168,11 +179,28 @@ class Offer:
 
 
 class Omit(Exception):
-    """A plugin left out of one launch. `failure`: it broke (raised, timed out, returned something unusable,
-    conflicted), rather than not fitting this launch (version, bridge, a plain launch)."""
-    def __init__(self, reason, failure=True):
+    """A plugin that isn't in one launch. `failure`: something is wrong with it (it raised, timed out, returned
+    something unusable, conflicted), which refuses the launch unless it `starts` all the same; otherwise it doesn't
+    fit this launch (version, bridge, a plain launch)."""
+    def __init__(self, reason, failure=True, starts=False):
         super().__init__(reason)
-        self.failure = failure
+        self.failure, self.starts = failure, starts
+
+
+class Unread(Omit):
+    """The harness's version could not be read, so nobody can tell whether the plugin fits."""
+
+
+class Misfit(Omit):
+    """Nothing of the plugin is for this version of the harness, or mv2 can't read which version it is."""
+
+
+class BrokenPlugins(LaunchRefused):
+    """Enabled plugins that should be in this launch can't be. `broken`: {name: why}; `clashes`: [(names, why)] of
+    those that can't be in it together."""
+    def __init__(self, text, broken=(), clashes=()):
+        super().__init__(text)
+        self.broken, self.clashes = dict(broken), list(clashes)
 
 
 class TooMuch(LaunchRefused):
@@ -199,6 +227,17 @@ class LaunchChecks:
     """
     additive = ()
     reserved = frozenset()
+    # Why this plain launch has no live connection, when nobody turned it off: a plugin that a person turned on, or
+    # requires, and that needs it then refuses the launch. None in a connected launch, or when the person chose plain.
+    connection_lost = None
+    connection_off = None  # what of the person's turned it off, such as a flag, for the note about what it costs
+    # Whether a launch of this harness usually has the live connection. Where it usually has none, what plugins would
+    # add to a connected launch is no problem of a plain one, unless `connection_off` says that a person turned it off.
+    connection_usual = True
+
+    def connected_version(self):
+        """The version a connected launch would have, for what plugins would add to one; None when nobody asked."""
+        return None
 
     @property
     def problems(self):
@@ -208,7 +247,8 @@ class LaunchChecks:
 
     def check(self, offer):
         """The offer, or a copy without the items mv2 or the harness definition overrides (listed in `overridden`).
-        Raises Omit to leave the plugin out."""
+        Raises Omit when the plugin can't be in this launch, which is then refused (with failure=False: when it
+        doesn't fit it, and the launch goes on)."""
         return offer
 
     def compare(self, one, other):
@@ -236,13 +276,9 @@ class LaunchChecks:
 
     def validate(self, offers):
         """Why the native program would not take the base settings with these offers, or None. Called with no offer
-        first: that is what mv2 and the person set. Raises OutOfTime, which leaves out the plugins it was about, or
-        Unproved, which refuses the launch; nothing else it raises does."""
+        first: that is what mv2 and the person set. A reason, or OutOfTime, refuses the launch and names the
+        plugins it was about; so does anything else it raises. Unproved refuses with its own words."""
         return None
-
-    def leaving_out(self, reasons):
-        """Called once, when validate() is why plugins are about to be left out: {name: reason} of them all. Raises
-        Unproved to refuse the launch instead, as when one of them sets limits; any other error refuses it too."""
 
 
 # The lists in Claude Code's settings that mv2 joins; a plugin's other lists must agree. Until an adapter gives its
@@ -283,10 +319,13 @@ def _native_environment(settings):
 def launch_plan(info, base_settings=None, base_environment=None, *, checks=None, answers=None, native_settings=None):
     """The LaunchPlan of the plugins on in `info.universe` for this launch.
 
+    An enabled plugin that should be in the launch and can't be refuses it
+    (BrokenPlugins), naming each such plugin, why, and what to do.
+
     `base_settings` and `base_environment` are what mv2, the adapter and the
     harness definition set: they never change, and a plugin that would change
-    them is left out. Equal values agree. Two plugins that want different
-    values are both left out. `claude_settings` and `environment` in the plan
+    them can't be in the launch. Equal values agree. Two plugins that want
+    different values can't be in it together. `claude_settings` and `environment` in the plan
     are the merged result, base included; a plugin's entries in a list that
     may be joined come after the base's, in plugin-name order. Plugins' Claude
     settings reach only a bridged launch (a plain one passes only the
@@ -295,17 +334,18 @@ def launch_plan(info, base_settings=None, base_environment=None, *, checks=None,
 
     Each manifest entry fits the launch (harness version, bridge) on its own,
     and one that does not is recorded as `unfit`. A plugin none of whose
-    entries for this harness fit is left out entirely, contributions included.
+    entries for this harness fit isn't in it at all, contributions included.
 
     `checks` is the adapter's LaunchChecks. `answers` keeps what each plugin
     answered, per mode: preparing a launch again asks no plugin twice.
     `native_settings` is the harness definition's own object, recorded by hash.
-    LaunchRefused means the adapter's checks refuse what mv2 and the person
-    set, that one plugin would loosen the limits another sets for the agent,
-    that a check could not finish and limits could be lost (Unproved), or that
-    there is too much to start a program with: from the plugins
-    together, or in all Claude settings. No single plugin can make this raise
-    on its own, except that one which sets limits can be what Unproved protects.
+    LaunchRefused also means the adapter's checks refuse what mv2 and the
+    person set, that one plugin would loosen the limits another sets for the
+    agent, that a check could not finish and limits could be lost (Unproved),
+    or that there is too much to start a program with: from the plugins
+    together, or in all Claude settings. When finding or planning the plugins
+    itself fails, the launch goes on without them and says so (`error`), unless
+    one is known to be broken or to set limits.
     """
     checks = checks or LaunchChecks()
     answers = {} if answers is None else answers
@@ -330,38 +370,91 @@ def launch_plan(info, base_settings=None, base_environment=None, *, checks=None,
     said += dict.fromkeys(checks.problems)
     plan = empty()
     if loader.safe_mode():
+        plan.problems.append(f"{loader.SAFE_MODE}=off: no plugin is in this launch")
         return plan
+    check_switches(getattr(info, "universe", None))
     try:
         if isinstance(info, Exception):  # plan_for could not tell which agent this is
             raise info
         return _launch_plan(info, plan, checks, answers)
+    except BrokenPlugins:
+        raise
     except (TooMuch, Loosened, Unproved) as error:
-        raise _off_is_not_enough(error, info) from None
-    except Exception as error:  # discovery itself failed: the launch goes on as the adapter made it
+        raise _off_is_not_enough(error, getattr(info, "universe", None)) from None
+    except Exception as error:  # discovery itself failed: the launch goes on as the adapter made it, and says so
+        root = getattr(info, "universe", None)
         try:
+            refuse_broken(plan, root)
             _limits_not_lost(info, checks, answers, error)
+        except BrokenPlugins:
+            raise
         except Unproved as refusal:
-            raise _off_is_not_enough(refusal, info) from None
+            raise _off_is_not_enough(refusal, root) from None
         plan = empty()
         plan.error = f"plugins were left out of this launch: {type(error).__name__}: {error}"
+        plan.problems.append(plan.error)
         return plan
 
 
-def _off_is_not_enough(error, info):
+def check_switches(root):
+    """Refuse a launch in universe `root` when its plugins.json, or one above it, is there and can't be used (the user's
+    decision of 2026-12-02). For any harness, and before anything of a launch is prepared. Raises BrokenPlugins."""
+    from . import requirements
+    if root is not None and (why := requirements.unusable(root)):
+        raise BrokenPlugins(why)
+
+
+def refuse_broken(plan, root, *, also=None):
+    """Refuse a launch that an enabled plugin should be in and can't be, naming every one, why, and the way out. `also`:
+    another refusal of this launch. Raises BrokenPlugins."""
+    if not plan.broken and not plan.clashes:
+        return
+    disable = f"mv2 {f'-u {shlex.quote(str(root))} ' if root is not None else ''}plugins disable"
+
+    def off(names, join):
+        return join.join(f"{disable} {name}" for name in names) + ", before starting the agent"
+
+    def each_off(names):
+        return "turn it off, before starting the agent: " + "; ".join(f"{disable} {name}" for name in names)
+
+    said, refused = [], "so the agent was not started"
+    if unread := sorted(plan.unread):
+        fits = f"plugin {unread[0]} fits" if len(unread) == 1 else f"plugins {' and '.join(unread)} fit"
+        said.append(f"mv2 could not read the version of the {plan.unread[unread[0]]} harness, so it can't tell whether "
+                    f"{fits}, and the agent was not started. Check that its program answers --version and try again, or "
+                    + ("run " + off(unread, "") if len(unread) == 1 else "for each, " + each_off(unread)))
+    names = sorted(set(plan.broken) - set(plan.unread))
+    reasons = [plan.broken[name].rstrip(".") for name in names]
+    if len(names) == 1:
+        said.append(f"Plugin {names[0]} can't be in this launch, {refused}: {reasons[0]}. Fix it, or run "
+                    + off(names, " and "))
+    elif names:
+        each = ". ".join(f"{name}: {reason}" for name, reason in zip(names, reasons))
+        said.append(f"Plugins {' and '.join(names)} can't be in this launch, {refused}. {each}. Fix each, or "
+                    + each_off(names))
+    said += [f"Plugins {' and '.join(group)} can't be in this launch together, {refused}: {why}. Change one of them, "
+             "or run " + off(group, " or ") for group, why in plan.clashes]
+    error = BrokenPlugins(". ".join([*said, *([str(also)] if also else [])]), plan.broken, plan.clashes)
+    raise _off_is_not_enough(error, root) from None
+
+
+def _off_is_not_enough(error, root):
     """This refusal, saying also what it takes when it suggests turning off a plugin that is required here."""
     from . import requirements
     text = str(error)
-    if "mv2 plugins disable" not in text or isinstance(info, Exception):
+    if "plugins disable" not in text or root is None:
         return error
     try:
-        required = requirements.required_by(info.universe)
+        required = requirements.required_by(root)
     except LaunchRefused:
         return error
     hints = [f"{name} is required here, so turning it off is not enough: run "
              + " and ".join(f"mv2 -u {shlex.quote(str(where))} plugins require {name} --off" for where in universes)
              + " too" for name, universes in sorted(required.items())
              if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text) and f"{name} is required here" not in text]
-    return type(error)(". ".join([text.rstrip("."), *hints])) if hints else error
+    if hints:
+        error.args = (". ".join([text.rstrip("."), *hints]),)
+    return error
 
 
 def _limits_not_lost(info, checks, answers, error):
@@ -386,38 +479,105 @@ def _limits_not_lost(info, checks, answers, error):
 
 
 def _unusable(root, family, taking_part):
-    """{name: (version, why) or None} of the plugins on here that cannot take part: settings that cannot be used, code
-    that failed to load, or code that had not loaded when the launch stopped waiting (`taking_part` names those that
-    had). (version, why) for those that would have added to a `family` launch (one with no code loaded counts when it
-    extends `launch` or ships something for that harness), None for the rest."""
+    """{name: (version, why) or None} of the plugins on here that cannot take part: not installed, not trusted as they
+    are, settings that cannot be used, code that failed to load, or that had not loaded when the launch stopped waiting
+    (`taking_part` names those that had). (version, why) for those that would have added to a `family` launch, None for
+    the rest. One with no code loaded is told by its manifest; one with no manifest counts for every harness, unless
+    mv2 knows which it is for."""
+    from . import KNOWN
     found = {}
     for entry in loader.entries(root):
-        if entry.usable and entry.state != "unusable" and entry.manifest is not None and entry.name not in taking_part:
+        # An edit can't take a plugin out of the launches it was trusted for.
+        manifest, problem = entry.as_trusted[0] if entry.as_trusted else entry.manifest, entry.problem or ""
+        if not entry.on or entry.state == "safe-mode" or (entry.usable and entry.name in taking_part):
+            continue
+        if manifest is None:
+            contributes = family in KNOWN[entry.name]["families"] if entry.name in KNOWN else True
+        elif entry.state == "unusable" and entry.loaded is not None:
+            contributes = manifest.harnesses.get(family) or entry.loaded.registrations.launch.get(family)
+        else:
+            contributes = manifest.launches(family)
+        if entry.usable:
             # Not loaded after what this launch waits (a plugin that hung before is waited for briefly). Its load may
             # have ended since, either way.
-            contributes = entry.manifest.harnesses.get(family) or "launch" in entry.manifest.extends
             why = ("it is still loading: its import or register() has not finished" if loader.loading(entry)
-                   else "its load ended too late for this launch")
-            found[entry.name] = (entry.manifest.version, why) if contributes else None
-            continue
-        if not entry.on or entry.state not in ("unusable", "failed") or entry.manifest is None:
-            continue
-        if entry.state == "unusable":
-            contributes = entry.manifest.harnesses.get(family) or (
-                entry.loaded is not None and entry.loaded.registrations.launch.get(family))
-            why = loader.UNUSABLE + (entry.problem or "").split(loader.UNUSABLE, 1)[-1]
+                   else "its load ended too late for this launch") + "; try again"
+        elif entry.state == "failed":
+            why = "it failed to load: " + problem.split(" failed to load: ", 1)[-1]
+        elif entry.state == "unusable" and loader.UNUSABLE in problem:
+            why = loader.UNUSABLE + problem.split(loader.UNUSABLE, 1)[-1]
+        elif entry.state == "missing":
+            why = "it is on here but isn't installed" + (
+                f"; run mv2 plugins install {entry.name}" if entry.name in KNOWN else "")
         else:
-            contributes = entry.manifest.harnesses.get(family) or "launch" in entry.manifest.extends
-            why = "it failed to load: " + (entry.problem or "").split(" failed to load: ", 1)[-1]
-        found[entry.name] = (entry.manifest.version, why) if contributes else None
+            why = problem or f"it is {entry.state}"
+        if contributes and manifest is not None and manifest.named and family not in manifest.named and (
+                entry.loaded is None):
+            api, since = (".".join(map(str, version)) for version in (manifest.api, NAMED_LAUNCHES))
+            why = (f"{why.rstrip('.')}. It names only {', '.join(sorted(manifest.named))}, but it is written for plugin "
+                   f"API {api}, older than {since}, so mv2 can't tell which harnesses its code adds to and counts it for "
+                   "every one; update it")
+        found[entry.name] = (manifest.version if manifest is not None else None, why) if contributes else None
     return found
 
 
+def _person_chose(root, name):
+    """Whether a person turned this plugin on here, or requires it, rather than it being on only by default."""
+    from . import config, requirements
+    if root is None:
+        return False
+    if config.load(root, observed=True).enabled.get(name):
+        return True
+    try:
+        return name in requirements.required_by(root)
+    except LaunchRefused:  # can't be told
+        return True
+
+
+def _misses_connection(loaded, info, checks, answers, additive):
+    """Whether this launch is plain, and this plugin, which a person turned on, would be in it, or more of it, only with
+    the live connection. Raises Omit when nobody turned the connection off. The plugin is asked as if connected, under
+    the same limits, and that answer is kept and used for nothing else: handlers that all return None don't want to be in
+    it."""
+    told = checks.connection_lost or checks.connection_off or checks.connection_usual
+    if info.bridge or not told or not _person_chose(info.universe, loaded.name):
+        return False
+    version, family = info.version, info.family
+    if version is None:
+        version = checks.connected_version()
+    connected = replace(info, bridge=True, version=version)
+    try:
+        offer = _offer(loaded, connected, answers, additive, as_if=True)
+    except Omit as omit:
+        if omit.failure and not omit.starts and checks.connection_lost:
+            raise
+        if isinstance(omit, Misfit):  # it isn't for this version either, which is said, with what plain says
+            try:
+                _offer(loaded, info, answers, additive)
+            except Omit as plain:
+                raise Misfit("; ".join(dict.fromkeys(f"{omit}; {plain}".split("; "))), failure=False) from None
+        return False  # it isn't in a connected launch either
+    if loaded.registrations.launch.get(family) and not _answer(loaded, connected, answers, as_if=True):
+        return False
+    needed = [entry for entry in loaded.manifest.harnesses.get(family, ())
+              if (family == "claude" or entry.needs_bridge and family != "codex")
+              and (version is None or entry.fits(version) is None)]
+    if not needed and not offer.claude_settings:
+        # Only its variables are left. One it sets here too may differ: it knows both kinds of launch.
+        plain = {key for item in _answer(loaded, info, answers) for key in item.environment}
+        if set(offer.environment) <= plain:
+            return False
+    if checks.connection_lost:
+        raise Omit(f"it needs mv2's live connection, which this launch can't have: {checks.connection_lost}")
+    return True
+
+
 def _launch_plan(info, plan, checks, answers):
+    from . import KNOWN, not_installed, not_installed_message
     base = list(plan.problems)  # said of the base, which a later check may clear
     active = loader.active(info.universe)
     # A plugin's own settings check runs once its code is loaded, which active() has just done: one whose settings
-    # cannot be used here is left out of the launch, and the launch says why, as for a plugin that broke.
+    # cannot be used here refuses the launch, as any plugin that is on and can't be used.
     unusable = _unusable(info.universe, info.family, {loaded.name for loaded in active})
     active = [loaded for loaded in active if loaded.name not in unusable]
     for name, (version, why) in sorted((name, found) for name, found in unusable.items() if found):
@@ -437,46 +597,92 @@ def _launch_plan(info, plan, checks, answers):
         if not loaded.manifest.harnesses.get(info.family) and not loaded.registrations.launch.get(info.family):
             continue
         plan.plugins.setdefault(loaded.name, {"version": loaded.manifest.version, "state": "loaded"})
+        misses, off = False, f" (turned off by {checks.connection_off})" if checks.connection_off else ""
         try:
+            misses = _misses_connection(loaded, info, checks, answers, additive)
             offer = _offer(loaded, info, answers, additive)
             _against_base(offer, plan, checks, additive)
             offers.append(checks.check(offer))
+            if misses:
+                plan.problems.append(f"plugin {loaded.name} is not all in this launch: it needs mv2's live connection, "
+                                     f"which this launch doesn't use{off}")
         except Omit as omit:
-            plan.skip(loaded.name, str(omit), omit.failure)
-        except Exception as error:  # whatever one plugin answers, the others keep their place
+            # What a person turned on and misses only for the connection that a person turned off is said, too.
+            plan.skip(loaded.name, str(omit) + (off if misses and not omit.failure else ""), omit.failure or misses,
+                      omit.starts or not omit.failure)
+            if isinstance(omit, Unread):
+                plan.unread[loaded.name] = info.harness
+            if isinstance(omit, Misfit) and not misses and (
+                    info.version is None or _person_chose(info.universe, loaded.name)):
+                # In mv2 inspect's words, which then says it once.
+                plan.problems.append(f"plugin {loaded.name} is not part of this launch: {omit}")
+        except Exception as error:  # whatever one plugin answers, the others are still looked at
             plan.skip(loaded.name, f"its launch contribution could not be checked: {type(error).__name__}")
-    # Before plugins that disagree are left out: that could take the limits with them.
-    offers = _limits_hold(offers, plan, checks)
-    offers = _agreeing(offers, plan, checks, additive)
-    _fits(offers, plan, additive, info.family)
-    for offer in _validated(offers, plan, checks):
+    # Every step runs on those that are left, so that one refusal names all that is wrong.
+    try:
+        offers = _limits_hold(offers, plan, checks)
+        offers = _agreeing(offers, plan, checks, additive)
+        _fits(offers, plan, additive, info.family)
+        offers = _validated(offers, plan, checks)
+    except (TooMuch, Loosened, Unproved) as error:
+        refuse_broken(plan, info.universe, also=error)
+        raise
+    refuse_broken(plan, info.universe)
+    for offer in offers:
         _apply(offer, plan, additive)
     said = list(dict.fromkeys(checks.problems))
     plan.problems[:] = [problem for problem in plan.problems if problem not in base or problem in said]
     plan.problems.extend(problem for problem in said if problem not in plan.problems)
     # A known plugin's old settings wait while it is not installed: the launch says so rather than run quietly
     # without it.
-    from . import KNOWN, not_installed, not_installed_message
     for name, legacy in not_installed(info.universe) if isinstance(info.universe, (str, Path)) else ():
         if info.family in KNOWN[name]["families"]:
             plan.problems.append(not_installed_message(name, legacy))
-    # Status-line items only of the plugins that take part in this launch: one left out shows none, and an item
+    # Status-line items only of the plugins that take part in this launch: one that stays out shows none, and an item
     # file an earlier launch left behind is removed, so the line never shows what nobody updates.
     taking_part = [loaded for loaded in active if plan.plugins.get(loaded.name, {}).get("state") != "skipped"]
     plan.status_items = declared_items(info.universe, taking_part)
+    try:
+        plan.elsewhere = _elsewhere(info, plan)
+    except Exception:  # only a note: never worth a plugin or a launch
+        pass
     return plan
 
 
-def _offer(loaded, info, answers, additive):
-    """One plugin's Offer for this launch. Raises Omit."""
-    manifest, added, unfit = loaded.manifest, {}, []
+def _elsewhere(info, plan):
+    """What to record of each plugin a person turned on that adds to launches, but to no launch of this harness."""
+    found = {}
+    for entry in loader.entries(info.universe):
+        if not entry.on or entry.manifest is None or entry.name in plan.plugins:
+            continue
+        families = set(entry.manifest.harnesses)
+        if entry.loaded is not None:
+            families.update(family for family, handlers in entry.loaded.registrations.launch.items() if handlers)
+        elif "launch" in entry.manifest.extends:
+            families |= entry.manifest.named
+        if families and info.family not in families and _person_chose(info.universe, entry.name):
+            found[entry.name] = {"version": entry.manifest.version, "state": "skipped", "informational": True,
+                                 "reason": f"it adds only to {', '.join(sorted(families))} launches"}
+    return found
+
+
+def _offer(loaded, info, answers, additive, as_if=False):
+    """One plugin's Offer for this launch, or, `as_if`, for the connected launch this one isn't, where a version nobody
+    asked for fits. Raises Omit."""
+    manifest, added, unfit, omit = loaded.manifest, {}, [], Omit
     for entry in manifest.harnesses.get(info.family, ()):
         # Each entry fits this launch or not on its own: a plugin may ship one per version or mode.
         # The bridge first: a plain Claude launch loads no plugin folder, and asks for no version.
         if not info.bridge and (info.family == "claude" or entry.needs_bridge and info.family != "codex"):
             reason = "needs mv2's bridge, which this launch does not use"
+            if info.version is not None and (older := entry.fits(info.version)):
+                reason, omit = f"{older}; {reason}", Misfit
         else:
-            reason = entry.fits(info.version)
+            reason = None if as_if and info.version is None else entry.fits(info.version)
+            if reason is not None:
+                if info.version is None and _person_chose(info.universe, loaded.name):
+                    raise Unread(reason)
+                omit = Misfit
         if reason is not None:
             unfit.append(reason)
         elif info.family == "codex":
@@ -487,17 +693,22 @@ def _offer(loaded, info, answers, additive):
     if unfit and not added:
         # Nothing of it fits this launch: its contributions stay out too, so a guard never
         # comes without the hook it guards.
-        raise Omit("; ".join(dict.fromkeys(unfit)), failure=False)
-    # Launch contributions and harness extensions act (1.13): a plugin granted less here is left out,
-    # visibly, as one that broke.
+        raise omit("; ".join(dict.fromkeys(unfit)), failure=False)
+    # Launch contributions and harness extensions act (1.13): a plugin granted less here is left out, visibly.
     try:
         level = loader.access_level(info.universe, loader.entry(info.universe, loaded.name))
     except loader.PluginError:
         level = None
+    if level is not None and levels.rank(level) < levels.rank(manifest.access.minimum):
+        least = manifest.access.minimum
+        raise Omit(f"it has {level} access here and needs at least {least} "
+                   f"({loader.raise_hint(info.universe, loaded.name, least)})")
     if level != "act":
         raise Omit(f"it has {level or 'no'} access here; launch contributions need act"
-                   + (f" ({loader.raise_hint(info.universe, loaded.name, 'act')})" if level else ""))
-    environment, settings, contributions = {}, {}, _answer(loaded, info, answers)
+                   + (f" ({loader.raise_hint(info.universe, loaded.name, 'act')})" if level else ""), starts=True)
+    environment, settings, contributions = {}, {}, _answer(loaded, info, answers, as_if)
+    if own := [item.problem for item in contributions if item.problem]:
+        raise Omit("; ".join(own))
     for contribution in contributions:
         for key, value in contribution.environment.items():
             if not may_set(loaded.name, key) or not _startable(value):
@@ -516,14 +727,14 @@ def _offer(loaded, info, answers, additive):
             raise Omit(f"its own launch contributions set {key} differently")
     _within_own_limit(environment, settings)  # all its answers together: several handlers get no more than one
     return Offer(loaded.name, manifest.version, environment, settings, unfit=tuple(dict.fromkeys(unfit)),
-                 problems=tuple(item.problem for item in contributions if item.problem),
                  modes=tuple(item.mode for item in contributions if item.mode),
                  **{kind: tuple(values) for kind, values in added.items()})
 
 
-def _answer(loaded, info, answers):
-    """What a plugin's contributors return for this launch's mode, asked once and kept. Raises Omit."""
-    key = (info.family, bool(info.bridge), loaded.name)
+def _answer(loaded, info, answers, as_if=False):
+    """What a plugin's contributors return for this launch's mode, asked once and kept. What they return `as_if` the
+    launch were connected is kept by itself: a connected launch, prepared later, asks again. Raises Omit."""
+    key = (info.family, "as if connected" if as_if else bool(info.bridge), loaded.name)
     if key not in answers:
         contributions, failed = [], None
         what = f"launch {info.family}"
@@ -566,7 +777,7 @@ def _merged(base, extra, additive, reason):
 
 
 def _against_base(offer, plan, checks, additive):
-    """Leave out an offer that would change what mv2 or the harness definition sets or removes. Raises Omit."""
+    """Refuse an offer that would change what mv2 or the harness definition sets or removes. Raises Omit."""
     native = _native_environment(offer.claude_settings)
     if "env" in offer.claude_settings and not isinstance(offer.claude_settings["env"], dict):
         raise Omit("its Claude settings' env must be an object")
@@ -586,8 +797,8 @@ def _against_base(offer, plan, checks, additive):
 
 def _limits_hold(offers, plan, checks):
     """The offers, after refusing a launch in which one plugin would loosen the limits another sets (the user's
-    decision of 2026-12-02). So is one where that can't be checked; a plugin whose own limits can't be told is left
-    out, as one that can't be checked. Without a plugin that sets limits nothing is refused. Raises Loosened."""
+    decision of 2026-12-02). So is one where that can't be checked; a plugin whose own limits can't be told is one
+    that can't be checked. Without a plugin that sets limits nothing is refused here. Raises Loosened."""
     limiting, kept = [], []
     for offer in offers:
         try:
@@ -604,7 +815,7 @@ def _limits_hold(offers, plan, checks):
                 continue
             off = (f"so it was not started. Turn one of them off: mv2 plugins disable {other.name}, or mv2 plugins "
                    f"disable {one.name}")
-            would = f"plugin {other.name} would loosen the limits plugin {one.name} sets for this agent"
+            would = f"plugin {other.name} may loosen the limits plugin {one.name} sets for this agent"
             try:
                 keys = ", ".join(dict.fromkeys(checks.loosens(one, other)))
             except Exception as error:
@@ -615,8 +826,8 @@ def _limits_hold(offers, plan, checks):
 
 
 def _agreeing(offers, plan, checks, additive):
-    """The offers that agree with every other: both of each pair that disagree are left out, whatever their names."""
-    against = {}  # name -> {other name: keys}
+    """The offers that agree with every other. Each pair that disagrees refuses the launch, whatever their names."""
+    against = set()
     for one, other in combinations(offers, 2):
         keys = []
         try:
@@ -629,11 +840,8 @@ def _agreeing(offers, plan, checks, additive):
         except Exception as error:
             keys.append(f"something that could not be compared ({type(error).__name__})")
         if keys:
-            against.setdefault(one.name, {})[other.name] = keys
-            against.setdefault(other.name, {})[one.name] = keys
-    for name, others in against.items():
-        plan.skip(name, "; ".join(f"it and {other} set {', '.join(dict.fromkeys(keys))} differently, so both were "
-                                  "left out" for other, keys in sorted(others.items())))
+            against |= {one.name, other.name}
+            plan.clashes.append(((one.name, other.name), f"they set {', '.join(dict.fromkeys(keys))} differently"))
     return [offer for offer in offers if offer.name not in against]
 
 
@@ -707,21 +915,12 @@ def _validated(offers, plan, checks):
             if len(asked) == 1:
                 out[asked[0].name] = together
             elif len(rest) > 1 and (not out or refused(rest)):
-                names = ", ".join(offer.name for offer in rest)
-                out.update((offer.name, f"the harness does not take the settings of {names} together")
-                           for offer in rest)
+                plan.clashes.append((tuple(offer.name for offer in rest), "the harness does not take their settings "
+                                                                          "together"))
     except OutOfTime:
         # One that passed alone is not proved beside the others, and picking one would make its name decide.
-        out.update((offer.name, "its settings could not be checked in time") for offer in asked
+        out.update((offer.name, "its settings could not be checked in time; try again") for offer in asked
                    if offer.name not in out)
-    if out:
-        try:
-            checks.leaving_out(dict(sorted(out.items())))
-        except Unproved:
-            raise
-        except Exception as error:  # limits could be lost, so it refuses
-            raise Unproved(f"Whether the launch can go on without {', '.join(sorted(out))} could not be told: "
-                           f"{type(error).__name__}") from None
     for name, reason in sorted(out.items()):
         plan.skip(name, reason)
     return [offer for offer in offers if offer.name not in out]
@@ -809,7 +1008,7 @@ def plan_for(context, family, harness, version=None, bridge=False, base_settings
 
 # What plugins may add to a launch (the user's decision of 2026-12-02): a program can't be started with too much
 # (Linux: 128 KiB for one argument, and all Claude settings are one; macOS: about 1 MiB in all). A plugin over its
-# own limit is left out. All of them over the total, of settings or of variables, refuse the launch.
+# own limit refuses the launch, and so do all of them together over the total, of settings or of variables.
 ANSWER_BYTES = 32 * 1024
 TOTAL_BYTES = 96 * 1024
 
@@ -953,6 +1152,13 @@ def capabilities(info, taken):
             if answer is None:
                 answer = ("error", f"plugin {loaded.name} could not answer", None)
             result[name] = answer
+    for entry in loader.entries(info.universe):
+        if (entry.on and entry.state == "unusable" and "capabilities" in entry.manifest.extends
+                and (not entry.manifest.named or info.family in entry.manifest.named)):
+            # One that isn't loaded can't say what its capabilities are called: it answers by its own name.
+            for name in entry.loaded.registrations.capabilities if entry.loaded is not None else (entry.name,):
+                if name not in taken:
+                    result.setdefault(name, ("error", entry.problem.removeprefix(f"{entry.name}: "), None))
     return result
 
 

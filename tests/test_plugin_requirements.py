@@ -1,6 +1,7 @@
 """Plugins a person requires: which ones apply to a launch here, read from plugins.json and its copy in ~/.multiverse."""
 import json
 import os
+import re
 import shlex
 import shutil
 from unittest import mock
@@ -75,7 +76,7 @@ class RequirementsTest(PluginTestCase):
                     self.require("other" if not off else "wall", off=off, agent=True)
             self.assertEqual(requirements.required_for(self.root), ("wall",))
         with self.subTest("a plugin that adds nothing to a Claude launch could never be proved"):
-            codex = {"extends": ["launch"], "permissions": ["harness.codex"]}
+            codex = {"api": "1.23", "extends": ["launch"], "permissions": ["harness.codex"]}
             for name, manifest in (("panel", {}), ("codexer", codex)):
                 self.write_plugin(name, {"module": "plugin", **manifest}, {"plugin.py": "def register(mv): pass\n"})
                 self.enable(name)
@@ -96,7 +97,7 @@ class RequirementsTest(PluginTestCase):
     def test_a_list_that_cannot_be_trusted_refuses(self):
         """When the two lists differ, or one can't be read, or the universe's identity is gone, launches are refused
         with the file named, or the requirement still applies; a break takes a lost or edited file for no requirement.
-        A universe with no requirement is never refused over a file of its own."""
+        A universe with no requirement is refused only over a plugins.json that can't be used."""
         here, copy = self.root / "plugins.json", self.copy
 
         def lose_list():
@@ -129,7 +130,8 @@ class RequirementsTest(PluginTestCase):
                 before = here.read_bytes()
                 self.require()
                 damage()
-                said = self.refused("plugins require")
+                # A damaged plugins.json is fixed or moved away: no command rewrites it.
+                said = self.refused("Fix the file" if label == "plugins.json is damaged" else "plugins require")
                 self.assertTrue(str(here) in said or str(copy) in said, said)
                 if label == "the copy is damaged":  # the reason is the damage, not only that the lists differ
                     self.assertIn(f"{copy} says which plugins agents in {self.root.resolve()} must start with, and it "
@@ -187,10 +189,17 @@ class RequirementsTest(PluginTestCase):
                 self.require(name, off=True)
             self.assertEqual(requirements.required_for(self.root), ())
             shutil.rmtree(copy.parent)
-        with self.subTest("no requirement: this universe's own damaged plugins.json refuses nothing"):
+        with self.subTest("no requirement: this universe's own damaged plugins.json refuses, here and below"):
             kept = here.read_bytes()
             here.write_text("{")
-            self.assertEqual(requirements.required_for(self.root), ())
+            self.assertEqual(requirements.required_by(self.root), {})
+            # A list of plugins says what is required, never that an agent was not started.
+            self.assertEqual(plugins.required_here(self.root), {"effective": [], "problem": None})
+            for root in (self.root, sub):
+                with self.assertRaisesRegex(LaunchRefused, re.escape(str(here)) + " can't be used .*not started"):
+                    requirements.required_for(root)
+                with mock.patch.dict(os.environ, {loader.SAFE_MODE: "off"}):
+                    self.assertEqual(requirements.required_for(root), ())
             here.write_bytes(kept)
         with self.subTest("the copies gone and plugins.json damaged, which still names a list: refused"):
             self.require()
@@ -447,12 +456,15 @@ class RequirementsTest(PluginTestCase):
     def test_only_a_plugin_that_may_add_to_a_claude_launch_can_be_required(self):
         """Told from the manifest alone, and permissions are optional there: a break refuses to require a plugin whose
         code sets the sandbox, or accepts one mv2 can never prove, and then no agent starts."""
+        named = {"api": "1.23"}
         rows = (("ships a folder", {"harnesses": {"claude": [{"dir": "x"}]}, "permissions": ["harness.claude"]}, True),
                 ("code that names Claude", {"extends": ["launch"], "permissions": ["harness.claude"]}, True),
                 ("code that names no harness", {"extends": ["launch"]}, True),
-                ("code that names another", {"extends": ["launch"], "permissions": ["harness.codex"]}, False),
-                ("code, and files for another", {"extends": ["launch"], "permissions": ["harness.pi"],
+                ("code that names another", {**named, "extends": ["launch"], "permissions": ["harness.codex"]}, False),
+                ("code, and files for another", {**named, "extends": ["launch"], "permissions": ["harness.pi"],
                                                  "harnesses": {"pi": [{"extension": "x/f"}]}}, False),
+                ("older code that names another may add to any",
+                 {"api": "1.22", "extends": ["launch"], "permissions": ["harness.codex"]}, True),
                 ("no launch code", {"extends": ["dashboard.action"]}, False),
                 ("no launch code, whatever it may touch", {"permissions": ["harness.claude"]}, False))
         for number, (label, manifest, accepted) in enumerate(rows):

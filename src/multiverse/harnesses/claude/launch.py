@@ -221,6 +221,8 @@ def arguments(sources, mode, definition, *, values=None, effort=None):
                 once('snapshot', text)
             elif flag == '--setting-sources':
                 once('sources', text)
+            elif flag == '--permission-mode':
+                once('mode', text)
             elif flag in NO_MOD:
                 found['no_mod'].append(f'{where}: {flag} turns off the multiverse mod')
             found['extra'].extend([flag, *given] if not joined else [f'{flag}={rest}'])

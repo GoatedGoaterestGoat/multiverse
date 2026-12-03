@@ -279,10 +279,12 @@ class LocalBackend:
                 "columns": config["columns"], "widgets": widgets, "agents": members,
                 "plugin_trouble": trouble[0] if trouble else None}
 
-    def spawn(self, root, values):
+    def spawn(self, root, values, confirmation=None):
+        """Raises WeakenedLimits for the person to answer; `confirmation` is its fingerprint once they said yes."""
         return spawn.run(root, name=values["name"], task=values.get("task", ""),
                          harness=values.get("harness") or "codex", model=values.get("model") or None,
-                         effort=values.get("effort") or None)
+                         effort=values.get("effort") or None, ask_weaker_limits=True,
+                         weaker_limits_confirmation=confirmation)
 
     def model_choices(self, root, harness):
         """The models (and each one's efforts) spawn takes for `harness` here, narrowed by the universe's harness
@@ -354,8 +356,8 @@ class LocalBackend:
     def native_status(self, root, reference, operation="usage"):
         return native_status.run(root, agent=reference, operation=operation)
 
-    def resume(self, root, reference):
-        return resume.run(root, agent=reference)
+    def resume(self, root, reference, confirmation=None):
+        return resume.run(root, agent=reference, ask_weaker_limits=True, weaker_limits_confirmation=confirmation)
 
     def set_model(self, root, reference, model, effort):
         """The agent's saved model and effort for its next resume: None keeps a field as saved, "" clears it."""

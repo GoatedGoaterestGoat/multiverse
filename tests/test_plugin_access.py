@@ -201,7 +201,8 @@ class AccessTest(PluginTestCase):
                 if limit != "grant":
                     self.assertNotIn("mv2 plugins grant", info)
                 strict = "strict is on but held back below its minimum here: it has observe access and needs at least act"
-                self.assertTrue(any(problem.startswith(strict) for problem in plugins.problems(self.root)))
+                self.assertTrue(any(problem.startswith(strict) and problem.endswith(
+                    "or turn it off with mv2 plugins disable strict") for problem in plugins.problems(self.root)))
                 listed = {item["name"]: item for item in plugins.listing(self.root)}["strict"]
                 self.assertIn(listed["state"], ("on", "loaded"))  # on, and said to be held back
                 self.assertTrue(listed["problem"].startswith(strict))
@@ -287,11 +288,51 @@ class AccessTest(PluginTestCase):
             self.write_plugin("viewer", {"module": "plugin", "api": "1.13",
                                          "access": {"request": "spend", "minimum": "spend", "why": "it runs a model"}},
                               {"plugin.py": "def register(mv): pass\n"})
-            with self.assertRaisesRegex(plugins.PluginError, "viewer needs at least spend access: it runs a model"):
+            with self.assertRaisesRegex(plugins.PluginError, "viewer wasn't turned on: it needs at least spend access, "
+                                                             "which wasn't granted .it runs a model."):
                 plugins.set_enabled(self.root, "viewer", True, grant="observe")
             with self.assertRaisesRegex(plugins.PluginError, "viewer asks for at most spend access"):
                 plugins.set_enabled(self.root, "viewer", True, grant="act")
             self.assertFalse(self.entry("viewer").on)  # a refused grant turns nothing on
+        with self.subTest("a universe that caps every plugin below its least"):
+            (self.root / "plugins.json").write_text(json.dumps({"schema": 1, "access_ceiling": "observe"}))
+            with self.assertRaisesRegex(plugins.PluginError, "viewer wasn't turned on: it needs at least spend access, "
+                                                             "which wasn't granted .*access_ceiling"):
+                plugins.set_enabled(self.root, "viewer", True)
+            self.assertFalse(self.entry("viewer").on)
+            (self.root / "plugins.json").unlink()
+        with self.subTest("a grant recorded before, below its least"):
+            (self.root / "plugins.json").write_text(json.dumps({"schema": 1, "access": {"viewer": "observe"}}))
+            with self.assertRaisesRegex(plugins.PluginError, "viewer wasn't turned on: it needs at least spend access, "
+                                        "which wasn't granted .observe is recorded here; run mv2 plugins enable viewer "
+                                        "--grant spend."):
+                plugins.set_enabled(self.root, "viewer", True)
+            self.assertFalse(self.entry("viewer").on)
+            plugins.set_enabled(self.root, "viewer", True, grant="spend")
+            self.assertEqual(config.load(self.root).access["viewer"], "spend")
+            plugins.set_enabled(self.root, "viewer", False)
+            plugins.set_enabled(self.root, "viewer", True)  # a grant that is enough is kept
+            self.assertEqual(config.load(self.root).access["viewer"], "spend")
+            (self.root / "plugins.json").unlink()
+        with self.subTest("what caps it is named in one place, off or on"):
+            for settings, environment, cap in (({"access_ceiling": "observe"}, {}, "access_ceiling"),
+                                               ({}, {"MV2_EFFECTS": "observe"}, "MV2_EFFECTS=observe caps every plugin "
+                                                                                "in this process")):
+                for on in (False, True):
+                    (self.root / "plugins.json").write_text(json.dumps({"schema": 1, "enabled": {"viewer": on},
+                                                                        **settings}))
+                    with mock.patch.dict(os.environ, environment):
+                        self.assertIn(cap, str(plugins.not_granted(self.entry("viewer"), root=self.root)))
+            (self.root / "plugins.json").unlink()
+        with self.subTest("a person who grants none of the levels"):
+            for answer in ("n", EOFError()):
+                with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                        mock.patch.object(sys.stdout, "isatty", return_value=True, create=True), \
+                        mock.patch("builtins.print"), mock.patch("builtins.input", side_effect=[answer]), \
+                        self.assertRaisesRegex(plugins.PluginError, "planner wasn't turned on: it needs at least "
+                                                                    "observe access, which wasn't granted"):
+                    tool.cli_run(self.root, plugin_action="enable", name="planner")
+                self.assertFalse(self.entry("planner").on)
         with self.subTest("no terminal: its minimum, said"):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), mock.patch.object(sys.stdin, "isatty", return_value=False):

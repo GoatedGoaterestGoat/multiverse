@@ -33,6 +33,7 @@ class Draft:
     columns = ("name", "summary")
     operation = verb = ""
     saves = "create"  # what Enter does, for the hints
+    failed = False  # its operation has just failed
 
     def arguments(self, values):
         """What the backend operation takes."""

@@ -4,7 +4,7 @@ from ..universe import agents, focus
 from ..runtime import effects, lifecycle
 from .. import harnesses, universe
 from ..display import (clean, error_text, label, launch_refusal, mode, notice_lines, paused_queue, paused_queue_line,
-                       startup_prompt_line, state)
+                       startup_prompt_line, state, weakened_limit_lines)
 
 TAIL_LINES = 30
 
@@ -105,7 +105,8 @@ def cli_run(root=None, *, agent, lines=TAIL_LINES, json=False):
     refusal = launch_refusal(row)
     previous_refusal = [f"Launch refused at {refusal['at']}: {refusal['reason']}"] if refusal else []
     notices = notice_lines(row.get('runtime', {}).get('launch_notices'), previous_refusal,
-                           problems, modes, _plugin_facts(recorded))
+                           problems, modes, _plugin_facts(recorded),
+                           weakened_limit_lines(row.get('runtime', {}).get('weakened_limits')))
     if json:
         result = {"name": row["name"], "harness": row["harness"], "mode": mode(row), "live": row["live"],
                 "model": row.get("model"), "effort": row.get("effort"),

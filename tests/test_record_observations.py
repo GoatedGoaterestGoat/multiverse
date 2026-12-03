@@ -53,7 +53,7 @@ class RecordObservationsTest(BaseTest):
         recorded = {'status': {'events': ['agent.status'], 'private': True},
                     'turns': {'events': ['turn.*'], 'private': True}}
         path = config.path(self.root)
-        read_text = Path.read_text
+        opened = os.open
         attempts = []
 
         def replaced(candidate, *args, **kwargs):
@@ -61,12 +61,12 @@ class RecordObservationsTest(BaseTest):
                 attempts.append(candidate)
                 if len(attempts) == 1:
                     raise FileNotFoundError(errno.ENOENT, 'replacement gap', candidate)
-            return read_text(candidate, *args, **kwargs)
+            return opened(candidate, *args, **kwargs)
 
         store.write(path, {'enabled': {'status': True, 'turns': True}})
         with patch.object(registry, 'known', return_value=recorded), \
                 patch.object(loader, 'manifest_sources', return_value=[]), \
-                patch.object(Path, 'read_text', replaced), self.clock() as (_, sleeps):
+                patch.object(os, 'open', replaced), self.clock() as (_, sleeps):
             self.assertEqual(events.subscribers(self.root, ('agent.status', 'turn.ended')), ['status', 'turns'])
         self.assertEqual(len(attempts), 2)
         self.assertEqual(len(sleeps), 1)

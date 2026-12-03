@@ -1728,8 +1728,17 @@ wasn't run. [Claude's docs](https://code.claude.com/docs/en/settings) say that n
 in `--settings` overrides it. They don't mention an invalid `--settings`.
 
 When Claude refuses a plugin's settings, or crashes with them twice and not without
-them, that plugin is left out. If its settings hold limits, alone or refused together
-with another plugin's, the launch is refused.
+them, the launch is refused and names that plugin. When that happens only with several
+together, it names all of them. `LaunchChecks.validate` gives Claude's answer, and the
+planner asks again for each plugin alone.
+
+A plain launch that nobody chose sets `LaunchChecks.connection_lost`: Claude is too old,
+or a setting turns off the mod or mv2's inbox. The setting may be in the definition or in
+one of Claude's settings files, which an agent may be able to write. The planner then
+refuses for a plugin that a person turned on or requires and that needs the connection.
+A flag that the person wrote is their choice, as `inbox_bridge: false` is: the agent
+starts, with a note. A lost launch knows Claude's version, so a folder for another
+version isn't needed. A plain launch that the person chose starts nothing to learn it.
 
 `claude/proof.py` says which plugins a connected command holds in full, for
 `CommandSpec.proved_plugins`. It reads the finished words and variables, and the
@@ -1760,42 +1769,76 @@ off, or a settings file that can't be read.
 
 What it doesn't show: a flag of the person's, such as `--permission-mode`, can override a
 plugin's mode. Managed settings can also come from device management or a server, which
-mv2 doesn't read. And a project's `.claude/settings.json` can loosen a sandbox. Run as a
-sandboxed shell command on 2.1.334, with the sandbox in `--settings`:
+mv2 doesn't read. And a project's `.claude/settings.json` can loosen a sandbox, unless
+`allowUnsandboxedCommands` is false in `--settings`. Claude's
+[docs](https://code.claude.com/docs/en/sandboxing) say that it then ignores what loosens
+one in a repository's files. Claude's file tools can write such a file.
 
-| The project file adds | Sandbox alone | With `allowUnsandboxedCommands: false` |
+`claude/weaker.py` reports what weakens a plugin's sandbox or permission mode, in
+`CommandSpec.weakened_limits`. It reads the definition's flags and settings and Claude's
+settings files, and names kinds and places, never values. A person would be asked at every
+start about anything listed, so only what Claude's docs or a run shows to weaken a limit is:
+
+| The person's input | Opens the plugin's sandbox | With `allowUnsandboxedCommands: false` |
 | --- | --- | --- |
-| `allowWrite`, an `Edit` rule or a folder | opened | held |
-| `allowRead`, `excludedCommands` or `enabled: false` | held | held |
+| `--add-dir` | yes (run) | yes (run) |
+| `--dangerously-skip-permissions`, a bypass or `auto` mode: in a flag, the definition, or the user's or managed file | yes (docs) | no (docs) |
+| An allow rule for `Bash`, `PowerShell` or `Monitor`, in a file or in `--allowedTools` | yes (docs) | no (docs) |
+| `allowWrite`, an `Edit` rule with a path, a folder, a site or `excludedCommands`: in the definition, or the user's or managed file | yes (docs) | yes (docs) |
+| The same in a project's or local file | yes (docs) | no (docs) |
+| Any other `sandbox` key mv2 doesn't know to be strict | counted | as above |
 
-A sandboxed command can't write that file. The Write tool can, with `bypassPermissions`.
+A bypass or `auto` mode "don't take effect from project or local settings", and Claude
+ignores an `allowRead` there that reopens what `--settings` denies. An administrator's
+`allowUnsandboxedCommands` wins over the plugin's.
+
+A `--permission-mode` looser than the plugin's counts too, and so does one mv2 doesn't
+know. A plugin's `deny` and `ask` rules aren't covered.
 
 A plain launch proves none. Once the terminal exists, `finalize_launch_argv` changes
 only mv2's own variable in the settings.
 
-When those files can't be read, a plugin whose settings hold limits is never left out:
-the launch is refused. One without limits that could loosen a sandbox is left out.
+When those files can't be read, a plugin that could loosen a sandbox refuses the launch,
+which names the file.
 
-A plugin's settings are compared with the sandbox in force: the definition's, then
-Claude's user, project, local and managed files. Only entries already there,
-additional denials and `allowUnsandboxedCommands: false`, `failIfUnavailable: true`
-or `network.strictAllowlist: true` pass. An allow rule counts as loosening, since
-Claude adds `Edit` and `WebFetch` rules to the sandbox. A rule or denial starting
-with `!`, which may undo another, leaves its plugin out. So does a change of the
-provider of the launch's model.
+A plugin that would open a sandbox refuses the launch, which names the plugin. The
+sandbox may be the person's, in the definition or in Claude's user, project, local or
+managed files, or another plugin's. Only what is listed as closed passes, or what is in
+force already:
 
-When one plugin sets a sandbox and another would open it, the launch is refused, so
-only what really opens it counts. Run as a sandboxed shell command on 2.1.334:
+| Added by the plugin | The sandbox | From |
+| --- | --- | --- |
+| `Edit(//path/**)`, `additionalDirectories`, `filesystem.allowRead`, `WebFetch(domain:...)` | opened | runs |
+| A rule for `Bash`, `PowerShell` or `Monitor` | opened, unless leaving is forbidden | docs: "if an allow rule such as `Bash(curl *)` matches the command, it also approves the retry, so the command runs outside the sandbox with no prompt" |
+| `defaultMode: bypassPermissions` or `acceptEdits` | counted as opened | Claude's file tools run outside the sandbox and would write without asking. In the first, also: "the retry runs without a prompt" |
+| `defaultMode: dontAsk` | closed | docs: "Claude Code denies the retry" |
+| `defaultMode: default` | closed | docs: "you get a prompt" |
+| `WebSearch` | closed | docs: "runs a query against Anthropic's web search backend and returns result titles and URLs" |
+| `WebFetch` without a site | closed | docs: "Doesn't change which hosts sandboxed commands can reach" |
+| `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "The sandbox covers shell commands only." These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
+| `Read`, or an MCP tool | passes | docs: "Claude's file tools, MCP servers, and hooks run outside it." |
 
-| Added by the other plugin | The sandbox |
-| --- | --- |
-| `Edit(//path/**)` allowed, `additionalDirectories`, `filesystem.allowRead` | opened |
-| `defaultMode: bypassPermissions` | opened, unless `allowUnsandboxedCommands` is false |
-| `Edit`, `Read(//path)`, `Bash`, `Bash(echo:*)` or an MCP tool allowed, `defaultMode: acceptEdits` | held |
+Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores the
+`dangerouslyDisableSandbox` parameter." The sandbox covers `Bash`, `PowerShell` and
+`Monitor` commands. The quotes are from Claude's pages on
+[sandboxing](https://code.claude.com/docs/en/sandboxing),
+[permissions](https://code.claude.com/docs/en/permissions) and
+[tools](https://code.claude.com/docs/en/tools-reference).
 
-Not run, and counted as opening it: `Write`, `MultiEdit` and `NotebookEdit` rules with
-a path, `WebFetch` rules, `defaultMode: auto`, and any other `sandbox` key that isn't
-proved to keep or tighten it.
+The runs (Haiku, 2.1.334 and 2.1.335) were headless, `claude -p`. They show what a
+sandboxed command can reach. They don't show what an agent in a terminal does with a
+command that asks to leave, so nothing here rests on that: `Bash` rules held in them.
+The last row leaves this open: a plugin's MCP server runs outside the sandbox anyway, and
+`Read` can read a file that the sandbox denies to commands. Such a rule only stops the
+question. A person's own `Edit` rule without a path, or `*`, brings no question.
+
+`plan` is refused: the docs say that "planning commands can run with neither the
+classifier nor a prompt" where bypass is available. So is every other rule, mode and
+permission key, and any other `sandbox` key that isn't proved to keep or tighten it. A
+newer Claude may add one that opens a sandbox.
+
+Two more things refuse a launch: a rule or denial starting with `!`, which may undo
+another, and a change of the provider of the launch's model.
 
 `send` reads the key Claude publishes for that socket and
 writes one message at `next` priority, addressed to the exact session UUID. Its

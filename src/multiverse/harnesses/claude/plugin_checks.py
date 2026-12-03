@@ -12,15 +12,18 @@ class LaunchChecks(plugins.LaunchChecks):
     """What a plugin may add to a Claude launch. One per prepared mode."""
     additive = native_settings.PLUGIN_LISTS
 
-    def __init__(self, *, reserved, policy, definition, where, candidate, prove, environment, model, unreadable=lambda: None, required=None):
-        self.unreadable, self.required = unreadable, required or {}
+    def __init__(self, *, reserved, policy, definition, where, candidate, prove, environment, model, unreadable=lambda: None,
+                 connection_lost=None, connection_off=None, version=None):
+        self.unreadable, self.connection_lost, self.version = unreadable, connection_lost, version
+        self.connection_off = connection_off  # what the person turned it off with
         self.reserved, self.policy = frozenset(reserved), policy
         self.definition, self.person = definition, bool(definition)  # the person's own settings in this launch
         self.environment, self.model = environment, model
         self.where, self.candidate, self.prove = where, candidate, prove
-        self.lost = []  # why the agent would start without a plugin's limits
-        self.alone = {}  # what Claude answered about one plugin after several crashed together
         self.seen, self.unchecked = {}, {}  # offers by name; why Claude could not check some (None: the person's)
+
+    def connected_version(self):
+        return self.version
 
     def check(self, offer):
         settings, where = offer.claude_settings, 'its Claude settings'
@@ -40,15 +43,13 @@ class LaunchChecks(plugins.LaunchChecks):
             raise plugins.Omit(f'its {key} has a rule that could take another back')
         if 'sandbox' in settings or 'permissions' in settings:
             policy = self.policy()
-            key = native_settings.widening(settings, policy or {}) if policy is None or policy['supplied'] else None
-            if key and policy is None:
+            if policy is None and (key := native_settings.widening(settings, {})):  # what isn't known may be open to it
                 path = self.unreadable()
-                reason = f'the sandbox set here cannot be read from {path}' if path else "the sandbox set here cannot be read from Claude's settings files"
-                if limit := native_settings.limit(settings):
-                    self.lost.append(native_settings.without(offer.name, limit, reason, self.required.get(offer.name, ())))
-                raise plugins.Omit(f'it sets {key}, and {reason}')
-            if key:
-                raise plugins.Omit(f'it would loosen the sandbox set here ({key})')
+                raise plugins.Omit(f'it sets {key}, and the sandbox set here cannot be read from '
+                                   + (path or "Claude's settings files"))
+            if policy and policy['supplied'] and (found := native_settings.opening(settings, policy)):
+                raise plugins.Omit(f'it may open the sandbox set here ({found[0][1]}). mv2 accepts beside a sandbox only what is '
+                                   'known to keep it closed')
         return offer
 
     def _with(self, offer):
@@ -56,14 +57,15 @@ class LaunchChecks(plugins.LaunchChecks):
         return native_settings.layer(self.policy() or {}, offer.claude_settings)
 
     def limits(self, offer):
-        # With the person's own sandbox on, check() already left out whatever would loosen it.
+        # With the person's own sandbox on, check() already refuses whatever would loosen it.
         return (offer.claude_settings.get('sandbox') or {}).get('enabled') is True
 
     def protects(self, offer):
         return bool(native_settings.limit(offer.claude_settings))
 
     def loosens(self, limiting, other):
-        return native_settings.opens(other.claude_settings, self._with(limiting))
+        found = list(dict.fromkeys(what for _, what in native_settings.opening(other.claude_settings, self._with(limiting))))
+        return found[:3] + ([f'and {len(found) - 3} more'] if len(found) > 3 else [])
 
     def validate(self, offers):
         if not offers and not self.person:
@@ -71,17 +73,9 @@ class LaunchChecks(plugins.LaunchChecks):
         self.seen.update((offer.name, offer) for offer in offers)
         names = [offer.name for offer in offers]
         what = f'plugin{"s" if len(names) > 1 else ""} {", ".join(names)}' if names else self.where
-        reason, why = self._answer(offers)
-        if why and len(offers) > 1 and native_settings.EMPTY_HOME in why:
-            # Several crash together: core asks for each, and leaves out those that crash alone. If none does, the crash
-            # points to no plugin.
-            for offer in offers:
-                if offer.name not in self.alone:
-                    self.alone[offer.name] = self._answer([offer])
-            if any(self.alone[offer.name][0] for offer in offers):
-                reason, why = f'Claude fails with their settings ({why})', None
+        reason, why = native_settings.verdict(self.prove, self._together(offers), self.candidate if offers else None)
         if why:
-            limit = self._limit()  # of any plugin here: leaving plugins out could take another one's limits along
+            limit = self._limit()  # of any plugin here: Claude could drop them all for one bad value
             if limit:
                 raise plugins.Unproved(native_settings.unproved(what, why, *limit))
             self.unchecked.update(dict.fromkeys(names or [None], why))
@@ -89,25 +83,6 @@ class LaunchChecks(plugins.LaunchChecks):
             for name in (*names, None):
                 self.unchecked.pop(name, None)
         return reason if offers or not reason else f'{self.where}: {reason}'
-
-    def keep_limits(self):
-        """Refuse a launch that would start without a plugin's limits. Core turns an error of check() into a plugin left
-        out, so this is asked after planning. Raises LaunchRefused."""
-        if self.lost:
-            raise LaunchRefused(self.lost[0])
-
-    def leaving_out(self, reasons):
-        """Refuse a launch in which Claude's answer would leave out a plugin that sets limits. Raises Unproved."""
-        for name, reason in sorted(reasons.items()):
-            self.unchecked.pop(name, None)
-            key = native_settings.limit(self.seen[name].claude_settings)
-            if key:
-                raise plugins.Unproved(native_settings.without(name, key, reason))
-
-    def _answer(self, offers):
-        if len(offers) == 1 and offers[0].name in self.alone:
-            return self.alone[offers[0].name]  # asked again, a crash that comes and goes would get another try
-        return native_settings.verdict(self.prove, self._together(offers), self.candidate if len(offers) == 1 else None)
 
     def _together(self, offers):
         settings = self.candidate

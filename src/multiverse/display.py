@@ -312,6 +312,17 @@ def notice_lines(*groups):
     return result
 
 
+def weakened_limit_lines(rows):
+    """Show saved warnings without taking text from a damaged record."""
+    keys = ('plugin', 'what', 'by', 'keep')
+    if not isinstance(rows, (tuple, list)):
+        return []
+    return [f"Plugin {clean(row['plugin'])} has weaker limits. {clean(row['what'])} "
+            f"Source: {clean(row['by'])}. {clean(row['keep'])}"
+            for row in rows if isinstance(row, dict)
+            and all(isinstance(row.get(key), str) and row[key].strip() for key in keys)]
+
+
 def launch_refusal(row):
     """{"at", "reason"} of a resume mv2 refused because a required plugin could not be proved (core keeps it on the
     agent's last launch until one starts), or None, also for a damaged record."""

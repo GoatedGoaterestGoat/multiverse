@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -14,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multiverse import harnesses
 from multiverse.harnesses.base import PARENT_AGY, PARENT_CLAUDE
 from multiverse.harnesses.types import LaunchContext, LaunchRefused, NativeResult
-from multiverse.plugins import api, harness, loader, manifest, requirements
+from multiverse import plugins
+from multiverse.plugins import api, config, harness, loader, manifest, requirements, trust
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.runtime import native
 from multiverse.store import read
@@ -28,6 +30,15 @@ def register(mv):
         return api.Contribution(environment={"GUARD_ON": "1"},
                                 claude_settings={"hooks": {"PreCompact": [{"hooks": [{"type": "command", "command": "guard"}]}]}})
 """
+
+
+def wrong(make):
+    """What refuses a launch, {name, or the names that can't be together: why}; {} when it is planned."""
+    try:
+        make()
+    except harness.BrokenPlugins as error:
+        return {**error.broken, **dict(error.clashes)}
+    return {}
 
 
 class LaunchPlanTest(PluginTestCase):
@@ -114,17 +125,17 @@ class LaunchPlanTest(PluginTestCase):
             self.assertEqual([item if item == 0 else "guard" for item in plan.claude_settings["hooks"]["PreCompact"]],
                              [0, "guard"])
         with self.subTest("the adapter's own settings and environment never change"):
-            plan = harness.launch_plan(self.info(), base_settings={"crossSessionInbound": "accept",
-                                                                   "hooks": {"Stop": [0]}},
-                                       base_environment={"GUARD_ON": "0"})
-            self.assertEqual(plan.environment, {"GUARD_ON": "0"})
-            self.assertEqual(plan.claude_settings, {"crossSessionInbound": "accept", "hooks": {"Stop": [0]}})
-            self.assertEqual(plan.plugins["guard"]["reason"], "the harness already sets GUARD_ON")
+            self.assertEqual(wrong(lambda: harness.launch_plan(self.info(), base_environment={"GUARD_ON": "0"})),
+                             {"guard": "the harness already sets GUARD_ON"})
+            plan = harness.launch_plan(self.info(), base_settings={"crossSessionInbound": "accept"},
+                                       base_environment={"GUARD_ON": "1", "OTHER": "2"})
+            self.assertEqual((plan.environment, plan.claude_settings["crossSessionInbound"]),
+                             ({"GUARD_ON": "1", "OTHER": "2"}, "accept"))
             plain = harness.launch_plan(self.info(bridge=False))
             self.assertEqual(plain.plugins["guard"]["state"], "skipped")
             self.assertEqual(harness.status_items(self.root), {"plugins": {}, "status_items": [
                 {"name": "trees", "plugin": "guard", "claude": True, "tmux": False}]})
-        with self.subTest("another plugin's variable and core variables leave the plugin out"):
+        with self.subTest("another plugin's variable and core variables refuse the launch"):
             self.write_plugin("rival", {"module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"]}, {
                 "plugin.py": "from multiverse.plugins import api\n"
                              "def register(mv): mv.launch.contribute('claude', lambda info: api.Contribution("
@@ -135,20 +146,15 @@ class LaunchPlanTest(PluginTestCase):
                              "environment={'MV2_AGENT_ID': 'someone'}))\n"})
             for name in ("rival", "thief"):
                 self.enable(name)
-            plan = harness.launch_plan(self.info())
-            self.assertEqual((plan.environment, plan.claude_settings, plan.claude_plugin_dirs), ({}, {}, []))
-            # A plugin left out is a problem of the launch too, where the inspector shows it.
-            self.assertEqual(sorted(problem.split(":")[0] for problem in plan.problems),
-                             ["plugin guard was left out", "plugin rival was left out", "plugin thief was left out"])
-            self.assertEqual(plan.plugins["rival"]["reason"],
-                             "it and guard set GUARD_ON differently, so both were left out")
-            self.assertEqual(plan.plugins["thief"]["reason"], "it may not set the environment variable 'MV2_AGENT_ID'")
+            self.assertEqual(wrong(lambda: harness.launch_plan(self.info())),
+                             {("guard", "rival"): "they set GUARD_ON differently",
+                              "thief": "it may not set the environment variable 'MV2_AGENT_ID'"})
 
-    def test_malformed_contributions_leave_only_that_plugin_out(self):
-        """In one launch plan a plugin whose import fails, whose contributor raises, whose fields are malformed or
-        whose settings its own check refuses loses only itself, saying why, and one that failed to load is tried again
-        once its files change; a break goes unnoticed because tests use healthy plugins, and it blocks every launch
-        or launches a plugin with settings it refuses."""
+    def test_a_broken_enabled_plugin_refuses_the_launch_and_is_named(self):
+        """A plugin whose import fails, whose contributor raises, whose fields are malformed or whose settings its own
+        check refuses refuses the launch, which names every such plugin and no healthy one, and one that failed to
+        load is tried again once its files change; a break goes unnoticed because tests use healthy plugins, and it
+        starts an agent without a plugin that is on (the user's decision of 2026-12-02)."""
         with self.subTest("a contributor that raises or returns malformed fields"):
             cases = {"noenv": "environment=None", "badsettings": "claude_settings=[]",
                      "object": "claude_settings={'x': object()}", "blank": "problem='  '", "number": "mode=3"}
@@ -161,29 +167,26 @@ class LaunchPlanTest(PluginTestCase):
             self.write_plugin("slowpoke", {"module": "plugin", "extends": ["launch"]}, {
                 "plugin.py": "def register(mv): mv.launch.contribute('claude', lambda info: 1 / 0)\n"})
             self.enable("slowpoke")
-            plan = harness.launch_plan(self.info())
-            self.assertEqual(plan.environment, {"GUARD_ON": "1"})
-            self.assertEqual({name: plan.plugins[name]["state"] for name in (*cases, "slowpoke")},
-                             {name: "skipped" for name in (*cases, "slowpoke")})
-            self.assertIn("environment must be a dict", plan.plugins["noenv"]["reason"])
-            self.assertIn("claude_settings must be JSON", plan.plugins["object"]["reason"])
-            self.assertIn("ZeroDivisionError", plan.plugins["slowpoke"]["reason"])
-            self.assertIn("plugin slowpoke was left out", [problem.split(":")[0] for problem in plan.problems])
+            found = wrong(lambda: harness.launch_plan(self.info()))
+            self.assertEqual(set(found), {*cases, "slowpoke"})  # and not guard, which is fine
+            self.assertIn("environment must be a dict", found["noenv"])
+            self.assertIn("claude_settings must be JSON", found["object"])
+            self.assertIn("ZeroDivisionError", found["slowpoke"])
+            for name in (*cases, "slowpoke"):
+                self.enable(name, False)
         with self.subTest("an import that fails is said, and tried again once its files change"):
             directory = self.write_plugin("brittle", {
                 "module": "plugin", "extends": ["launch", "statusline"], "permissions": ["harness.claude"],
                 "harnesses": {"claude": [{"dir": "claude"}]}, "statusline": {"brittle": {"claude": True}}},
                 {"plugin.py": "raise SystemExit(2)\n"})
             self.enable("brittle")
-            plan = harness.launch_plan(self.info())
-            self.assertEqual(plan.plugins["brittle"]["state"], "skipped")
-            self.assertIn("plugin brittle was left out: it failed to load: SystemExit: 2", plan.problems)
-            self.assertNotIn("brittle", [item["name"] for item in plan.status_items])
+            self.assertEqual(wrong(lambda: harness.launch_plan(self.info())),
+                             {"brittle": "it failed to load: SystemExit: 2"})
             (directory / "plugin.py").write_text("def register(mv): pass\n")  # fixed: no restart needed
             plan = harness.launch_plan(self.info())
             self.assertEqual(plan.plugins["brittle"]["state"], "loaded")
             self.assertIn("brittle", [item["name"] for item in plan.status_items])
-        with self.subTest("settings its own check refuses, in a fresh process: left out of Claude launches"):
+        with self.subTest("settings its own check refuses, in a fresh process"):
             self.write_plugin("picky", {
                 "module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"],
                 "harnesses": {"claude": [{"dir": "claude"}]}, "settings": {"version": 1}}, {"plugin.py": (
@@ -196,28 +199,31 @@ class LaunchPlanTest(PluginTestCase):
             (self.root / "plugin-settings").mkdir(exist_ok=True)
             (self.root / "plugin-settings" / "picky.json").write_text('{"schema": 1, "level": 9}')
             loader.reset()  # its check runs only once its code is loaded, as the launch loads it
-            plan = harness.launch_plan(self.info())
-            self.assertNotIn(str((self.plugins_dir / "picky" / "claude").resolve()), plan.claude_plugin_dirs)
-            self.assertEqual(plan.plugins["picky"]["state"], "skipped")
-            self.assertTrue(any(problem.startswith("plugin picky was left out: its settings cannot be used")
-                                and "level must be 1 or 2" in problem for problem in plan.problems), plan.problems)
-            self.assertEqual(plan.record()["problems"], plan.problems)  # recorded, so inspect can say it
+            [(name, why)] = wrong(lambda: harness.launch_plan(self.info())).items()
+            self.assertEqual((name, why[:29], "level must be 1 or 2" in why),
+                             ("picky", "its settings cannot be used: "[:29], True))
+            self.assertEqual(wrong(lambda: harness.launch_plan(harness.LaunchInfo(
+                self.root, "a", "worker", "spawn", "codex", "codex", (0, 173, 0), True))), {})  # nothing for Codex
 
     def test_a_plugins_outcome_is_recorded_as_its_own(self):
-        """A contribution's problem and mode reach the launch's plugins record under the plugin's name, in its entry
-        and in the launch's lists: the harness's own mode no longer carries them, so a break would make a launch
-        that runs without a plugin's guard look normal in mv2 inspect and the inspector."""
-        self.write_plugin("warden", {"module": "plugin", "extends": ["launch"]}, {
-            "plugin.py": "from multiverse.plugins import api\n"
-                         "def register(mv): mv.launch.contribute('claude', lambda info: "
-                         "api.Contribution(problem='Launched without the guard: off here', mode='without the guard'))\n"})
-        self.enable("warden")
-        record = harness.launch_plan(self.info()).record()
-        self.assertEqual({key: record["plugins"]["warden"].get(key) for key in ("state", "problem", "mode")},
-                         {"state": "loaded", "problem": "Launched without the guard: off here",
-                          "mode": "without the guard"})
-        self.assertIn("Launched without the guard: off here", record["problems"])
-        self.assertEqual(record["modes"], [{"plugin": "warden", "mode": "without the guard"}])
+        """A contribution's mode reaches the launch's plugins record under the plugin's name, in its entry and in the
+        launch's list, and its problem refuses the launch in the plugin's words; a break starts an agent without a
+        plugin's guard, or makes a launch in another mode look normal."""
+        for fields, found in (("mode='without the guard'", {}),
+                              ("mode='without the guard', problem='The guard is off here'",
+                               {"warden": "The guard is off here"})):
+            with self.subTest(fields):
+                self.write_plugin("warden", {"module": "plugin", "extends": ["launch"]}, {
+                    "plugin.py": "from multiverse.plugins import api\n"
+                                 "def register(mv): mv.launch.contribute('claude', lambda info: "
+                                 f"api.Contribution({fields}))\n"})
+                self.enable("warden")
+                loader.reset()
+                self.assertEqual(wrong(lambda: harness.launch_plan(self.info())), found)
+                if not found:
+                    record = harness.launch_plan(self.info()).record()
+                    self.assertEqual(record["plugins"]["warden"].get("mode"), "without the guard")
+                    self.assertEqual(record["modes"], [{"plugin": "warden", "mode": "without the guard"}])
 
     def test_usage_adjusters_never_change_what_they_were_given(self):
         """Plugin usage adjusters get a copy, adjust only ok results, never change core's measured context (1.13:
@@ -293,6 +299,11 @@ class LaunchPlanTest(PluginTestCase):
             for version, expected in (((0, 84, 3), True), ((0, 83, 9), False), ((0, 91, 0), False), (None, False)):
                 with self.subTest(version=version), \
                      mock.patch("multiverse.plugins.harness.version_of", return_value=version) as probe:
+                    if version is None:  # mv2 can't tell whether it fits: refused
+                        with self.assertRaisesRegex(LaunchRefused, "could not read the version of .*pi-new"):
+                            self.spawn_pi()
+                        probe.assert_called_once()
+                        continue
                     command = self.spawn_pi()
                     self.assertEqual(new in command.argv, expected)
                     probe.assert_called_once_with(command.argv[0])
@@ -341,7 +352,8 @@ class ResolveTest(PluginTestCase):
         """A plugin that adds these to a Claude launch and counts how often it is asked, in its own file."""
         # Python reuses bytecode of a file with the same size and second: each version has its own size.
         self.versions = getattr(self, "versions", 0) + 1
-        self.write_plugin(name, {"module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"]}, {
+        self.write_plugin(name, {"module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"],
+                                 "api": "1.13", "access": {"request": "act", "minimum": "observe"}}, {
             "plugin.py": "#" * self.versions + "\nfrom pathlib import Path\nfrom multiverse.plugins import api\n"
                          f"ASKED = Path({str(self.work / (name + '.asked'))!r})\n"
                          "def register(mv):\n"
@@ -360,27 +372,30 @@ class ResolveTest(PluginTestCase):
     def out(self, plan):
         return {name: detail["reason"] for name, detail in plan.plugins.items() if detail["state"] == "skipped"}
 
-    def test_plugins_that_disagree_are_both_left_out_whatever_their_names(self):
-        """Two plugins that want different values in one launch are both left out whole, with the key and never a
-        value in the reason, in either name order, and one mv2 or the harness already refused takes no good plugin
-        with it; a break silently makes the alphabet, or a refused plugin, decide which plugins an agent runs with."""
+    def wrong(self, checks=None, **values):
+        return wrong(lambda: self.plan(checks, **values))
+
+    def test_plugins_that_disagree_refuse_the_launch_whatever_their_names(self):
+        """Two plugins that want different values in one launch refuse it, naming both, with the key and never a
+        value, in either name order, and one mv2 or the harness already refuses is never compared; a break silently
+        makes the alphabet decide which plugins an agent runs with (the user's decision of 2026-12-02)."""
         for first, second in (("alpha", "beta"), ("beta", "alpha")):
             with self.subTest("either order", first=first):
                 self.adds(first, environment={"SHARED": "secret-one"}, settings={"statusLine": "secret-a"})
                 self.adds(second, environment={"SHARED": "secret-two"}, settings={"statusLine": "secret-b"})
                 self.adds("other", environment={"OTHER": "1"})
                 loader.reset()
-                plan = self.plan()
-                self.assertEqual((plan.environment, plan.claude_settings), ({"OTHER": "1"}, {}))
-                self.assertEqual(self.out(plan)["alpha"],
-                                 "it and beta set SHARED, statusLine differently, so both were left out")
-                self.assertEqual(plan.omitted, {"alpha", "beta"})
-                self.assertNotIn("secret", json.dumps(plan.record()))
-        with self.subTest("one the harness refuses takes no good plugin with it"):
-            plan = self.plan(base_environment={"SHARED": "secret-one"})
+                with self.assertRaises(LaunchRefused) as caught:
+                    self.plan()
+                at = f"mv2 -u {shlex.quote(str(self.root))} plugins disable"
+                self.assertEqual(str(caught.exception), (
+                    "Plugins alpha and beta can't be in this launch together, so the agent was not started: they set "
+                    f"SHARED, statusLine differently. Change one of them, or run {at} alpha or {at} beta, before "
+                    "starting the agent"))
+        with self.subTest("one the harness refuses is named for that, and not compared"):
             # The last round gave beta secret-one, the base's value, and alpha secret-two.
-            self.assertEqual(self.out(plan), {"alpha": "the harness already sets SHARED"})
-            self.assertEqual(plan.claude_settings, {"statusLine": "secret-a"})
+            self.assertEqual(self.wrong(base_environment={"SHARED": "secret-one"}),
+                             {"alpha": "the harness already sets SHARED"})
         with self.subTest("equal values agree, with mv2 and with each other"):
             for name in ("alpha", "beta"):
                 self.adds(name, environment={"SHARED": "1"}, settings={"statusLine": "x", "list": [1]})
@@ -391,7 +406,7 @@ class ResolveTest(PluginTestCase):
         with self.subTest("a list mv2 doesn't know to be joinable must agree"):
             self.adds("beta", settings={"list": [2]})
             loader.reset()
-            self.assertEqual(sorted(self.out(self.plan())), ["alpha", "beta"])
+            self.assertEqual(self.wrong(), {("alpha", "beta"): "they set list differently"})
 
     def test_a_plugin_cannot_reach_what_mv2_or_the_harness_decides_through_claude_settings(self):
         """Claude's settings can set variables for the session, so a plugin's env there obeys the same rules as its
@@ -424,21 +439,18 @@ class ResolveTest(PluginTestCase):
                 loader.reset()
                 checks = harness.LaunchChecks()
                 checks.reserved = frozenset(values.pop("reserved", ()))
-                plan = self.plan(checks, **values)
-                self.assertEqual(self.out(plan), {"probe": reason})
-                self.assertEqual(plan.claude_settings, values.get("base_settings", {}))
-        with self.subTest("one that disagrees with itself takes no good plugin with it"):
+                self.assertEqual(self.wrong(checks, **values), {"probe": reason})
+        with self.subTest("one that disagrees with itself is not compared with a good one"):
             self.adds("probe", environment={"TOOL": "1"}, settings={"env": {"TOOL": "2"}})
             self.adds("calm", environment={"TOOL": "1"})
             loader.reset()
-            plan = self.plan()
-            self.assertEqual((sorted(self.out(plan)), plan.environment), (["probe"], {"TOOL": "1"}))
+            self.assertEqual(sorted(self.wrong()), ["probe"])
             self.adds("calm")
         with self.subTest("two plugins' values for one variable, one through the settings"):
             self.adds("probe", settings={"env": {"TOOL": "1"}})
             self.adds("rival", environment={"TOOL": "2"})
             loader.reset()
-            self.assertEqual(sorted(self.out(self.plan())), ["probe", "rival"])
+            self.assertEqual(self.wrong(), {("probe", "rival"): "they set TOOL differently"})
 
     def answers(self, name, body):
         """A plugin whose contribution to a Claude launch is this code."""
@@ -449,10 +461,10 @@ class ResolveTest(PluginTestCase):
                          + "".join(f"        {line}\n" for line in body.splitlines())})
         self.enable(name)
 
-    def test_an_unusable_answer_costs_only_its_own_plugin(self):
-        """Whatever one plugin answers, the launch goes on with the other plugins, and nothing that could stop the
-        program from starting, or that isn't plain JSON, gets into the plan; a break leaves every plugin out, such as
-        a sandbox, or keeps the agent from starting, because of one plugin's odd value."""
+    def test_an_unusable_answer_names_only_its_own_plugin(self):
+        """Whatever one plugin answers, only that plugin is named, and nothing that could stop the program from
+        starting, or that isn't plain JSON, gets into a plan; a break blames a good plugin, or starts the agent with
+        every plugin gone, such as a sandbox, because of one plugin's odd value."""
         settings = "return api.Contribution(claude_settings={})".format
         environment = "return api.Contribution(environment={})".format
         deep = "value = 1\nfor _ in range({}):\n    value = {{'x': value}}\nreturn api.Contribution(claude_settings=value)"
@@ -492,13 +504,9 @@ class ResolveTest(PluginTestCase):
                 self.answers("bad", body)
                 self.adds("good", environment={"GOOD": "1"}, settings={"hooks": {"Stop": [{"a": 1}]}})
                 loader.reset()
-                plan = self.plan(**values)
-                self.assertIsNone(plan.error)
-                self.assertEqual(plan.plugins["good"].get("added"), ["claude_settings", "environment"])
-                self.assertEqual(plan.plugins["bad"]["state"], "skipped")
-                self.assertIn(reason, plan.plugins["bad"]["reason"])
-                self.assertEqual(plan.environment, {"GOOD": "1"})
-                json.dumps(plan.claude_settings, allow_nan=False).encode()
+                found = self.wrong(**values)
+                self.assertEqual(set(found), {"bad"})
+                self.assertIn(reason, found["bad"])
         with self.subTest("the largest answer that is taken"):
             self.answers("bad", deep.format(60) + "\n")
             loader.reset()
@@ -513,9 +521,7 @@ class ResolveTest(PluginTestCase):
                     raise KeyError("secret")
                 return real(offer, *arguments)
             with mock.patch.object(harness, "_against_base", look):
-                plan = self.plan()
-            self.assertEqual(self.out(plan), {"bad": "its launch contribution could not be checked: KeyError"})
-            self.assertEqual(plan.environment, {"GOOD": "1"})
+                self.assertEqual(self.wrong(), {"bad": "its launch contribution could not be checked: KeyError"})
         with self.subTest("a kept answer the plugin changes afterwards"):
             self.answers("bad", "global kept\nkept = {'x': [1]}\n"
                                 "mine = {'S': '1'}\nkept['later'] = lambda: kept['x'].append(2)\n"
@@ -533,14 +539,14 @@ class ResolveTest(PluginTestCase):
         with self.subTest("a plugin's own error text stays out: it can hold a secret"):
             self.answers("bad", "raise ValueError('token=hunter2')")
             loader.reset()
-            record = json.dumps(self.plan().record())
-            self.assertIn("its launch contribution failed: ValueError", record)
-            self.assertNotIn("hunter2", record)
+            with self.assertRaisesRegex(LaunchRefused, "its launch contribution failed: ValueError") as caught:
+                self.plan()
+            self.assertNotIn("hunter2", str(caught.exception))
 
     def test_a_check_that_could_not_finish_is_the_adapters_call(self):
         """When the native check can't finish, the adapter refuses the launch or keeps its plugins, and what it says is
         the launch's problem, never a plugin's; a break leaves the plugins out, so the agent starts without the limits
-        they set. Any other error in a check still costs only the plugin it is about."""
+        they set. Any other error in a check refuses too, and names the plugins it is about."""
         class Checks(harness.LaunchChecks):
             raises, asked = None, 0
 
@@ -589,11 +595,13 @@ class ResolveTest(PluginTestCase):
             self.assertEqual(self.plan(Base()).problems, said)
         with self.subTest("kept with plugins off"), mock.patch.dict(os.environ, {loader.SAFE_MODE: "off"}):
             plan = self.plan(Base())
-            self.assertEqual((plan.plugins, plan.record()["problems"]), ({}, said))
+            self.assertEqual((plan.plugins, plan.record()["problems"]),
+                             ({}, [*said, "MV2_PLUGINS=off: no plugin is in this launch"]))
         with self.subTest("kept when finding the plugins fails"), mock.patch.object(
                 loader, "active", side_effect=OSError("no disk")):
             plan = self.plan(Base())
-            self.assertEqual((plan.record()["problems"], "plugins were left out" in plan.error), (said, True))
+            self.assertIn("plugins were left out", plan.error)
+            self.assertEqual(plan.record()["problems"], [*said, plan.error])  # where mv2 inspect and the inspector look
 
         class Both(Base):
             def validate(self, offers):
@@ -604,89 +612,87 @@ class ResolveTest(PluginTestCase):
         with self.subTest("finding them fails late: only what was said of the base, as no plugin is in it"), \
                 mock.patch.object(harness, "declared_items", side_effect=OSError("no disk")):
             plan = self.plan(Both())
-            self.assertEqual((plan.record()["problems"], plan.plugins), (said, {}))
+            self.assertEqual((plan.record()["problems"], plan.plugins), ([*said, plan.error], {}))
 
         class Passed(Base):
             """The check of the plugins holds the base too, so it clears what was said of it."""
-            refuses = None
-
             def validate(self, offers):
                 if offers:
-                    self.problems[:] = ["the plugins' settings could not be checked"] if self.refuses else []
-                    return self.refuses
+                    self.problems.clear()
+                    return None
                 return super().validate(offers)
-
-            def leaving_out(self, reasons):
-                self.problems[:] = [problem for problem in self.problems if problem in said]
 
         with self.subTest("what a later check cleared is not said"):
             self.assertEqual(self.plan(Passed()).problems, [])
-        with self.subTest("nor what the adapter drops with the plugins left out"):
-            checks = Passed()
-            checks.refuses = "no"
-            plan = self.plan(checks)
-            self.assertEqual((set(self.out(plan)), [text for text in plan.problems if "left out" not in text]),
-                             ({"alpha", "beta"}, []))
-        with self.subTest("said of the base first, then why plugins are left out"):
-            self.adds("broken", settings={"limit": "b"})
+        with self.subTest("said of the base first, then why a plugin is left out"):
+            config.set_grant(self.root, "beta", "observe")
             problems = self.plan(Base()).problems
-            self.assertEqual((problems[0], len(problems) > 1), (said[0], True))
-            self.enable("broken", False)
-        with self.subTest("any other refusal a check raises costs only the plugins, as before"):
+            self.assertEqual((problems[0], len(problems)), (said[0], 2))
+            config.set_grant(self.root, "beta", "act")
+        with self.subTest("any other refusal a check raises names the plugins it is about"):
             checks = Checks()
-            checks.raises = LaunchRefused("a plugin can't stop a launch this way")
-            self.assertEqual(set(self.out(self.plan(checks))), {"alpha", "beta"})
+            checks.raises = LaunchRefused("an adapter's own words")
+            self.assertEqual(self.wrong(checks), dict.fromkeys(
+                ("alpha", "beta"), "the settings check failed: LaunchRefused"))
 
-    def test_the_adapter_is_asked_before_the_native_check_leaves_plugins_out(self):
-        """Two plugins the program refuses only together are left out with no further check, so this is the adapter's
-        one chance to refuse instead; a break starts the agent without the limits one of them set."""
+    def test_one_refusal_names_all_that_is_wrong_with_what_to_do(self):
+        """Every step looks at what is left after the ones before it, so one refusal names every plugin that can't be
+        in the launch, why, and the commands; a break sends a person from one refusal to the next, or names a plugin
+        that is fine (the user's decision of 2026-12-02)."""
         class Checks(harness.LaunchChecks):
-            def __init__(self, answers, raises=None):
-                self.answers, self.raises, self.told = answers, raises, []
+            def limits(self, offer):
+                return "limit" in offer.claude_settings
+
+            def loosens(self, limiting, other):
+                return ["open"] if "open" in other.claude_settings else []
 
             def validate(self, offers):
-                answer = self.answers.get(tuple(offer.name for offer in offers))
-                if isinstance(answer, Exception):
-                    raise answer
-                return answer
+                names = {offer.name for offer in offers}
+                return "refused by name" if "native" in names else None
 
-            def leaving_out(self, reasons):
-                self.told.append(dict(reasons))
-                if self.raises:
-                    raise self.raises
-
-        for name in ("alpha", "beta", "gamma"):
-            self.adds(name, settings={name: 1})
+        self.adds("fine", environment={"FINE": "1"})
+        at = f"mv2 -u {shlex.quote(str(self.root))} plugins disable"
+        start = "so the agent was not started"
+        self.answers("late", "raise ValueError('secret')")
         loader.reset()
-        every, together = ("alpha", "beta", "gamma"), "the harness does not take the settings of {} together"
-        three, two = together.format("alpha, beta, gamma"), together.format("beta, gamma")
-        late = "its settings could not be checked in time"
-        for label, answers, out in (
-                ("one refused alone", {every: "no", ("alpha",): "bad"}, {"alpha": "bad"}),
-                ("refused only together", {every: "no"}, dict.fromkeys(every, three)),
-                ("one alone, the rest together", {every: "no", ("alpha",): "bad", ("beta", "gamma"): "no"},
-                 {"alpha": "bad", "beta": two, "gamma": two}),
-                ("out of time", {every: harness.OutOfTime()}, dict.fromkeys(every, late))):
-            with self.subTest(label):
-                checks = Checks(answers)
-                plan = self.plan(checks)
-                self.assertEqual((checks.told, self.out(plan)), ([out], out))
-            with self.subTest("the adapter refuses instead: " + label):
-                with self.assertRaisesRegex(LaunchRefused, "^alpha sets limits$"):
-                    self.plan(Checks(answers, harness.Unproved("alpha sets limits")))
-            with self.subTest("the adapter can't tell, so nothing is lost: " + label):
-                with self.assertRaisesRegex(LaunchRefused, "could not be told: KeyError"):
-                    self.plan(Checks(answers, KeyError("secret")))
-        with self.subTest("not asked when nothing is left out"):
-            checks = Checks({})
-            self.assertEqual((self.out(self.plan(checks)), checks.told), ({}, []))
+        with self.subTest("one"), self.assertRaises(LaunchRefused) as caught:
+            self.plan(Checks())
+        self.assertEqual(str(caught.exception), f"Plugin late can't be in this launch, {start}: its launch contribution "
+                         f"failed: ValueError (see its errors.log). Fix it, or run {at} late, before starting the agent")
+        self.adds("native", settings={"native": 1})
+        for name in ("one", "two"):
+            self.adds(name, environment={"SHARED": name})
+        loader.reset()
+        with self.subTest("several, of every kind"), self.assertRaises(LaunchRefused) as caught:
+            self.plan(Checks())
+        self.assertEqual(str(caught.exception), f"Plugins late and native can't be in this launch, {start}. late: its "
+                         "launch contribution failed: ValueError (see its errors.log). native: refused by name. Fix "
+                         f"each, or turn it off, before starting the agent: {at} late; {at} native. Plugins one and two "
+                         f"can't be in this launch together, {start}: they set SHARED differently. Change one of them, "
+                         f"or run {at} one or {at} two, before starting the agent")
+        with self.subTest("beside a refusal of another kind"):
+            self.adds("box", settings={"limit": 1})
+            self.adds("loose", settings={"open": 1})
+            loader.reset()
+            with self.assertRaises(harness.BrokenPlugins) as caught:
+                self.plan(Checks())
+            self.assertEqual(caught.exception.broken,
+                             {"late": "its launch contribution failed: ValueError (see its errors.log)"})
+            self.assertIn("loose may loosen the limits plugin box", str(caught.exception))
+        with self.subTest("when planning fails after one is known"), mock.patch.object(
+                harness, "_limits_hold", side_effect=OSError("secret")):
+            self.assertEqual(set(self.wrong(Checks())), {"late"})
+        with self.subTest("outside a universe the command needs no universe"):
+            plan = harness.LaunchPlan(broken={"typeahead": "it failed"})
+            with self.assertRaisesRegex(LaunchRefused, "or run mv2 plugins disable typeahead, before"):
+                harness.refuse_broken(plan, None)
 
-    def test_a_plugin_whose_load_ends_as_the_launch_is_planned_is_never_left_out_in_silence(self):
+    def test_a_plugin_whose_load_ends_as_the_launch_is_planned_refuses_it(self):
         """A launch stops waiting for a slow plugin, then asks which ones it is missing; a load that ended in between was
         neither in the launch nor missing, so its sandbox, say, was gone and nothing said so. It takes a busy machine."""
         real, active = loader.loading, loader.active
-        still = "it is still loading: its import or register() has not finished"
-        late = "its load ended too late for this launch"
+        still = "it is still loading: its import or register() has not finished; try again"
+        late = "its load ended too late for this launch; try again"
 
         def ended(found):
             until = time.monotonic() + 20
@@ -717,18 +723,396 @@ class ResolveTest(PluginTestCase):
                                       {"plugin.py": "import time\ntime.sleep(0.7)\n" + ending + "\n"})
                     self.enable(name)
                     with mock.patch.object(loader, "active", stops), mock.patch.object(loader, "loading", asked):
-                        plan = self.plan()
-                    self.assertEqual(self.out(plan).get(name), told)
-                    self.assertEqual([text for text in plan.problems if name in text],
-                                     [f"plugin {name} was left out: {told}"] if told else [])
+                        self.assertEqual(self.wrong(), {name: told} if told else {})
                     for entry in loader.entries(self.root):
                         ended(entry)
                     self.enable(name, False)
 
+    def test_an_enabled_plugin_that_never_got_to_load_refuses_the_launches_it_may_be_in(self):
+        """A plugin that is on but not installed, edited since it was trusted, not trusted, invalid, too new or broken
+        is in no launch and no code of it runs, so only its manifest says which launches miss it; a break starts an
+        agent without it and nothing says so, or stops agents of a harness it never touches."""
+        launches = {"api": "1.23", "module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"]}
+        body = {"plugin.py": "def register(mv): pass\n"}
+
+        def edited(listed=True):
+            path = self.write_plugin("guard", {**launches, "version": "1.0.0" if listed else "2.0.0"}, body)
+            self.enable("guard")
+            trust.trust(path)
+            if listed:  # as mv2 plugins trust does, which makes mv2's copy
+                plugins.entries(self.root)
+            (path / "plugin.py").write_text("def register(mv): print('edited')\n")
+
+        def untrusted():  # as a cloned project brings it
+            self.write_plugin("guard", launches, body, where=self.root / "plugins")
+            config.set_enabled(self.root, "guard", True)
+
+        def invalid():
+            (self.write_plugin("guard", launches, body) / "plugin.json").write_text("{")
+            self.enable("guard")
+
+        def made(manifest, files=body):
+            def make():
+                self.write_plugin("guard", manifest, files)
+                self.enable("guard")
+            return make
+
+        def on_only(name):
+            return lambda: config.set_enabled(self.root, name, True)
+
+        broken, failed = {"plugin.py": "raise RuntimeError('x')\n"}, "it failed to load: RuntimeError: x"
+        both = ("claude", "codex")
+        for label, make, name, why, families, *more in (
+                ("not installed, mv2 doesn't know it", on_only("guard"), "guard",
+                 "it is on here but isn't installed", both),
+                ("not installed, known to be Claude's", on_only("compaction"), "compaction",
+                 "it is on here but isn't installed; run mv2 plugins install compaction", ("claude",)),
+                ("edited", edited, "guard", "changed since it was trusted; review it, then run mv2 plugins trust guard",
+                 ("claude",)),
+                ("edited, and mv2 has no copy of what was trusted", lambda: edited(listed=False), "guard",
+                 "changed since it was trusted; review it, then run mv2 plugins trust guard", both),
+                ("not trusted", untrusted, "guard", "run mv2 plugins trust guard", ("claude",)),
+                ("invalid", invalid, "guard", "plugin.json", both),
+                ("too new", made({**launches, "api": "1.99"}), "guard", "needs plugin API 1.99; this mv2 has "
+                 + ".".join(map(str, loader.API_VERSION)) + "; update mv2", ("claude",)),
+                ("another major", made({**launches, "api": "2.0"}), "guard", "update mv2", ("claude",)),
+                ("broken, names Claude", made(launches, broken), "guard", failed, ("claude",)),
+                ("broken, older: its code may add to any", made({**launches, "api": "1.22"}, broken), "guard", failed,
+                 both, "codex", "It names only claude, but it is written for plugin API 1.22, older than 1.23, so mv2 "
+                                "can't tell which harnesses its code adds to and counts it for every one; update it"),
+                ("broken, names no harness", made({"module": "plugin", "extends": ["launch"]}, broken), "guard",
+                 failed, both),
+                ("broken, adds to no launch", made({"module": "plugin", "extends": ["dashboard.action"]}, broken),
+                 "guard", None, ())):
+            more_family, more = more or (None, None)
+            with self.subTest(label):
+                make()
+                loader.reset()
+                for family in both:
+                    found = wrong(lambda: harness.launch_plan(harness.LaunchInfo(
+                        self.root, "a", "w", "spawn", family, family, (2, 1, 334), True)))
+                    self.assertEqual(set(found), {name} if family in families else set(), family)
+                    if found:
+                        self.assertIn(why, found[name])
+                        self.assertEqual(bool(more) and more in found[name], family == more_family)
+                        self.assertEqual("counts it for every one" in found[name], family == more_family)
+                config.set_enabled(self.root, name, False)
+                for folder in (self.plugins_dir, self.root / "plugins"):
+                    trust.forget(folder / "guard")
+                    shutil.rmtree(folder / "guard", ignore_errors=True)
+                loader.reset()
+
+    def test_code_adds_only_to_the_harnesses_its_manifest_names(self):
+        """Which launches a broken plugin belongs in is told by its manifest alone, so from 1.23 its code may add to no
+        other harness; a break starts an agent without a broken plugin that would have been in it."""
+        for api_version, permissions, works in (("1.23", ["harness.codex"], False), ("1.23", ["harness.claude"], True),
+                                                ("1.23", [], True), ("1.23", ["agents.read"], True),
+                                                ("1.22", ["harness.codex"], True)):
+            with self.subTest(api=api_version, permissions=permissions):
+                self.versions = getattr(self, "versions", 0) + 1
+                self.write_plugin("guard", {"api": api_version, "module": "plugin", "extends": ["launch"],
+                                            "permissions": permissions}, {
+                    "plugin.py": "#" * self.versions + "\nfrom multiverse.plugins import api\ndef register(mv):\n"
+                                 "    mv.launch.contribute('claude', lambda info: "
+                                 "api.Contribution(environment={'A': '1'}))\n"})
+                self.enable("guard")
+                loader.reset()
+                if works:
+                    self.assertEqual(self.plan().environment, {"A": "1"})
+                else:
+                    with self.assertRaisesRegex(loader.PluginError, "claude.*doesn't name.*harness.claude"):
+                        loader.load(self.entry("guard"))
+
+    def test_a_plugin_held_below_its_least_access_refuses_and_says_how_to_grant_it(self):
+        """A plugin that is on with less access than it can work with refuses the launches it would be in, and says what
+        holds it back; one that can work with what it has is only held back; a break starts an agent whose plugin is
+        on and does nothing (the user's decision of 2026-12-02)."""
+        def put(minimum, **settings):
+            self.write_plugin("guard", {"api": "1.13", "module": "plugin", "extends": ["launch"],
+                                        "permissions": ["harness.claude"],
+                                        "access": {"request": "act", "minimum": minimum, "why": "it guards"}},
+                              {"plugin.py": "def register(mv):\n"
+                                            "    mv.launch.contribute('claude', lambda info: None)\n"})
+            (self.root / "plugins.json").write_text(json.dumps({"schema": 1, "enabled": {"guard": True}, **settings}))
+            loader.reset()
+
+        for label, settings, environment, hint in (
+                ("its grant", {"access": {"guard": "observe"}}, {}, "mv2 plugins grant guard spend"),
+                ("the universe's ceiling", {"access_ceiling": "observe"}, {}, "access_ceiling"),
+                ("this process", {}, {"MV2_EFFECTS": "observe"}, "MV2_EFFECTS=observe")):
+            with self.subTest("below its least: " + label), mock.patch.dict(os.environ, environment):
+                put("spend", **settings)
+                [(name, why)] = self.wrong().items()
+                self.assertEqual((name, why.split(" (")[0]),
+                                 ("guard", "it has observe access here and needs at least spend"))
+                self.assertIn(hint, why)
+        with self.subTest("it can work with what it has: held back, and the agent starts"):
+            put("observe", access={"guard": "observe"})
+            self.assertIn("it has observe access here; launch contributions need act", self.out(self.plan())["guard"])
+
+    def test_a_damaged_plugins_json_refuses_every_launch_there_and_below(self):
+        """Nobody can tell which plugins are on, or required, from a plugins.json that can't be used, so no agent starts
+        there or in a universe below it; a break starts agents with every plugin off, and nothing looks wrong (the
+        user's decision of 2026-12-02). A missing file is no damage: it means the defaults."""
+        self.adds("guard", environment={"GUARD": "1"})
+        below = self.subverse("below")
+        file = self.root / "plugins.json"
+        good = file.read_text()
+
+        def launch(root, family="claude"):
+            return harness.launch_plan(harness.LaunchInfo(root, "a", "w", "spawn", family, family, (2, 1, 334), True))
+
+        def unreadable():
+            file.write_text(good)
+            file.chmod(0)
+
+        def folder():
+            file.unlink(missing_ok=True)
+            file.mkdir()
+
+        def link(target=self.work / "not-there"):
+            file.unlink(missing_ok=True)
+            file.symlink_to(target)
+
+        def pipe():
+            file.unlink(missing_ok=True)
+            os.mkfifo(file)
+
+        damage = {"cut off": (lambda: file.write_text(good[:-4]), "not valid JSON"),
+                  "empty": (lambda: file.write_text(""), "not valid JSON"),
+                  "not text": (lambda: file.write_bytes(b"\xff\xfe{"), "decode"),
+                  "not an object": (lambda: file.write_text("[]"), "must be a JSON object"),
+                  "a bad switch": (lambda: file.write_text('{"enabled": {"guard": "yes"}}'), "must be true or false"),
+                  "too deep to read": (lambda: file.write_text('{"a":' * 100000), "not valid JSON"),
+                  "not allowed to read it": (unreadable, "Permission denied"),
+                  "a folder": (folder, "isn't a regular file"),
+                  "a link to a file that isn't there": (link, "is a link to a file that isn't there"),
+                  "a link to a folder": (lambda: link(self.root), "isn't a regular file"),
+                  "a named pipe, which would be waited on": (pipe, "isn't a regular file")}
+        for label, (make, why) in damage.items():
+            make()
+            loader.reset()
+            for where, root in (("there", self.root), ("below", below)):
+                for family in ("claude", "codex", "pi", "agy"):
+                    with self.subTest(label, where=where, family=family), self.assertRaises(LaunchRefused) as caught:
+                        launch(root, family)
+                    text = str(caught.exception)
+                    self.assertEqual((text.count(str(file)), why in text), (1, True), text)
+                    self.assertIn("so the agent was not started", text)
+                    self.assertIn("Fix the file, or move it away to start over, which turns off the plugins it listed",
+                                  text)
+            with self.subTest(label, who="doctor names the file, here and below"):
+                for root in (self.root, below):
+                    told = [problem for problem in plugins.problems(root) if str(file) in problem]
+                    self.assertEqual((len(told), "no agent can start" in told[0]), (1, True), told)
+            with self.subTest(label, who="mv2 plugins still lists, and never overwrites what it can't read"):
+                plugins.listing(self.root)
+                with self.assertRaises((ValueError, OSError)):
+                    config.set_enabled(self.root, "guard", True)
+            with self.subTest(label, who="every plugin off is a way to start"), \
+                    mock.patch.dict(os.environ, {loader.SAFE_MODE: "off"}):
+                self.assertEqual((launch(self.root).plugins, launch(below).plugins), ({}, {}))
+            self.assertTrue(os.path.lexists(file))  # left as it was
+            if file.is_dir() and not file.is_symlink():
+                file.rmdir()
+            else:
+                if not file.is_symlink():
+                    file.chmod(0o600)
+                file.unlink()
+        loader.reset()
+        with self.subTest("a link to a file that is there is read as that file"):
+            elsewhere = self.work / "switches.json"
+            elsewhere.write_text(good)
+            link(elsewhere)
+            self.assertEqual(launch(self.root).environment, {"GUARD": "1"})
+            with self.subTest("and the listing notices when that file goes"):
+                self.assertTrue(plugins.entry(self.root, "guard").on)
+                elsewhere.unlink()
+                self.assertFalse(plugins.entry(self.root, "guard").on)
+            file.unlink()
+        with self.subTest("a missing file means the defaults, and commands work again"):
+            for root in (self.root, below):
+                launch(root)
+            config.set_enabled(self.root, "guard", True)
+            loader.reset()
+            self.assertEqual(launch(self.root).environment, {"GUARD": "1"})
+        with self.subTest("a universe is not stopped by one below it"):
+            (below / "plugins.json").write_text("{")
+            self.assertEqual(launch(self.root).environment, {"GUARD": "1"})
+            with self.assertRaises(LaunchRefused):
+                launch(below)
+
+    def test_a_lost_connection_refuses_only_for_a_plugin_a_person_turned_on_and_that_needs_it(self):
+        """When nobody turned the live connection off and a launch can't have it, a plugin that a person turned on, or
+        requires, and that wants to be in it, refuses the launch; a break starts an agent without its sandbox or its
+        compaction, or stops every agent whose connection fails over a plugin nobody chose (typeahead)."""
+        lost = "this Claude Code is too old"
+
+        class Checks(harness.LaunchChecks):
+            connection_lost = lost
+
+        why = f"it needs mv2's live connection, which this launch can't have: {lost}"
+        folder = {"harnesses": {"claude": [{"dir": "x"}]}}
+        bounded = {"harnesses": {"claude": [{"dir": "x", "min_version": "2.1.292"}]}}
+        none = "return None"
+        settings = "return api.Contribution(claude_settings={'x': 1}) if info.bridge else None"
+        large = "return api.Contribution(claude_settings={'x': 'a' * 40000}) if info.bridge else None"
+        variables = "return api.Contribution(environment={'A': '1'})"
+        for label, extra, code, version, found in (
+                ("a folder", folder, None, None, why),
+                ("settings, only when connected", {}, settings, None, why),
+                ("settings, always", {}, "return api.Contribution(claude_settings={'x': 1})", None, why),
+                ("variables, which a plain launch takes", {}, variables, None, None),
+                ("variables, only when connected", {}, variables + " if info.bridge else None", None, why),
+                ("a variable more when connected", {}, "return api.Contribution(environment={'A': '1', 'B': '1'} "
+                                                       "if info.bridge else {'A': '1'})", None, why),
+                ("a variable that differs: it knows both", {}, "return api.Contribution(environment={'A': "
+                                                               "str(info.bridge)})", None, None),
+                ("a folder, and its code doesn't want to be in it", folder, none, None, None),
+                ("a folder, and its code wants to", folder, "return api.Contribution(mode='x')", None, why),
+                ("its code fails", folder, "raise ValueError('secret')", None,
+                 "its launch contribution failed: ValueError (see its errors.log)"),
+                ("it can't do its job", folder, "return api.Contribution(problem='off')", None, "off"),
+                ("an answer too large", {}, large, None,
+                 "its contribution's claude_settings must be at most 32 KiB"),
+                ("a version nobody asked for", bounded, None, None, why),
+                ("a version it fits", bounded, None, (2, 1, 334), why),
+                ("a version it doesn't fit", bounded, None, (2, 1, 1), None)):
+            with self.subTest(label):
+                self.versions = getattr(self, "versions", 0) + 1
+                self.write_plugin("guard", {
+                    "permissions": ["harness.claude"], **extra,
+                    **({"module": "plugin", "extends": ["launch"]} if code else {})},
+                    {"x/f": "", "plugin.py": "#" * self.versions + "\nfrom multiverse.plugins import api\n"
+                     f"def register(mv):\n    @mv.launch.contribute('claude')\n    def add(info):\n        {code}\n"})
+                self.enable("guard")
+                loader.reset()
+
+                def plan(checks):
+                    return harness.launch_plan(harness.LaunchInfo(
+                        self.root, "a", "w", "spawn", "claude", "claude", version, False), checks=checks)
+
+                self.assertEqual(wrong(lambda: plan(Checks())), {"guard": found} if found else {})
+                if code is None or "raise" not in code and "problem" not in code and "40000" not in code:
+                    self.assertEqual(wrong(lambda: plan(harness.LaunchChecks())), {})  # the person chose plain
+                if label.startswith("settings, only"):  # what it would add when connected is used for nothing else
+                    self.assertEqual(plan(harness.LaunchChecks()).claude_settings, {})
+                if found == why:  # the person chose plain: the launch itself says what it misses
+                    [said] = plan(harness.LaunchChecks()).record()["problems"]
+                    self.assertTrue(said.startswith("plugin guard "), said)
+                    self.assertIn("connection" if "always" not in label and extra == {} else "", said)
+                elif found is None and version is None:
+                    self.assertEqual(plan(harness.LaunchChecks()).problems, [])
+        with self.subTest("a person turned it off with a flag: the note names the flag and the plugin"):
+            class Off(harness.LaunchChecks):
+                connection_off = "--safe-mode in harness.json's args"
+
+            for code, start in (("return api.Contribution(environment={'A': '1'}) if info.bridge else None",
+                                 "plugin guard is not all in this launch: it needs mv2's live connection"),
+                                ("return api.Contribution(claude_settings={'x': 1})", "plugin guard was left out: ")):
+                self.answers("guard", code)
+                loader.reset()
+                [said] = self.plan(Off(), bridge=False).problems
+                self.assertTrue(said.startswith(start) and said.endswith("(turned off by --safe-mode in harness.json's "
+                                                                         "args)"), said)
+        with self.subTest("a harness that usually has no connection: nothing is said of what it would add"):
+            class Usual(harness.LaunchChecks):
+                connection_usual = False
+
+            for code, informational in (
+                    ("return api.Contribution(environment={'A': '1'}) if info.bridge else None", None),
+                    ("return api.Contribution(claude_settings={'x': 1})", True)):
+                self.answers("guard", code)
+                loader.reset()
+                plan = self.plan(Usual(), bridge=False)
+                self.assertEqual((plan.problems, plan.plugins["guard"].get("informational")), ([], informational))
+                self.assertEqual(len(self.plan(bridge=False).problems), 1)
+
+            class LostAnyway(Usual):
+                connection_lost = lost
+
+            class OffAnyway(Usual):
+                connection_off = "inbox_bridge false in harness.json"
+
+            with self.subTest("and yet said, when a person turned it off by name"):
+                [said] = self.plan(OffAnyway(), bridge=False).problems
+                self.assertTrue(said.endswith("(turned off by inbox_bridge false in harness.json)"), said)
+            with self.subTest("and yet lost, when a person asked for it"):
+                self.assertEqual(self.wrong(LostAnyway(), bridge=False), {"guard": why})
+        with self.subTest("what it answers as if connected is never the connected launch's answer"):
+            self.answers("guard", "return api.Contribution(environment={'SEEN': str(info.version)}) if info.bridge "
+                                  "else None")
+            loader.reset()
+            answers, plain = {}, harness.LaunchInfo(self.root, "a", "w", "spawn", "claude", "claude", None, False)
+            for checks in (Checks(), harness.LaunchChecks()):  # nobody asks a plain Claude for its version
+                wrong(lambda: harness.launch_plan(plain, checks=checks, answers=answers))
+            self.assertEqual(self.plan(answers=answers).environment, {"SEEN": "(2, 1, 334)"})
+        with self.subTest("it is told the version when the adapter knows it"):
+            class Known(Checks):
+                def connected_version(self):
+                    return (2, 1, 1)
+
+            self.answers("guard", "return api.Contribution(environment={'A': '1'}) if info.bridge and info.version "
+                                  "and info.version >= (2, 1, 300) else None")
+            loader.reset()
+            plain = harness.LaunchInfo(self.root, "a", "w", "spawn", "claude", "claude", None, False)
+            self.assertEqual(wrong(lambda: harness.launch_plan(plain, checks=Known())), {})
+            Known.connected_version = lambda self: (2, 1, 334)
+            self.assertEqual(wrong(lambda: harness.launch_plan(plain, checks=Known())), {"guard": why})
+        with self.subTest("a connected launch has lost nothing"):
+            self.assertEqual(self.wrong(Checks()), {})
+        self.enable("guard", False)
+        with mock.patch.object(config, "load", return_value=config.Config()):
+            for label, required, chose in (("on only by default", {}, False), ("on by default, and required",
+                                                                              {"typeahead": [self.root]}, True)):
+                with self.subTest(label), mock.patch.object(requirements, "required_by", return_value=required):
+                    self.assertIs(harness._person_chose(self.root, "typeahead"), chose)
+            with self.subTest("who requires what can't be told"), mock.patch.object(
+                    requirements, "required_by", side_effect=LaunchRefused("damaged")):
+                self.assertTrue(harness._person_chose(self.root, "typeahead"))
+        loader.reset()
+        unread = harness.LaunchInfo(self.root, "a", "w", "spawn", "claude", "claude", None, True)
+        with mock.patch.object(loader, "BUNDLED", Path(loader.__file__).parent / "builtin"):
+            loader.reset()
+            with self.subTest("the bundled typeahead, on by default: a note, and the agent starts"):
+                for checks in (Checks(), harness.LaunchChecks()):
+                    plan = self.plan(checks, bridge=False)
+                    self.assertEqual((plan.plugins["typeahead"]["informational"], plan.problems), (True, []))
+            with self.subTest("the same when the version can't be read"):
+                plan = harness.launch_plan(unread)
+                self.assertEqual((plan.plugins["typeahead"]["reason"], plan.plugins["typeahead"]["informational"],
+                                  plan.problems, plan.claude_plugin_dirs),
+                                 ("the harness version could not be read", True, [
+                                     "plugin typeahead is not part of this launch: the harness version could not be "
+                                     "read"], []))
+            with self.subTest("turned on by a person: refused"):
+                config.set_enabled(self.root, "typeahead", True)
+                loader.reset()
+                self.assertEqual(self.wrong(Checks(), bridge=False), {"typeahead": why})
+            with self.subTest("turned on by a person, and the version can't be read: named before the plugin"):
+                with self.assertRaises(harness.BrokenPlugins) as caught:
+                    harness.launch_plan(unread)
+                self.assertEqual(str(caught.exception), (
+                    "mv2 could not read the version of the claude harness, so it can't tell whether plugin typeahead "
+                    "fits, and the agent was not started. Check that its program answers --version and try again, or run "
+                    f"mv2 -u {shlex.quote(str(self.root))} plugins disable typeahead, before starting the agent"))
+                self.assertEqual(set(caught.exception.broken), {"typeahead"})
+            with self.subTest("beside another broken plugin: each in its own words"):
+                self.answers("bad", "raise ValueError('secret')")
+                loader.reset()
+                with self.assertRaisesRegex(LaunchRefused, "^mv2 could not read .*Plugin bad can't be in this launch"):
+                    harness.launch_plan(unread)
+            with self.subTest("no plugin depends on the version"):
+                self.enable("bad", False)
+                config.set_enabled(self.root, "typeahead", False)
+                loader.reset()
+                self.assertEqual(wrong(lambda: harness.launch_plan(unread)), {})
+
     def test_an_entry_a_plain_launch_never_takes_says_it_needs_the_bridge(self):
         """A plain Claude launch asks for no version and loads no plugin folder; a break there tells a person that a
         readable version could not be read, or loads a folder that has no mod to work with."""
-        bridge, unread = "needs mv2's bridge, which this launch does not use", "the harness version could not be read"
+        bridge = "needs mv2's bridge, which this launch does not use"
+        unread = "the harness version could not be read"
         old = "needs claude 2.1.292 or newer; this is 2.1.1"
         bounds, folder = {"min_version": "2.1.292"}, {"dir": "x"}
         for label, family, entry, plain, connected, older in (
@@ -747,8 +1131,13 @@ class ResolveTest(PluginTestCase):
                     ("plain", None, False, plain), ("connected, not readable", None, True, connected),
                     ("connected, older", (2, 1, 1), True, older), ("connected", (2, 1, 334), True, None)):
                 with self.subTest(label, family=family, launch=kind):
-                    plan = harness.launch_plan(harness.LaunchInfo(
-                        self.root, "a", "worker", "spawn", family, family, version, connects))
+                    def make():
+                        return harness.launch_plan(harness.LaunchInfo(
+                            self.root, "a", "worker", "spawn", family, family, version, connects))
+                    if reason == unread:  # an enabled plugin that may fit: refused
+                        self.assertEqual(wrong(make), {"guard": unread})
+                        continue
+                    plan = make()
                     self.assertEqual((self.out(plan).get("guard"), bool(plan.claude_plugin_dirs or plan.pi_extensions)),
                                      (reason, reason is None))
 
@@ -810,6 +1199,14 @@ class ResolveTest(PluginTestCase):
                     return offer.name == "alpha"
 
             self.assertTrue(str(refusal(Late())).endswith(hint))
+        with self.subTest("a required plugin that is broken"):
+            self.answers("alpha", "raise ValueError('secret')")
+            loader.reset()
+            error = refusal(harness.LaunchChecks())
+            self.assertTrue(str(error).endswith(hint), str(error))
+            self.assertEqual(set(error.broken), {"alpha"})
+            self.adds("alpha", settings={"limit": 1})
+            loader.reset()
         with self.subTest("lists that can't be told change nothing"), mock.patch.object(
                 requirements, "required_by", side_effect=LaunchRefused("damaged")):
             self.assertEqual(str(refusal(Unsure())), before[1])
@@ -881,8 +1278,8 @@ class ResolveTest(PluginTestCase):
                          "        return 'a second answer that is no good, after one that set limits'\n"})
         self.enable("alpha")
         loader.reset()
-        with self.subTest("starts: one of its answers was no good, so it took no part"), late():
-            self.assertIn("plugins were left out", self.plan(Checks()).error)
+        with self.subTest("one of its answers was no good: refused for that"), late():
+            self.assertEqual(set(self.wrong(Checks())), {"alpha"})
         self.enable("alpha", False)
         with self.subTest("starts: nobody set limits"), late():
             self.assertIn("plugins were left out", self.plan(Checks()).error)
@@ -909,15 +1306,17 @@ class ResolveTest(PluginTestCase):
         for part in ({"unfit": ("a version",)}, {"problems": ("it can't",)}, {"overridden": ({"key": "k", "by": "x"},)}):
             self.assertFalse(harness.Offer("a", environment={"A": "1"}, **part).whole, part)
         self.assertFalse(harness.Offer("a").whole)  # it offered nothing
-        with self.subTest("left out: no offer"):
-            self.enable("clash")
+        with self.subTest("held back by its access: no offer"):
+            config.set_grant(self.root, "whole", "observe")
             loader.reset()
-            self.assertEqual(set(self.plan().offers), {"other", "parts"})
+            plan = self.plan()
+            self.assertEqual((set(plan.offers), plan.omitted), ({"other", "parts"}, {"whole"}))
+            self.assertIn("plugin whole was left out: it has observe access here", plan.problems[0])
 
     def test_a_plugin_that_would_loosen_what_another_limits_refuses_the_launch(self):
         """When one plugin limits what an agent may do and another would loosen that, mv2 refuses the launch and names
-        both, in any name order, before plugins that disagree are left out; a break starts the agent with the limits
-        loosened, or with none (the user's decision of 2026-12-02)."""
+        both, in any name order, whatever else they disagree on; a break starts the agent with the limits loosened
+        (the user's decision of 2026-12-02)."""
         class Checks(harness.LaunchChecks):
             error, unreadable, asked = None, None, ()
 
@@ -957,7 +1356,7 @@ class ResolveTest(PluginTestCase):
                     names = (loose, limiting) if key == "open" else ("alpha", "beta")  # the same setting: each way
                     said = {str(caught.exception).replace(a, "X").replace(b, "Y") for a, b in (names, names[::-1])}
                     self.assertIn((
-                        f"Plugin X would loosen the limits plugin Y sets for this agent ({key}), so it was not "
+                        f"Plugin X may loosen the limits plugin Y sets for this agent ({key}), so it was not "
                         "started. Turn one of them off: mv2 plugins disable X, or mv2 plugins disable Y"), said)
                     if key == "open":
                         self.assertTrue(str(caught.exception).startswith(f"Plugin {loose} "))
@@ -968,10 +1367,10 @@ class ResolveTest(PluginTestCase):
         for label, settings in (("equal", {"alpha": {"limit": "a"}, "beta": {"limit": "a"}}),
                                 ("no limits", {"alpha": {"open": "a"}, "beta": {"other": "b"}}),
                                 ("one plugin alone", {"alpha": {"limit": "a", "open": "b"}}),
-                                ("one left out anyway", {"alpha": {"limit": "a"}, "beta": {"open": "b", "bad": True}})):
-            with self.subTest("started", label=label):
+                                ("one refused anyway", {"alpha": {"limit": "a"}, "beta": {"open": "b", "bad": True}})):
+            with self.subTest("not refused for loosening", label=label):
                 put(**settings)
-                self.assertEqual(set(self.out(self.plan(Checks()))), {"beta"} if "anyway" in label else set())
+                self.assertEqual(self.wrong(Checks()), {"beta": "the base refuses it"} if "anyway" in label else {})
         for limiting, other in (("alpha", "beta"), ("beta", "alpha")):
             with self.subTest("an error where one sets limits: refused, saying so", limiting=limiting):
                 put(**{limiting: {"limit": "a"}, other: {"open": "b"}})
@@ -980,7 +1379,7 @@ class ResolveTest(PluginTestCase):
                 with self.assertRaises(LaunchRefused) as caught:
                     self.plan(checks)
                 self.assertEqual(str(caught.exception), (
-                    f"mv2 could not check whether plugin {other} would loosen the limits plugin {limiting} sets for "
+                    f"mv2 could not check whether plugin {other} may loosen the limits plugin {limiting} sets for "
                     f"this agent (KeyError), so it was not started. Turn one of them off: mv2 plugins disable {other}, "
                     f"or mv2 plugins disable {limiting}"))
                 self.assertEqual(checks.asked, ((limiting, other),))
@@ -989,12 +1388,11 @@ class ResolveTest(PluginTestCase):
             checks = Checks()
             checks.error = KeyError("secret")
             self.assertEqual((self.out(self.plan(checks)), checks.asked), ({}, ()))
-        with self.subTest("a plugin whose limits can't be told is left out alone, as one that can't be checked"):
+        with self.subTest("a plugin whose limits can't be told is named alone, as one that can't be checked"):
             put(alpha={"open": "a"}, beta={"other": "b"})
             checks = Checks()
             checks.unreadable = "alpha"
-            self.assertEqual(self.out(self.plan(checks)),
-                             {"alpha": "its launch contribution could not be checked: KeyError"})
+            self.assertEqual(self.wrong(checks), {"alpha": "its launch contribution could not be checked: KeyError"})
             checks.unreadable, checks.error = None, KeyError("secret")
         with self.subTest("one plugin alone is never compared"):
             put(alpha={"limit": "a"})
@@ -1003,7 +1401,7 @@ class ResolveTest(PluginTestCase):
     def test_plugins_that_add_too_much_together_refuse_the_launch(self):
         """When the plugins of one launch together add more than a program can safely be started with, mv2 refuses
         the launch and says which plugins and what to do, in any name order, before the adapter's own check, while a
-        plugin left out anyway doesn't count; a break starts nothing with an error about arguments, or refuses
+        plugin refused anyway doesn't count; a break starts nothing with an error about arguments, or refuses
         launches that were fine (the user's decision of 2026-12-02)."""
         def add(name, settings=0, variables=0):
             self.adds(name, settings={name: "s" * settings} if settings else None,
@@ -1047,7 +1445,7 @@ class ResolveTest(PluginTestCase):
             self.assertEqual(self.out(self.plan()), {})
         for label, kind, one in (("variables", "environment", lambda n: {f"V{n}": "v" * 30000}),
                                  ("settings", "claude_settings", lambda n: {f"s{n}": "s" * 30000})):
-            with self.subTest("one plugin answering in parts is held to its own limit, and costs only itself", of=label):
+            with self.subTest("one plugin answering in parts is held to its own limit, and named alone", of=label):
                 for name in "abd":
                     add(name)
                 add("c", variables=100)
@@ -1057,9 +1455,7 @@ class ResolveTest(PluginTestCase):
                                  + "".join(f"    mv.launch.contribute('claude', lambda info: "
                                            f"api.Contribution({kind}={one(n)!r}))\n" for n in range(4))})
                 loader.reset()
-                plan = self.plan()
-                self.assertEqual(self.out(plan), {"a": f"its contribution's {kind} must be at most 32 KiB"})
-                self.assertEqual(plan.environment, {"C": "v" * 100})
+                self.assertEqual(self.wrong(), {"a": f"its contribution's {kind} must be at most 32 KiB"})
         with self.subTest("equal values count once, and not at all when mv2 or the harness already sets them"):
             same = {"environment": {"SAME": "v" * 30000}, "settings": {"same": "s" * 30000, "hooks": {"Stop": ["h"]}}}
             for name in "abcd":
@@ -1080,13 +1476,13 @@ class ResolveTest(PluginTestCase):
             # Over the plugins' total with the base, and still one argument on Linux.
             self.assertEqual(self.out(self.plan(base_settings={"mine": "s" * 40000},
                                                 base_environment={"MINE": "v" * 40000})), {})
-        with self.subTest("plugins left out because they disagree don't count"):
+        with self.subTest("plugins that disagree don't count toward the total"):
             for name in "abcd":
                 add(name, settings=30000)
             for name in "cd":
                 self.adds(name, settings={name: "s" * 30000, "both": name})
             loader.reset()
-            self.assertEqual(sorted(self.out(self.plan())), ["c", "d"])
+            self.assertEqual(self.wrong(), {("c", "d"): "they set both differently"})
         for label, kind, key, body in (("settings", "claude_settings", "x", 32 * 1024 - len('{"x": ""}')),
                                        ("variables", "environment", "X", 32 * 1024 - 1)):
             for more, out in ((0, {}), (1, {"a": f"its contribution's {kind} must be at most 32 KiB"})):
@@ -1095,7 +1491,7 @@ class ResolveTest(PluginTestCase):
                         add(name)
                     self.adds("a", **{"settings" if kind == "claude_settings" else kind: {key: "v" * (body + more)}})
                     loader.reset()
-                    self.assertEqual(self.out(self.plan()), out)
+                    self.assertEqual(self.wrong(), out)
             # Three keys of 32,000 and a fourth that fills the rest, beside what JSON or the names take.
             for more in (0, 1):
                 with self.subTest("the total, to the byte", of=label, more=more):
@@ -1108,12 +1504,12 @@ class ResolveTest(PluginTestCase):
                             self.plan()
                     else:
                         self.assertEqual(self.out(self.plan()), {})
-        with self.subTest("a plugin left out anyway doesn't count"):
+        with self.subTest("a plugin refused anyway doesn't count"):
             for name in "abcd":
                 add(name, settings=30000)
             self.adds("d", settings={"d": "s" * 30000, "mine": 2})
             loader.reset()
-            self.assertEqual(self.out(self.plan(base_settings={"mine": 1})),
+            self.assertEqual(self.wrong(base_settings={"mine": 1}),
                              {"d": "mv2 or the harness already sets mine differently"})
         with self.subTest("a plain launch takes no Claude settings, so none count"):
             add("d", settings=30000)
@@ -1129,7 +1525,7 @@ class ResolveTest(PluginTestCase):
             for name in "abcd":
                 add(name)
             loader.reset()
-            self.assertEqual(set(self.out(self.plan(Refusing())).values()),
+            self.assertEqual(set(self.wrong(Refusing()).values()),
                              {"its launch contribution could not be checked: LaunchRefused"})
 
     def test_settings_too_long_to_start_with_refuse_the_launch_with_their_sizes(self):
@@ -1177,11 +1573,11 @@ class ResolveTest(PluginTestCase):
             info = harness.LaunchInfo(self.root, "a", "worker", "spawn", "pi", "pi", None, True)
             self.assertIsNone(harness.launch_plan(info, base(limit + 1)["base_settings"]).error)
 
-    def test_an_adapters_checks_filter_first_and_a_bad_settings_plugin_costs_only_itself(self):
+    def test_an_adapters_checks_filter_first_and_bad_settings_name_only_their_own_plugin(self):
         """The adapter's checks see each plugin against what mv2 and the person set before plugins are compared; the
-        person's settings are proved before any plugin's and refuse the launch when bad or out of time, while a
-        plugin's bad or unchecked settings leave only plugins out; a break starts an agent with settings the harness
-        drops whole, lets a plugin stop a launch, or loses good plugins to one bad one."""
+        person's settings are proved before any plugin's and refuse the launch when bad or out of time, and a plugin's
+        bad or unchecked settings refuse it naming that plugin; a break starts an agent with settings the harness
+        drops whole, or blames a plugin that is fine."""
         class Checks(harness.LaunchChecks):
             def __init__(self, bad=(), never=(), slow=None, base=None):
                 self.bad, self.never, self.slow, self.base, self.seen = bad, never, slow, base, []
@@ -1207,20 +1603,17 @@ class ResolveTest(PluginTestCase):
             self.adds(name, settings={name: 1})
         self.adds("plain", environment={"PLAIN": "1"})
         self.adds("clash", settings={"one": 2})
-        late = "its settings could not be checked in time"
+        late = "its settings could not be checked in time; try again"
         bad = "Claude does not take these settings"
-        together = "the harness does not take the settings of {} together"
+        together = "the harness does not take their settings together"
         rows = {
             "the adapter's check comes before the comparison": (Checks(never=("clash",)), {"clash": "not here"}),
             "one bad plugin costs only itself": (Checks(bad=[("two",)], never=("clash",)),
                                                  {"clash": "not here", "two": bad}),
             "bad only together": (Checks(bad=[("one", "two")], never=("clash", "three")),
-                                  {"clash": "not here", "three": "not here",
-                                   "one": together.format("one, two"), "two": together.format("one, two")}),
+                                  {"clash": "not here", "three": "not here", ("one", "two"): together}),
             "one bad and the rest bad together": (Checks(bad=[("three",), ("one", "two")], never=("clash",)),
-                                                  {"clash": "not here", "three": bad,
-                                                   "one": together.format("one, two"),
-                                                   "two": together.format("one, two")}),
+                                                  {"clash": "not here", "three": bad, ("one", "two"): together}),
             "out of time at once": (Checks(slow=1, never=("clash",)),
                                     {"clash": "not here", "one": late, "two": late, "three": late}),
             "out of time while finding the bad one": (Checks(bad=[("one",)], slow=3, never=("clash",)),
@@ -1229,14 +1622,8 @@ class ResolveTest(PluginTestCase):
         for label, (checks, expected) in rows.items():
             with self.subTest(label):
                 loader.reset()
-                plan = self.plan(checks)
-                self.assertEqual(self.out(plan), expected)
+                self.assertEqual(self.wrong(checks), expected)
                 self.assertEqual(checks.seen[0], ())  # what the person set, first
-                self.assertEqual(plan.environment, {"PLAIN": "1"})  # a plugin with no settings is not touched
-                self.assertEqual(plan.claude_settings,
-                                 {name: 1 for name in ("one", "two", "three") if name not in expected})
-                self.assertEqual({name for name, detail in plan.plugins.items() if "added" in detail},
-                                 {"plain", "one", "two", "three"} - set(expected))
         for label, base, message in (("bad", "settings.native_settings: fix it", "fix it"),
                                      ("out of time", harness.OutOfTime, "try again")):
             for off in (False, True):  # the person's settings are checked even with every plugin off
@@ -1244,13 +1631,13 @@ class ResolveTest(PluginTestCase):
                         mock.patch.dict(os.environ, {"MV2_PLUGINS": "off"} if off else {}), \
                         self.assertRaisesRegex(LaunchRefused, message):
                     self.plan(Checks(base=base))
-        with self.subTest("an adapter's own bug leaves the plugin out, not the launch"):
+        with self.subTest("an adapter's own bug refuses too, without its words"):
             class Broken(harness.LaunchChecks):
                 def check(self, offer):
                     raise KeyError("secret")
             loader.reset()
-            plan = self.plan(Broken())
-            self.assertEqual(set(self.out(plan).values()), {"its launch contribution could not be checked: KeyError"})
+            self.assertEqual(set(self.wrong(Broken()).values()),
+                             {"its launch contribution could not be checked: KeyError"})
 
     def test_a_plugin_is_asked_once_per_mode_however_often_the_launch_is_prepared(self):
         """One launch asks each plugin once per mode and reuses the answer when it is prepared again, failures
@@ -1260,7 +1647,8 @@ class ResolveTest(PluginTestCase):
         answers = {}
         for bridge in (False, True, True, False):
             self.assertEqual(self.plan(bridge=bridge, answers=answers).environment, {"TOKEN": "1"})
-        self.assertEqual((self.work / "tokens.asked").read_text().split(), ["False", "True"])
+        # Once for each mode, and once as if connected, for the plain launch to say what it misses.
+        self.assertEqual(sorted((self.work / "tokens.asked").read_text().split()), ["False", "True", "True"])
         self.write_plugin("broken", {"module": "plugin", "extends": ["launch"]}, {
             "plugin.py": "from pathlib import Path\n"
                          f"ASKED = Path({str(self.work / 'broken.asked')!r})\n"
@@ -1271,14 +1659,234 @@ class ResolveTest(PluginTestCase):
                          "        raise ValueError('no')\n"})
         self.enable("broken")
         for _ in range(2):
-            self.assertIn("its launch contribution failed", self.out(self.plan(answers=answers))["broken"])
+            self.assertIn("its launch contribution failed", self.wrong(answers=answers)["broken"])
         self.assertEqual((self.work / "broken.asked").read_text().split(), ["x"])
+        self.enable("broken", False)
         with self.subTest("planning changes no file: the plan may be one that never runs"):
             item = harness.item_path(self.root / "state" / "agents" / "a", "old")
             item.parent.mkdir(parents=True)
             item.write_text("x\n")
             self.plan(answers=answers)
             self.assertTrue(item.exists())
+
+    def test_a_plugin_whose_settings_cannot_be_used_still_answers_its_capabilities(self):
+        """A plugin with a damaged settings file isn't loaded, so nothing asks it. A break drops its line from mv2
+        capabilities, and an agent that checks whether its compaction works is told nothing instead of why not."""
+        for name, capability in (("guard", "guard"), ("other", "watching")):
+            self.write_plugin(name, {"module": "plugin", "extends": ["capabilities"], "settings": {"version": 1}}, {
+                "plugin.py": "from multiverse.plugins import api\ndef register(mv):\n"
+                             f"    mv.capabilities.add('{capability}', lambda info: api.Capability('supported', 'fine'))\n"})
+            self.enable(name)
+        self.write_plugin("panel", {"module": "plugin", "extends": ["dashboard.action"], "settings": {"version": 1}},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("panel")
+        session = harness.SessionInfo(self.root, "a", "claude", "claude")
+
+        def answers(taken=()):
+            return {name: (state, why) for name, (state, why, _) in harness.capabilities(session, taken).items()}
+
+        fine = {"guard": ("supported", "fine"), "watching": ("supported", "fine")}
+        self.assertEqual(answers(), fine)
+        folder = self.root / "plugin-settings"
+        folder.mkdir(exist_ok=True)
+        for text, why in (("[]", "must be a JSON object"), ("{", "not valid JSON"), ('{"schema": 99}', "schema")):
+            for fresh, names in ((False, ("guard", "watching")), (True, ("guard", "other"))):  # not loaded: its own name
+                with self.subTest(text, fresh_process=fresh):
+                    for name in ("guard", "other", "panel"):
+                        (folder / f"{name}.json").unlink(missing_ok=True)
+                    loader.reset()
+                    self.assertEqual(answers(), fine)  # loaded
+                    for name in ("guard", "other", "panel"):
+                        (folder / f"{name}.json").write_text(text)
+                    if fresh:
+                        loader.reset()
+                    found = answers()
+                    self.assertEqual(set(found), set(names))
+                    for state, said in found.values():
+                        self.assertEqual((state, "settings" in said, why in said), ("error", True, True), said)
+                    self.assertNotIn("guard", answers(taken={"guard"}))  # core's names stay core's
+        with self.subTest("only for the harnesses it names"):
+            self.write_plugin("guard", {"module": "plugin", "extends": ["capabilities"], "settings": {"version": 1},
+                                        "permissions": ["harness.claude"]}, {"plugin.py": "def register(mv): pass\n"})
+            for family, named in (("claude", True), ("codex", False)):
+                loader.reset()
+                other = harness.SessionInfo(self.root, "a", family, family)
+                self.assertEqual("guard" in harness.capabilities(other, ()), named, family)
+        self.enable("guard", False)
+        loader.reset()
+        self.assertNotIn("guard", answers())  # off: it answers nothing, as when its settings are fine
+
+    def test_a_launch_says_which_plugins_do_not_fit_the_version(self):
+        """A plugin a person turned on that is for another version, and typeahead where the version can't be read, are
+        left out of a launch that starts. Only the launch's problems reach spawn, resume and a waking send, so a break
+        is noticed only by somebody who runs mv2 inspect."""
+        from multiverse.display import notice_lines
+        from multiverse.tools import inspect
+
+        def plan(family, version, bridge=True):
+            return harness.launch_plan(
+                harness.LaunchInfo(self.root, "a", "worker", "spawn", family, family, version, bridge))
+
+        def said(found):
+            """What a launch prints, and what mv2 inspect prints: each reason once."""
+            record = found.record()
+            problems = record.get("problems", [])
+            return problems, notice_lines(problems, inspect._plugin_facts(record))
+
+        for family, entry in (("claude", {"dir": "x"}), ("codex", {"config": {"model_verbosity": "low"}}),
+                              ("pi", {"extension": "x/f"}), ("agy", {"dir": "x"})):
+            self.write_plugin("guard", {"permissions": [f"harness.{family}"],
+                                        "harnesses": {family: [{**entry, "min_version": "9.0.0"}]}}, {"x/f": ""})
+            self.enable("guard")
+            loader.reset()
+            note = f"plugin guard is not part of this launch: needs {family} 9.0.0 or newer; this is 8.0.0"
+            with self.subTest("for another version", family=family):
+                found = plan(family, (8, 0, 0))
+                self.assertEqual(said(found), ([note], [note]))
+                self.assertEqual((found.plugins["guard"]["informational"], found.omitted), (True, set()))
+                self.assertEqual(said(plan(family, (9, 0, 0))), ([], []))
+            with self.subTest("one entry of two fits", family=family):
+                self.write_plugin("guard", {"permissions": [f"harness.{family}"], "harnesses": {family: [
+                    {**entry, "min_version": "9.0.0"}, entry]}}, {"x/f": ""})
+                loader.reset()
+                self.assertEqual(said(plan(family, (8, 0, 0)))[0], [])
+        with self.subTest("only the connection is missing, where a launch usually has none"):
+            self.write_plugin("guard", {"permissions": ["harness.pi"], "harnesses": {"pi": [
+                {"extension": "x/f", "needs_bridge": True}]}}, {"x/f": ""})
+            loader.reset()
+
+            class Usual(harness.LaunchChecks):
+                connection_usual = False
+            found = harness.launch_plan(harness.LaunchInfo(self.root, "a", "w", "spawn", "pi", "pi", (8, 0, 0), False),
+                                        checks=Usual())
+            self.assertEqual((found.problems, found.plugins["guard"]["informational"]), ([], True))
+        with self.subTest("the connection a person turned off, and another version: said once"):
+            self.write_plugin("guard", {"permissions": ["harness.pi"], "harnesses": {"pi": [
+                {"extension": "x/f", "needs_bridge": True}, {"extension": "x/f", "min_version": "9.0.0"}]}}, {"x/f": ""})
+            loader.reset()
+            [problem] = plan("pi", (8, 0, 0), False).problems
+            self.assertTrue(problem.startswith("plugin guard was left out: "), problem)
+        bridge = "needs mv2's bridge, which this launch does not use"
+        for label, values in (("a person turned it off", {"connection_off": "--safe-mode in args"}),
+                              ("it can't be made", {"connection_lost": "too old"}), ("nobody said why", {})):
+            with self.subTest("another version, and no connection either: both are said, once", connection=label):
+                class Plain(harness.LaunchChecks):
+                    def connected_version(self):
+                        return (8, 0, 0)
+                for key, value in values.items():
+                    setattr(Plain, key, value)
+                self.write_plugin("guard", {"permissions": ["harness.claude"], "harnesses": {"claude": [
+                    {"dir": "x", "min_version": "9.0.0"}]}}, {"x/f": ""})
+                loader.reset()
+                found = harness.launch_plan(
+                    harness.LaunchInfo(self.root, "a", "w", "spawn", "claude", "claude", None, False), checks=Plain())
+                note = f"plugin guard is not part of this launch: needs claude 9.0.0 or newer; this is 8.0.0; {bridge}"
+                self.assertEqual(said(found), ([note], [note]))
+        with self.subTest("another version, where a launch usually has no connection"):
+            self.write_plugin("guard", {"permissions": ["harness.pi"], "harnesses": {"pi": [
+                {"extension": "x/f", "needs_bridge": True, "min_version": "9.0.0"}]}}, {"x/f": ""})
+            loader.reset()
+            found = harness.launch_plan(harness.LaunchInfo(self.root, "a", "w", "spawn", "pi", "pi", (8, 0, 0), False),
+                                        checks=Usual())
+            note = f"plugin guard is not part of this launch: needs pi 9.0.0 or newer; this is 8.0.0; {bridge}"
+            self.assertEqual(said(found), ([note], [note]))
+        self.enable("guard", False)
+        with mock.patch.object(loader, "BUNDLED", Path(loader.__file__).parent / "builtin"):
+            loader.reset()
+            with self.subTest("typeahead, on only by default, and a version that can't be read"):
+                note = "plugin typeahead is not part of this launch: the harness version could not be read"
+                found = plan("claude", None)
+                self.assertEqual(said(found), ([note], [note]))
+                self.assertTrue(found.plugins["typeahead"]["informational"])
+            with self.subTest("typeahead, on only by default, and an older version"):
+                self.assertEqual(plan("claude", (2, 1, 1)).problems, [])
+            with self.subTest("typeahead, turned on by a person, and an older version"):
+                config.set_enabled(self.root, "typeahead", True)
+                self.assertEqual(len(plan("claude", (2, 1, 1)).problems), 1)
+        loader.reset()
+
+    def test_a_launch_says_which_enabled_plugins_are_not_for_it(self):
+        """Two launches start without a plugin that is on: one for another harness, and any with MV2_PLUGINS=off. Nothing
+        else fails there, so a break leaves a person sure that the plugin is in it; a note that marks the plugin as
+        skipped takes its status line away from the agents it isn't for."""
+        from multiverse.tools import inspect
+        families = ("claude", "codex", "pi", "agy")
+
+        def plan(family, **values):
+            return harness.launch_plan(
+                harness.LaunchInfo(self.root, "a", "worker", "spawn", family, family, (9, 9), True), **values)
+
+        def add(name, family, on=True, **manifest):
+            code = (f"    @mv.launch.contribute('{family}')\n    def add(info):\n        return None\n" if family
+                    else "    pass\n")
+            self.write_plugin(name, {"module": "plugin", "api": "1.23", **manifest}, {
+                "plugin.py": "def register(mv):\n" + code})
+            if on:
+                self.enable(name)
+
+        for family in families:
+            add(f"only-{family}", family, extends=["launch", "statusline"], permissions=[f"harness.{family}"],
+                statusline={f"line-{family}": {"tmux": True}})
+        add("panel", None, extends=["dashboard.action"])  # it has no part in any launch
+        add("turned-off", "claude", on=False, extends=["launch"], permissions=["harness.claude"])
+        plugins.set_required(self.root, "turned-off", True)  # core refuses for it, whatever is recorded
+        self.write_plugin("folder", {"permissions": ["harness.claude"], "harnesses": {"claude": [{"dir": "x"}]}},
+                          {"x/f": ""})
+        self.enable("folder")
+        self.write_plugin("broken", {"module": "plugin", "api": "1.23", "extends": ["launch"],
+                                     "permissions": ["harness.claude"]}, {"plugin.py": "raise RuntimeError('broken')\n"})
+        for family in families:
+            self.enable("broken", family != "claude")  # on, it refuses the launches it is for
+            loader.reset()
+            found = plan(family)
+            others = sorted([f"only-{other}" for other in families if other != family]
+                            + (["folder", "broken"] if family != "claude" else []))
+            with self.subTest("for another harness: in mv2 inspect, and nowhere else", family=family):
+                record = found.record()
+                facts = [line for line in inspect._plugin_facts(record) if "it adds only to" in line]
+                its = {name: name.removeprefix("only-") if name.startswith("only-") else "claude" for name in others}
+                self.assertEqual(facts, [f"plugin {name} is not part of this launch: it adds only to {its[name]} launches"
+                                         for name in others])
+                self.assertEqual((record.get("problems"), found.omitted), (None, set()))
+                self.assertEqual(set(found.plugins) & set(others), set())  # adapters drop what a skipped one shows
+                json.dumps(record)
+            with self.subTest("its status line stays", family=family):
+                self.assertEqual(sorted(item["name"] for item in found.status_items),
+                                 sorted(f"line-{each}" for each in families))
+            with self.subTest("MV2_PLUGINS=off: where the launch's own problems are", family=family), \
+                    mock.patch.dict(os.environ, {"MV2_PLUGINS": "off"}):
+                class Says(harness.LaunchChecks):
+                    problems = ["the person's settings were not checked"]
+                loader.reset()
+                off = plan(family, checks=Says())
+                self.assertEqual(off.problems, ["the person's settings were not checked",
+                                                "MV2_PLUGINS=off: no plugin is in this launch"])
+                self.assertEqual((off.record()["plugins"], off.error), ({}, None))
+                (self.root / "plugins.json").rename(self.root / "kept")
+                (self.root / "plugins.json").write_text("{")  # a damaged file still starts, and says it too
+                loader.reset()
+                self.assertEqual(plan(family).problems, ["MV2_PLUGINS=off: no plugin is in this launch"])
+                (self.root / "kept").replace(self.root / "plugins.json")
+            loader.reset()
+        with self.subTest("a note that can't be written costs no plugin, and no launch"), mock.patch.object(
+                harness, "_person_chose", side_effect=OSError("no disk")):
+            loader.reset()
+            found = plan("codex")
+            self.assertEqual((found.error, found.elsewhere, found.plugins["only-codex"]["state"]), (None, {}, "loaded"))
+        with self.subTest("never one for this harness, such as one turned on while the launch is planned"):
+            real = harness.declared_items
+
+            def turned_on(*args):
+                add("late", "claude", extends=["launch"], permissions=["harness.claude"])
+                loader.reset()
+                loader.active(self.root)
+                return real(*args)
+            self.enable("broken", False)
+            loader.reset()
+            with mock.patch.object(harness, "declared_items", turned_on):
+                self.assertNotIn("late", plan("claude").record()["plugins"])
+            loader.reset()
+            self.assertIn("late", plan("codex").record()["plugins"])
 
     def test_the_record_says_what_really_applied(self):
         """A launch's record names what each plugin really added, marks one that only doesn't fit as informational
@@ -1308,18 +1916,20 @@ class ResolveTest(PluginTestCase):
             self.assertEqual(self.plan(native_settings=mine).record()["native_settings"], record["native_settings"])
         self.assertNotIn("native_settings", self.plan().record())
         plain = self.plan(bridge=False)
-        self.assertEqual((plain.plugins["walls"].get("informational"), plain.problems, plain.omitted),
-                         (True, [], set()))
-        self.write_plugin("walls", {"module": "plugin", "extends": ["launch", "statusline"],
+        self.assertEqual((plain.plugins["walls"].get("informational"), plain.omitted), (None, {"walls"}))
+        self.assertIn("plugin walls was left out: it sets Claude settings", plain.problems[0])
+        self.write_plugin("walls", {"module": "plugin", "extends": ["launch", "statusline"], "api": "1.13",
+                                    "access": {"request": "act", "minimum": "observe"},
                                     "permissions": ["harness.claude"], "statusline": {"walls": {"claude": True}}},
                           {"plugin.py": (self.plugins_dir / "walls" / "plugin.py").read_text() + "\n# again\n"})
         loader.reset()
         self.assertEqual([item["name"] for item in self.plan().status_items], ["walls"])
-        refused = self.plan(base_environment={"WALLS": "0"})
-        self.assertEqual(refused.status_items, [])  # one left out shows no line
-        self.assertNotIn("informational", refused.plugins["walls"])
-        self.assertNotIn("added", refused.plugins["walls"])
-        self.assertEqual(refused.omitted, {"walls"})
+        config.set_grant(self.root, "walls", "observe")
+        held = self.plan()
+        self.assertEqual(held.status_items, [])  # one left out shows no line
+        self.assertNotIn("informational", held.plugins["walls"])
+        self.assertNotIn("added", held.plugins["walls"])
+        self.assertEqual(held.omitted, {"walls"})
         session = harness.SessionInfo(self.root, "a", "claude", "claude", plugins=record)
         self.assertEqual(session.native_settings, record["native_settings"])
         for damaged in (None, {}, {"native_settings": {"applied": "yes", "sha256": "x"}},

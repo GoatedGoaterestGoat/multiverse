@@ -109,8 +109,10 @@ composer closes it. A short caller wait may return process readiness while
 the runner keeps observing. Commands without screen observation keep the
 two-second startup window. The adapter must recognize the exact diagnostic
 from the owned pane. Core strips matching leading notices it printed.
-Under the launch lock, the runner records the replacement command and any
-changed plugin contributions before starting the replacement child.
+Under the launch lock, the runner records the replacement command before
+starting the replacement child. If the adapter proves an extension
+failure stopped Pi before input, the runner records the reason and keeps
+the waking message available for retry after the extension is fixed.
 
 ## How a message flows
 

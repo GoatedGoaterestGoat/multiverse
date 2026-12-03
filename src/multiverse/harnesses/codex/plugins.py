@@ -300,6 +300,16 @@ def _leaves(path, value):
 
 def _entry(name, directory, entry, *, bridge, cli, mode, user):
     fields = entry.fields
+    mcp_reason = None
+    if 'mcp_servers' in fields:
+        if mode != 'spawn':
+            mcp_reason = 'plugin MCP activation is supported on spawn only'
+        elif cli is not None and cli < MCP_VERSION:
+            mcp_reason = 'plugin MCP needs Codex ' + version_text(MCP_VERSION) + ' or newer'
+    if cli is None and not (mcp_reason and fields.keys() == {'mcp_servers'}):
+        raise harness.Unread('the Codex CLI version could not be read')
+    if cli is not None and cli < CONFIG_VERSION:
+        raise harness.Omit('the Codex CLI does not have verified plugin configuration support', failure=False)
     unknown = set(fields) - {'config', 'instructions', 'mcp_servers'}
     if unknown:
         raise ValueError('unsupported Codex entry fields: ' + ', '.join(sorted(unknown)))
@@ -307,10 +317,10 @@ def _entry(name, directory, entry, *, bridge, cli, mode, user):
     detail = {'entry': loaded.harnesses['codex'].index(entry), 'cli_version': version_text(cli),
               'daemon_version': None, 'mode': 'bridge' if bridge else 'plain',
               'state': 'prepared', 'config_keys': [], 'mcp_servers': [], 'suppressed': [], 'skipped': []}
-    if cli is None or cli < CONFIG_VERSION:
-        raise harness.Omit('the Codex CLI does not have verified plugin configuration support', failure=False)
     config = fields.get('config', {})
-    definitions = fields.get('mcp_servers', {})
+    definitions = {} if mcp_reason else fields.get('mcp_servers', {})
+    if mcp_reason:
+        detail['skipped'].append({'field': 'mcp_servers', 'reason': mcp_reason})
     if not isinstance(config, dict) or not isinstance(definitions, dict):
         raise ValueError('Codex config and mcp_servers must be objects')
     defaults = {}
@@ -340,11 +350,6 @@ def _entry(name, directory, entry, *, bridge, cli, mode, user):
         server = _server(definition, directory, loaded.permissions)
         if bridge and VOLATILE.intersection(server.get('env_vars', [])):
             raise ValueError('Shared Codex MCP servers cannot reference launch identity or attachment sockets')
-        reason = ('plugin MCP activation is supported on spawn only' if mode != 'spawn' else
-                  'plugin MCP needs Codex ' + version_text(MCP_VERSION) + ' or newer' if cli < MCP_VERSION else None)
-        if reason:
-            detail['skipped'].append({'field': prefix, 'reason': reason})
-            continue
         kept = [add(key, value, None) for key, value in _leaves(prefix, server)]
         if any(kept):
             detail['mcp_servers'].append(native_name)
@@ -369,15 +374,16 @@ def _entry(name, directory, entry, *, bridge, cli, mode, user):
     return CodexAddition(name, defaults, detail, text, _plugin_fingerprint(directory), entry)
 
 
+def _uses_daemon(item):
+    return item.text is not None or any(not key.startswith('tui.') for key in item.defaults)
+
+
 def _daemon_entry(item, daemon, *, final):
     """Qualify a retained entry for the daemon without reconsidering other offers."""
     detail = {**item.detail, 'daemon_version': version_text(daemon)}
     if not final:
         return replace(item, detail={**detail, 'awaiting_daemon_version': True})
-    if item.manifest_entry is None or detail['state'] == 'skipped':
-        return replace(item, detail=detail)
-    server_keys = [key for key in item.defaults if not key.startswith('tui.')]
-    if not server_keys and item.text is None:
+    if item.manifest_entry is None or not _uses_daemon(item):
         return replace(item, detail=detail)
     reason = ('the Codex daemon version could not be read' if daemon is None else
               item.manifest_entry.fits(daemon) or
@@ -418,9 +424,11 @@ def _size(additions):
 class CodexChecks(harness.LaunchChecks):
     """Validate each complete Codex offer before comparing it with other plugins."""
 
-    def __init__(self, context, flags, *, bridge, cli):
+    def __init__(self, context, flags, *, bridge, cli, connection_lost, connection_off):
         from .launch_flags import AUTH_ENV
         self.context, self.bridge, self.cli = context, bridge, cli
+        self.connection_lost = connection_lost
+        self.connection_off = connection_off
         self.reserved = AUTH_ENV | frozenset(flags['unset'])
         self.user = flags['config']
         self.tool_set = flags['shell'].get('set', {}) if bridge else {}
@@ -437,6 +445,10 @@ class CodexChecks(harness.LaunchChecks):
             try:
                 candidate = _entry(name, Path(plugin_dir).resolve(), entry, bridge=self.bridge,
                                    cli=self.cli, mode=self.context.mode, user=self.user)
+            except harness.Unread as error:
+                if harness._person_chose(harness.universe_of(self.context.values.get('agent_dir')), name):
+                    raise
+                raise harness.Omit(str(error), failure=False) from None
             except (OSError, ValueError, TypeError, UnicodeError, OverflowError) as error:
                 entries.append(CodexAddition(name, {}, {'state': 'skipped', 'reason': str(error)}, None, ''))
                 raise harness.Omit(str(error)) from None
@@ -503,7 +515,8 @@ class Prepared:
         return replace(command, argv=tuple(argv), environment=self.plan.environment, plugins=self.plan.record())
 
 
-def prepare(context, command, *, flags, cli, bridge=False, daemon=None, final=False, harness_name='codex'):
+def prepare(context, command, *, flags, cli, bridge=False, daemon=None, final=False, harness_name='codex',
+            connection_lost=None, connection_off=None):
     """Plan the selected mode early, then apply daemon-specific checks to the saved answers."""
     daemon = tuple(daemon) if (isinstance(daemon, (tuple, list)) and len(daemon) == 3
                               and all(type(v) is int and v >= 0 for v in daemon)) else None
@@ -511,10 +524,11 @@ def prepare(context, command, *, flags, cli, bridge=False, daemon=None, final=Fa
     # Budget before starting the daemon. A contribution whose version range
     # will exclude it at the actual greeting still counts in this first pass.
     # The connected pass can remove effects but never admits another offer.
-    key = ('codex-plugin-plan', context.mode, bridge, cli, harness_name,
+    key = ('codex-plugin-plan', context.mode, bridge, cli, harness_name, connection_lost, connection_off,
            json.dumps(flags['config'], sort_keys=True), tuple(sorted(command.environment.items())))
     if key not in cache:
-        checks = CodexChecks(context, flags, bridge=bridge, cli=cli)
+        checks = CodexChecks(context, flags, bridge=bridge, cli=cli, connection_lost=connection_lost,
+                             connection_off=connection_off)
         if harness.universe_of(context.values.get('agent_dir')) is None:
             plan = harness.LaunchPlan(environment=dict(command.environment))
         else:
@@ -530,6 +544,13 @@ def prepare(context, command, *, flags, cli, bridge=False, daemon=None, final=Fa
                                   f'Contributors are {names}.')
         cache[key] = plan, checks.details, checks.offers
     plan, details, offers = deepcopy(cache[key])
+    if bridge and final and daemon is None:
+        root = harness.universe_of(context.values.get('agent_dir'))
+        for name in {entry.name for entry in plan.codex if _uses_daemon(entry)}:
+            if harness._person_chose(root, name):
+                plan.skip(name, 'the Codex daemon version could not be read')
+                plan.unread[name] = 'Codex daemon'
+        harness.refuse_broken(plan, root)
     accepted = {id(entry) for entry in plan.codex}
     contributions = []
     daemon_omitted = False

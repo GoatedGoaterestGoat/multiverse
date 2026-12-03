@@ -5395,13 +5395,13 @@ class AgyAdapterUnitTest(BaseTest):
 
 
 class AgyPluginLaunchTest(BaseTest):
-    """Plugin Step-2 --add-dir rejection, reserved unset_env, order-independent peer conflicts and final-env checks."""
+    """Plugin --add-dir rejection, reserved unset_env, peer conflicts, lost connection and final-env checks."""
 
     def test_plugin_step2_path_rejection_reserved_unsets_and_peer_disagreement(self):
-        """Unsuitable plugin --add-dir paths must omit the plugin in Step 2 (never in added, stripped from AGENTS.md,
-        without hurting peers); explicit unset_env blocks plugins while default NO_COLOR does not; conflicting peer
-        plugins are both omitted regardless of name order; accepted plugin GEMINI_API_KEY reaches account_models."""
-        from multiverse.plugins import testing as plugin_testing
+        """Unsuitable plugin --add-dir paths, explicit unset_env conflicts, and disagreeing peers must each refuse the
+        launch (BrokenPlugins, never starting tmux, naming every offending plugin regardless of order); default
+        NO_COLOR must not block plugins, and accepted plugin GEMINI_API_KEY must reach account_models."""
+        from multiverse.plugins import harness as plugin_harness, testing as plugin_testing
 
         # Use PluginTestCase's harness setup inside a clean temporary universe.
         class _Env(plugin_testing.PluginTestCase):
@@ -5442,7 +5442,7 @@ class AgyPluginLaunchTest(BaseTest):
             'module': 'plugin', 'extends': ['bootstrap'], 'permissions': ['harness.agy'],
             'harnesses': {'agy': [{'dir': 'agy'}]},
         }, {'plugin.py': 'def register(mv): mv.bootstrap.line("BROAD_DIR_BOOTSTRAP_MARKER")\n'})
-        (broad_plug / 'agy').symlink_to(Path('/tmp'))
+        (broad_plug / 'agy').symlink_to(Path('/usr'))
         pt.enable('broad-dir-plug')
 
         pt.write_plugin('nocolor-plug', {
@@ -5472,9 +5472,47 @@ class AgyPluginLaunchTest(BaseTest):
                 patch.object(lifecycle, 'observe', return_value={'live': 'dormant'}), \
                 patch('multiverse.terminal.recovery.observe', return_value=('', None)), \
                 patch.object(agy, 'account_models', side_effect=fake_account_models):
-            # 1. Bad/broad --add-dir omitted in Step 2 (not in added, stripped from AGENTS.md), good peer kept,
-            #    default NO_COLOR does NOT block nocolor-plug, and plugin GEMINI_API_KEY reaches account_models!
+            # 1. Bad/broad --add-dir plugins refuse the launch together without starting tmux.
             write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_agy)}})
+            with self.assertRaises(ValueError) as bad_err:
+                lifecycle.start(
+                    pt.root, name='plug-bad', task='hi', harness='agy', model='gemini-4-argon',
+                    socket_path=str(pt.work / 'p.sock'),
+                )
+            bad_msg = str(bad_err.exception)
+            self.assertIn('bad-dir-plug', bad_msg)
+            self.assertIn('broad-dir-plug', bad_msg)
+            self.assertNotIn('good-dir-plug', bad_msg)
+            self.assertNotIn('nocolor-plug', bad_msg)
+            self.assertIn('protected credential or home root', bad_msg)
+            self.assertIn('too broad a filesystem root', bad_msg)
+            self.assertIn('plugins disable bad-dir-plug', bad_msg)
+            self.assertIn('plugins disable broad-dir-plug', bad_msg)
+            self.assertIn('Saved input:', bad_msg)
+            backend.create.assert_not_called()
+
+            # Direct adapter spawn raises BrokenPlugins with structured .broken and .clashes.
+            direct_agent_dir = pt.root / 'state' / 'agents' / 'direct-bad-agent'
+            direct_launch_dir = direct_agent_dir / 'launches' / 'l-bad'
+            direct_launch_dir.mkdir(parents=True, exist_ok=True)
+            direct_values = {
+                'name': 'plug-bad', 'agent_id': direct_agent_dir.name, 'session_id': '', 'bootstrap': 'b',
+                'bootstrap_json': '"b"', 'task': 'hi', 'agent_dir': str(direct_agent_dir),
+                'launch_dir': str(direct_launch_dir),
+                'harness_dir': str(pt.root / 'harnesses' / 'agy'),
+                'session_file': '', 'bootstrap_file': str(direct_launch_dir / 'AGENTS.md'),
+                'task_file': '', 'workspace': str(pt.work), 'model': 'gemini-4-argon',
+                'control_socket': str(pt.work / 'p.sock'),
+            }
+            with self.assertRaises(plugin_harness.BrokenPlugins) as direct_err:
+                harnesses.load(pt.root, 'agy').spawn(LaunchContext('spawn', direct_values))
+            self.assertEqual(set(direct_err.exception.broken), {'bad-dir-plug', 'broad-dir-plug'})
+            self.assertEqual(direct_err.exception.clashes, [])
+
+            # 2. Once those broken plugins are disabled, good-dir-plug and nocolor-plug launch cleanly;
+            #    default NO_COLOR does NOT block nocolor-plug, and plugin GEMINI_API_KEY reaches account_models.
+            pt.enable('bad-dir-plug', on=False)
+            pt.enable('broad-dir-plug', on=False)
             started = lifecycle.start(
                 pt.root, name='plug-ok', task='hi', harness='agy', model='gemini-4-argon',
                 socket_path=str(pt.work / 'p.sock'),
@@ -5489,38 +5527,33 @@ class AgyPluginLaunchTest(BaseTest):
             self.assertIn('agy_add_dirs', plug_rec['good-dir-plug']['added'])
             self.assertIn(str(good_dir.resolve()), req['argv'])
             self.assertIn('GOOD_BOOTSTRAP_MARKER', agents_md)
-
-            for bad_name, marker in (('bad-dir-plug', 'BAD_DIR_BOOTSTRAP_MARKER'), ('broad-dir-plug', 'BROAD_DIR_BOOTSTRAP_MARKER')):
-                self.assertEqual(plug_rec[bad_name]['state'], 'skipped')
-                self.assertNotIn('added', plug_rec[bad_name])
-                self.assertNotIn(marker, agents_md)
-                self.assertTrue(any(bad_name in p for p in started['runtime']['plugins'].get('problems', ())))
             self.assertNotIn(str(ssh_dir.resolve()), req['argv'])
-            self.assertNotIn(str(Path('/tmp').resolve()), req['argv'])
+            self.assertNotIn(str(Path('/usr').resolve()), req['argv'])
 
             self.assertEqual(plug_rec['nocolor-plug']['state'], 'loaded')
             self.assertIn('NOCOLOR_BOOTSTRAP_MARKER', agents_md)
             self.assertEqual(req['env'].get('NO_COLOR'), '1')
             self.assertEqual(seen_api_keys[-1], 'plugin-key')
 
-            # 2. Explicit settings.unset_env=["NO_COLOR"] omits nocolor-plug in Step 2 and strips its bootstrap!
+            # 3. Explicit settings.unset_env=["NO_COLOR"] refuses the launch naming nocolor-plug.
+            backend.create.reset_mock()
             write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {
                 'executable': str(fake_agy), 'unset_env': ['NO_COLOR'],
             }})
-            started2 = lifecycle.start(
-                pt.root, name='plug-reserved', task='hi', harness='agy', model='gemini-4-neon',
-                socket_path=str(pt.work / 'p.sock'),
-            )
-            launch_dir2 = agents.directory(pt.root, started2['id']) / 'launches' / started2['runtime']['launch_id']
-            plug_rec2 = started2['runtime']['plugins']['plugins']
-            self.assertEqual(plug_rec2['nocolor-plug']['state'], 'skipped')
-            self.assertIn('removes NO_COLOR', plug_rec2['nocolor-plug']['reason'])
-            self.assertNotIn('NOCOLOR_BOOTSTRAP_MARKER', (launch_dir2 / 'AGENTS.md').read_text())
+            with self.assertRaises(ValueError) as reserved_err:
+                lifecycle.start(
+                    pt.root, name='plug-reserved', task='hi', harness='agy', model='gemini-4-neon',
+                    socket_path=str(pt.work / 'p.sock'),
+                )
+            self.assertIn('Plugin nocolor-plug', str(reserved_err.exception))
+            self.assertIn('removes NO_COLOR', str(reserved_err.exception))
+            backend.create.assert_not_called()
 
-            # 3. Order-independent pairwise disagreement: two conflicting plugins are BOTH omitted whole (and stripped
-            #    from AGENTS.md) regardless of naming order, while good-dir-plug stays applied!
+            # 4. Order-independent pairwise disagreement refuses the launch naming both plugins regardless of order.
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_agy)}})
             for first_name, second_name in (('aaa-clash', 'zzz-clash'), ('zzz-clash-2', 'aaa-clash-2')):
                 with self.subTest(pair=(first_name, second_name)):
+                    backend.create.reset_mock()
                     pt.write_plugin(first_name, {
                         'module': 'plugin', 'extends': ['launch', 'bootstrap'], 'permissions': ['harness.agy'],
                     }, {'plugin.py': (
@@ -5541,22 +5574,145 @@ class AgyPluginLaunchTest(BaseTest):
                     )})
                     pt.enable(first_name)
                     pt.enable(second_name)
-                    res = lifecycle.start(
-                        pt.root, name=f'clash-{first_name}', task='hi', harness='agy', model='gemini-4-neon',
-                        socket_path=str(pt.work / 'p.sock'),
-                    )
-                    ldir = agents.directory(pt.root, res['id']) / 'launches' / res['runtime']['launch_id']
-                    rec = res['runtime']['plugins']['plugins']
-                    md = (ldir / 'AGENTS.md').read_text()
-                    self.assertEqual(rec[first_name]['state'], 'skipped')
-                    self.assertEqual(rec[second_name]['state'], 'skipped')
-                    self.assertNotIn(f'BOOT_{first_name}', md)
-                    self.assertNotIn(f'BOOT_{second_name}', md)
-                    self.assertEqual(rec['good-dir-plug']['state'], 'loaded')
-                    self.assertIn('GOOD_BOOTSTRAP_MARKER', md)
-                    self.assertNotIn('SHARED_CONFLICT', read(ldir / 'request.json')['env'])
+                    with self.assertRaises(ValueError) as clash_err:
+                        lifecycle.start(
+                            pt.root, name=f'clash-{first_name}', task='hi', harness='agy', model='gemini-4-neon',
+                            socket_path=str(pt.work / 'p.sock'),
+                        )
+                    ordered = tuple(sorted((first_name, second_name)))
+                    self.assertIn(f'Plugins {ordered[0]} and {ordered[1]}', str(clash_err.exception))
+                    self.assertIn('SHARED_CONFLICT', str(clash_err.exception))
+                    backend.create.assert_not_called()
                     pt.enable(first_name, on=False)
                     pt.enable(second_name, on=False)
+
+    def test_plugin_lost_connection_refuses_auto_fallback_but_allows_explicit_plain(self):
+        """When auto inbox_bridge falls back to plain (older agy or damaged personal settings), a person-enabled
+        needs_bridge plugin must refuse the launch naming the fallback reason; explicit inbox_bridge false must start
+        plain noting the skipped plugin in the launch's problems, and an unreadable agy version must refuse a
+        version-bounded plugin."""
+        from multiverse.plugins import harness as plugin_harness, testing as plugin_testing
+
+        class _Env(plugin_testing.PluginTestCase):
+            bundled = False
+            def runTest(self):
+                pass
+
+        pt = _Env()
+        pt.setUp()
+        self.addCleanup(pt.tearDown)
+
+        home = pt.home
+        agy_dir = home / '.gemini' / 'antigravity-cli'
+        agy_dir.mkdir(parents=True, exist_ok=True)
+        trusted_json = json.dumps({'trustedWorkspaces': [os.path.realpath(pt.root.parent)]})
+        (agy_dir / 'settings.json').write_text(trusted_json)
+
+        good_agy = pt.work / 'good-agy'
+        good_agy.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.5.22"; exit 0; fi\nexit 0\n')
+        good_agy.chmod(0o755)
+        old_agy = pt.work / 'old-agy'
+        old_agy.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.5.15"; exit 0; fi\nexit 0\n')
+        old_agy.chmod(0o755)
+        unreadable_agy = pt.work / 'unreadable-agy'
+        unreadable_agy.write_text('#!/bin/sh\nexit 1\n')
+        unreadable_agy.chmod(0o755)
+
+        bridge_plug = pt.write_plugin('bridge-only-plug', {
+            'permissions': ['harness.agy'],
+            'harnesses': {'agy': [{'dir': 'agy', 'needs_bridge': True}]},
+        })
+        (bridge_plug / 'agy').mkdir()
+        pt.enable('bridge-only-plug')
+
+        plain_plug = pt.write_plugin('plain-plug', {
+            'permissions': ['harness.agy'],
+            'harnesses': {'agy': [{'dir': 'agy'}]},
+        })
+        (plain_plug / 'agy').mkdir()
+        pt.enable('plain-plug')
+
+        harness_path = pt.root / 'harnesses' / 'agy' / 'harness.json'
+        backend = Mock()
+        backend.create.return_value = {'socket': str(pt.work / 'p.sock'), 'session': '$1', 'pane': '%1'}
+
+        with patch.object(lifecycle, 'Tmux', return_value=backend), \
+                patch.object(lifecycle, 'observe', return_value={'live': 'dormant'}), \
+                patch('multiverse.terminal.recovery.observe', return_value=('', None)), \
+                patch.object(agy, 'account_models', return_value=('gemini-4-neon-high',)):
+            # 1. Auto fallback because agy is older than MIN_BRIDGE_VERSION refuses for bridge-only-plug.
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(old_agy)}})
+            with self.assertRaises(ValueError) as old_err:
+                lifecycle.start(
+                    pt.root, name='lost-old', task='hi', harness='agy', model='gemini-4-neon',
+                    socket_path=str(pt.work / 'p.sock'),
+                )
+            old_msg = str(old_err.exception)
+            self.assertIn('Plugin bridge-only-plug', old_msg)
+            self.assertNotIn('plain-plug', old_msg)
+            self.assertIn('live connection', old_msg)
+            self.assertIn('1.5.15', old_msg)
+            self.assertIn('Saved input:', old_msg)
+            backend.create.assert_not_called()
+
+            # 2. Auto fallback because personal settings.json is damaged refuses for bridge-only-plug.
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(good_agy)}})
+            (agy_dir / 'settings.json').write_text('{')
+            with self.assertRaises(ValueError) as bad_cfg_err:
+                lifecycle.start(
+                    pt.root, name='lost-cfg', harness='agy', model='gemini-4-neon',
+                    socket_path=str(pt.work / 'p.sock'),
+                )
+            cfg_msg = str(bad_cfg_err.exception)
+            self.assertIn('Plugin bridge-only-plug', cfg_msg)
+            self.assertIn('live connection', cfg_msg)
+            self.assertIn('settings.json', cfg_msg)
+            backend.create.assert_not_called()
+            (agy_dir / 'settings.json').write_text(trusted_json)
+
+            # 3. Explicit inbox_bridge: false starts plain and notes bridge-only-plug in the launch's problems.
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {
+                'executable': str(old_agy), 'inbox_bridge': False,
+            }})
+            explicit_plain = lifecycle.start(
+                pt.root, name='explicit-plain', task='hi', harness='agy', model='gemini-4-neon',
+                socket_path=str(pt.work / 'p.sock'),
+            )
+            self.assertEqual(explicit_plain['runtime']['native_mode']['mode'], 'plain')
+            plug_rec = explicit_plain['runtime']['plugins']['plugins']
+            self.assertEqual(plug_rec['bridge-only-plug']['state'], 'skipped')
+            self.assertTrue(any('bridge-only-plug' in p and 'bridge' in p
+                                for p in explicit_plain['runtime']['plugins'].get('problems', ())))
+            self.assertEqual(plug_rec['plain-plug']['state'], 'loaded')
+
+            # 4. Auto fallback still succeeds once bridge-only-plug is disabled.
+            pt.enable('bridge-only-plug', on=False)
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(old_agy)}})
+            auto_plain = lifecycle.start(
+                pt.root, name='auto-plain', task='hi', harness='agy', model='gemini-4-neon',
+                socket_path=str(pt.work / 'p.sock'),
+            )
+            self.assertEqual(auto_plain['runtime']['native_mode']['mode'], 'plain')
+            self.assertIn('1.5.15', auto_plain['runtime']['native_mode']['fallback_reason'])
+            self.assertEqual(auto_plain['runtime']['plugins']['plugins']['plain-plug']['state'], 'loaded')
+
+            # 5. Unreadable agy version refuses when an enabled plugin declares version bounds.
+            backend.create.reset_mock()
+            bounded_plug = pt.write_plugin('bounded-plug', {
+                'permissions': ['harness.agy'],
+                'harnesses': {'agy': [{'dir': 'agy', 'min_version': '1.5.20'}]},
+            })
+            (bounded_plug / 'agy').mkdir()
+            pt.enable('bounded-plug')
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(unreadable_agy)}})
+            with self.assertRaises(ValueError) as ver_err:
+                lifecycle.start(
+                    pt.root, name='ver-unknown', task='hi', harness='agy', model='gemini-4-neon',
+                    socket_path=str(pt.work / 'p.sock'),
+                )
+            self.assertIn('could not read the version', str(ver_err.exception))
+            self.assertIn('bounded-plug', str(ver_err.exception))
+            backend.create.assert_not_called()
 
 
 class AgyTmuxLaunchTest(TerminalBase):

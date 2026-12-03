@@ -347,13 +347,17 @@ class Capability:
 class Launch(_Points):
     def contribute(self, family, function=None):
         """function(LaunchInfo) -> Contribution or None, for every launch of a `family` harness
-        (claude, codex, pi or agy) in universes where the plugin is on. It runs in the process that
+        (claude, codex, pi or agy) in universes where the plugin is on. From 1.23 the manifest must name that
+        harness when it names any (the permission "harness.FAMILY"). It runs in the process that
         launches, within 2 s; it may not set MV2_* variables. Usable as a decorator factory."""
         if function is None:
             return lambda decorated: self.contribute(family, decorated)
         registrations = self._allow("launch")
         if family not in manifest.FAMILIES or not callable(function):
             raise Error(f"contribute(family, function): family is {', '.join(manifest.FAMILIES)}")
+        if not self._loaded.manifest.launches(family):
+            raise Error(f"contribute({family!r}, ...): the manifest doesn't name {family}; add the permission "
+                        f"\"harness.{family}\"")
         registrations.launch.setdefault(family, []).append(function)
         return function
 

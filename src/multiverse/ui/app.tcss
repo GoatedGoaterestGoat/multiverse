@@ -113,3 +113,4 @@ ColumnsScreen .cerror { height: auto; color: $mv-red; }
 #inspect-prompt { height: auto; max-height: 8; display: none; }
 .drawer #inspect-prompt { max-height: 3; }
 .view-error { height: auto; color: $mv-red; padding: 0 1; }
+ChoiceScreen #dialog-title { width: 100%; height: auto; }

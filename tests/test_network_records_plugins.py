@@ -69,7 +69,7 @@ class NetworkPluginRecordsTest(PluginTestCase):
             (journal / "seq", "10\n", lambda: events._counter(journal), 10, None),
         ]
         descriptor_reads = {directory / "properties.json", journal / events.ID, journal / "seq",
-                            trust.user_directory() / trust.FILE}
+                            trust.user_directory() / trust.FILE, config.path(self.root)}
         for path, value, read, recovered, absent in cases:
             with self.subTest(path=path.name):
                 method = "os.open" if path in descriptor_reads else "read_text"
@@ -98,7 +98,7 @@ class NetworkPluginRecordsTest(PluginTestCase):
         for edit in (lambda: config.set_enabled(self.root, "listener", True),
                      lambda: config.set_grant(self.root, "listener", "observe")):
             store.write(path, original)
-            with self.missing(path):
+            with self.missing(path, method="os.open"):
                 edit()
             saved = store.read(path)
             self.assertFalse(saved["enabled"]["saved"])
@@ -108,7 +108,7 @@ class NetworkPluginRecordsTest(PluginTestCase):
             edit()
             self.assertTrue(config.load(self.root).exists)
         store.write(path, original)
-        with self.missing(path, code=errno.EACCES) as calls:
+        with self.missing(path, method="os.open", code=errno.EACCES) as calls:
             loaded = config.load(self.root)
         self.assertEqual(len(calls), 1)
         self.assertTrue(loaded.problem)
@@ -158,7 +158,7 @@ class NetworkPluginRecordsTest(PluginTestCase):
     def test_settings_migration_probes_keep_existing_settings_authoritative(self):
         """A settings replacement must not make migration planning select an obsolete legacy file."""
         spec = self.settings_manifest()
-        found = SimpleNamespace(name=spec.name, manifest=spec, state="off", on=False, set_aside=())
+        found = SimpleNamespace(name=spec.name, manifest=spec, state="off", on=False)
         path = settings.path(self.root, spec.name)
         (self.root / "old.json").write_text("{}")
         read_cases = [
@@ -388,7 +388,7 @@ class NetworkPluginRecordsTest(PluginTestCase):
         """Only owned replacement gaps qualify; corrupt records, denied reads and arbitrary plugin files stay immediate."""
         path = config.path(self.root)
         path.write_text("{")
-        with mock.patch.object(Path, "read_text", autospec=True, return_value="{") as read:
+        with mock.patch.object(config, "_text", wraps=config._text) as read:
             self.assertTrue(config.load(self.root).problem)
         self.assertEqual(read.call_count, 1)
         path = self.work / "plugin-data.json"

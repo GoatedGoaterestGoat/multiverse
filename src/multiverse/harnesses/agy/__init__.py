@@ -1527,7 +1527,7 @@ def _agy_plugin_dir_problem(
 
 
 class _AgyLaunchChecks(plugin_harness.LaunchChecks):
-    """Step-2 plugin checks for Antigravity launches: reserved harness unsets and `--add-dir` path safety."""
+    """Launch plugin checks for Antigravity: reserved harness unsets, `--add-dir` path safety and lost-connection state."""
 
     def __init__(
         self,
@@ -1535,10 +1535,12 @@ class _AgyLaunchChecks(plugin_harness.LaunchChecks):
         home_dir: Path | None,
         extra_sensitive: Sequence[Path] | None,
         reserved: frozenset[str],
+        connection_lost: str | None = None,
     ):
         self.home_dir = home_dir
         self.extra_sensitive = extra_sensitive
         self.reserved = reserved
+        self.connection_lost = connection_lost
 
     def check(self, offer):
         if not offer.agy_add_dirs:
@@ -1941,7 +1943,17 @@ class AgyAdapter(ConfiguredAdapter):
             if isinstance(getattr(self, 'settings', None), Mapping)
             else frozenset()
         )
-        checks = _AgyLaunchChecks(home_dir=home_dir, extra_sensitive=extra_sensitive, reserved=explicit_unset)
+        connection_lost = (
+            (problem or 'Antigravity live connection is unavailable')
+            if (not bridge and policy != 'plain')
+            else None
+        )
+        checks = _AgyLaunchChecks(
+            home_dir=home_dir,
+            extra_sensitive=extra_sensitive,
+            reserved=explicit_unset,
+            connection_lost=connection_lost,
+        )
         plan = plugin_harness.plan_for(
             context, 'agy', self.name,
             version=lambda: agy_version(argv[0], path=exe_path),

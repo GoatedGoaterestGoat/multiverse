@@ -18,7 +18,7 @@ EFFECTS: Mapping[str, Effect] = {
         'agent_identity_policy', 'agent_identity_problem', 'allow_recorded_launch',
         'attachment_ready', 'attachment_recovery', 'retained_usage', 'navigation_target',
         'connection_problem', 'status_watch', 'supports_launch_refusal',
-        'launch_started', 'launch_refusal', 'launch_prompt', 'startup_retryable', 'startup_replacement', 'workspace_trust',
+        'launch_started', 'launch_refusal', 'launch_prompt', 'startup_retryable', 'startup_failure', 'workspace_trust',
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
@@ -171,25 +171,19 @@ class AgentIdentitySpec:
 
 @dataclass(frozen=True)
 class StartupRetrySpec:
-    """One replacement after a proved, exited pre-start native refusal.
-
-    With only argv, startup_retryable must identify the exact native error.
-    With data, startup_replacement can also remove the failing contributions.
-    Core owns the launch selection and publishes the conditional notices.
-    """
+    """One replacement after startup_retryable identifies a native refusal."""
     argv: tuple[str, ...]
     notices: tuple[str, ...] = ()
-    data: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
-class StartupReplacement:
-    """A prepared retry for this same local launch. No service or identity changes."""
-    argv: tuple[str, ...]
-    remove_environment: tuple[str, ...]
-    plugins: Mapping[str, Any]
-    launch_files: Mapping[str, str]
-    notices: tuple[str, ...] = ()
+class WeakenedLimit:
+    """A person's effective native input weakens a limit supplied by this plugin."""
+    plugin: str
+    what: str
+    by: str
+    fingerprint: str
+    keep: str
 
 
 @dataclass(frozen=True)
@@ -211,6 +205,8 @@ class CommandSpec:
     # Presentation for this selected candidate, including a late plain fallback.
     notices: tuple[str, ...] = ()
     startup_retry: StartupRetrySpec | None = None
+    # Evidence for startup_failure to diagnose an exit before any input.
+    startup_failure: Mapping[str, Any] | None = None
     # Relative paths and UTF-8 contents core writes into launches/<launch_id>/ (0600); never outside it.
     launch_files: Mapping[str, str] = field(default_factory=dict)
     # Relative paths inside launches/<launch_id>/ that core unlinks when this launch ends or fails before release.
@@ -225,7 +221,8 @@ class CommandSpec:
     proved_plugins: tuple[str, ...] = ()
     # Reasons an adapter could not prove a plugin in this exact candidate.
     plugin_proof_problems: Mapping[str, str] = field(default_factory=dict)
-    # Core keeps the reason it removed a fallback, for use only if fallback is needed.
+    weakened_limits: tuple[WeakenedLimit, ...] = ()
+    # Why an unavailable fallback cannot start, for use only if fallback is needed.
     fallback_refusal: str | None = None
 
 

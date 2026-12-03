@@ -234,6 +234,41 @@ class ModelPickerTests(PickerCase):
                 await pilot.press("escape")
 
 
+    async def test_a_failed_start_is_readable_over_the_open_menu(self):
+        """The menu never covers the reason a start failed; a break goes unnoticed because the reason is still in a
+        wide terminal, and only a person with a narrow one can't read it (BUG-DASHBOARD-031)."""
+        reason = " ".join(f"word{number:02d}" for number in range(40))  # about as many rows as a real refusal
+        for field, presses, size, reopen in (("harness", (), (40, 30), "key"), ("model", ("tab",), (40, 30), "key"),
+                                             ("model", ("tab",), (40, 30), "paste"),
+                                             ("model", ("tab",), (120, 36), "click")):
+            with self.subTest(field=field, size=size, reopen=reopen):
+                self.app = MultiverseApp(self.backend.root, self.backend, refresh_interval=0)
+                async with self.app.run_test(size=size, notifications=True) as pilot:
+                    await self.settle(pilot)
+                    await self.start(pilot, "claude")
+                    await pilot.press(*presses)
+                    await self.until(pilot, lambda: not self.app.draft.reading() and self.menu(), "the menu")
+                    with patch.object(self.backend, "spawn", side_effect=OSError(reason)):
+                        await pilot.press("enter")
+                        await self.until(pilot, lambda: self.app.screen.query("Toast"), "the reason")
+                        await self.settle(pilot)
+                    toast = self.app.screen.query("Toast").first().region
+                    drawn = [strip.crop(toast.x + 1, toast.right).text
+                             for strip in self.app.screen._compositor.render_strips()[max(0, toast.y):toast.bottom]]
+                    self.assertIn(reason, " ".join(" ".join(drawn).split()))
+                    self.assertEqual(self.app.draft.active, field)
+                    self.assertEqual(self.menu(), [])
+                    if reopen == "key":
+                        await pilot.press("down")
+                    elif reopen == "paste":
+                        self.app.query_one("#agents").post_message(events.Paste("opus"))
+                    else:
+                        table = self.app.query_one("#agents")
+                        x = table.ordered_columns[0].width + table.cell_padding * 2 + 1
+                        row = list(table.rows).index(self.app.draft.key)
+                        await pilot.click("#agents", offset=(x, table.header_height + row - int(table.scroll_y)))
+                    await self.until(pilot, self.menu, "the menu again")
+
 
 class SetModelTests(PickerCase):
     async def test_e_saves_the_model_and_effort_picked_in_the_agents_own_row(self):

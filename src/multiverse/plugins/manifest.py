@@ -41,6 +41,7 @@ CORE_EVENTS = ("agent.created", "agent.launched", "agent.ready", "agent.status",
                "prompt.closed", "agent.prompt", "turn.started", "turn.joined", "turn.ended")
 EVENT_PATTERN = re.compile(r"(\*|[a-z][a-z0-9-]*\.(\*|[a-z][a-z0-9_-]*))")
 FAMILIES = ("claude", "codex", "pi", "agy")
+NAMED_LAUNCHES = (1, 23)  # from this API, launch code adds only to the harnesses its manifest names, when it names any
 # Status-line items core draws itself (Claude's line and the tmux bar); a plugin's item takes another name.
 CORE_ITEMS = frozenset({"agent", "harness", "status", "phase", "summary", "inbox", "context"})
 # Core items added after 1.8, which keeps 1.x manifests valid: a plugin's item with one of these names
@@ -162,12 +163,16 @@ class Manifest:
 
     def launches(self, family):
         """Whether this plugin may add to a launch of this harness, told from the manifest alone: by what it ships for
-        it, or by code that extends `launch`, for the harnesses it names (every one, when it names none)."""
-        if self.harnesses.get(family):
-            return True
-        named = {*self.harnesses, *(name.removeprefix("harness.") for name in self.permissions
-                                    if name.startswith("harness."))}
-        return "launch" in self.extends and (family in named or not named)
+        it, or by code that extends `launch`, for the harnesses it names. One that names none, or was written before
+        1.23, may add to any."""
+        return bool(self.harnesses.get(family)) or (
+            "launch" in self.extends and (self.api < NAMED_LAUNCHES or not self.named or family in self.named))
+
+    @property
+    def named(self):
+        """The harnesses this plugin names: the ones it ships files for or asks permission for."""
+        return {*self.harnesses, *(name.removeprefix("harness.") for name in self.permissions
+                                   if name.startswith("harness."))}
 
     def permitted(self, permission):
         """Whether the manifest asks for `permission`: listed, or, for one with "access" and no "permissions",

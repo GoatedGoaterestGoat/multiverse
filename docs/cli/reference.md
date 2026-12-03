@@ -134,7 +134,7 @@ mv2 command name ...
 Launch an agent in a tagged tmux pane.
 
 ```sh
-mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] [--model MODEL] [--effort EFFORT] [--wait] [--wait-timeout WAIT_TIMEOUT] [--json]
+mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] [--model MODEL] [--effort EFFORT] [--wait] [--wait-timeout WAIT_TIMEOUT] [--accept-weaker-limits] [--json]
 ```
 
 | Argument | Value | Description | Default |
@@ -147,6 +147,7 @@ mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] 
 | `--effort` | `EFFORT` | Effort for this agent only, from its model's allowed levels; default leaves it unset when permitted |  |
 | `--wait` |  | Wait until the launch is ready or failed |  |
 | `--wait-timeout` | `WAIT_TIMEOUT` | Readiness limit with --wait, in seconds | `60` |
+| `--accept-weaker-limits` |  | Accept weaker required-plugin limits once. Has no effect on agent, plugin or message launches, including wakes |  |
 | `--json` |  | Print the full launch record as JSON |  |
 
 Use at most one of `--task`, `--task-file`.
@@ -156,7 +157,7 @@ Use at most one of `--task`, `--task-file`.
 Resume an agent, or explicitly recover its missing native conversation.
 
 ```sh
-mv2 resume [--model MODEL] [--effort EFFORT] [--start-fresh] [--wait] [--wait-timeout WAIT_TIMEOUT] [--json] agent
+mv2 resume [--model MODEL] [--effort EFFORT] [--start-fresh] [--wait] [--wait-timeout WAIT_TIMEOUT] [--accept-weaker-limits] [--json] agent
 ```
 
 | Argument | Value | Description | Default |
@@ -167,6 +168,7 @@ mv2 resume [--model MODEL] [--effort EFFORT] [--start-fresh] [--wait] [--wait-ti
 | `--start-fresh` |  | Recover a missing conversation with a new one, only after every candidate storage proves it absent |  |
 | `--wait` |  | Wait until the launch is ready or failed |  |
 | `--wait-timeout` | `WAIT_TIMEOUT` | Readiness limit with --wait, in seconds | `60` |
+| `--accept-weaker-limits` |  | Accept weaker required-plugin limits once. Has no effect on agent, plugin or message launches, including wakes |  |
 | `--json` |  | Print the full launch record as JSON |  |
 
 ## stop

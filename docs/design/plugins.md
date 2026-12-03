@@ -135,9 +135,12 @@ Each universe and subverse may have a `plugins.json` at its root:
   `compaction.json`) turns nothing on and is never read as settings. It is
   converted on first use (below), which writes the switch into `plugins.json`
   where that file had it on.
-- A `plugins.json` naming a plugin that is not installed is not an error for
-  launches: they go on without it, and `mv2 plugins` and `doctor` say it is
-  missing and how to get it.
+- A plugin that is on and not installed refuses the launches it would be in, and
+  `mv2 plugins` and `doctor` say it is missing and how to get it.
+- A `plugins.json` that is there and can't be used refuses every launch in its
+  universe and in those below it, whose required plugins it may name (the user's
+  decision of 2026-12-02; before, they started with every plugin off). mv2 never
+  rewrites such a file. A missing one means the defaults.
 - There is no live inheritance, the same rule as settings and views. A
   subverse made from a template gets the template's `plugins.json`. Otherwise
   it has its own file or the defaults.
@@ -676,16 +679,17 @@ plugin (1.13).
   agents' messages. A plugin that wants its message to wait sends it
   inbox-only. 1.23 makes one to messages: in `inbox()` and `history()`, a sender
   that isn't an agent has no `universe` (before, a person's could name one), as
-  `agent.message(id)` has it. 1.23 makes five to launch contributions. Two
-  plugins that want different values are both left out of the launch (before, the first by name
-  stayed): the user's decision of 2026-12-01. A Claude settings list mv2 doesn't
+  `agent.message(id)` has it. 1.23 makes six to launch contributions. A plugin that
+  is on and should be in a launch, but can't be, refuses it (before, it was left
+  out and the launch went on): the user's decision of 2026-12-02. So do two plugins
+  that want different values (before, the first by name stayed). A Claude settings list mv2 doesn't
   know to be joinable must be equal (before, every list was joined), and more
   variables are protected (what mv2 removes because it belongs to the session
   that started it, mv2's own switches, and all of these inside
   `claude_settings.env` too): both from the launch design the user approved on
   2026-12-02. And what plugins add is limited: the user's decision of
   2026-12-02. A plugin may add 32 KiB of settings and 32 KiB of variables, and
-  one that adds more is left out. If all of them together add more than 96 KiB
+  one that adds more refuses the launch. If all of them together add more than 96 KiB
   of either, mv2 refuses to start the agent, names them and says how to turn one
   off. The total is what would really be in the launch beyond the base: a value
   several plugins agree on counts once. The user approved 96 KB, 2026-12-02. If
@@ -806,7 +810,8 @@ The grant:
    swallow it). Core checks the same limit at its entry points, before a launch
    or send writes any record, and before each adapter call, by the protocol's
    `EFFECTS` map in `harnesses/types.py`. A launch contribution from a plugin
-   below `act` is left out of the launch with the reason. `access_ceiling` in
+   below `act` stays out of the launch with the reason, and one below its own
+   `minimum` refuses the launch (the user's decision of 2026-12-02). `access_ceiling` in
    `plugins.json` caps every plugin in a universe, and `MV2_EFFECTS` every
    plugin in one process.
 5. **Declared classes:** a command, dashboard action or helper action declares
@@ -921,7 +926,7 @@ for several plugins using it at once.
 | `catalog` (no call: listing it in `extends` is enough) | The plugin's own `skills/`, `commands/` and `workflows/`, laid out as in a universe, found without importing its code | The universe's own entry of the same kind and name shadows a plugin's. `name@plugin` or `kind/name@plugin` always reaches a plugin's entry, even a shadowed one. Two plugins with the same name are both listed, and a bare name is then ambiguous. `/multiverse` and the typeahead see them. |
 | `mv.bootstrap.line(text)` | One line appended to the agent bootstrap | Plugin lines follow the base bootstrap in plugin-name order, at most 2 lines and 300 characters per plugin, so the short bootstrap stays short. |
 | `mv.doctor.check(fn)` | `fn(universe)` returns problems as sentences | All run. Each is listed under its plugin. |
-| `mv.launch.contribute(family, fn)` | `fn(LaunchInfo)` returns an `api.Contribution` or None, within 2 s (see [Harness extensions](#harness-extensions)). The manifest's `harnesses` adds plugin directories and extensions with no code. | All run in plugin-name order. Contributions merge by fixed rules, and the harness's own settings and environment never change. A plugin that fails or conflicts is left out of that launch, with the reason recorded, and the launch goes on. |
+| `mv.launch.contribute(family, fn)` | `fn(LaunchInfo)` returns an `api.Contribution` or None, within 2 s (see [Harness extensions](#harness-extensions)). The manifest's `harnesses` adds plugin directories and extensions with no code. | All run in plugin-name order. Contributions merge by fixed rules, and the harness's own settings and environment never change. A plugin that fails or conflicts refuses the launch, with the reason. |
 | `mv.capabilities.add(name, fn)` | A capability key: `fn(SessionInfo)` returns `api.Capability(state, reason, mechanism)` | Core keys are reserved. One owner per key. |
 | `mv.usage.adjust(fn)` | `fn(SessionInfo, usage)` returns usage | Applied in plugin-name order, after the adapter. Since 1.13 its changes to `context`, core's measured reading, are dropped, and since 1.19 its changes to the observed `model`, `effort` and `observed_at` and to the measured `native_session_id`; the rest applies. Compaction used it until its own Context column. |
 | `statusline` in the manifest, and `mv.statusline.write(agent, name, text)` | A status-line item the manifest declares (`{"trees": {"claude": true, "tmux": false}}`), with its text written by whatever process knows it (see [Status lines](#status-lines)) | Each name has one owner, and core's names are refused. The order and on/off come from `statusline.json`, as today. |
@@ -948,8 +953,8 @@ for now, and the Plugins screen, `mv2 plugins` and `doctor` say so; it never
 hangs `mv2`. Its load goes on: what it ends with lands when it ends, so a slow
 cold import is loaded then. The hang is also remembered against the plugin's
 files (`~/.multiverse/plugin-load-timeouts.json`): for the next 10 minutes,
-processes wait for it at most 0.5 s, and a launch leaves it out while it still
-loads, saying so in the launch's `plugins` record and its Plugins line; it is
+processes wait for it at most 0.5 s, and launches it would be in are refused while
+it still loads; it is
 forgotten once it loads, its files change or the 10 minutes pass. A late
 result is kept only while it is still the plugin's latest attempt with the
 files it started with: after an edit, the new code loads (under a package of
@@ -988,7 +993,7 @@ class LaunchInfo:            # what the plugin is told
 class Contribution:          # what it may return
     environment: Mapping[str, str] = {}            # never MV2_* core identity
     claude_settings: Mapping = {}                  # deep-merged into --settings; known lists joined
-    problem: str | None = None                     # "Launched without compaction: …"
+    problem: str | None = None                     # refuses the launch: "compaction.json is not converted: …"
     mode: str | None = None                        # e.g. "without compaction", shown as the plugin's
 ```
 
@@ -1001,32 +1006,30 @@ class Contribution:          # what it may return
   1. **Ask.** Each plugin is asked at most once per mode in a launch and the
      answer is kept (`LaunchContext.plugin_answers`), so preparing the launch
      again makes no second token. An answer is checked and copied as it arrives,
-     so an odd one costs only its own plugin. Each becomes an `Offer`: all of it
+     so an odd one names only its own plugin. Each becomes an `Offer`: all of it
      or nothing.
   2. **Against the base.** The base is what mv2, the adapter and the harness
-     definition set or remove. An offer that would change it is left out, and
-     equal values agree. `env` inside Claude settings obeys the same rules as
+     definition set or remove. An offer that would change it can't be in the
+     launch, and equal values agree. `env` inside Claude settings obeys the same rules as
      `environment`. Then the adapter's `LaunchChecks.check(offer)` may refuse it,
      or return it without single items the base overrides (`overridden`).
-  3. **Against each other.** What is left is compared in one pass. Both plugins
-     of every pair that disagrees are left out, so a name never decides. A
-     plugin left out in step 2 can't take a good one with it.
+  3. **Against each other.** What is left is compared in one pass. Every pair
+     that disagrees refuses the launch, so a name never decides. A plugin refused
+     in step 2 isn't compared.
      `LaunchChecks.compare()` adds an adapter's own comparison. Before that, a
      plugin that would loosen the limits another sets (`LaunchChecks.limits()`
      and `loosens()`, a sandbox for Claude) refuses the launch, and so does one
-     where the adapter can't check that: leaving both out would start the agent
-     with no limits (the user's decisions of 2026-12-02). With no plugin that
+     where the adapter can't check that (the user's decisions of 2026-12-02). With no plugin that
      sets limits, nothing is asked and nothing refused.
   4. **Validation.** `LaunchChecks.validate(offers)` asks the native program
      where the adapter can. It runs first with no offers, before any plugin is
      considered: a base that fails refuses the launch.
-     A failing combination is tested one plugin at a time, so a bad one costs
-     only itself; plugins that are bad only together are all left out. Before
-     any is, `LaunchChecks.leaving_out()` may refuse the launch instead, as when
-     one of them sets limits. When a check can't finish, the adapter decides: it
+     A failing combination is tested one plugin at a time, so the refusal
+     names only the bad one, or those that are bad only together. When a check
+     can't finish, the adapter decides: it
      keeps the plugins and says so in the launch's problems, or raises `Unproved`
-     to refuse the launch where limits could be lost. `OutOfTime` leaves out the
-     plugins it was about, and refuses for the base. Claude's rules are in
+     to refuse the launch where limits could be lost. `OutOfTime` refuses it too,
+     naming the plugins it was about. Claude's rules are in
      [harness adapters](harness-adapters.md).
 - **Names and values.** A plugin may set `MV2_<ITS NAME>` and
   `MV2_<ITS NAME>_*` (upper case, hyphens as underscores) and no other `MV2_`
@@ -1037,20 +1040,41 @@ class Contribution:          # what it may return
   Claude settings reach only a bridged launch.
 - **Fitting.** Each manifest entry fits a launch (harness version, bridge) on
   its own, and one that does not is recorded as `unfit`. A plugin none of
-  whose entries for that harness fit is left out entirely, its contributions
+  whose entries for that harness fit stays out entirely, its contributions
   too, so a guard never comes without the hook it guards. An adapter asks its
   harness for its version only when a plugin there has something for it.
-- **Failure.** If finding or planning the plugins fails, the launch goes on
-  exactly as the adapter made it, and the record says why (`error`). It is
-  refused instead when a plugin that had already answered set limits
-  (`LaunchChecks.protects()`), which would be lost. A plugin left out
-  because it broke (its contribution raised, timed out, returned something
-  unusable or conflicted) is also a problem of the launch, which the inspector's
-  Plugins line and `mv2 inspect` show. A plugin that merely
-  does not fit (version, bridge, a plain launch) is marked `informational`: both
-  show it, as no problem. The bootstrap lines of one left out because it broke
-  or conflicted go too (`LaunchPlan.omitted`, for an adapter that plans its
-  bootstrap). `mv2 doctor`
+- **Failure.** A plugin that is on is expected to be used, so one that should be
+  in a launch and can't be refuses it (`BrokenPlugins`; the user's decision of
+  2026-12-02). Every step runs on the plugins that are left, so one refusal names
+  all that is wrong, why, and the commands. Which launches a plugin that never
+  loaded should be in is told by its manifest (`Manifest.launches`): what it ships
+  for a harness, or code that extends `launch`, for the harnesses it names, or
+  every one when it names none. From 1.23 `contribute()` refuses a harness the
+  manifest doesn't name; a plugin written for an older API may add to any, so it
+  counts for every one. One with no manifest at all counts for every harness. If finding or planning the plugins itself fails, the launch goes on
+  exactly as the adapter made it, with a warning (`error`, and a problem of the
+  launch), unless a plugin is already known to be broken or had answered with
+  limits that would be lost (`LaunchChecks.protects()`). A plugin that merely does
+  not fit (version, bridge, a plain launch) is marked `informational`: the
+  inspector and `mv2 inspect` show it, as no problem. So is one that a person turned
+  on and that adds only to other harnesses; it is recorded apart
+  (`LaunchPlan.elsewhere`), because its status items stay. With `MV2_PLUGINS=off` the
+  launch has one problem, that no plugin is in it. One that a person turned on and that
+  is for another version, and a default one whose version can't be read, are a problem
+  of the launch too, in the words `mv2 inspect` uses, so it says them once. A plugin that works with the
+  access it has, but not enough for launches, stays out as a problem of the launch,
+  with its bootstrap lines (`LaunchPlan.omitted`, for an adapter that plans its
+  bootstrap).
+- **A lost connection.** When nobody turned the live connection off and a launch
+  can't have it (`LaunchChecks.connection_lost`), a plugin that a person turned on
+  in `plugins.json`, or requires, refuses it if it needs the connection: by an entry
+  for it, or by Claude settings. One that is on only by default, such as typeahead,
+  doesn't (the user's decisions of 2026-12-02). When a person turned the connection
+  off, the agent starts and the launch's problems say what it misses. The same test
+  of who turned a plugin on (`_person_chose`) decides when the harness's version
+  can't be read: the refusal names the version first. Whether it wants to be there is
+  asked of its functions as if connected, under the same limits. All `None` is no;
+  a failure refuses; and the answer is used for nothing else. `mv2 doctor`
   says when a plugin's pre-plugin settings file is still waiting to be
   converted, or could not be.
 - **Recording.** What each plugin contributed, and why one was left out, goes in
@@ -1485,9 +1509,18 @@ is about consent and blast radius:
      name from another source; a repository's `plugins/typeahead` cannot turn
      the bundled one off. A trusted copy does take precedence, and says so
      wherever the person looks: `mv2 plugins list` and `info`, and the Plugins
-     screen ("overrides the bundled typeahead"). Edited after it was trusted,
-     it is set aside again and the other copy runs: `mv2 plugins` and `doctor`
-     say so, with how to trust it again.
+     screen ("overrides the bundled typeahead"). Once trusted, it is looked
+     for where it was trusted (`loader._lost`, from the trust list): edited, broken,
+     gone, moved or relinked, it never runs and no other copy stands in for it (the
+     user's decision of 2026-12-02). While the plugin is on, launches it was trusted
+     for are refused until a person puts it back, trusts it again, turns it off, or
+     gives it up (`prune`, `remove`). So it is for a copy `mv2 plugins install` placed,
+     and for a recorded folder where another copy would run; and while the trust list
+     can't be read, for any copy that may have been trusted. A link's place is kept in
+     its trust record (`place`, optional: without it, only a link that is gone or leads
+     elsewhere goes unnoticed).
+     `trust` refuses a folder whose `plugin.json` can't be read or names another
+     plugin than was trusted there, since another copy would then run.
    - **What runs:** never the universe's directory itself, but a copy of
      exactly the trusted bytes in `~/.multiverse/plugin-cache/<sha256>/`. A
      copy no trusted plugin points at, and that no launch or load used for 14

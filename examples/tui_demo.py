@@ -69,7 +69,7 @@ class DemoBackend:
     def find(self, root, reference):
         return next(a for a in self.agents if a["id"] == reference and Path(a["universe"]) == root)
 
-    def spawn(self, root, values):
+    def spawn(self, root, values, confirmation=None):
         with self.lock:
             row = {"id": uid(), "name": values["name"], "universe": str(root), "harness": values.get("harness", "codex"),
                    "live": "alive", "status": "idle", "phase": "starting", "summary": values.get("task", ""),
@@ -133,7 +133,7 @@ class DemoBackend:
         with self.lock:
             self.find(root, reference).update(live="dormant", status="-")
 
-    def resume(self, root, reference):
+    def resume(self, root, reference, confirmation=None):
         with self.lock:
             self.find(root, reference).update(live="alive", status="idle")
 

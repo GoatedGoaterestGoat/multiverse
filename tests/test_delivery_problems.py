@@ -62,6 +62,15 @@ class DeliveryProblemTest(BaseTest):
         self.assertEqual(row['delivery_problem'], expected)
         self.assertNotIn('PRIVATE BODY', expected)
 
+    def test_doctor_shows_a_plugin_launch_blocker_before_delivery_advice(self):
+        """Retry advice can send a person back to the same failed wake before they see what blocked it."""
+        self.message('failed')
+        blocker = 'Plugin guard failed to load: RuntimeError: fixture plugin failed'
+        advice = 'recipient: 1 message not delivered: mv2 deliver recipient --retry or --dismiss'
+        with patch.object(doctor, '_plugins', return_value=[blocker]):
+            problems = doctor.run(self.root)['problems']
+        self.assertLess(problems.index(blocker), problems.index(advice))
+
     def test_a_recorded_bridge_restart_is_visible_before_sending_and_while_input_waits(self):
         """A launch-local restart diagnosis must reach every inspection surface without a native probe."""
         facts = {**self.running(), 'native_mode': {'mode': 'bridge', 'policy': 'auto'},

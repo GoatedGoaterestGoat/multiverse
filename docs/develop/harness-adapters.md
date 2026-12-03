@@ -80,7 +80,7 @@ Unreadable or malformed metadata, unavailable Zstandard support, damaged compres
 | `LaunchContext` | `mode`, `values` (the [placeholders](../reference/files.md#schema-1)), `model`, `effort`, `environment`, `endpoint`, `executor`, `resume_prompt`, `storage_keys`, `check`, `plain_environment`, `bootstrap_parts`, `plugin_answers` |
 | `LaunchCheck` | `operation` (`spawn`, `resume`, `wake`, `queue-wake`), `mode` (the actual spawn or resume recipe), `definition` (the harness.json path), `workspace`, `environment`, `storage_keys`, `has_task`, `session`, `model`, `effort`, `values` (known placeholders), `cache`. |
 | `SessionHandle` | `agent_id`, `harness`, `workspace`, `launch_id`, `native_id`, `session_file`, `state`, `endpoint`, `bridge`, `native_mode` |
-| `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `attachment`, `launch_files`, `cleanup_files`, `startup_retry`, `shell_callback`, `mouse`, `runner_listen` |
+| `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `fallback_refusal`, `attachment`, `launch_files`, `cleanup_files`, `startup_retry`, `startup_failure`, `shell_callback`, `mouse`, `runner_listen` |
 | `ShellCallbackResult` | `native_id`, `bridge`, `launch_files` (subset of `CommandSpec.cleanup_files`) |
 | `NativeResult` | `state` (`ok`, `native_queued`, `pending`, `unavailable`, `error`, `unknown`), `reason`, `value`, and for `ask` a refusal's `code` |
 | `Capability` | `state` (`supported`, `unavailable`, `error`), `reason`, `mechanism`, `required` |
@@ -122,10 +122,17 @@ diagnostics only. With requirements set, doctor can also call the optional
 source and a fix, or `None` when the check found no blocker. This check
 must read only and should never start the harness or run plugin code.
 
+Set `CommandSpec.weakened_limits` to `WeakenedLimit` rows when effective
+native settings weaken a plugin's limits at launch. Name the plugin,
+the effect (`what`), the source (`by`), and how to keep the limit (`keep`).
+Keep raw values out of those fields. The `fingerprint` is a SHA-256 of the
+relevant facts, including the value. Core confirms or warns only for
+required plugins, and still requires proof from the selected command.
+
 An optional `finalize_launch_argv(command, *, tmux_socket)` hook inserts the
 owned pane's reported socket into an already prepared argument tuple. Core
 calls it before releasing the runner, including for prepared fallback and
-retry arguments. A later `startup_replacement` builds its own final arguments.
+retry arguments.
 Keep the executable and launch plan. Perform no native checks, plugin planning
 or file writes in this hook.
 
@@ -268,14 +275,16 @@ return exactly `True` for the native diagnostic. Core checks exit, readiness
 and launch ownership. The snapshot includes the agent directory and text from
 its owned pane. Core removes leading notices only if it printed them.
 
-A local adapter can instead save data in `StartupRetrySpec` and return a
-`StartupReplacement` from `startup_replacement(snapshot, data)`. Pi uses
-this form to remove a proved failing plugin's extension, environment, startup
-text and recorded contributions together. `context.bootstrap_parts()` gives
-it the startup text and per-plugin lines without asking plugins again. The
-runner keeps the same launch, native target and connection. It accepts this
-replacement only before any binding, delivery or readiness, and requires
-complete diagnostic output from the first process.
+A local adapter can save evidence in `CommandSpec.startup_failure` and
+return a reason from `startup_failure(snapshot, data)` when it can prove
+the child exited without taking startup input. Pi uses it to name a failed
+plugin extension. The runner checks launch ownership, complete output,
+and that the child did not bind or accept any delivery. It records the
+failure and keeps a waking message unread.
+
+When a plain candidate is refused, keep its reason in
+`CommandSpec.fallback_refusal` on the connected command. Core reports
+that reason if the connection fails and the plain candidate is needed.
 
 An optional relay view's `primary_event(direction, value)` describes exact-primary turn events after protocol validation: `interrupt`, `started`, or `completed`, with `native_session_id` and `turn_id`; completed events also have `status` (`interrupted` or `finished`). Side traffic and stale turn completions must return nothing. Core records an outgoing interrupt before forwarding it. `SessionHandle.queue_state` carries core's exact-conversation pause and explicit restart context to receipt and continuation operations; it grants no additional authority.
 
@@ -348,16 +357,19 @@ Call `plugins.harness.plan_for(context, family, harness, version, bridge, base_s
 - `checks`: your own `LaunchChecks`. Each method has a working default.
   - `additive`: the native settings paths whose lists may be joined, such as `("hooks", "*")`. Other lists must be equal.
   - `reserved`: the variables the definition's `unset_env` names, or this mode owns.
-  - `check(offer)`: raise `Omit(reason)` to leave a plugin out. Return a copy without an item the base overrides, and list it in `overridden`.
+  - `connection_lost`: why this plain launch has no live connection, when nobody turned it off. A plugin that a person turned on, or requires, and that needs it then refuses the launch. Leave it `None` when the person chose plain.
+  - `connection_off`: what of the person's turned the connection off, such as `--safe-mode in harness.json's args`. The note about a plugin that misses the connection names it.
+  - `connection_usual`: `False` for a harness that runs plain unless the person turns its connection on. mv2 then doesn't report what plugins would add to a connected launch.
+  - `connected_version()`: the harness's version for a plain launch, when you have it. mv2 asks plugins what they would add to a connected launch, and tells them this version. The default is `None`, which counts as fitting.
+  - `check(offer)`: raise `Omit(reason)` when a plugin can't be in this launch, which is then refused, or `Omit(reason, failure=False)` when it only doesn't fit. Return a copy without an item the base overrides, and list it in `overridden`.
   - `compare(one, other)`: the keys two plugins disagree on, beyond variables and Claude settings.
-  - `limits(offer)`: whether this offer limits what the agent may do, such as with a sandbox. If it raises, that plugin is left out.
+  - `limits(offer)`: whether this offer limits what the agent may do, such as with a sandbox. If it raises, the launch is refused, naming that plugin.
   - `protects(offer)`: whether this offer sets anything that must not be lost when planning the plugins fails. Then no plugin takes part, so the launch is refused if a plugin that had answered protects something. An error here counts as yes. The default is `limits(offer)`.
   - `loosens(limiting, other)`: the keys `other` sets that would loosen those limits, over what mv2 and the person set. Any refuses the launch, and so does an error here. It is asked only when `limits(limiting)`.
-  - `validate(offers)`: why the native program wouldn't take the base with these offers, or `None`. It is called first with no offers. Raise `OutOfTime` when the launch's time for checks is used up: the plugins it was about are left out. Raise `Unproved` when the check can't finish and starting anyway could lose limits that were set: the launch is refused. To keep the plugins instead, return `None` and add a sentence to `self.problems`, which become the launch's problems. Cache what you proved.
-  - `leaving_out(reasons)`: called once, with `{name: reason}`, before plugins are left out because of `validate()`. They may each have passed alone. Raise `Unproved` to refuse the launch instead, for example when one of them sets limits. Any other error refuses it too.
+  - `validate(offers)`: why the native program wouldn't take the base with these offers, or `None`. It is called first with no offers. A reason refuses the launch, naming the plugins it is about: mv2 asks about each alone to find them. So does `OutOfTime`, for when the launch's time for checks is used up. Raise `Unproved` when the check can't finish and starting anyway could lose limits that were set: the launch is refused with your words. To keep the plugins instead, return `None` and add a sentence to `self.problems`, which become the launch's problems. Cache what you proved.
 - `native_settings`: the definition's own object, recorded by hash.
 
-The plan holds the merged `environment` and `claude_settings`, the files to pass, and `record()` for `CommandSpec.plugins`. `offers` has each accepted plugin's `Offer`, and its `whole` says whether that is everything the plugin wanted: compare it with the finished command to prove a required plugin. `omitted` names the plugins left out because they broke or conflicted: pass it to `context.with_bootstrap()`. `plan_for` raises `LaunchRefused` for a base that your checks refuse, when one plugin would loosen another's limits or that can't be checked, when the plugins together add too much to start a program with, and when all Claude settings are too long for one argument.
+The plan holds the merged `environment` and `claude_settings`, the files to pass, and `record()` for `CommandSpec.plugins`. `offers` has each accepted plugin's `Offer`, and its `whole` says whether that is everything the plugin wanted: compare it with the finished command to prove a required plugin. `omitted` names the plugins the launch goes on without though something holds them back (their access): pass it to `context.with_bootstrap()`. `plan_for` raises `LaunchRefused` when an enabled plugin that should be in the launch can't be (`BrokenPlugins`, with `broken`, `{name: why}`, and `clashes`, `[(names, why)]`), for a base that your checks refuse, when one plugin would loosen another's limits or that can't be checked, when the plugins together add too much to start a program with, and when all Claude settings are too long for one argument.
 
 ## Capabilities
 

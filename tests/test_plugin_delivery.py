@@ -130,16 +130,13 @@ class ReloadTest(PluginTestCase):
                                  (trust.user_directory() / "plugins", ["agent.status"])):
                 self.write_plugin("fallback", {"module": "plugin", "extends": ["events"], "events": kinds},
                                   {"plugin.py": KEEPER}, where=where)
-            tool.run(self.root, plugin_action="trust", name="fallback")
-            self.write_plugin("fallback", {"module": "plugin", "extends": ["events"], "events": ["message.saved"]},
-                              {"plugin.py": KEEPER}, where=self.root / "plugins")  # an edit nobody approved
-            self.enable("fallback")
+            self.enable("fallback")  # the universe's copy was never trusted, so the personal one runs
             loaded, check = worker("fallback")
             self.assertEqual(check(), "unchanged")  # chosen as it was, and would be again: no restart loop
             tool.run(self.root, plugin_action="trust", name="fallback")  # approved now: chosen in its place
             self.assertEqual(check(), "changed")
             self.enable("fallback", False)
-        with self.subTest("a passed-over copy restored to what was approved, and one turned unreadable"):
+        with self.subTest("an edited copy has no stand-in; restored to what was approved it runs, and then unreadable"):
             for where in (self.root / "plugins", trust.user_directory() / "plugins"):
                 self.write_plugin("restored", {"module": "plugin", "extends": ["events"], "events": ["agent.status"]},
                                   {"plugin.py": KEEPER}, where=where)
@@ -148,13 +145,14 @@ class ReloadTest(PluginTestCase):
             approved_bytes = (universe / "plugin.py").read_bytes()
             (universe / "plugin.py").write_text(KEEPER + "# edited\n")  # nobody approved this
             self.enable("restored")
+            self.assertEqual((self.entry("restored").state, self.entry("restored").usable), ("changed", False))
+            with self.assertRaisesRegex(plugins.PluginError, "changed since it was trusted"):
+                worker("restored")  # so no worker starts, from either copy
+            (universe / "plugin.py").write_bytes(approved_bytes)  # undone: its pin as it was
             loaded, check = worker("restored")
-            self.assertEqual(check(), "unchanged")
-            (universe / "plugin.py").write_bytes(approved_bytes)  # undone: eligible again, its pin as it was
+            self.assertEqual(loaded.source, "universe")
             with mock.patch.object(trust, "signature", side_effect=AssertionError("walked before a page")):
                 self.assertEqual(check(), "unchanged")  # before a page: no tree walked (the user's choice)
-            self.assertEqual(check(full=True), "changed")  # the 5-second refresh notices it
-            loaded, check = worker("restored")
             (universe / "plugin.json").chmod(0)  # ahead of it, and now unreadable: it could be chosen
             try:
                 self.assertIn(check(), ("changed", "unknown"))

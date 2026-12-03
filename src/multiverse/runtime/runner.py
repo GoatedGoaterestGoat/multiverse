@@ -509,30 +509,34 @@ def startup_output(text, prelude):
     return text[position:].lstrip()
 
 
+class StartupInputRefused(ValueError):
+    """The adapter proved that the exited child did not take startup input."""
+
+
 def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_id, prelude=()):
-    """Select one proved retry while the exited child still owns this launch."""
+    """Diagnose an exit or select one proved retry while the child still owns this launch."""
     from multiverse.display import notice_lines
-    from multiverse.harnesses.launch_config import REQUIRED_ENV
-    from multiverse.harnesses.types import StartupReplacement
     from multiverse.runtime import launch_files, required_plugins
     from multiverse.runtime.native import adapter_hook
     from multiverse.terminal.tmux import owned
     candidate = request.get('startup_retry')
+    data = request.get('startup_failure')
+    if data is None and isinstance(candidate, dict):
+        data = candidate.get('data')  # An earlier Pi request described a replacement.
+    diagnosing = isinstance(data, dict)
     code = process.poll()
-    if (not isinstance(candidate, dict) or type(code) is not int or code == 0
+    if ((not diagnosing and not isinstance(candidate, dict)) or type(code) is not int or code == 0
             or elapsed < 0 or request.get('rpc_proxy') or request.get('shared_service')):
         return None
-    data = candidate.get('data')
-    full = isinstance(data, dict)
-    hook = adapter_hook(adapter, 'startup_replacement' if full else 'startup_retryable')
+    hook = adapter_hook(adapter, 'startup_failure' if diagnosing else 'startup_retryable')
     endpoint = request.get('control_endpoint')
     if hook is None or endpoint is not None and (
-            not full or not isinstance(endpoint, dict) or endpoint.get('transport') != 'unix-json'
+            not diagnosing or not isinstance(endpoint, dict) or endpoint.get('transport') != 'unix-json'
             or not isinstance(endpoint.get('address'), str) or not endpoint['address']):
         return None
     def valid_argv(argv):
         return isinstance(argv, (list, tuple)) and bool(argv) and all(isinstance(arg, str) for arg in argv) and bool(argv[0])
-    if not full and (not valid_argv(candidate.get('argv')) or not all(candidate['argv'])):
+    if not diagnosing and (not valid_argv(candidate.get('argv')) or not all(candidate['argv'])):
         return None
     directory = launch.parent.parent
     def eligible(facts):
@@ -546,8 +550,8 @@ def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_i
                 and elapsed <= (STARTUP_WINDOW_SECONDS if pending else STARTUP_SECONDS)
                 and not facts.get('startup_retry') and not facts.get('native_refusal')
                 and facts.get('startup_delivery') != 'ready'
-                and (full or facts.get('startup_delivery') != 'waiting')
-                and (not full or not facts.get('native_bridge'))
+                and (diagnosing or facts.get('startup_delivery') != 'waiting')
+                and (not diagnosing or not facts.get('native_bridge'))
                 and (not endpoint or not os.path.lexists(endpoint['address']))
                 and (facts.get('native_relay') or {}).get('state') != 'ready')
     with lock(directory / '.launch.lock', create_parent=False):
@@ -560,7 +564,7 @@ def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_i
             if properties.get('native_session_id') != native_id:
                 return None  # A newly bound conversation is already native startup evidence.
             backend, pane = owned(properties, facts, states=('alive', 'stopped'))
-            if full:
+            if diagnosing:
                 raw = backend.run('capture-pane', '-p', '-J', '-S', f'-{OUTPUT_LINES}', '-t', pane)
                 if len(raw.rstrip().splitlines()) >= OUTPUT_LINES or len(raw.encode()) >= OUTPUT_BYTES:
                     return None  # A truncated diagnostic cannot account for every failure.
@@ -569,49 +573,33 @@ def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_i
             text = startup_output(raw, prelude)
             evidence = {'text': text, 'exit_code': code, 'argv': request['argv'], 'elapsed': elapsed,
                         'agent_dir': str(directory)}
-            replacement = None
-            if full:
-                replacement = hook({**evidence, 'plugins': facts.get('plugins')}, data)
-                if not isinstance(replacement, StartupReplacement) or REQUIRED_ENV.intersection(replacement.remove_environment):
-                    return None
-                launch_files.validate_paths(replacement.launch_files)
-                argv = replacement.argv
+            if diagnosing:
+                reason = hook(evidence, data)
             else:
                 argv = candidate.get('argv')
-                if hook(evidence) is not True:
+                if hook(evidence) is not True or not valid_argv(argv):
                     return None
-            if not valid_argv(argv):
-                return None
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
             return None  # Unknown output/ownership never authorizes another process.
-        notices = notice_lines(request.get('resume_notices'),
-                               replacement.notices if replacement else candidate.get('notices'))
+        if diagnosing:
+            if isinstance(reason, str) and reason.strip():
+                raise StartupInputRefused(reason)
+            return None
+        notices = notice_lines(request.get('resume_notices'), candidate.get('notices'))
         selected = {**request, 'argv': list(argv), 'startup_retry': None, 'notices': notices}
-        required_plugins.check_retry(directory.parents[2])
+        required_plugins.check_retry(directory.parents[2], request)
         selected.pop('proved_plugins', None)
         selected.pop('plugin_proof_problems', None)
-        if replacement:
-            selected['env'] = {key: value for key, value in request['env'].items()
-                               if key not in replacement.remove_environment}
         # Serialize with the screen/caller deadline. Once claimed, readiness
         # cannot describe the old child during the gap before its replacement.
         def claim(current):
             if not eligible(current):
                 return None
-            retry = {'exit_code': code, 'at': now()}
-            changes = dict(startup_checked=False, pid=None, launch_notices=notices, startup_retry=retry)
-            if replacement:
-                retry['output'] = text
-                changes['plugins'] = replacement.plugins
-            return changes
+            return dict(startup_checked=False, pid=None, launch_notices=notices,
+                        startup_retry={'exit_code': code, 'at': now()})
         if mutate_runtime(directory, launch.name, claim) is None:
             return None
         # Durable selection precedes Popen. No binding or input has been accepted.
-        if replacement:
-            from multiverse.plugins import agent_files
-
-            launch_files.write_files(launch, replacement.launch_files, agent_dir=directory)
-            agent_files.remove_stale_items(directory, replacement.plugins)
         launch_files.write_request(directory, launch.name, selected)
         for notice in notices:
             print(notice, flush=True)
@@ -683,7 +671,7 @@ def started_wake_snapshot(launch, environment, message_id):
     return inputs[4] if inputs is not None and inputs[0] is not None else None
 
 
-def finish_failed_wake(launch, request, environment, process, reason):
+def finish_failed_wake(launch, request, environment, process, reason, *, unconsumed=False):
     """A failed startup is retryable only with exact harness negative evidence."""
     message_id = request.get('resume_message_id')
     if not message_id:
@@ -691,8 +679,8 @@ def finish_failed_wake(launch, request, environment, process, reason):
     from multiverse.universe.mailbox import finish_wake
     evidence = None
     snapshot = None
-    if process is None:
-        evidence = False  # No child was ever created.
+    if process is None or unconsumed:
+        evidence = False  # No child started, or the adapter proved it could not have taken input.
     elif process.poll() is not None:
         try:
             inputs = _wake_evidence_inputs(launch, environment, message_id)
@@ -722,6 +710,7 @@ def main():
     binding_requests = None
     listen_proof = None
     startup_checked = False
+    startup_input_refused = False
     exited = False  # agent.exited recorded: once per launch, whichever way the runner ends
     remove_wrapper = False
     request = {}
@@ -839,7 +828,8 @@ def main():
                     raise
                 if fallback is None:
                     if request.get('fallback_refusal'):
-                        raise required_plugins.Refused(request['fallback_refusal']) from error
+                        from multiverse.errors import LaunchRefused
+                        raise LaunchRefused(request['fallback_refusal']) from error
                     raise
                 proxy.close()
                 roles['relay'].close()
@@ -870,9 +860,10 @@ def main():
                                 'cleanup_files': next_cleanup,
                                 'shell_callback': bool(fallback.get('shell_callback')),
                                 'runner_listen': bool(fallback.get('runner_listen')),
-                                'notices': notices, 'startup_retry': fallback.get('startup_retry')}
+                                'notices': notices, 'startup_retry': fallback.get('startup_retry'),
+                                'startup_failure': fallback.get('startup_failure')}
                 next_request.pop('fallback_refusal', None)
-                for key in ('proved_plugins', 'plugin_proof_problems'):
+                for key in ('proved_plugins', 'plugin_proof_problems', 'weakened_limits'):
                     next_request.pop(key, None)
                     if fallback.get(key):
                         next_request[key] = fallback[key]
@@ -883,7 +874,7 @@ def main():
                     facts = runtime(agent_dir)
                     if facts.get('launch_id') != launch.name or facts.get('ending_at'):
                         raise ValueError('Launch changed or ended before terminal fallback')
-                    required_plugins.check_request(agent_dir.parents[2], next_request)
+                    weaker_limits = required_plugins.check_request(agent_dir.parents[2], next_request)
                     from multiverse.terminal.tmux import owned
                     backend, pane = owned(properties, facts)
                     if selected_mouse != initial_mouse:
@@ -910,6 +901,7 @@ def main():
                                    runner_listen=next_request['runner_listen'],
                                    runner_pid_namespace=pid_namespace() if next_request['runner_listen'] else None,
                                    launch_notices=notices,
+                                   weakened_limits=weaker_limits or None,
                                    # Recorded by lifecycle for the fallback; no plugin code runs here.
                                    plugins=fallback.get('plugins') or {'plugins': {}, 'status_items': []})
                     with lock(agent_dir / '.properties.lock'):
@@ -938,7 +930,7 @@ def main():
         # Load before publishing pending observation: a configuration error must
         # fail startup, not leave an observer that was never started pending.
         adapter = None
-        if request.get('observe_refusal') or request.get('startup_retry'):
+        if request.get('observe_refusal') or request.get('startup_retry') or request.get('startup_failure'):
             from multiverse import harnesses
             adapter = harnesses.load(Path(env['MV2_UNIVERSE']), _read_record(agent_dir / 'properties.json')['harness'])
         # The native UI owns this terminal; only its launch and interactive attach inherit stdin.
@@ -961,7 +953,9 @@ def main():
                              f' The task is saved in {quote(str(launch / "task.md"))}.')
                     raise RuntimeError(problem + retry)
                 check_stop()
-            required_plugins.check_request(agent_dir.parents[2], selected)
+            weaker_limits = required_plugins.check_request(agent_dir.parents[2], selected)
+            if selected.get('weakened_limits') and weaker_limits != (runtime(agent_dir).get('weakened_limits') or []):
+                update_runtime(agent_dir, launch.name, weakened_limits=weaker_limits or None)
             check_stop()
             process = subprocess.Popen(selected['argv'], env=env, stdin=None)
             child_started = process_started(process.pid)
@@ -1015,8 +1009,10 @@ def main():
             roles['refusal observer'] = attachments.Role(launch, 'refusal observer', started=runner_started)
             refusal_monitor.start()
         survived_startup = False
-        if candidate := request.get('startup_retry'):
-            bridge_ready = bool(isinstance(candidate, dict) and candidate.get('data') and request.get('control_endpoint'))
+        candidate = request.get('startup_retry')
+        if candidate or request.get('startup_failure'):
+            local_failure = request.get('startup_failure') or (isinstance(candidate, dict) and candidate.get('data'))
+            bridge_ready = bool(local_failure and request.get('control_endpoint'))
             survived_startup = wait_startup_candidate(agent_dir, launch.name, process, child_at,
                                                       check_stop=check_stop, bridge_ready=bridge_ready)
             if not survived_startup:
@@ -1089,6 +1085,7 @@ def main():
             watcher = None
         return code
     except Exception as error:
+        startup_input_refused = isinstance(error, StartupInputRefused)
         print(f"Multiverse launch failed: {error}", file=sys.stderr)
         diagnostic = launch_diagnostic(agent_dir, launch.name, f'Multiverse launch failed: {error}')
         _finish_relay_events(agent_dir, launch.name, proxy, stopping=lambda: stop_signal is not None)
@@ -1133,7 +1130,8 @@ def main():
         if request.get('resume_message_id') and not startup_checked:
             try:
                 finish_failed_wake(launch, request, env, process,
-                    diagnostic.get('reason') or 'Runner ended before launch readiness')
+                    diagnostic.get('reason') or 'Runner ended before launch readiness',
+                    unconsumed=startup_input_refused)
             except Exception as error:
                 cleanup_errors.append('startup bookkeeping: ' + str(error))
         cleanup_paths = request.get('cleanup_files') or ()

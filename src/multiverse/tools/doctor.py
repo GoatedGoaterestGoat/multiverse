@@ -32,6 +32,7 @@ def _orphan_advice(directory, ambiguous):
 def check(root, notes=None):
     """Each problem twice: as recorded (what --json and callers get) and as a sentence."""
     found = []
+    delivery_advice = []
     scopes = list(universe.tree(root))
     directories = []
     for scope in scopes:
@@ -64,9 +65,10 @@ def check(root, notes=None):
                     notes.append(note)
             for entry in entries:
                 if entry['kind'] == 'harnesses' and not entry.get('plugin'):
-                    found.extend((problem, problem) for problem in
-                                 _harness_problems(scope, entry, workspace, by_harness[entry['name']], launch_checks,
-                                                   required=required))
+                    for problem in _harness_problems(scope, entry, workspace, by_harness[entry['name']], launch_checks,
+                                                     required=required):
+                        if (problem, problem) not in found:
+                            found.append((problem, problem))
             addresses = Counter(item.get('id', directory.name) for directory, item in listed)
             # Damaged rows use the physical folder as their ID. Unless properties are known missing,
             # they may hide another stored ID; avoid claiming an unambiguous removal address.
@@ -89,10 +91,10 @@ def check(root, notes=None):
                     problem = f"{item['name']}: missing workspace folder: {workdir}"
                     found.append((problem, problem))
                 runtime = item.get("runtime", {})
-                for field in ('restart_required', 'delivery_problem'):
+                for field, problems in (('restart_required', found), ('delivery_problem', delivery_advice)):
                     if issue := item.get(field):
                         problem = f"{item['name']}: {issue}"
-                        found.append((problem, problem))
+                        problems.append((problem, problem))
                 failed = bool(item.get("launch_error")) or (runtime.get("state") == "failed" and runtime.get("exit_code") not in (-15, 143))
                 recovery = runtime.get('auto_recovery') or {}
                 connection_error = item.get('connection_error')
@@ -117,7 +119,7 @@ def check(root, notes=None):
         if notes is not None:
             notes.extend(_plugin_notes(scope))
     found.extend((problem, problem) for problem in _plugin_host(root))
-    return found
+    return found + delivery_advice
 
 
 def _harness_problems(scope, entry, workspace, saved, cache, *, required=()):

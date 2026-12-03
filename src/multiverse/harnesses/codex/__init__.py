@@ -278,18 +278,26 @@ class CodexAdapter(ConfiguredAdapter):
         if context.check and context.executor is None:
             context.check.cache.pop(resume_guard, None)
         queue_wake = context.check is not None and context.check.operation == 'queue-wake'
-        plain_base = plain_error = None
+        additions = plain_error = None
         if setting is not True and not queue_wake:
             plain_context = replace(context, environment=context.plain_environment or context.environment)
+            opt_out = []
+            if setting is False:
+                opt_out.append('settings.inbox_bridge=false')
+            if '--no-daemon' in flags.options:
+                opt_out.append('--no-daemon')
+            connection_off = ' and '.join(opt_out) or None
+            connection_lost = None if connection_off else 'an automatic fallback has no live connection'
             try:
                 plain_base = self._plain_tool_policy(command, plain_context, inputs['shell'])
+                additions = prepare(plain_context, plain_base, flags=inputs, cli=version, harness_name=self.name,
+                                    connection_lost=connection_lost, connection_off=connection_off)
             except LaunchRefused as error:
                 if setting is False:
                     raise
                 plain_error = error
-        if plain_base is not None:
+        if additions is not None:
             from .identity import storage_environment
-            additions = prepare(plain_context, plain_base, flags=inputs, cli=version, harness_name=self.name)
             argv, removable = plain_arguments(plain_base.argv, self.launch_arguments(context.mode).recipe,
                                              context.values)
             if flags.selections.get('sandbox') == 'read-only' and removable:
@@ -330,7 +338,8 @@ class CodexAdapter(ConfiguredAdapter):
             if context.check and context.executor is None:
                 context.check.cache[resume_guard] = guard
             plain = None
-        return replace(bridge, native_mode=selection, fallback=plain if setting is None else None)
+        return replace(bridge, native_mode=selection, fallback=plain if setting is None else None,
+                       fallback_refusal=str(plain_error) if plain_error is not None else None)
 
     def _plain_tool_policy(self, command, context, policy):
         from .launch_flags import prove_tool_identity

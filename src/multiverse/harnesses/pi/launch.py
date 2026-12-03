@@ -1,15 +1,16 @@
 """Pi 0.84.3 interactive argument grammar and launch ownership."""
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import stat
 from string import Formatter
 from urllib.parse import unquote, urlsplit
 
-from ..types import LaunchBootstrap, LaunchRefused, StartupReplacement
+from ..types import LaunchRefused
 
 BOOTSTRAP_FILE = 'pi-bootstrap.md'
 
@@ -224,18 +225,15 @@ def _session_has_no_input(path, before):
         return False
 
 
-def retry_data(context, version, extensions, offers, protected, base_environment, omitted, *, bridge):
-    """Save the parts of the selected plan that may be removed together after a proved error."""
-    if (version != _CHECKED or context.bootstrap_parts is None or not extensions
+def failure_data(context, version, extensions, offers, protected, *, bridge):
+    """Save extension ownership and the session boundary for a startup diagnosis."""
+    if (version != _CHECKED or not extensions
             or (before := session_before(context.values['session_file'])) is None):
         return None
     return {
         'version': list(version), 'paths': list(extensions), 'protected': list(protected),
         'session': context.values['session_file'], 'before': before,
-        'base_environment': list(base_environment),
-        'offers': {name: {'extensions': list(offer.pi_extensions), 'environment': list(offer.environment),
-                           'problems': list(offer.problems)} for name, offer in offers.items()},
-        'bootstrap': asdict(context.bootstrap_parts()), 'omitted': sorted(omitted),
+        'offers': {name: {'extensions': list(offer.pi_extensions)} for name, offer in offers.items()},
         'bridge': bridge,
     }
 
@@ -268,8 +266,8 @@ def _failed_plugins(text, paths, protected, owners):
     return omitted
 
 
-def startup_replacement(snapshot, data):
-    """Select one retry only from exact recorded plugin paths and Pi's pre-interactive diagnostics."""
+def startup_failure(snapshot, data):
+    """Name failed plugins only from their exact recorded paths and a pre-input diagnostic."""
     if (snapshot['exit_code'] != 1 or data.get('version') != list(_CHECKED)
             or not _session_has_no_input(data['session'], data['before'])):
         return None
@@ -280,32 +278,20 @@ def startup_replacement(snapshot, data):
     for name, offer in offers.items():
         for path in offer['extensions']:
             owners.setdefault(path, set()).add(name)
-    omitted = _failed_plugins(snapshot['text'], set(paths), protected, owners)
-    if not omitted:
+    failed = _failed_plugins(snapshot['text'], set(paths), protected, owners)
+    if not failed:
         return None
     offset = 3 if data['bridge'] else 1
     first = snapshot['argv']
     original = [word for path in paths for word in ('--extension', path)]
     if first[offset:offset + len(original)] != original:
         return None
-    kept = [path for path in paths if path in protected or owners[path] - omitted]
-    added = [word for path in kept for word in ('--extension', path)]
-    argv = (*first[:offset], *added, *first[offset + len(original):])
-    remaining = {key for name, offer in offers.items() if name not in omitted for key in offer['environment']}
-    lost = {key for name in omitted for key in offers[name]['environment']} - remaining - set(data['base_environment'])
-
-    record = dict(snapshot['plugins'])
-    plugin_rows = dict(record['plugins'])
-    dropped_problems = {problem for name in omitted for problem in offers[name]['problems']}
-    other_problems = {problem for name, offer in offers.items() if name not in omitted for problem in offer['problems']}
-    problems = [problem for problem in record.get('problems', ()) if problem not in dropped_problems - other_problems]
-    notices = []
-    for name in sorted(omitted):
-        reason = 'Pi refused its extension before starting the conversation'
-        plugin_rows[name] = {'version': plugin_rows[name]['version'], 'state': 'skipped', 'reason': reason}
-        notices.append(f'Restarting Pi without plugin {name}. {reason}.')
-    record.update(plugins=plugin_rows, problems=[*problems, *notices],
-                  modes=[item for item in record.get('modes', ()) if item['plugin'] not in omitted],
-                  status_items=[item for item in record['status_items'] if item['plugin'] not in omitted])
-    bootstrap = LaunchBootstrap(**data['bootstrap']).render(omitted | set(data['omitted']))
-    return StartupReplacement(argv, tuple(sorted(lost)), record, {BOOTSTRAP_FILE: bootstrap}, tuple(notices))
+    # The runner supplies the owned state/agents/ID directory.
+    directory = snapshot.get('agent_dir')
+    root = Path(directory).parent.parent.parent if directory else None
+    mv2 = f'mv2 -u {quote(str(root))}' if root is not None else 'mv2'
+    names = sorted(failed)
+    disable = ' and '.join(f'{mv2} plugins disable {quote(name)}' for name in names)
+    named = ', '.join(names)
+    return (f'Pi refused extensions from plugin{"s" if len(names) > 1 else ""} {named} before taking input. '
+            f'Fix the listed extensions, or run {disable} before starting the agent.')

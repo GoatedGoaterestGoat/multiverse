@@ -10,7 +10,8 @@ from textual import work
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Static
 
-from ..display import age, clean, launch_refusal, live_label, paused_queue_line, phase_label, summary_label
+from ..display import (age, clean, launch_refusal, live_label, paused_queue_line, phase_label, summary_label,
+                       weakened_limit_lines)
 from .columns import summary_text
 from . import theme
 from .plugin_service import in_daemon
@@ -440,6 +441,12 @@ def launch_refused(state, row):
                      style=f"bold {theme.RED}")
 
 
+def weaker_limits(state, row):
+    """What weakens a required plugin's limits in the agent's last launch, in mv2 inspect's words."""
+    for line in weakened_limit_lines((row.get("runtime") or {}).get("weakened_limits")):
+        state.append("\n" + line, style=theme.YELLOW)
+
+
 def relay_loss(state, row):
     relay = row.get('runtime', {}).get('native_relay') or {}
     if relay.get('state') == 'lost':
@@ -469,8 +476,8 @@ def versions(state, row):
 
 
 # What is wrong comes right after who the agent is: the block is short, and a cut must take the routine lines.
-WRONG_FACTS = (identity, damage, launch_error, launch_refused, relay_loss, restart_required, paused, fallback,
-               plugins_line)
+WRONG_FACTS = (identity, damage, launch_error, launch_refused, weaker_limits, relay_loss, restart_required, paused,
+               fallback, plugins_line)
 AGENT_FACTS = (*WRONG_FACTS, progress, focused, context, native_mode, versions)
 CUT = " … v shows the rest"
 

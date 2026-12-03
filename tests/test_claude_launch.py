@@ -14,6 +14,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from multiverse import harnesses, plugins
 from multiverse.harnesses.claude import FUNCTION_HOOKS, IDENTITY, MOD, launch, native_settings
+from multiverse.harnesses import claude as claude_module
 from multiverse.harnesses.claude import proof as claude_proof
 from multiverse.harnesses.types import LaunchArguments, LaunchCheck, LaunchContext, LaunchRefused, SessionHandle
 from multiverse.plugins import api, loader
@@ -46,7 +47,7 @@ once = settings.get('statusLine', {{}}).get('crash once')
 if once and not os.path.exists(once): open(once, 'w').close(); sys.exit(126)
 style, log = settings['outputStyle'], ''
 skipped = 'now [ERROR] Invalid setting skipped without dialog (automated session): --settings (inline JSON): '
-if settings.get('permissions', {{}}).get('defaultMode', 'plan') not in ('plan', 'acceptEdits', 'bypassPermissions'):
+if settings.get('permissions', {{}}).get('defaultMode', 'plan') not in ('default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'):
     style, log = 'default', skipped + 'permissions.defaultMode: Invalid value "zzz"'
 if settings.get('quiet drop'): style = 'default'
 if settings.get('both a') and (settings.get('both b') or settings.get('statusLine', {{}}).get('both b')): style = 'default'
@@ -111,6 +112,15 @@ class ClaudeLaunchTest(PluginTestCase):
                                 native_id=context.values['session_id'])
         with patch('multiverse.harnesses.claude.fresh_start', return_value=None):
             return adapter.resume(session, context)
+
+    def refused(self, adapter, names, *words, mode='spawn', operation=None, **options):
+        """The launch is refused for these plugins and no other."""
+        with self.assertRaises(plugin_harness.BrokenPlugins) as found:
+            self.run_one(adapter, mode, operation, **options)
+        error = found.exception
+        self.assertEqual(sorted({*error.broken, *(name for group, _ in error.clashes for name in group)}), sorted(names), str(error))
+        for word in (*words, *(f'plugins disable {name}' for name in names)):
+            self.assertIn(word, str(error))
 
     @staticmethod
     def settings_of(command):
@@ -414,6 +424,259 @@ class ClaudeLaunchTest(PluginTestCase):
                 'enabledPlugins': {'other@inline': False}, 'disableAllHooks': False, 'crossSessionInbound': 'accept'}))
             self.assertEqual(command.native_mode, {'policy': 'auto', 'mode': 'bridge', 'fallback_reason': None})
 
+    def test_a_lost_connection_refuses_only_where_a_plugin_needs_it(self):
+        """Without the connection a plugin's Claude settings and folders are gone, and the agent looks like any other.
+        A person who turned the connection off, also with a flag, has chosen that and gets a note. One whose Claude is
+        too old has not, and a settings file may be an agent's."""
+        home, project = self.work / 'claude-home', self.workspace / '.claude'
+        home.mkdir()
+        project.mkdir()
+        hook = {'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': 'guard'}]}]}}
+        lost = {'an old Claude': ({}, '2.1.100', 'is older than 2.1.280, which the multiverse mod needs. Update Claude Code'),
+                'a variable': ({'env': {'CLAUDE_CODE_SAFE_MODE': '1'}}, '2.1.334', 'CLAUDE_CODE_SAFE_MODE turns off the multiverse mod. Remove it, or set settings.inbox_bridge to false'),
+                'a setting': ({'native_settings': {'disableAllHooks': True}}, '2.1.334', 'disableAllHooks turns off the multiverse mod. Remove it')}
+        for label, (settings, version, words) in lost.items():
+            self.stand_in(version=version)
+            for mode, operation in (('spawn', None), ('resume', None), ('resume', 'wake')):
+                with self.subTest(label, mode=mode, operation=operation):
+                    self.helper('helper', settings=hook, environment={'HELPER': '1'})
+                    self.refused(self.configure(**settings), ['helper'], "it needs mv2's live connection", words, mode=mode, operation=operation)
+                    self.helper('helper', environment={'HELPER': '1'})  # needs nothing of it
+                    command = self.run_one(self.configure(**settings), mode, operation)
+                    self.assertEqual((command.native_mode['mode'], command.environment['HELPER']), ('plain', '1'))
+        self.stand_in()
+        for path, text, words in ((home / 'settings.json', {'disableAllHooks': True}, 'disableAllHooks turns off'),
+                                  (project / 'settings.json', {'disableAllHooks': True}, 'disableAllHooks turns off'),
+                                  (project / 'settings.local.json', {'enabledPlugins': {'multiverse@inline': False}}, 'enabledPlugins turns off')):
+            with self.subTest('a settings file', path=path.name):
+                path.write_text(json.dumps(text))
+                self.helper('helper', settings=hook)
+                for mode, operation in (('spawn', None), ('resume', 'wake')):
+                    self.refused(self.configure(), ['helper'], f'{path}: {words} the multiverse mod. Remove it', mode=mode, operation=operation)
+                with self.assertRaisesRegex(LaunchRefused, f'{re.escape(str(path))}: {words}'):
+                    self.configure(inbox_bridge=True).validate_launch(self.context().check)
+                self.helper('helper', environment={'HELPER': '1'})
+                with self.assertRaisesRegex(LaunchRefused, f'{re.escape(str(path))}: {words}'):  # also without such a plugin
+                    self.run_one(self.configure(inbox_bridge=True))
+                command = self.run_one(self.configure())
+                self.assertEqual(command.native_mode['mode'], 'plain')
+                self.assertIn(str(path), command.native_mode['fallback_reason'])
+                self.assertIsNone(self.run_one(self.configure(inbox_bridge=False)).native_mode['fallback_reason'])
+                if 'disableAllHooks' in text:  # the definition's own settings win over these files
+                    self.assertEqual(self.run_one(self.configure(native_settings={'disableAllHooks': False})).native_mode['mode'], 'bridge')
+                path.unlink()
+        self.helper('helper', settings=hook)
+        for flags, words in ((['--safe-mode'], 'turns off the multiverse mod'), (['--bare'], 'turns off the multiverse mod'),
+                             (['--messaging-socket-path', '/x.sock'], "replaces mv2's inbox")):
+            for mode, key in (('spawn', 'args'), ('spawn', 'spawn_args'), ('resume', 'resume_args')):
+                with self.subTest("the person's own flag: starts, with a note", flag=flags[0], key=key):
+                    command = self.run_one(self.configure(**{key: flags}), mode)
+                    self.assertEqual(command.native_mode['mode'], 'plain')
+                    self.assertIn(flags[0], command.native_mode['fallback_reason'])
+                    [note] = command.plugins['problems']
+                    for part in ('plugin helper', f'{self.definition}: settings.{key}: {flags[0]} {words}'):
+                        self.assertIn(part, note)
+        with self.subTest('what it was turned off with, for the note'):
+            for settings, words in (({'args': ['--safe-mode']}, f'{self.definition}: settings.args: --safe-mode turns off the multiverse mod'),
+                                    ({'inbox_bridge': False}, f'{self.definition}: settings.inbox_bridge is false'), ({}, None),
+                                    ({'native_settings': {'disableAllHooks': True}}, None)):
+                with patch('multiverse.plugins.harness.plan_for', return_value=LaunchPlan()) as planned:
+                    self.run_one(self.configure(**settings))
+                self.assertEqual(planned.call_args.kwargs['checks'].connection_off, words)
+        with self.subTest('a flag beside a settings file: still their choice'):
+            self.assertEqual(self.run_one(self.configure(args=['--safe-mode'], native_settings={'disableAllHooks': True})).native_mode['mode'], 'plain')
+        for version in ('2.1.100', '2.1.334', 'unknown'):
+            with self.subTest('turned off by the person: starts, with a note', version=version):
+                self.stand_in(version=version)
+                command = self.run_one(self.configure(inbox_bridge=False))
+                self.assertEqual(command.native_mode['mode'], 'plain')
+                [note] = command.plugins['problems']
+                for part in ('plugin helper', f'{self.definition}: settings.inbox_bridge is false'):
+                    self.assertIn(part, note)
+        with self.subTest('a plain launch that the person chose starts nothing to learn the version'):
+            self.stand_in()
+            claude_module._versions.clear()
+            seen = []
+            with patch('multiverse.plugins.harness.plan_for', side_effect=lambda *a, **k: seen.append(k['checks'].connected_version()) or LaunchPlan()):
+                with patch.object(claude_module.subprocess, 'run', side_effect=AssertionError('asked')):
+                    self.run_one(self.configure(inbox_bridge=False))
+                claude_module.claude_version(str(self.claude))  # somebody else asked meanwhile
+                self.run_one(self.configure(inbox_bridge=False))
+            self.assertEqual(seen, [None, (2, 1, 334)])
+        with self.subTest('the version is known, so a folder for another Claude does not count as needed'):
+            self.stand_in(version='2.1.100')
+            manifest = {'module': 'plugin', 'extends': ['launch'], 'permissions': ['harness.claude'],
+                        'harnesses': {'claude': [{'dir': 'claude', 'min_version': '2.1.280'}]}}
+            self.write_plugin('helper', manifest, {'plugin.py': 'def register(mv):\n    pass\n', 'claude/.claude-plugin/plugin.json': '{"name": "x"}'})
+            loader.reset()
+            self.assertEqual(self.run_one(self.configure()).native_mode['mode'], 'plain')
+
+    def test_what_weakens_a_plugins_limits_is_named_with_its_source(self):
+        """A person requires a plugin for its limits; a flag or a settings file can open them while the plugin is still
+        proved, and nothing else shows it. A warning for what doesn't weaken them would be asked at every start."""
+        home, project = self.work / 'claude-home', self.workspace / '.claude'
+        home.mkdir()
+        project.mkdir()
+        user, shared, local = home / 'settings.json', project / 'settings.json', project / 'settings.local.json'
+        managed = self.work / 'managed.json'
+        self.enterContext(patch.object(native_settings, 'managed_settings_files', return_value=[managed]))
+        box = {'sandbox': {'enabled': True, 'filesystem': {'denyRead': ['/key']}}}
+        strict = {'sandbox': {**box['sandbox'], 'allowUnsandboxedCommands': False}}
+        writes, rule = {'sandbox': {'filesystem': {'allowWrite': ['/secret-place']}}}, {'permissions': {'allow': ['Edit(//secret-place/**)']}}
+        folder = {'permissions': {'additionalDirectories': ['/secret-place']}}
+        site = {'sandbox': {'network': {'allowedDomains': ['secret-place.example']}}}
+        add, skip = ['--add-dir', '/secret-place'], ['--dangerously-skip-permissions']
+        bypass, plan = ['--permission-mode', 'bypassPermissions'], {'permissions': {'defaultMode': 'plan'}}
+        definition = str(self.definition)
+        rows = [  # (what, the plugin's settings, the definition, files, (words of each warning))
+            ('nothing', box, {}, {}, []),
+            ('a folder flag', box, {'args': add}, {}, [('--add-dir', f'--add-dir in {definition}')]),
+            ('a folder flag, strict', strict, {'args': add}, {}, [('--add-dir', definition)]),
+            ('a folder flag, joined', box, {'args': ['--add-dir=/secret-place']}, {}, [('--add-dir', definition)]),
+            ('two folders', box, {'args': [*add, '/else']}, {}, [('--add-dir', definition)] * 2),
+            ("a folder the plugin has already", {**box, **folder}, {'args': [*add, '/secret-place/']}, {}, []),
+            ("a folder inside it", {**box, **folder}, {'args': ['--add-dir', '/secret-place/in/it', '--add-dir=/secret-place/../secret-place/x']}, {}, []),
+            ("a folder beside it", {**box, **folder}, {'args': ['--add-dir', '/secret-place-2', '--add-dir=/secret-place/../else']}, {}, [('--add-dir', definition)] * 2),
+            ("the same words with ~", {**box, 'permissions': {'additionalDirectories': ['~/secret-place']}}, {'args': ['--add-dir=~/secret-place']}, {}, []),
+            ("~, which may be another folder", {**box, 'permissions': {'additionalDirectories': [os.path.expanduser('~/secret-place')]}}, {'args': ['--add-dir=~/secret-place']}, {}, [('--add-dir', definition)]),
+            ("a relative folder", {**box, 'permissions': {'additionalDirectories': [str(self.workspace), os.getcwd()]}}, {'args': ['--add-dir', 'secret-place']}, {}, [('--add-dir', definition)]),
+            ("a folder mv2 gives already", box, {'args': ['--add-dir', '{agent_dir}']}, {}, []),
+            ("a folder the definition has already: said once", box, {'args': add, 'native_settings': folder}, {}, [('an extra folder', 'settings.native_settings')]),
+            ('no permission prompts', box, {'args': skip}, {}, [('--dangerously-skip-permissions, a command can leave', definition)]),
+            ('no permission prompts, strict', strict, {'args': skip}, {}, []),
+            ('bypass mode', box, {'args': bypass}, {}, [('--permission-mode, a command can leave', definition)]),
+            ('auto mode', box, {'args': ['--permission-mode', 'auto']}, {}, [('--permission-mode, a command can leave', definition)]),
+            ('auto mode, strict', strict, {'args': ['--permission-mode', 'auto']}, {}, []),
+            ('accept edits', box, {'args': ['--permission-mode', 'acceptEdits']}, {}, []),
+            ('refuse what would ask', box, {'args': ['--permission-mode', 'dontAsk']}, {}, []),
+            ('plan mode beside a sandbox', box, {'args': ['--permission-mode', 'plan']}, {}, []),
+            ("a mode in the definition", box, {'native_settings': {'permissions': {'defaultMode': 'bypassPermissions'}}}, {}, [('permissions.defaultMode', 'settings.native_settings')]),
+            ("a mode in the definition, strict", strict, {'native_settings': {'permissions': {'defaultMode': 'bypassPermissions'}}}, {}, []),
+            ('an allowed tool', box, {'args': ['--allowedTools', 'Edit(//secret-place/**)']}, {}, []),
+            ("the person's own strict sandbox", box, {'args': skip, 'native_settings': {'sandbox': {'enabled': True, 'allowUnsandboxedCommands': False}}}, {}, []),
+            ("the definition's folder", box, {'native_settings': folder}, {}, [('an extra folder', 'settings.native_settings')]),
+            ("the definition's folder, strict", strict, {'native_settings': folder}, {}, [('an extra folder', 'settings.native_settings')]),
+            ("the definition's rule", box, {'native_settings': rule}, {}, [('an allow rule', 'settings.native_settings')]),
+            ('the same in the definition', box, {'native_settings': box}, {}, []),
+            ("a stricter definition", box, {'native_settings': {'sandbox': {'filesystem': {'denyRead': ['/more']}}, 'permissions': {'deny': ['Bash']}}}, {}, []),
+            *((f'{name}: {label}', box, {}, {path: text}, [(words, str(path))])
+              for name, path in (('user', user), ('project', shared), ('local', local), ('managed', managed))
+              for label, text, words in (('writes', writes, 'sandbox.filesystem.allowWrite'), ('rule', rule, 'an allow rule'), ('folder', folder, 'an extra folder'))),
+            ('local: a site', box, {}, {local: site}, [('sandbox.network.allowedDomains', str(local))]),
+            ('local: a site rule', box, {}, {local: {'permissions': {'allow': ['WebFetch(domain:secret-place.example)']}}}, [('an allow rule', str(local))]),
+            *((f'{name}: {key}', box, ({'native_settings': {'sandbox': value}} if path is None else {}), ({} if path is None else {path: {'sandbox': value}}),
+               [(f'sandbox.{key}', 'settings.native_settings' if path is None else str(path))] if key != 'filesystem.allowRead' or path not in (shared, local) else [])
+              for name, path in (('definition', None), ('user', user), ('managed', managed), ('project', shared), ('local', local))
+              for key, value in (('excludedCommands', {'excludedCommands': ['git']}), ('network.allowUnixSockets', {'network': {'allowUnixSockets': ['/secret-place']}}),
+                                 ('network.allowAllUnixSockets', {'network': {'allowAllUnixSockets': True}}), ('network.allowLocalBinding', {'network': {'allowLocalBinding': True}}),
+                                 ('filesystem.allowRead', {'filesystem': {'allowRead': ['/secret-place']}}), ('enableWeakerNestedSandbox', {'enableWeakerNestedSandbox': True}),
+                                 ('enableWeakerNetworkIsolation', {'enableWeakerNetworkIsolation': True}))),
+            ('commands outside it, strict', strict, {'native_settings': {'sandbox': {'excludedCommands': ['git']}}}, {}, [('sandbox.excludedCommands', 'settings.native_settings')]),
+            ('left off or empty', box, {'native_settings': {'sandbox': {'excludedCommands': [], 'network': {'allowAllUnixSockets': False, 'allowLocalBinding': False}}}}, {}, []),
+            *((f'a loose false: {key}', box, {'native_settings': {'sandbox': value}}, {}, [(f'sandbox.{key}', 'settings.native_settings')]) for key, value in (
+                ('failIfUnavailable', {'failIfUnavailable': False}), ('network.strictAllowlist', {'network': {'strictAllowlist': False}}), ('newKey', {'newKey': False}), ('other', {'other': []}))),
+            ('managed: turned off', box, {}, {managed: {'sandbox': {'enabled': False}}}, None),
+            ('commands outside it, a file, strict', strict, {}, {local: {'sandbox': {'excludedCommands': ['git']}}}, []),
+            ('user: a path and a key nobody knows', box, {}, {user: {'permissions': {'allow': ['WebSearch', 'Update(//x)', 'Write(//x)']}, 'sandbox': {'newKey': True}}},
+             [('sandbox.newKey', str(user)), ('an allow rule', str(user))]),
+            *((f'{name}: {", ".join(rules)}', box, ({'native_settings': {'permissions': {'allow': rules}}} if path is None else {}), ({} if path is None else {path: {'permissions': {'allow': rules}}}),
+               [(words, 'settings.native_settings' if path is None else str(path))])
+              for name, path in (('definition', None), ('user', user), ('managed', managed), ('project', shared), ('local', local))
+              for rules, words in ((['Bash'], 'allow rules for Bash commands'), (['Bash(git:*)', 'Bash(ls)', 'Monitor(secret-place)'], 'allow rules for Bash and Monitor commands'), (['PowerShell'], 'allow rules for PowerShell commands'))),
+            *((f'{name}: a shell rule, strict', strict, ({'native_settings': {'permissions': {'allow': ['Bash(git:*)']}}} if path is None else {}), ({} if path is None else {path: {'permissions': {'allow': ['Bash(git:*)']}}}), [])
+              for name, path in (('definition', None), ('user', user), ('managed', managed), ('project', shared), ('local', local))),
+            *((f'a shell rule in a flag: {args}', box, {'args': args}, {}, [('With allow rules for Bash commands in --allowedTools', definition)])
+              for args in (['--allowedTools', 'Edit', 'Bash(git:*)'], ['--allowed-tools=Edit,Bash(echo secret-place)'], ['--allowedTools', 'Read Bash'])),
+            ('a shell rule in a flag, strict', strict, {'args': ['--allowedTools', 'Bash(git:*)']}, {}, []),
+            ('a shell rule the plugin has', {**box, 'permissions': {'allow': ['Bash(git:*)']}}, {}, {local: {'permissions': {'allow': ['Bash(git:*)']}}}, []),
+            ('strict, taken back by the administrator', strict, {'args': skip}, {managed: {'sandbox': {'allowUnsandboxedCommands': True}}}, None),
+            ("the person's strict, taken back by the administrator", box, {'args': skip, 'native_settings': {'sandbox': {'allowUnsandboxedCommands': False}}}, {managed: {'sandbox': {'allowUnsandboxedCommands': True}}},
+             [('--dangerously-skip-permissions', definition), ('sandbox.allowUnsandboxedCommands', str(managed))]),
+            ("the administrator's strict", box, {'args': skip}, {managed: {'sandbox': {'allowUnsandboxedCommands': False}}}, []),
+            *((f"the user's own file forbids leaving: {label}", box, {'args': args}, {user: {'sandbox': {'allowUnsandboxedCommands': False}, **text}}, [])
+              for label, args, text in (('a flag', skip, {}), ('a tool flag', ['--allowedTools', 'Bash'], {}), ('a rule', [], {'permissions': {'allow': ['Bash']}}), ('a mode', [], {'permissions': {'defaultMode': 'auto'}}))),
+            ("the user's own file forbids leaving, a project opens it", box, {}, {user: {'sandbox': {'allowUnsandboxedCommands': False}}, local: writes}, [('allowWrite', str(local))]),
+            ("the user's own file forbids leaving, the definition doesn't", box, {'args': skip, 'native_settings': {'sandbox': {'allowUnsandboxedCommands': True}}}, {user: {'sandbox': {'allowUnsandboxedCommands': False}}}, [('--dangerously-skip-permissions', definition)]),
+            *((f'user: {mode}', box, {}, {user: {'permissions': {'defaultMode': mode}}}, [('permissions.defaultMode', str(user))]) for mode in ('bypassPermissions', 'auto')),
+            ('user: a mode, strict', strict, {}, {user: {'permissions': {'defaultMode': 'bypassPermissions'}}}, []),
+            ('user: a mode the plugin set', {**box, 'permissions': {'defaultMode': 'acceptEdits'}}, {}, {user: {'permissions': {'defaultMode': 'auto'}}}, []),
+            *((f'{path.name}: {label}, strict', strict, {}, {path: text}, []) for path in (shared, local)
+              for label, text in (('writes', writes), ('rule', rule), ('folder', folder), ('a site', site))),
+            ("user: writes, strict, which wasn't run", strict, {}, {user: writes}, [('allowWrite', str(user))]),
+            *((f'local: {label}', box, {}, {local: text}, []) for label, text in (
+                ('turned off', {'sandbox': {'enabled': False}}),
+                ('reads', {'sandbox': {'filesystem': {'allowRead': ['/key']}}}), ('a mode', {'permissions': {'defaultMode': 'bypassPermissions'}}),
+                ('rules that open nothing', {'permissions': {'allow': ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', '*', 'mcp__x__y', 'WebSearch', 'Read(//x)', 'Update(//x)', 'Newest']}}), ('more denied', {'sandbox': {'filesystem': {'denyWrite': ['/x']}}}),
+                ('not its shape', {'permissions': {'allow': [5], 'additionalDirectories': 'x'}}), ('a number', {'permissions': {'allow': 5}}), ('text', {'permissions': {'allow': 'Bash'}}),
+                ('settings as text', {'sandbox': 'x', 'permissions': 'x'}), ('a folder as a number', {'permissions': {'additionalDirectories': 5}}))),
+            ('a plugin without limits', {'hooks': {'PreCompact': []}}, {'args': [*add, *skip]}, {local: writes}, []),
+            ('plan mode, skipped', plan, {'args': skip}, {}, [('--dangerously-skip-permissions overrides its permission mode', definition)]),
+            ('plan mode, another', plan, {'args': bypass}, {}, [('--permission-mode overrides its permission mode', definition)]),
+            ('plan mode, the same', plan, {'args': ['--permission-mode', 'plan']}, {}, []),
+            ('accept edits, stricter', {'permissions': {'defaultMode': 'acceptEdits'}}, {'args': ['--permission-mode', 'default']}, {}, []),
+            ('plan mode, a newer mode', plan, {'args': ['--permission-mode', 'newest']}, {}, [('--permission-mode overrides', definition)]),
+            ('plan mode, accept edits', plan, {'args': ['--permission-mode', 'acceptEdits']}, {}, [('--permission-mode overrides', definition)]),
+            ('plan mode, a file', plan, {}, {local: {'permissions': {'defaultMode': 'bypassPermissions'}}}, []),
+            ('a deny rule', {'permissions': {'deny': ['Bash']}}, {'args': skip}, {}, []), ('an ask rule', {'permissions': {'ask': ['Bash']}}, {'args': skip}, {}, []),
+        ]
+        for label, settings, definition_settings, files, expected in rows:
+            with self.subTest(label):
+                for path in (user, shared, local, managed):
+                    path.unlink(missing_ok=True)
+                for path, text in files.items():
+                    path.write_text(json.dumps(text))
+                self.helper('helper', settings=settings)
+                command = self.run_one(self.configure(**definition_settings))
+                found = command.weakened_limits
+                if expected is None:  # the plugin isn't all there, so core refuses it as required
+                    self.assertEqual((command.proved_plugins, found), ((), ()))
+                    continue
+                self.assertEqual(len(found), len(expected), found)
+                for warning, (what, by) in zip(found, expected):
+                    self.assertEqual(warning.plugin, 'helper')
+                    self.assertIn(what, warning.what)
+                    self.assertIn(by, warning.by)
+                    self.assertRegex(warning.keep, '^Remove ')
+                    self.assertRegex(warning.fingerprint, '^[0-9a-f]{64}$')
+                    self.assertNotIn('secret-place', ' '.join((warning.what, warning.by, warning.keep)))
+        for path in (user, shared, local, managed):
+            path.unlink(missing_ok=True)
+        with self.subTest('an entry that is not text'):
+            from multiverse.harnesses.claude import weaker
+            self.assertEqual(weaker.opened({'permissions': {'allow': [5, 'Edit(//x)', 'Bash']}}, box, False), ['permissions.allow', 'permissions.shell'])
+        with self.subTest('two modes: which one Claude takes is not left open'):
+            for first, second in (('plan', 'bypassPermissions'), ('bypassPermissions', 'plan')):
+                with self.assertRaisesRegex(LaunchRefused, '--permission-mode is given twice with different values'):
+                    self.run_one(self.configure(args=['--permission-mode', first], spawn_args=[f'--permission-mode={second}']))
+            self.helper('helper', settings=plan)
+            self.assertEqual(self.run_one(self.configure(args=['--permission-mode', 'plan', '--permission-mode', 'plan'])).weakened_limits, ())
+        with self.subTest('only a plugin that is proved'):
+            self.helper('helper', settings=box)
+            self.helper('other', settings=box)
+            with patch.object(claude_proof, 'explain', return_value=(('other',), {'helper': 'why'})):
+                self.assertEqual([item.plugin for item in self.run_one(self.configure(args=add)).weakened_limits], ['other'])
+            self.enable('other', False)
+        self.helper('helper', settings=box)
+        def one(text, path=local):
+            path.write_text(json.dumps(text))
+            [warning] = self.run_one(self.configure()).weakened_limits
+            path.unlink()
+            return warning
+        with self.subTest('a changed value needs a new answer'):
+            again = {'sandbox': {'filesystem': {'allowWrite': ['/another']}}}
+            self.assertEqual(one(writes).fingerprint, one(writes).fingerprint)
+            self.assertEqual(len({one(writes).fingerprint, one(again).fingerprint, one(writes, shared).fingerprint}), 3)
+        with self.subTest('how to keep it'):
+            self.assertIn('Claude saves "always allow" answers there', one(rule).keep)
+            self.assertNotIn('always allow', one(rule, shared).keep)
+            for path, hint in ((local, True), (shared, True), (user, False), (managed, False)):
+                self.assertEqual('allowUnsandboxedCommands to false' in one(writes, path).keep, hint, path)
+        with self.subTest('resume and wake too; never in a plain launch'):
+            local.write_text(json.dumps(writes))
+            for mode, operation in (('resume', None), ('resume', 'wake')):
+                self.assertEqual(len(self.run_one(self.configure(), mode, operation).weakened_limits), 1)
+            self.assertEqual(self.run_one(self.configure(inbox_bridge=False)).weakened_limits, ())
+
     def test_claudes_check_touches_nothing_of_the_persons_and_is_remembered(self):
         """The check starts the real Claude, so it must run no hook, read no setting and write no file of the person's,
         and a warm launch must not pay for it; a break shows only as a slow launch or an odd entry in ~/.claude."""
@@ -553,9 +816,8 @@ class ClaudeLaunchTest(PluginTestCase):
                 link.with_name(link.name + '-real').rename(link)
 
     def test_a_check_that_cannot_finish_keeps_a_plugin_and_refuses_where_limits_could_be_lost(self):
-        """A busy machine, or a script that needs the person's home, can stop the check though Claude runs. Dropping
-        plugins there loses compaction's guard, and going on beside a sandbox could lose that; both look like a normal
-        start."""
+        """A busy machine, or a script that needs the person's home, can stop the check though Claude runs. Refusing
+        there would stop every agent, and going on beside a sandbox could lose it, which looks like a normal start."""
         def hook(event):
             return {'hooks': {event: [{'hooks': [{'type': 'command', 'command': 'guard'}]}]}}
 
@@ -627,9 +889,9 @@ class ClaudeLaunchTest(PluginTestCase):
                              f'the Claude settings of plugin helper were not checked: {why}']
                     self.assertEqual(self.run_one(adapter).plugins['problems'], notes)
                     with patch.dict(os.environ, {'MV2_PLUGINS': 'off'}):
-                        self.assertEqual(self.run_one(adapter).plugins['problems'], notes[:1])
+                        self.assertEqual(self.run_one(adapter).plugins['problems'], [*notes[:1], 'MV2_PLUGINS=off: no plugin is in this launch'])
                     with patch('multiverse.plugins.loader.active', side_effect=OSError('broken')):
-                        self.assertEqual(self.run_one(adapter).plugins['problems'], notes[:1])
+                        self.assertEqual(self.run_one(adapter).plugins['problems'], [*notes[:1], 'plugins were left out of this launch: OSError: broken'])
                 with self.subTest('one note for plugins with one reason', check=label):
                     self.helper('other', settings=hook('Stop'))
                     self.assertEqual(self.run_one(self.configure()).plugins['problems'],
@@ -637,10 +899,12 @@ class ClaudeLaunchTest(PluginTestCase):
                     self.enable('other', False)
         with self.subTest('too old to check: such a Claude takes no plugin settings, so only the person has some'):
             self.stand_in(version='2.1.100')
+            self.enable('helper', False)
             self.assertIn('it is too old', self.run_one(self.configure(native_settings={'outputStyle': 'Explanatory'})).plugins['problems'][0])
             with self.assertRaisesRegex(LaunchRefused, 'it is too old: update it to 2.1.169 or newer.* sets sandbox'):
                 self.run_one(self.configure(native_settings={'sandbox': {'enabled': True}}))
             self.stand_in()
+            self.helper('helper', settings=hook('PreCompact'))
         with self.subTest('missing'):
             adapter = self.configure()
             self.claude.unlink()
@@ -651,14 +915,13 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.run_one(adapter)
             self.helper('helper', settings=hook('PreCompact'))
         self.stand_in()
-        with self.subTest('a crash with one plugin, twice, and none without it: that plugin is left out'):
+        with self.subTest('a crash with one plugin, twice, and none without it: refused, naming only that plugin'):
             for native in ({}, {'sandbox': {'enabled': True}}):
                 self.helper('helper', settings={'statusLine': {'crash': True}})
                 self.helper('other', settings=hook('PreCompact'))
-                command = self.run_one(self.configure(**({'native_settings': native} if native else {})))
-                self.assertEqual([command.plugins['plugins'][name]['state'] for name in ('helper', 'other')], ['skipped', 'loaded'])
-                self.assertEqual(command.plugins['problems'], ['plugin helper was left out: Claude fails with its settings (it exited with 126 '
-                                                               'in an empty home folder) and works without them'])
+                for mode, operation in (('spawn', None), ('resume', 'wake')):
+                    self.refused(self.configure(**({'native_settings': native} if native else {})), ['helper'], 'Claude fails with its settings '
+                                 '(it exited with 126 in an empty home folder) and works without them', mode=mode, operation=operation)
                 self.enable('other', False)
         with self.subTest('one crash is tried again'):
             self.helper('helper', settings={'statusLine': {'crash once': str(self.work / 'crashed')}})
@@ -666,38 +929,31 @@ class ClaudeLaunchTest(PluginTestCase):
             tries = [call for call in self.asked() if 'crash once' in call['settings'].get('statusLine', {})]
             self.assertEqual((command.plugins['plugins']['helper']['state'], len(tries)), ('loaded', 2))
             self.assertNotIn('problems', command.plugins)
-        with self.subTest('a crash only together, and none alone, points to no plugin'):
+        with self.subTest('a crash only together, twice, and none without them: refused, naming both'):
             together, alone = hook('PreCompact'), {'statusLine': {'crash beside hooks': True}}
             for first, second in ((together, alone), (alone, together)):
                 self.helper('helper', settings=first)
                 self.helper('other', settings=second)
-                command = self.run_one(self.configure())
-                self.assertEqual([command.plugins['plugins'][name]['state'] for name in ('helper', 'other')], ['loaded', 'loaded'])
-                self.assertEqual(command.plugins['problems'], [f'the Claude settings of plugins helper, other were not checked: {home}'])
-                with self.assertRaisesRegex(LaunchRefused, 'native_settings sets sandbox'):
-                    self.run_one(self.configure(native_settings={'sandbox': {'enabled': True}}))
+                for native in ({}, {'native_settings': {'sandbox': {'enabled': True}}}):
+                    self.refused(self.configure(**native), ['helper', 'other'], 'helper and other', 'together')
             with self.subTest('beside one that crashes alone'):
                 self.helper('bad', settings={'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'crash'}]}]}})
                 self.helper('helper', settings={'statusLine': {'type': 'command', 'command': 'x'}})
                 self.enable('other', False)
-                states = self.run_one(self.configure()).plugins['plugins']
-                self.assertEqual([states[name]['state'] for name in ('bad', 'helper')], ['skipped', 'loaded'])
+                self.refused(self.configure(), ['bad'])
                 self.enable('bad', False)
-        with self.subTest('a plugin that crashed twice alone gets no third try, and only it is left out'):
-            pair = [Offer('a', claude_settings=hook('PreCompact')), Offer('b', claude_settings={'statusLine': {'x': 1}})]
-            tries = []
-            def prove(settings, again=False):
-                a, b = 'hooks' in settings, 'statusLine' in settings
-                if a and not b:
-                    tries.append(1)
-                return crash if a and (b or len(tries) < 3) else None
-            plan = LaunchPlan()
-            plan.plugins.update({offer.name: {'state': 'loaded'} for offer in pair})
-            kept = plugin_harness._validated(pair, plan, self.checks(prove))
-            self.assertEqual(([offer.name for offer in kept], len(tries)), (['b'], 2))
-            self.assertIn('works without them', plan.plugins['a']['reason'])
-        with self.subTest('time that runs out after each was asked alone costs no good plugin'):
-            for limit in range(1, 9):  # together twice, a twice, without it, b: the sixth is the last one needed
+        pair = [Offer('a', claude_settings=hook('PreCompact')), Offer('b', claude_settings={'statusLine': {'x': 1}})]
+        with self.subTest('several that crash together once are tried again'):
+            answers = iter((crash, None))
+            checks = self.checks(lambda settings, again=False: next(answers))
+            self.assertIsNone(checks.validate(pair))
+            self.assertEqual(checks.problems, [])
+        with self.subTest('several that crash together, where Claude does not work without them either'):
+            checks = self.checks(lambda settings, again=False: crash)
+            self.assertIsNone(checks.validate(pair))
+            self.assertEqual(checks.problems, [f'the Claude settings of plugins a, b were not checked: it exited with 1 {native_settings.EMPTY_HOME}'])
+        with self.subTest('time that runs out never names a plugin that did not fail'):
+            for limit in range(1, 9):  # together twice, without them, a twice, without it, b
                 calls = []
                 def prove(settings, again=False):
                     calls.append(1)
@@ -708,8 +964,10 @@ class ClaudeLaunchTest(PluginTestCase):
                 plan.plugins.update({offer.name: {'state': 'loaded'} for offer in pair})
                 checks = self.checks(prove)
                 kept = [offer.name for offer in plugin_harness._validated(pair, plan, checks)]
-                self.assertEqual(kept, ['b'] if limit >= 5 else ['a', 'b'], limit)
-                self.assertEqual(bool(checks.problems), limit < 6, limit)
+                self.assertEqual((sorted(plan.broken), [group for group, _ in plan.clashes]),
+                                 ([], []) if limit < 3 else ([], [('a', 'b')]) if limit < 6 else (['a'], []), limit)
+                self.assertNotIn('b', plan.broken)
+                self.assertEqual(bool(checks.problems), limit < 7, limit)
         with self.subTest('one crash and no time left is no proof, also when Claude is known to work without the plugin'):
             real_run = native_settings.Budget.run
             def spend(budget, work):
@@ -722,7 +980,7 @@ class ClaudeLaunchTest(PluginTestCase):
                 for known in (False, True):
                     self.helper('helper', settings={'statusLine': {'crash': True}})
                     if known:  # this remembers that Claude takes the rest
-                        self.assertEqual(self.run_one(adapter).plugins['plugins']['helper']['state'], 'skipped')
+                        self.refused(adapter, ['helper'])
                     self.helper('helper', settings={'statusLine': {'crash once': str(self.work / f'spent-{known}-{bool(settings)}')}})
                     with patch.object(native_settings.Budget, 'run', spend):
                         if settings:
@@ -742,31 +1000,40 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.assertEqual(self.run_one(self.configure()).plugins['problems'], ['the Claude settings of plugin helper were not checked: it ran out of time'])
         with self.subTest('its own limits are never dropped for a crash'):
             self.helper('helper', settings={'sandbox': {'enabled': 'yes'}})
-            with self.assertRaisesRegex(LaunchRefused, 'plugin helper sets sandbox'):
-                self.run_one(self.configure())
+            self.refused(self.configure(), ['helper'])
+        with self.subTest("a person's settings are never compared with themselves"):
+            answers = iter((crash, crash, None))
+            checks = self.checks(lambda settings, again=False: next(answers))
+            checks.person = True
+            self.assertIsNone(checks.validate(()))
+            self.assertEqual(list(checks.unchecked), [None])
         with self.subTest('works without it only if Claude says so'):
             checks = self.checks(lambda settings, again=False: crash if 'hooks' in settings else 'Claude does not take x')
             self.assertIsNone(checks.validate([Offer('a', claude_settings=hook('PreCompact'))]))
             self.assertEqual(list(checks.unchecked), ['a'])
-        with self.subTest('Claude answers, so only that plugin is left out'):
+        with self.subTest('Claude answers, so only that plugin is named'):
             for native in ({}, {'sandbox': {'enabled': True}}):
                 self.helper('helper', settings={'statusLine': {'refused': True}})
                 self.helper('other', settings=hook('PreCompact'))
-                command = self.run_one(self.configure(**({'native_settings': native} if native else {})))
-                self.assertEqual([command.plugins['plugins'][name]['state'] for name in ('helper', 'other')], ['skipped', 'loaded'])
-                self.assertEqual(len(command.plugins['problems']), 1)
+                self.refused(self.configure(**({'native_settings': native} if native else {})), ['helper'])
                 self.enable('other', False)
         offers = [Offer('a-limits', claude_settings={'sandbox': {'enabled': True}}), Offer('b-plain', claude_settings=hook('PreCompact'))]
         for label, together, limits, plain in (('the other runs out of time', no, None, timeout),
                                                ('only together a crash', crash, None, None), ('the limits crash', crash, crash, None)):
+            # The first can't be told, so the limits refuse it; the others are about a plugin, or about both.
+            broken = {'the other runs out of time': None, 'only together a crash': ['a-limits', 'b-plain'], 'the limits crash': ['a-limits']}[label]
             def prove(settings, again=False):
                 found = {(True, True): together, (True, False): limits, (False, True): plain}.get(('sandbox' in settings, 'hooks' in settings))
                 return found() if callable(found) else found
             with self.subTest("another plugin's limits are never dropped: " + label):
                 plan = LaunchPlan()
                 plan.plugins.update({offer.name: {'state': 'loaded'} for offer in offers})
-                with self.assertRaisesRegex(plugin_harness.Unproved, 'plugin a-limits sets sandbox'):
+                if broken is None:
+                    with self.assertRaisesRegex(plugin_harness.Unproved, 'plugin a-limits sets sandbox'):
+                        plugin_harness._validated(offers, plan, self.checks(prove))
+                else:
                     plugin_harness._validated(offers, plan, self.checks(prove))
+                    self.assertEqual(sorted({*plan.broken, *(name for group, _ in plan.clashes for name in group)}), broken)
         with self.subTest("a crash that only the person's settings cause"):
             self.helper('helper', settings=hook('PreCompact'))
             self.assertEqual(len(self.run_one(self.configure(native_settings={'statusLine': {'crash': True}})).plugins['problems']), 2)
@@ -786,8 +1053,7 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.helper('helper', settings={'sandbox': {'enabled': 'yes'}})
                 if beside:
                     self.helper('other', settings=hook('PreCompact'))
-                with self.assertRaisesRegex(LaunchRefused, 'plugin helper sets sandbox'):
-                    self.run_one(self.configure())
+                self.refused(self.configure(), ['helper'])
             self.enable('other', False)
         with self.subTest("a person's rule in Claude's own files is not at risk"):
             files = self.work / 'claude-home'
@@ -805,12 +1071,10 @@ class ClaudeLaunchTest(PluginTestCase):
             for offers, left in (([], {None: late}), ([offer], {None: late, 'a': late}), ([offer], {})):
                 self.assertIsNone(checks.validate(offers))
                 self.assertEqual((checks.unchecked, len(checks.problems)), (left, len(left)))
-        with self.subTest('no note about a plugin that is left out'):
-            checks.unchecked['a'] = late
-            checks.leaving_out({'a': 'no'})
-            self.assertEqual(checks.problems, [])
         with self.subTest('only a finished pass is remembered, and then nothing is said'):
             self.stand_in()
+            self.enable('bad', False)
+            loader.reset()
             self.assertNotIn('problems', self.run_one(self.configure()).plugins)
 
     def test_the_claude_that_is_checked_is_the_one_the_pane_starts(self):
@@ -837,37 +1101,30 @@ class ClaudeLaunchTest(PluginTestCase):
                     adapter.spawn(context) if launch == 'preparing' else adapter.validate_launch(replace(context.check, environment=context.environment))
                     self.assertEqual([name for name in ('pane', 'mv2', 'workspace') if (self.work / f'asked-{name}').exists()], [asked])
 
-    def test_claudes_refusal_never_takes_a_plugins_limits_away(self):
-        """A plugin Claude refuses is left out; one that sets a sandbox would take it along, and the agent would start
-        without limits a person relies on, with only a note."""
+    def test_what_claude_refuses_stops_the_launch_and_is_named(self):
+        """A person expects a plugin they turned on to be used: an agent that starts without it, compaction's guard say,
+        looks like any other. The wrong name would send them to fix a good plugin."""
         hook = {'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': 'guard'}]}]}}
         box, no = {'sandbox': {'enabled': True}}, {'quiet drop': True}
         looks = {'statusLine': {'refused': True}}
-        rows = {  # plugins' settings -> the plugin whose limits would be lost, or the plugins that stay
-            'its own limits': ({'one': {**box, **no}}, 'one'), 'a key nobody knows is a limit': ({'one': no}, 'one'),
-            'its own limits, beside a good one': ({'one': {**box, **no}, 'two': hook}, 'one'),
-            'together, one with limits': ({'one': {**box, 'both a': 1}, 'two': {'statusLine': {'both b': 1}}}, 'one'),
-            'no limits': ({'one': looks}, ()), 'no limits, beside a good one': ({'one': looks, 'two': hook}, ('two',)),
-            'no limits, beside limits that are fine': ({'one': looks, 'two': box}, ('two',)),
-            'together, no limits': ({'one': {'statusLine': {'no hooks': 1}}, 'two': hook}, ()),
-            'the rest together, one with limits': ({'one': looks, 'three': {**box, 'both a': 1}, 'two': {'statusLine': {'both b': 1}}}, 'three'),
+        rows = {  # plugins' settings -> the plugins that are named
+            'its own limits': ({'one': {**box, **no}}, ['one']), 'a key nobody knows': ({'one': no}, ['one']),
+            'its own limits, beside a good one': ({'one': {**box, **no}, 'two': hook}, ['one']),
+            'together, one with limits': ({'one': {**box, 'both a': 1}, 'two': {'statusLine': {'both b': 1}}}, ['one', 'two']),
+            'no limits': ({'one': looks}, ['one']), 'no limits, beside a good one': ({'one': looks, 'two': hook}, ['one']),
+            'no limits, beside limits that are fine': ({'one': looks, 'two': box}, ['one']),
+            'together, no limits': ({'one': {'statusLine': {'no hooks': 1}}, 'two': hook}, ['one', 'two']),
+            'one alone, the rest together': ({'one': looks, 'three': {**box, 'both a': 1}, 'two': {'statusLine': {'both b': 1}}}, ['one', 'three', 'two']),
         }
         for label, (offers, expected) in rows.items():
-            for mode, operation in (('spawn', None), ('resume', 'wake')):
-                with self.subTest(label, operation=operation):
+            for mode, operation in (('spawn', None), ('resume', None), ('resume', 'wake')):
+                with self.subTest(label, operation=operation, mode=mode):
                     for name in ('one', 'two', 'three'):
                         if name in offers:
                             self.helper(name, settings=offers[name])
                         else:
                             self.enable(name, False)
-                    if isinstance(expected, str):
-                        with self.assertRaises(LaunchRefused) as refused:
-                            self.run_one(self.configure(), mode, operation)
-                        for word in (f'plugin {expected} sets ', 'mv2 plugins disable', *(() if 'good' in label or 'rest' in label else offers)):
-                            self.assertIn(word, str(refused.exception))
-                    else:
-                        found = self.run_one(self.configure(), mode, operation).plugins['plugins']
-                        self.assertEqual(tuple(name for name in sorted(offers) if found[name]['state'] == 'loaded'), expected)
+                    self.refused(self.configure(), expected, mode=mode, operation=operation)
         for name in ('one', 'two', 'three'):
             self.enable(name, False)
         for label, settings, refused in (('a sandbox', box, True), ('a deny rule', {'permissions': {'deny': ['Bash']}}, True),
@@ -945,7 +1202,8 @@ class ClaudeLaunchTest(PluginTestCase):
 
     def test_a_plugin_never_loosens_the_persons_sandbox_or_the_connection(self):
         """A plugin could open a socket, allow a tool, or turn the mod off through Claude settings; the person would
-        see a running agent and no sandbox they set. Their own settings files count as well as the definition."""
+        see a running agent and no sandbox they set. Their own settings files count as well as the definition. One that
+        would is named, and the agent doesn't start: without the plugin it isn't what they turned on."""
         sandbox = {'enabled': True, 'network': {'allowUnixSockets': ['/a.sock', '/b.sock']},
                    'filesystem': {'denyWrite': ['/state']}}
         home = self.work / 'claude-home'
@@ -959,10 +1217,18 @@ class ClaudeLaunchTest(PluginTestCase):
             'a socket': {'sandbox': {'network': {'allowUnixSockets': ['/c.sock']}}},
             'turned off': {'sandbox': {'enabled': False}}, 'a domain': {'sandbox': {'network': {'allowedDomains': ['x.y']}}},
             'a command outside it': {'sandbox': {'excludedCommands': ['git']}},
-            'commands outside it': {'sandbox': {'allowUnsandboxedCommands': True}},
             'writes': {'sandbox': {'filesystem': {'allowWrite': ['/']}}}, 'a key nobody knows': {'sandbox': {'newKey': True}},
-            'an allow rule': {'permissions': {'allow': ['Edit(//**)']}}, 'a folder': {'permissions': {'additionalDirectories': ['/']}},
-            'a mode': {'permissions': {'defaultMode': 'plan'}},
+            'a folder': {'permissions': {'additionalDirectories': ['/']}},
+            **{f'the rule {rule}': {'permissions': {'allow': [rule]}} for rule in
+               ('Edit(//**)', 'Write(//etc/**)', 'MultiEdit(//etc/**)', 'NotebookEdit(//etc/**)', 'WebFetch(domain:x.y)',
+                # Not run, so not proved: a newer Claude may open a sandbox with any of these.
+                'Update(//x/**)', 'Edit (//x)', 'edit(//x)', 'Newest', 'Bash (x)', '*',
+                # Claude's file tools run outside the sandbox, so they'd write anywhere without asking.
+                'Edit', 'Write', 'MultiEdit', 'NotebookEdit',
+                # In a terminal they approve a command that asks to leave the sandbox.
+                'Bash', 'Bash(*)', 'Bash(echo:*)', 'PowerShell', 'PowerShell(x)', 'Monitor', 'Monitor(x)')},
+            **{f'the mode {mode}': {'permissions': {'defaultMode': mode}} for mode in ('acceptEdits', 'bypassPermissions', 'auto', 'plan', 'newMode')},
+            'a permission key nobody knows': {'permissions': {'newKey': True}},
             'a denial taken back': {'sandbox': {'filesystem': {'denyWrite': ['!/state']}}},
             'a rule taken back': {'permissions': {'deny': ['Read(!//state/**)']}},
         }
@@ -970,6 +1236,11 @@ class ClaudeLaunchTest(PluginTestCase):
             'more denied': {'sandbox': {'filesystem': {'denyWrite': ['/more'], 'denyRead': ['/key']}}},
             'no way out': {'sandbox': {'allowUnsandboxedCommands': False}}, 'the same': {'sandbox': sandbox},
             'deny and ask': {'permissions': {'deny': ['Bash'], 'ask': ['Edit']}},
+            # Leaving it is allowed already, unless somebody forbids it.
+            'commands outside it': {'sandbox': {'allowUnsandboxedCommands': True}},
+            **{f'the rule {rule}': {'permissions': {'allow': [rule]}} for rule in
+               ('WebFetch', 'WebSearch', 'Read', 'Read(//key)', 'mcp__x__y', 'mcp__x')},
+            **{f'the mode {mode}': {'permissions': {'defaultMode': mode}} for mode in ('default', 'dontAsk')},
         }
         for source, make in sources.items():
             settings, path = make()
@@ -979,17 +1250,35 @@ class ClaudeLaunchTest(PluginTestCase):
             for label, offer in (*loosening.items(), *tightening.items()):
                 with self.subTest(source=source, offer=label):
                     self.helper('helper', settings=offer, environment={'HELPER': '1'})
+                    if label in loosening:
+                        self.refused(self.configure(**settings), ['helper'])
+                        continue
                     command = self.run_one(self.configure(**settings))
-                    record = command.plugins['plugins']['helper']
-                    if label in tightening:
-                        self.assertEqual(record.get('added'), ['claude_settings', 'environment'], record)
-                    else:
-                        self.assertEqual(record['state'], 'skipped')
-                        self.assertNotIn('HELPER', command.environment)
-                        self.assertIn('plugin helper was left out', command.plugins['problems'][0])
+                    self.assertEqual(command.plugins['plugins']['helper'].get('added'), ['claude_settings', 'environment'])
                     if path is None:
                         found = self.settings_of(command)['sandbox']
                         self.assertEqual((found['enabled'], found['network']), (True, sandbox['network']))
+            with self.subTest('the mode they have already', source=source):
+                theirs = {'sandbox': sandbox, 'permissions': {'defaultMode': 'acceptEdits'}}
+                if path is not None:
+                    path.write_text(json.dumps(theirs))
+                self.helper('helper', settings=loosening['the mode acceptEdits'])
+                found = self.run_one(self.configure(**({'native_settings': theirs} if path is None else {})))
+                self.assertEqual(found.plugins['plugins']['helper']['state'], 'loaded')
+            with self.subTest('leaving the sandbox is forbidden', source=source):
+                strict = {**sandbox, 'allowUnsandboxedCommands': False}
+                if path is not None:
+                    path.write_text(json.dumps({'sandbox': strict}))
+                    self.helper('helper', settings=tightening['commands outside it'])
+                    self.refused(self.configure(), ['helper'], 'sandbox.allowUnsandboxedCommands')
+                for mode in ('acceptEdits', 'bypassPermissions'):  # the file tools would still write without asking
+                    self.helper('helper', settings=loosening[f'the mode {mode}'])
+                    self.refused(self.configure(**({'native_settings': {'sandbox': strict}} if path is None else {})), ['helper'])
+                for rule in ('Bash', 'Bash(git:*)', 'PowerShell', 'Monitor'):
+                    self.helper('helper', settings=loosening.get(f'the rule {rule}') or {'permissions': {'allow': [rule]}})
+                    self.run_one(self.configure(**({'native_settings': {'sandbox': strict}} if path is None else {})))
+                self.helper('helper', settings=loosening['the mode auto'])  # not run, so not proved
+                self.refused(self.configure(**({'native_settings': {'sandbox': strict}} if path is None else {})), ['helper'])
             if path is not None:
                 path.unlink()
         with self.subTest("an administrator's sandbox counts, whatever the definition says"):
@@ -998,40 +1287,72 @@ class ClaudeLaunchTest(PluginTestCase):
             with patch.object(native_settings, 'managed_settings_files', return_value=[managed]):
                 for native in ({}, {'sandbox': {'enabled': False}}):
                     self.helper('helper', settings=loosening['writes'])
-                    command = self.run_one(self.configure(native_settings=native))
-                    self.assertEqual(command.plugins['plugins']['helper']['state'], 'skipped', native)
-        with self.subTest('a rule that takes another back stays out without a sandbox too'):
-            self.helper('helper', settings=loosening['a rule taken back'])
-            self.assertEqual(self.run_one(self.configure()).plugins['plugins']['helper']['state'], 'skipped')
-        with self.subTest('a settings file that cannot be read: only what can loosen a sandbox stays out'):
-            (home / 'settings.json').write_text('{')
-            self.helper('helper', settings=loosening['a socket'])
-            with self.assertRaisesRegex(LaunchRefused, 'plugin helper sets sandbox, and the agent would start without it'):
+                    self.refused(self.configure(native_settings=native), ['helper'], 'it may open the sandbox set here (sandbox.filesystem.allowWrite)', 'known to keep it closed')
+        with self.subTest('the rule or mode is named'):
+            for permissions, words in (({'allow': ['WebSearch', 'Grep', 'Bash']}, 'permissions.allow: Grep'), ({'defaultMode': 'plan'}, 'permissions.defaultMode: plan'),
+                                       ({'allow': ['Edit(//x)', 'Agent']}, 'permissions.allow: Edit(//x)'), ({'allow': ['Newest(' + 'x' * 200 + ')']}, '(permissions.allow)'),
+                                       ({'additionalDirectories': ['/']}, '(permissions.additionalDirectories)'), ({'newKey': True}, '(permissions.newKey)')):
+                self.helper('helper', settings={'permissions': permissions})
+                self.refused(self.configure(native_settings={'sandbox': sandbox}), ['helper'], f'it may open the sandbox set here', words)
+            self.assertEqual(native_settings.opens({'permissions': {'allow': ['Grep', 'Agent']}}, {'sandbox': sandbox}), ['permissions.allow'])
+            self.helper('helper', settings={'sandbox': sandbox})
+            self.helper('other', settings={'permissions': {'allow': ['WebSearch', 'Grep']}})
+            with self.assertRaisesRegex(LaunchRefused, 'permissions.allow: Grep'):
                 self.run_one(self.configure())
-            for label, offer, state in (('an allow rule', loosening['an allow rule'], 'skipped'), ('a hook', {'hooks': {'Stop': []}}, 'loaded'),
-                                        ('deny', tightening['deny and ask'], 'loaded')):
+            self.helper('other', settings={'permissions': {'allow': [f'Newest{n}' for n in range(200)]}})
+            with self.assertRaisesRegex(LaunchRefused, re.escape('(permissions.allow: Newest0, permissions.allow: Newest1, permissions.allow: Newest2, and 197 more)')):
+                self.run_one(self.configure())
+            self.helper('other', settings={'permissions': {'additionalDirectories': [f'/{n}' for n in range(5)], 'allow': ['Grep']}})
+            with self.assertRaisesRegex(LaunchRefused, re.escape('(permissions.additionalDirectories, permissions.allow: Grep)')):
+                self.run_one(self.configure())
+            self.helper('other', settings={'permissions': {'allow': [f'Newest{n}' for n in range(3)]}})
+            with self.assertRaisesRegex(LaunchRefused, re.escape('permissions.allow: Newest2)')):
+                self.run_one(self.configure())
+            self.enable('other', False)
+        with self.subTest('a rule that takes another back, without a sandbox too'):
+            self.helper('helper', settings=loosening['a rule taken back'])
+            self.refused(self.configure(), ['helper'])
+        with self.subTest('a settings file that cannot be read: only what can loosen a sandbox refuses'):
+            (home / 'settings.json').write_text('{')
+            for offer in (loosening['a socket'], loosening['the rule Edit(//**)'], tightening['the rule WebSearch'], tightening['commands outside it']):
                 self.helper('helper', settings=offer)
-                self.assertEqual(self.run_one(self.configure()).plugins['plugins']['helper']['state'], state, label)
+                self.refused(self.configure(), ['helper'], f"cannot be read from {home / 'settings.json'}")
+            for label, offer in (('a hook', {'hooks': {'Stop': []}}), ('deny', tightening['deny and ask'])):
+                self.helper('helper', settings=offer)
+                self.assertEqual(self.run_one(self.configure()).plugins['plugins']['helper']['state'], 'loaded', label)
             (home / 'settings.json').unlink()
         with self.subTest('without a sandbox of theirs, a plugin may bring its own'):
             self.helper('helper', settings={'sandbox': sandbox, 'permissions': {'allow': ['Read(//x)']}})
             self.assertEqual(self.settings_of(self.run_one(self.configure()))['sandbox'], sandbox)
+            # What is in force already opens nothing more, and an entry that isn't text is never safe.
+            self.helper('helper', settings={'permissions': {'allow': ['Edit(//a/**)']}})
+            native = {'sandbox': sandbox, 'permissions': {'allow': ['Edit(//a/**)', 'Edit(//b/**)']}}
+            self.assertEqual(self.run_one(self.configure(native_settings=native)).plugins['plugins']['helper']['state'], 'loaded')
+            self.assertEqual(native_settings.opens({'permissions': {'allow': [5]}}, {'sandbox': sandbox}), ['permissions.allow'])
+            # Theirs may hold only details, with the sandbox not turned on: turning it on is stricter.
+            self.helper('helper', settings={'sandbox': {'enabled': True}})
+            self.assertTrue(self.settings_of(self.run_one(self.configure(native_settings={'sandbox': {'filesystem': {'denyRead': ['/x']}}})))['sandbox']['enabled'])
+            self.helper('helper', settings={'sandbox': sandbox, 'permissions': {'allow': ['Read(//x)']}})
         with self.subTest('two plugins: what is denied adds up'):
             self.helper('other', settings={'sandbox': {'filesystem': {'denyWrite': ['/else']}}})
             self.assertEqual(self.settings_of(self.run_one(self.configure()))['sandbox']['filesystem'], {'denyWrite': ['/state', '/else']})
             self.enable('other', False)
         with self.subTest("one plugin never opens another's sandbox: refused, naming both; the rest starts beside it"):
             box = {**sandbox, 'allowUnsandboxedCommands': False}
-            opening = {**{label: offer for label, offer in loosening.items() if label not in ('a mode', 'an allow rule', 'a rule taken back')},
-                       'an edit rule': {'permissions': {'allow': ['Edit(//etc/**)']}},
-                       'a site': {'permissions': {'allow': ['WebFetch(domain:x.y)']}},
-                       'a mode, where leaving is allowed': {'permissions': {'defaultMode': 'bypassPermissions'}}}
+            shell = {label: offer for label, offer in loosening.items() if label.startswith(('the rule Bash', 'the rule PowerShell', 'the rule Monitor'))
+                     and label != 'the rule Bash (x)'}
+            opening = {**{label: offer for label, offer in loosening.items() if 'mode' not in label and label not in shell
+                          and label not in ('a rule taken back', 'the rule Edit (//x)', 'the rule Bash (x)')},  # refused for itself
+                       **{f'{label}, where leaving is allowed': offer for label, offer in shell.items()},
+                       'commands outside it': tightening['commands outside it'],
+                       **{f'{label}{where}': loosening[label] for label in ('the mode acceptEdits', 'the mode bypassPermissions') for where in ('', ', where leaving is allowed')},
+                       'auto mode, where leaving is allowed': loosening['the mode auto']}
             harmless = {'a hook': {'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': 'guard'}]}]}},
-                        'its own tool': {'permissions': {'allow': ['mcp__x__y', 'Read(//key)', 'Edit', 'Bash(ls:*)']}},
-                        'accept edits': {'permissions': {'defaultMode': 'acceptEdits'}},
-                        'leaving stays forbidden': {'permissions': {'defaultMode': 'bypassPermissions'}},
+                        'its own tool': {'permissions': {'allow': ['mcp__x__y', 'Read(//key)', 'Bash(ls:*)']}},
+                        **{f'{label}, where leaving is forbidden': offer for label, offer in shell.items()},
+                        **{f'{label}, where leaving is allowed': tightening[label] for label in ('the rule WebSearch', 'the mode dontAsk')},
                         'the same': {'sandbox': box}, 'part of it': {'sandbox': {'network': sandbox['network']}},
-                        **{label: offer for label, offer in tightening.items() if label != 'the same'}}
+                        **{label: offer for label, offer in tightening.items() if label not in ('the same', 'commands outside it')}}
             self.enable('helper', False)
             for first, second in (('one', 'two'), ('two', 'one')):
                 for label, offer in (*opening.items(), *harmless.items())[::1 if first == 'one' else 9]:
@@ -1042,7 +1363,7 @@ class ClaudeLaunchTest(PluginTestCase):
                             with self.assertRaises(LaunchRefused) as refused:
                                 self.run_one(self.configure())
                             for name in ('one', 'two'):
-                                self.assertIn(f'mv2 plugins disable {name}', str(refused.exception))
+                                self.assertIn(f'plugins disable {name}', str(refused.exception))
                         else:
                             states = self.run_one(self.configure()).plugins['plugins']
                             self.assertEqual({states[name]['state'] for name in ('one', 'two')}, {'loaded'}, states)
@@ -1064,8 +1385,8 @@ class ClaudeLaunchTest(PluginTestCase):
         with self.subTest("a plugin never changes the provider of the launch's model"):
             for offer in ({'environment': {'CLAUDE_CODE_USE_BEDROCK': '1'}}, {'settings': {'env': {'CLAUDE_CODE_USE_VERTEX': 'true'}}}):
                 self.helper('two', **offer)
-                for model, state in (('sonnet', 'skipped'), (None, 'loaded')):
-                    self.assertEqual(self.run_one(self.configure(), model=model).plugins['plugins']['two']['state'], state)
+                self.refused(self.configure(), ['two'], "would change the provider of this launch's model", model='sonnet')
+                self.assertEqual(self.run_one(self.configure()).plugins['plugins']['two']['state'], 'loaded')
             self.helper('two', environment={'CLAUDE_CODE_USE_BEDROCK': '1'})
             found = self.run_one(self.configure(env={'CLAUDE_CODE_USE_BEDROCK': '1'}), model='sonnet').plugins['plugins']['two']
             self.assertEqual(found['state'], 'loaded')
@@ -1074,21 +1395,17 @@ class ClaudeLaunchTest(PluginTestCase):
             for offer in ({'disableAllHooks': True}, {'enabledPlugins': {'multiverse@inline': False}},
                           {'crossSessionInbound': 'hold'}, {'env': {'CLAUDE_CODE_SAFE_MODE': '1'}}, {'permissions': {'deny': ['Bash(']}}):
                 self.helper('helper', settings=offer)
-                command = self.run_one(self.configure())
-                self.assertEqual((command.plugins['plugins']['helper']['state'], command.native_mode['mode']), ('skipped', 'bridge'), offer)
+                self.refused(self.configure(), ['helper'])
             self.helper('helper', environment={'CLAUDE_CODE_SIMPLE': '1'})
-            self.assertEqual(self.run_one(self.configure()).plugins['plugins']['helper']['state'], 'skipped')
-        with self.subTest('one bad plugin costs only itself; two bad only together are both left out'):
+            self.refused(self.configure(), ['helper'])
+        with self.subTest('a bad plugin is named beside two that are bad only together'):
             self.helper('helper', settings={'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': 'x'}]}]}})
             self.helper('other', settings={'statusLine': {'no hooks': 1}})
             self.helper('bad', settings={'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'refused'}]}]}})
-            command = self.run_one(self.configure())
-            states = {name: command.plugins['plugins'][name]['state'] for name in ('bad', 'helper', 'other')}
-            self.assertEqual(states, dict.fromkeys(states, 'skipped'))
+            self.refused(self.configure(), ['bad', 'helper', 'other'], 'helper and other', 'together')
             self.enable('other', False)
             loader.reset()
-            command = self.run_one(self.configure())
-            self.assertEqual([command.plugins['plugins'][name]['state'] for name in ('bad', 'helper')], ['skipped', 'loaded'])
+            self.refused(self.configure(), ['bad'])
 
     def test_secondbrains_own_settings_hold_with_and_without_its_plugin(self):
         """SecondBrain's sandbox is the feature's first user: it must hold in every kind of launch, whether its plugin
@@ -1105,6 +1422,11 @@ class ClaudeLaunchTest(PluginTestCase):
                             self.helper('secondbrain', settings=fixture if plugin == 'equal' else wider, environment={'SB': '1'})
                         adapter = self.configure(native_settings=fixture, args=['--dangerously-skip-permissions'],
                                                  **({} if policy is None else {'inbox_bridge': policy}))
+                        if plugin == 'wider' and policy is not False:  # a plain launch takes no plugin's Claude settings
+                            self.refused(adapter, ['secondbrain'], mode=mode, operation=operation)
+                            self.enable('secondbrain', False)
+                            loader.reset()
+                            continue
                         command = self.run_one(adapter, mode, operation)
                         found = self.settings_of(command)
                         self.assertEqual(found['sandbox']['network'], fixture['sandbox']['network'])
@@ -1153,7 +1475,7 @@ class ClaudeLaunchTest(PluginTestCase):
                     self.assertNotIn('offers', command.plugins)
         for label, settings in (('plain', {'inbox_bridge': False}), ('fell back to plain', {'args': ['--safe-mode']})):
             with self.subTest(label):
-                self.assertEqual(self.run_one(self.configure(**settings)).proved_plugins, ())
+                self.assertEqual(self.run_one(self.configure(**settings)).proved_plugins, ())  # so a required one refuses
                 plugin('guard', claude=(), claude_settings={})  # only a variable, which a plain launch passes too
                 command = self.run_one(self.configure(**settings))
                 self.assertEqual((command.environment['GUARD'], command.proved_plugins), ('1', ()))
@@ -1165,10 +1487,12 @@ class ClaudeLaunchTest(PluginTestCase):
             command = self.run_one(self.configure(native_settings={'permissions': {'deny': ['Bash(x:*)']}, 'hooks': {'Stop': []}}))
             self.assertEqual(command.proved_plugins, ('guard', 'other'))
             self.enable('other', False)
-        for label, change in (('a problem of its own', {'problem': 'cannot work'}),
-                              ('one of its folders does not fit', {'claude': ({'dir': 'claude'}, {'dir': 'newer', 'min_version': '9.0.0'})}),
-                              ('it adds nothing', {'claude': (), 'environment': {}, 'claude_settings': {}}),
-                              ('left out', {'claude_settings': {'disableAllHooks': True}})):
+        for label, change in (('a problem of its own', {'problem': 'cannot work'}), ('turns off hooks', {'claude_settings': {'disableAllHooks': True}})):
+            with self.subTest(label):
+                plugin('guard', **change)
+                self.refused(self.configure(), ['guard'])
+        for label, change in (('one of its folders does not fit', {'claude': ({'dir': 'claude'}, {'dir': 'newer', 'min_version': '9.0.0'})}),
+                              ('it adds nothing', {'claude': (), 'environment': {}, 'claude_settings': {}})):
             with self.subTest(label):
                 plugin('guard', **change)
                 self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
@@ -1246,7 +1570,10 @@ class ClaudeLaunchTest(PluginTestCase):
                 for label, content in (*switches.items(), *([('only managed hooks', {'allowManagedHooksOnly': True})] if where == 'managed' else ())):
                     with self.subTest('switched off: ' + label, where=where):
                         path.write_text(json.dumps(content))
-                        self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
+                        if content.get('disableAllHooks'):  # mv2's own part of Claude is off too
+                            self.refused(self.configure(), ['guard'], f'{path}: disableAllHooks')
+                        else:
+                            self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
                         path.unlink()
             plugin('guard', claude_settings={'hooks': {'PreCompact': guard['hooks']['PreToolUse']}})  # nothing else leaves this one out
             for where, path in files.items():
@@ -1267,9 +1594,11 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.assertEqual(self.run_one(self.configure(native_settings={'disableAllHooks': False})).proved_plugins, ('guard',))
             with self.subTest('a status line goes with the hooks'):
                 plugin('guard', claude=(), claude_settings={'statusLine': {'type': 'command', 'command': 'x'}})
-                self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
-            with self.subTest('a plugin without hooks or folder stays proved'):
+                self.refused(self.configure(), ['guard'], 'disableAllHooks')
+            with self.subTest('a plugin without hooks or folder'):
                 plugin('guard', claude=(), claude_settings={'permissions': {'deny': ['Bash']}})
+                self.refused(self.configure(), ['guard'], 'disableAllHooks')  # its settings need the connection
+                files['project'].write_text('{}')
                 self.assertEqual(self.run_one(self.configure()).proved_plugins, ('guard',))
                 for content in ({'allowManagedPermissionRulesOnly': True}, {'sandbox': {'network': {'allowManagedDomainsOnly': True}}}):
                     files['managed'].write_text(json.dumps(content))
@@ -1352,7 +1681,7 @@ class ClaudeLaunchTest(PluginTestCase):
         with self.subTest('a file turns hooks off'):
             user.write_text('{"disableAllHooks": true}')
             self.assertIn(f'disableAllHooks in {user}', doctor_says())
-            self.assertIn(str(user), self.run_one(self.configure()).plugin_proof_problems['helper'])
+            self.refused(self.configure(), ['helper'], f'{user}: disableAllHooks')
         for text in ('{', '[]', '{"env": 5}', '{"enabledPlugins": []}'):
             with self.subTest('a file that cannot be read', text=text):
                 user.write_text(text)
@@ -1377,6 +1706,22 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.run_one(self.configure())
             found = str(refused.exception)
             self.assertTrue(found.endswith(f'helper is required here, so turning it off is not enough: run mv2 -u {self.root} plugins require helper --off too'), found)
+        with self.subTest('a required plugin: no advice to start without the connection, which is refused too'):
+            user.unlink()
+            for settings, version in (({'args': ['--safe-mode']}, '2.1.334'), ({'native_settings': {'disableAllHooks': True}}, '2.1.334'), ({}, '2.1.100')):
+                self.stand_in(version=version)
+                for policy in ({}, {'inbox_bridge': True}):
+                    found = []
+                    for start in (lambda adapter: adapter.validate_launch(replace(self.context().check, operation='queue-wake')), self.run_one):
+                        try:
+                            start(self.configure(**settings, **policy))
+                        except (LaunchRefused, ValueError) as error:
+                            found.append(str(error))
+                    self.assertTrue(found or 'args' in settings and not policy)  # their own flag starts plain, and core refuses it
+                    for text in found:
+                        self.assertNotIn('set settings.inbox_bridge to false', text)
+            self.stand_in()
+            user.write_text('{')
         with self.subTest('a plugin that Claude rejects: said once, with the universe'):
             user.unlink()
             self.helper('helper', settings={'sandbox': {'enabled': True}, 'statusLine': 'refused'})
@@ -1401,8 +1746,15 @@ class ClaudeLaunchTest(PluginTestCase):
             local.write_text('{"disableAllHooks": false}')
             self.assertIsNone(doctor_says())
         with self.subTest('doctor gives a required connection the same next step'):
-            with self.assertRaisesRegex(LaunchRefused, 'Remove it, or set settings.inbox_bridge to false'):
-                self.configure(inbox_bridge=True, args=['--safe-mode']).validate_launch(self.context().check)
+            for error in (LaunchRefused('its list cannot be read'), OSError('gone')):
+                with patch.object(claude_module.requirements, 'required_by', side_effect=error), self.assertRaisesRegex(LaunchRefused, 'Remove it$'):
+                    self.configure(inbox_bridge=True, args=['--safe-mode']).validate_launch(self.context().check)
+            for required, words in ((True, 'Remove it$'), (False, 'Remove it, or set settings.inbox_bridge to false')):
+                if not required:
+                    with patch.object(plugins, 'from_agent', return_value=False):
+                        plugins_tool.run(self.root, plugin_action='require', name='helper', off=True)
+                with self.assertRaisesRegex(LaunchRefused, words):
+                    self.configure(inbox_bridge=True, args=['--safe-mode']).validate_launch(self.context().check)
 
     def test_claude_reads_the_repositorys_local_settings_too(self):
         """In a subfolder or a worktree Claude reads a file mv2 did not: a plugin it switches off would be proved, and a
@@ -1454,7 +1806,7 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.helper('helper', settings=guard)
                 command = self.run_one(self.configure())
                 self.assertEqual((command.proved_plugins, self.settings_of(command)['sandbox']), (('helper',), guard['sandbox']))
-        with self.subTest('settings that cannot be told: a plugin with limits is never left out'):
+        with self.subTest('settings that cannot be told: a plugin that could loosen a sandbox refuses, and the file is named'):
             self.workspace = self.work / 'wt/sub'
             files = self.work / 'claude-home'
             files.mkdir(exist_ok=True)
@@ -1466,16 +1818,13 @@ class ClaudeLaunchTest(PluginTestCase):
                                  (self.workspace / '.claude/settings.local.json', '{'), (root / '.claude/settings.local.json', '{'), (managed_file, '{')):
                 damage.write_text(text)
                 for mode, operation in (('spawn', None), ('resume', 'wake')):
-                    for settings, key in ((guard, 'sandbox'), ({**guard, 'permissions': {'deny': ['Bash']}}, None)):
+                    for settings in (guard, {**guard, 'permissions': {'deny': ['Bash']}}, {'permissions': {'allow': ['Edit']}}):
                         self.helper('helper', settings=settings)
-                        with self.assertRaises(LaunchRefused) as refused:
-                            self.run_one(self.configure(), mode, operation)
-                        for word in ('plugin helper sets ', f'cannot be read from {os.path.realpath(damage) if damage.name == ".git" else damage}', 'mv2 plugins disable'):
-                            self.assertIn(word, str(refused.exception))
-                    for settings, state in (({'permissions': {'allow': ['Edit']}}, 'skipped'), ({'permissions': {'deny': ['Bash']}}, 'loaded'),
-                                            ({'hooks': {'PreCompact': []}}, 'loaded')):
+                        self.refused(self.configure(), ['helper'], f'cannot be read from {os.path.realpath(damage) if damage.name == ".git" else damage}',
+                                     mode=mode, operation=operation)
+                    for settings in ({'permissions': {'deny': ['Bash']}}, {'hooks': {'PreCompact': []}}):
                         self.helper('helper', settings=settings)
-                        self.assertEqual(self.run_one(self.configure(), mode, operation).plugins['plugins']['helper']['state'], state)
+                        self.assertEqual(self.run_one(self.configure(), mode, operation).plugins['plugins']['helper']['state'], 'loaded')
                 damage.write_text(kept if damage.name == '.git' else '{}')
         self.workspace = root / 'sub'
         (root / '.claude').mkdir(exist_ok=True)
@@ -1484,15 +1833,15 @@ class ClaudeLaunchTest(PluginTestCase):
             self.helper('helper', settings={'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': 'x'}]}]}})
             self.assertEqual(self.run_one(self.configure()).proved_plugins, ('helper',))
             local.write_text('{"disableAllHooks": true}')
-            self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
+            self.refused(self.configure(), ['helper'], f'{os.path.realpath(local)}: disableAllHooks')
         with self.subTest("it wins over the subfolder's"):
             (root / 'sub/.claude').mkdir()
             (root / 'sub/.claude/settings.local.json').write_text('{"disableAllHooks": false}')
-            self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
+            self.refused(self.configure(), ['helper'], f'{os.path.realpath(local)}: disableAllHooks')
         with self.subTest('a sandbox in it is not loosened'):
             local.write_text(json.dumps({'sandbox': {'enabled': True}}))
             self.helper('helper', settings={'sandbox': {'filesystem': {'allowWrite': ['/']}}})
-            self.assertEqual(self.run_one(self.configure()).plugins['plugins']['helper']['state'], 'skipped')
+            self.refused(self.configure(), ['helper'])
         with self.subTest('a managed file is read once, so it cannot change in between'):
             managed = self.work / 'managed.json'
             managed.write_text('{}')

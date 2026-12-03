@@ -26,7 +26,7 @@ from textual.widgets import DataTable, Footer, Input, OptionList, Static, TextAr
 from textual.css.query import NoMatches
 from textual.worker import WorkerFailed
 
-from ..display import clean, launch_refusal, model_label, phase_label, summary_label
+from ..display import clean, launch_refusal, model_label, phase_label, summary_label, weakened_limit_lines
 from ..plugins import loader
 from . import columns, theme
 from .backend import LocalBackend, usage_identity, usage_key
@@ -861,7 +861,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
             fields = (("summary", "CURRENT WORK"), ("task", "INITIAL PROMPT"), ("phase", "REPORTED PHASE"),
                       ("live", "TERMINAL"), ("status", "HARNESS STATUS"), ("focus_line", "FOCUS"),
                       ("attention", "NEEDS ATTENTION"), ("launch_refused", "LAUNCH REFUSED"),
-                      ("launch_mode", "LAUNCH MODE"),
+                      ("weaker_limits", "WEAKER LIMITS"), ("launch_mode", "LAUNCH MODE"),
                       ("fallback_reason", "FALLBACK"), ("plugin_outcomes", "PLUGINS"),
                       ("reason", "OBSERVATION"), ("last_answer", "LAST ANSWER"),
                       ("usage_detail", "NATIVE SESSION USAGE"), ("universe", "UNIVERSE"), ("id", "AGENT ID")) if self.selected else (
@@ -873,12 +873,14 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
                    "fallback_reason": (mode or {}).get("fallback_reason") or "",
                    "attention": attention(row) if self.selected else "",
                    "launch_refused": f"{refused['at']}: {refused['reason']}" if refused else "",
+                   "weaker_limits": "\n".join(weakened_limit_lines((row.get("runtime") or {}).get("weakened_limits")))
+                   if self.selected else "",
                    "plugin_outcomes": plugin_outcomes(row)[0] if self.selected else "",
                    # the whole outcome of the last answer sent from here, which the inspector may cut short
                    "last_answer": (self.prompt_outcomes.get(row.get("id")) or ("",))[0] if self.selected else ""}
             content = "\n\n".join(f"{label}\n{row.get(key, '—')}" for key, label in fields
-                                    if key not in ("task", "attention", "launch_refused", "launch_mode",
-                                                   "fallback_reason", "plugin_outcomes", "last_answer")
+                                    if key not in ("task", "attention", "launch_refused", "weaker_limits",
+                                                   "launch_mode", "fallback_reason", "plugin_outcomes", "last_answer")
                                     or row.get(key))
             self.push_screen(Details(row["name"], content))
 

@@ -9,7 +9,7 @@ from ...errors import WakeNeedsInbox
 from ...plugins import harness
 from ..base import ConfiguredAdapter
 from ..types import SessionHandle, Message, Executor, Capability, NativeResult, NativeEndpoint
-from ..types import LaunchRefused, StartupRetrySpec, normalize_session_id
+from ..types import LaunchRefused, normalize_session_id
 from . import launch
 
 
@@ -146,6 +146,8 @@ class PiAdapter(ConfiguredAdapter):
         # The plugin planner can import harness types before it has defined LaunchChecks.
         class Checks(harness.LaunchChecks):
             reserved = frozenset((*unsets, 'PI_STARTUP_BENCHMARK'))
+            connection_usual = False
+            connection_off = 'settings.inbox_bridge = false' if self.settings.get('inbox_bridge') is False else None
 
             def check(self, offer):
                 extensions = tuple(path for path in offer.pi_extensions if path not in protected)
@@ -169,17 +171,17 @@ class PiAdapter(ConfiguredAdapter):
             files[launch.BOOTSTRAP_FILE] = context.with_bootstrap(plan.omitted).values['bootstrap']
         offers = {name: offer for name, offer in checked_offers.items()
                   if plan.plugins.get(name, {}).get('state') == 'loaded'}
-        data = (launch.retry_data(context, version(), paths, offers, protected,
-                                  base_environment, plan.omitted, bridge=bridge) if paths and offers else None)
+        failure = (launch.failure_data(context, version(), paths, offers, protected, bridge=bridge)
+                   if paths and offers else None)
         return replace(command,
             argv=(command.argv[0], *prefix, *additions, *command.argv[1:]),
             unset_env=tuple(dict.fromkeys((*command.unset_env, 'PI_STARTUP_BENCHMARK'))),
             control_endpoint=NativeEndpoint('unix-json', context.values['control_socket']) if bridge else None,
             environment=plan.environment, plugins=plan.record(), launch_files=files,
-            startup_retry=StartupRetrySpec((), data=data) if data else None)
+            startup_failure=failure)
 
-    def startup_replacement(self, snapshot, data):
-        return launch.startup_replacement(snapshot, data)
+    def startup_failure(self, snapshot, data):
+        return launch.startup_failure(snapshot, data)
 
     def capabilities(self, session: SessionHandle, executor: Executor | None = None) -> dict[str, Capability]:
         result = super().capabilities(session, executor)

@@ -38,6 +38,7 @@ import time
 from uuid import uuid4
 
 from ...plugins import harness as plugins
+from ...plugins import requirements
 from ..base import ConfiguredAdapter
 from ...runtime.process import process_snapshot, start_matches
 from ..launch_config import merge_native_settings
@@ -47,7 +48,7 @@ from ...store import read, retry_missing
 from ..types import CommandSpec, RunFailure, RunFile, RunOptions, RunPlan, RunReply, SlashCommand
 from . import launch as launch_flags
 from . import models as model_table
-from . import proof
+from . import proof, weaker
 from . import native_settings
 from . import pane
 from . import screen
@@ -208,6 +209,12 @@ def claude_version(executable):
             return None
         _versions[key] = tuple(int(part) for part in found.groups())
     return _versions[key]
+
+
+def known_version(executable):
+    """The version of this Claude Code binary if it was asked already, or None. Starts nothing."""
+    path = shutil.which(executable)
+    return _versions.get(os.path.realpath(path)) if path else None
 
 
 def bridge_problem(executable):
@@ -1431,7 +1438,21 @@ def unavailable(bridge):
 # the session, and would win over the environment mv2 starts Claude with. Not PATH, which a project may well extend.
 IDENTITY = ('MV2_UNIVERSE', 'MV2_AGENT_ID', 'MV2_AGENT_DIR', 'MV2_LAUNCH_ID', 'MV2_CONTROL_SOCKET', 'MV2_RUN_DIR',
             'MV2_CLI', 'MV2_PYTHON', 'MV2_SOURCE')
-CONNECT = '. Remove it, or set settings.inbox_bridge to false to start without the live connection'
+CONNECT, UPDATE = '. Remove it', '. Update Claude Code'
+PLAIN = ', or set settings.inbox_bridge to false to start without the live connection'
+
+
+def _plain_advice(values, environment, definition):
+    """That an agent may start without the connection, or nothing where a plugin is required: that start is refused too."""
+    root = plugins.universe_of(values.get('agent_dir')) or next(
+        (folder for folder in (environment.get('MV2_UNIVERSE'), *list(Path(definition).parents)[2:3])
+         if folder and (Path(folder) / 'universe.json').is_file()), None)
+    try:
+        return '' if root and requirements.required_by(root) else PLAIN
+    except (OSError, ValueError):  # which are required can't be told
+        return ''
+
+
 STAND_IN = '/mv2-stand-in'  # for mv2's own values in the copy Claude checks, so agents share one proof
 # The terminal's server, which core knows only once the terminal exists: finalize_launch_argv adds it. Until then its
 # room is kept in the size of the settings, for the longest socket path there is, every character written as \uXXXX.
@@ -1442,16 +1463,6 @@ LATE_ROOM = 'x' * 108 * 6
 def provider_of(settings):
     """The variables that choose Claude's model provider which these settings set for the session."""
     return {key: str(settings['env'][key]) for key, _ in model_table.CHOICE if key in settings.get('env', {})}
-
-
-def _required(context):
-    """{plugin a person requires for this agent: the universes that require it}, for a hint only."""
-    from ...plugins import requirements
-    root = plugins.universe_of(context.values.get('agent_dir'))
-    try:
-        return requirements.required_by(root) if root else {}
-    except (OSError, ValueError):  # core refuses the launch for it, with the reason
-        return {}
 
 
 def own_settings(context, bridge, *, stand_in=False):
@@ -1480,6 +1491,7 @@ class LaunchInputs:
     settings: dict
     wheres: tuple
     blockers: tuple
+    chosen: tuple = ()  # those of them that are the person's own flags
     model: str | None = None  # the one the flags name
 
 
@@ -1540,12 +1552,14 @@ class ClaudeAdapter(ConfiguredAdapter):
         to load explicit settings only, in an empty folder, without its model."""
         found = self._inputs(check.mode, self._check_values(check), check.workspace, definition=check.definition,
                              model=check.model, effort=check.effort, environment=check.environment)
-        if found.blockers and (self.bridge_policy == 'required' or check.operation == 'queue-wake'
+        blockers = [*found.blockers, *native_settings.turned_off_by_files(
+            found.settings, claude_home(check.environment), check.workspace, found.arguments.sources)]
+        if blockers and (self.bridge_policy == 'required' or check.operation == 'queue-wake'
                                and self.bridge_policy != 'plain'):
-            raise LaunchRefused('; '.join(found.blockers) + CONNECT)
+            raise LaunchRefused('; '.join(blockers) + CONNECT + _plain_advice(check.values, check.environment, check.definition))
         if not found.settings:
             return
-        bridge = self.bridge_policy != 'plain' and not found.blockers
+        bridge = self.bridge_policy != 'plain' and not blockers
         context = LaunchContext(check.mode, {'agent_dir': STAND_IN}, environment=dict.fromkeys(IDENTITY, STAND_IN))
         candidate = self._merged(own_settings(context, bridge, stand_in=True), found, check.definition)
         plugins._base_fits(candidate)
@@ -1602,6 +1616,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         blockers = [f'{definition}: {reason}' for reason in arguments.no_mod]
         if arguments.socket is not None:
             blockers.append(f"{definition}: {arguments.socket[0]}: --messaging-socket-path replaces mv2's inbox")
+        chosen = tuple(blockers)
         blockers += native_settings.no_connection(native, ' and '.join(wheres))
         for key in native_settings.SWITCHES:
             if native_settings.on(self.environment.get(key, '')):
@@ -1610,7 +1625,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             blockers.append(f'{definition}: settings.env: {FUNCTION_HOOKS} turns off the multiverse mod')
         if FUNCTION_HOOKS in unset:
             blockers.append(f'{definition}: settings.unset_env: the multiverse mod needs {FUNCTION_HOOKS}')
-        return LaunchInputs(arguments, native, wheres, tuple(dict.fromkeys(blockers)), named)
+        return LaunchInputs(arguments, native, wheres, tuple(dict.fromkeys(blockers)), chosen, named)
 
     def _named_model(self, models, chosen, definition, environment):
         """The one model the flags name. Raises LaunchRefused for two, or one that isn't the launch's own."""
@@ -1666,37 +1681,41 @@ class ClaudeAdapter(ConfiguredAdapter):
                              effort=context.effort, environment=context.environment)
         policy, executable = self.bridge_policy, self.launch_arguments(context.mode).recipe[0]
         executable = native_settings.program(executable, context.environment, workspace) or executable
-        problem = None
+        home, sources = claude_home(context.environment), found.arguments.sources
+        problem, blockers = None, []
         if policy != 'plain':
             # auto connects unless this Claude or this definition cannot (and says why), required refuses instead of
             # falling back, plain never loads the mod.
             problem = bridge_problem(executable)
             if problem and policy == 'required':
                 raise ValueError(problem)
-            if found.blockers and policy == 'required':
-                raise LaunchRefused('; '.join(found.blockers) + CONNECT)
-            problem = '; '.join((*((problem,) if problem else ()), *found.blockers)) or None
+            blockers = [*found.blockers, *native_settings.turned_off_by_files(found.settings, home, workspace, sources)]
+            if blockers and policy == 'required':
+                raise LaunchRefused('; '.join(blockers) + CONNECT + _plain_advice(context.values, context.environment, definition))
+            problem = '; '.join((*((problem,) if problem else ()), *blockers)) or None
         bridge = policy != 'plain' and not problem
         socket = context.values.get('control_socket')
         environment = {**self.environment, **({FUNCTION_HOOKS: '1'} if bridge else {})}
         settings = self._merged(own_settings(context, bridge), found, definition)
-        home, sources = claude_home(context.environment), found.arguments.sources
         unset = (getattr(self, 'settings', None) or {}).get('unset_env', ())
         from .plugin_checks import LaunchChecks
         checks = LaunchChecks(
             reserved=unset, definition=found.settings, where=' and '.join(found.wheres),
             policy=cache(lambda: native_settings.person_policy(found.settings, home, workspace, sources)),
-            unreadable=lambda: native_settings.unreadable(home, workspace, sources), required=_required(context),
+            unreadable=lambda: native_settings.unreadable(home, workspace, sources),
+            # A person's own flag is their choice. A settings file may be written by an agent.
+            connection_lost=problem + (CONNECT if blockers else UPDATE) + _plain_advice(context.values, context.environment, definition) if problem and not found.chosen else None,
+            connection_off='; '.join(found.chosen) or None if policy != 'plain' else f'{definition}: settings.inbox_bridge is false',
+            version=claude_version(executable) if policy != 'plain' else known_version(executable),
             candidate=self._merged(own_settings(context, bridge, stand_in=True), found, definition),
             prove=self._prove(context.check, context.environment, workspace), model=context.model or found.model,
             environment={**context.environment, **self.environment, **provider_of(settings)})
         # Plugins on in the agent's universe: their Claude directories (by Claude version), settings and environment.
         # What mv2 and the definition set never changes. A plain launch takes their environment only: it loads no
-        # Claude plugin directory and asks Claude for no version, so each directory is recorded as not fitting.
-        plan = plugins.plan_for(context, 'claude', self.name, version=claude_version(executable) if bridge else None,
+        # Claude plugin directory. One that the person chose asks Claude for no version.
+        plan = plugins.plan_for(context, 'claude', self.name, version=checks.version if policy != 'plain' else None,
                                 bridge=bridge, base_settings=settings, base_environment=environment, checks=checks,
                                 native_settings=getattr(self, 'native_settings', None) or None)
-        checks.keep_limits()
         context = context.with_bootstrap(plan.omitted)
         command = super().spawn(context) if session is None else super().resume(session, context)
         if session is not None and fresh_start(session, context.environment):
@@ -1723,9 +1742,14 @@ class ClaudeAdapter(ConfiguredAdapter):
             argv, environment, plan.offers.values(), checks.unchecked,
             lambda settings: native_settings.in_force(settings, home, workspace, sources),
             lambda: native_settings.unreadable(home, workspace, sources)) if bridge else ((), {})
+        weakened = weaker.limits(
+            [plan.offers[name] for name in proved], effective=plan.claude_settings, definition=found.settings,
+            where=' and '.join(found.wheres), words=[item.format_map({**context.values, 'model': context.model or ''}) for item in found.arguments.extra],
+            place=definition, home=home, files=native_settings.settings_files(home, workspace, sources),
+            managed=native_settings.managed_settings_files()) if proved else ()
         return replace(command, argv=argv, environment=environment,
                        unset_env=tuple(dict.fromkeys(removed)), plugins=plan.record(),
-                       proved_plugins=proved, plugin_proof_problems=problems,
+                       proved_plugins=proved, plugin_proof_problems=problems, weakened_limits=weakened,
                        control_endpoint=NativeEndpoint('unix-lines', socket) if bridge else None,
                        native_mode={'policy': policy, 'mode': 'bridge' if bridge else 'plain', 'fallback_reason': problem})
 

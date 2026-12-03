@@ -365,7 +365,7 @@ def plugins_record(root, command):
 def plain_fallback(command, error):
     if command.fallback is None:
         if command.fallback_refusal:
-            raise required_plugins.Refused(command.fallback_refusal) from error
+            raise LaunchRefused(command.fallback_refusal) from error
         raise error
     return replace(command.fallback,
                    native_mode={**(command.fallback.native_mode or {}), 'fallback_reason': str(error)})
@@ -423,7 +423,8 @@ def _effort_problem(reason, properties, requested):
 
 def start(root, name=None, task=None, harness="codex", model=None, resume=None, socket_path=None,
           wait=False, wait_timeout=60, resume_prompt=None, resume_message_id=None, _recovery=None,
-          _queue_wake=False, _restart_queue=False, start_fresh=False, effort=None, screen=False):
+          _queue_wake=False, _restart_queue=False, start_fresh=False, effort=None, screen=False,
+          ask_weaker_limits=False, weaker_limits_confirmation=None):
     """`screen`: without `wait`, wait briefly (SCREEN_WAIT_SECONDS) to say what the launch's screen shows, for an
     adapter that reads it; `mv2 spawn` and `mv2 resume` ask for it."""
     effects.require('resume' if resume else 'spawn', resume or name or harness)
@@ -458,6 +459,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
     universe.slug(harness)
     harness_dir = root / "harnesses" / harness
     try:
+        from ..plugins.harness import check_switches
+        check_switches(root)  # before anything of a launch is loaded or prepared, for every harness
         adapter = harnesses.load(root, harness)
     except LaunchRefused as error:
         if not resume and task:
@@ -765,6 +768,16 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             model_policy.require_command(root, adapter, model, properties.get('effort'), environment, command)
             storage = selected_storage
             break
+        @cache
+        def weaker_limits_policy():
+            if (ask_weaker_limits and resume_prompt is None and resume_message_id is None
+                    and not _recovery and not agent_identity.runs_in_agent(root=root)):
+                target = [str(root), properties['id'] if resume else name, harness, str(workdir), mode, start_fresh]
+                return {'ask': True, 'target': target, 'confirmation': weaker_limits_confirmation}
+            return None
+
+        if command.weakened_limits:
+            required_plugins.launch_limits(root, command, weaker_limits_policy())
         properties['native_storage_environment'] = storage
         if command.shared_service and command.shared_service.identity:
             identity = asdict(command.shared_service.identity)
@@ -934,6 +947,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             if native.adapter_hook(adapter, 'finalize_launch_argv') is not None:
                 command = _finalize_launch_argv(adapter, command, tmux_socket=terminal["socket"])
             command = required_plugins.select(root, command, family=family)
+            limits_policy = (weaker_limits_policy() if command.weakened_limits
+                             or (command.fallback and command.fallback.weakened_limits) else None)
+            weaker_limits = required_plugins.launch_limits(root, command, limits_policy)
             _validate_launch_files(command)
             model_policy.require_command(root, adapter, model, properties.get('effort'),
                                          {**environment, **context.environment}, command)
@@ -999,10 +1015,12 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                            native_service=asdict(service) if service else None,
                            attachment=asdict(command.attachment) if command.attachment else None,
                            launch_notices=selected_notices,
+                           **({'weakened_limits': weaker_limits} if weaker_limits else {}),
                            startup_delivery='waiting' if endpoint else None)
             launch_files.write_request(agent_dir, launch_id, {**_request(
                                            argv, env, command, endpoint, None if _queue_wake else resume_message_id,
                                            family=family),
+                                           **({'weaker_limits_policy': limits_policy} if limits_policy else {}),
                                            'task_launch': not resume and bool(values['task'].strip()),
                                            **({'task_trust': True} if task_trust else {}),
                                            'expected_native_id': properties.get('native_session_id') if resume and not fresh else None,
@@ -1513,7 +1531,7 @@ def _serialize_fallback(fallback, common):
     data = asdict(replace(fallback, plugin_proof_problems=dict(fallback.plugin_proof_problems),
                           fallback=None))
     data.pop('launch_files', None)
-    for key in ('proved_plugins', 'plugin_proof_problems', 'fallback_refusal'):
+    for key in ('proved_plugins', 'plugin_proof_problems', 'fallback_refusal', 'startup_failure', 'weakened_limits'):
         if not data[key]:
             data.pop(key)
     data['launch_file_names'] = list((fallback.launch_files or {}).keys())
@@ -1525,17 +1543,21 @@ def _serialize_fallback(fallback, common):
 
 def _request(argv, env, command, endpoint, resume_message_id, *, family=None):
     """What the pane runner reads before it starts the native process."""
+    from ..plugins.loader import safe_mode
     return {"argv": argv, "env": _command_environment(command, env), "unset_env": list(command.unset_env),
             "control_endpoint": endpoint,
             "shared_service": bool(command.shared_service),
             "attachment": asdict(command.attachment) if command.attachment else None,
             "mouse": bool(command.mouse or (command.attachment and command.attachment.mouse)),
             "native_mode": command.native_mode,
+            **({'plugins_off': True} if safe_mode() else {}),
             **({'harness_family': family} if family is not None else {}),
             "fallback": _serialize_fallback(command.fallback, env),
             **({'proved_plugins': list(command.proved_plugins)} if command.proved_plugins else {}),
             **({'plugin_proof_problems': dict(command.plugin_proof_problems)} if command.plugin_proof_problems else {}),
             **({'fallback_refusal': command.fallback_refusal} if command.fallback_refusal else {}),
+            **({'startup_failure': dict(command.startup_failure)} if command.startup_failure else {}),
+            **({'weakened_limits': [asdict(item) for item in command.weakened_limits]} if command.weakened_limits else {}),
             "startup_retry": asdict(command.startup_retry) if command.startup_retry else None,
             "resume_message_id": resume_message_id,
             "cleanup_files": list(command.cleanup_files),
@@ -1548,7 +1570,8 @@ def launch_result(root, agent_dir):
     properties, facts = retry_missing(lambda: read(agent_dir / 'properties.json')), runtime(agent_dir)
     plugins = facts.get('plugins')
     problems = plugins.get('problems') if isinstance(plugins, dict) else None
-    notices = display.notice_lines(facts.get('launch_notices'), problems)
+    notices = display.notice_lines(facts.get('launch_notices'), problems,
+                                   display.weakened_limit_lines(facts.get('weakened_limits')))
     return {**properties, 'universe': str(root), 'runtime': facts,
             'session': asdict(SessionHandle.from_records(properties, facts, agent_dir)),
             **({'notices': notices} if notices else {})}

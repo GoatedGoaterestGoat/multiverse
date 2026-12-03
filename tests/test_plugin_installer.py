@@ -295,6 +295,95 @@ class InstallerTest(PluginTestCase):
                     call()
             self.assertTrue((target / "plugin.json").is_file())  # the universe's is untouched
 
+    def test_a_plugin_already_turned_on_gets_only_the_access_a_person_picks(self):
+        """plugins.json may turn a plugin on before it is installed, with no grant recorded, which means all it asks for:
+        install asks for a level, or records the least where nobody can be asked, before its files arrive; a break
+        gives a plugin access nobody chose, in a universe where nothing looks new."""
+        from multiverse.plugins import config
+        file = self.root / "plugins.json"
+
+        def source(name, request="act", minimum="observe"):
+            folder = self.work / "sources" / name
+            folder.mkdir(parents=True)
+            (folder / "plugin.json").write_text(json.dumps({
+                "schema": 1, "name": name, "version": "1.0.0", "api": "1.13", "module": "plugin",
+                "access": {"request": request, "minimum": minimum, "why": "it looks"}}))
+            (folder / "plugin.py").write_text(CODE)
+            return str(folder)
+
+        def on(name, **access):
+            file.write_text(json.dumps({"schema": 1, "enabled": {name: True}, "access": access}))
+
+        def answer(*answers):
+            return (mock.patch.object(sys.stdin, "isatty", return_value=True),
+                    mock.patch.object(sys.stdout, "isatty", return_value=True, create=True),
+                    mock.patch("builtins.print"), mock.patch("builtins.input", side_effect=answers))
+
+        for number, (label, request, minimum, before, picked, recorded) in enumerate((
+                ("nobody can be asked: the least", "act", "observe", {}, None, "observe"),
+                ("a person picks less than it asks for", "act", "observe", {}, "spend", "spend"),
+                ("a person picks all", "act", "observe", {}, "", "act"),
+                ("a grant recorded before stays", "act", "observe", {"*": "spend"}, None, "spend"),
+                ("nothing to choose", "act", "act", {}, None, None))):
+            with self.subTest(label):
+                name = f"look-{number}"
+                path = source(name, request, minimum)
+                on(name, **{name: level for level in before.values()})
+                seen, real = [], trust.pin
+
+                def pin(*arguments, **options):
+                    seen.append(config.load(self.root).access.get(name))
+                    return real(*arguments, **options)
+
+                with mock.patch.object(trust, "pin", pin):
+                    if picked is None:
+                        text = tool.cli_run(self.root, plugin_action="install", name=path, yes=True)
+                        self.assertEqual(f"{name} is on here with" in text, recorded is not None and not before, text)
+                    else:
+                        patches = answer("y", picked)
+                        with patches[0], patches[1], patches[2], patches[3] as asked:
+                            tool.cli_run(self.root, plugin_action="install", name=path)
+                        self.assertIn("Grant which level here?", asked.call_args_list[1].args[0])
+                self.assertEqual((config.load(self.root).access.get(name), seen[0]), (recorded, recorded))
+                self.assertTrue(config.load(self.root).enabled[name])
+        with self.subTest("a person grants none: it is installed and off"):
+            path = source("look-none")
+            on("look-none")
+            patches = answer("y", "n")
+            with patches[0], patches[1], patches[2], patches[3]:
+                tool.cli_run(self.root, plugin_action="install", name=path)
+            self.assertEqual((self.entry("look-none").on, self.entry("look-none").state), (False, "off"))
+            self.assertNotIn("look-none", config.load(self.root).access)
+        with self.subTest("not turned on: nothing is recorded"):
+            path = source("look-off")
+            on("other")
+            self.assertIsNone(tool.run(self.root, plugin_action="install", name=path, yes=True)["result"]["granted"])
+            self.assertEqual(config.load(self.root).access, {})
+        with self.subTest("a level outside what it can work with installs nothing"):
+            path = source("look-bad", minimum="spend")
+            on("look-bad")
+            shown = plugins.install_preview(path, self.root)
+            with self.assertRaisesRegex(plugins.PluginError, "needs at least spend access"):
+                plugins.install_confirm(shown["key"], self.root, grant="observe")
+            self.assertEqual((self.entry("look-bad").state, config.load(self.root).access), ("missing", {}))
+        with self.subTest("nor one above what it asks for"):
+            path = source("look-high", request="spend")
+            on("look-high")
+            shown = plugins.install_preview(path, self.root)
+            with self.assertRaisesRegex(plugins.PluginError, "asks for at most spend access"):
+                plugins.install_confirm(shown["key"], self.root, grant="act")
+            self.assertEqual((self.entry("look-high").state, config.load(self.root).access), ("missing", {}))
+        with self.subTest("one of this checkout's own plugins"):
+            on("sub")
+            folder = self.write_plugin("sub", {"module": "plugin", "api": "1.13", "access": {
+                "request": "act", "minimum": "observe", "why": "it looks"}}, {"plugin.py": CODE})
+            with mock.patch.object(plugins, "submodules", return_value={"sub": folder}), \
+                    mock.patch.object(plugins, "install", return_value={"name": "sub", "path": str(folder),
+                                                                        "installed": True}):
+                text = tool.cli_run(self.root, plugin_action="install", name="sub")
+            self.assertEqual(config.load(self.root).access, {"sub": "observe"})
+            self.assertIn("sub is on here with observe access. For more: mv2 plugins grant sub LEVEL", text)
+
     def test_an_installed_plugin_never_runs_unpinned_or_loses_what_it_replaced(self):
         """Pinning survives a lost record, a failed save puts everything back, and update/remove act only on the folder they placed; else edits run unseen or a hand-placed plugin is deleted."""
         target = trust.user_directory() / "plugins" / "notes"

@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import signal
 import stat
 import subprocess
@@ -187,6 +186,15 @@ def no_connection(settings, where):
     return found
 
 
+def turned_off_by_files(settings, home, workspace, sources=None):
+    """Why Claude's own settings files keep the multiverse mod from running, one sentence part each."""
+    off = in_force(settings, home, workspace, sources) or {'hooks_off': False, 'plugins': {}}
+    found = [(off['by']['hooks_off'], 'disableAllHooks')] if off['hooks_off'] is True else []
+    found += [(off['by'][('plugins', name)], 'enabledPlugins') for name, value in off['plugins'].items()
+              if name.partition('@')[0] == MOD_NAME and value is False]
+    return [f'{where}: {key} turns off the multiverse mod' for where, key in found if where != OWN]
+
+
 # ---- a person's sandbox, and what a plugin may add to it
 
 def layer(below, above):
@@ -280,6 +288,9 @@ def unreadable(home, workspace, sources=None):
     return None
 
 
+OWN = "the harness's own Claude settings"
+
+
 def in_force(settings, home, workspace, sources=None):
     """What may switch a plugin off in spite of `--settings`, as Claude combines its files, or None when a file can't be
     read: {'hooks_off', 'plugins', 'env', 'managed', 'managed_only'}. Run on 2.1.334, except for the managed file, where
@@ -294,7 +305,7 @@ def in_force(settings, home, workspace, sources=None):
                 continue
             if not isinstance(content, dict):
                 return None
-            where = str(path or "the harness's own Claude settings")
+            where = str(path or OWN)
             if 'disableAllHooks' in content:
                 found['hooks_off'], found['by']['hooks_off'] = content['disableAllHooks'], where
             for key, name in (('plugins', 'enabledPlugins'), ('env', 'env')):
@@ -379,7 +390,8 @@ def _sandbox_keys(offer, policy):
 
 
 def widening(offer, policy):
-    """The first key of a plugin's settings that is not proved to keep or tighten the person's sandbox, or None."""
+    """The first key of a plugin's settings that is not proved to keep or tighten a sandbox, or None. For a person's
+    sandbox that can't be read; `opens` is for one that is known."""
     for key in _sandbox_keys(offer, policy):
         return key
     mine = policy.get('permissions') or {}
@@ -393,27 +405,44 @@ def widening(offer, policy):
     return None
 
 
-# Allow rules that Claude adds to the sandbox's own lists; the others never open it (measured on 2.1.334).
-OPENING_RULE = re.compile(r'(Edit|Write|MultiEdit|NotebookEdit|WebFetch)\(.+\)', re.DOTALL)
-OPENING_MODES = ('bypassPermissions', 'auto')  # these may answer a command's request to leave the sandbox
+# What keeps a sandbox closed, by Claude's docs and runs (docs/design/harness-adapters.md). Anything else may open one, now
+# or in a later Claude. A rule for a shell command isn't here: in a terminal it also approves one that asks to leave. Nor
+# is one for a tool that edits files, or a mode that lets them: those tools run outside the sandbox, and would write
+# without asking, wherever leaving is forbidden too.
+HOLDING_RULE = re.compile(r'Read(\(.+\))?|WebFetch|WebSearch|mcp__[\w-]+', re.DOTALL)
+HOLDING_MODES = ('default', 'dontAsk')
+# Also where leaving the sandbox is forbidden.
+SHELL_RULE = re.compile(r'(Bash|PowerShell|Monitor)(\(.+\))?', re.DOTALL)
+STRICT_RULE = re.compile(f'{HOLDING_RULE.pattern}|{SHELL_RULE.pattern}', re.DOTALL)
 
 
 def opens(offer, policy):
-    """The keys of a plugin's settings that open the sandbox in `policy`, which another plugin set.
+    """The keys of a plugin's settings that may open the sandbox in `policy`, which the person or another plugin set: all
+    but what is known to keep it closed."""
+    return list(dict.fromkeys(key for key, _ in opening(offer, policy)))
 
-    Such a launch is refused, so only what Claude really opens counts: what is unknown inside `sandbox` does too."""
+
+def opening(offer, policy):
+    """opens(), as (key, what to call it), with a name for each rule or mode."""
     sandbox = policy.get('sandbox') or {}
-    found = [key for key in _sandbox_keys(offer, policy)
-             # leaving the sandbox is allowed unless somebody forbids it
-             if not (key == 'sandbox.allowUnsandboxedCommands' and 'allowUnsandboxedCommands' not in sandbox)]
+    found = [(key, key) for key in _sandbox_keys(offer, policy)
+             # leaving the sandbox is allowed unless somebody forbids it, and turning one on opens nothing
+             if not (key == 'sandbox.allowUnsandboxedCommands' and 'allowUnsandboxedCommands' not in sandbox)
+             and not (key == 'sandbox.enabled' and offer['sandbox']['enabled'] is True)]
     mine, theirs = policy.get('permissions') or {}, offer.get('permissions') or {}
-    if any(OPENING_RULE.fullmatch(rule.strip()) and rule not in mine.get('allow', ()) for rule in theirs.get('allow', ())):
-        found.append('permissions.allow')
-    if any(folder not in mine.get('additionalDirectories', ()) for folder in theirs.get('additionalDirectories', ())):
-        found.append('permissions.additionalDirectories')
-    if (theirs.get('defaultMode') in OPENING_MODES and theirs['defaultMode'] != mine.get('defaultMode')
-            and sandbox.get('allowUnsandboxedCommands') is not False):
-        found.append('permissions.defaultMode')
+    strict = sandbox.get('allowUnsandboxedCommands') is False
+    rule = STRICT_RULE if strict else HOLDING_RULE
+    for key, value in theirs.items():
+        if key in ('deny', 'ask', 'disableBypassPermissionsMode') or value == mine.get(key) or value in ([], {}):
+            continue
+        name = f'permissions.{key}'
+        if key in ('allow', 'additionalDirectories') and isinstance(value, list):
+            entries = [entry for entry in value if not (entry in mine.get(key, ()) or key == 'allow' and isinstance(entry, str)
+                                                        and rule.fullmatch(entry))]
+        else:
+            entries = [] if key == 'defaultMode' and value in HOLDING_MODES else [value]
+        found += [(name, f'{name}: {entry}' if key in ('allow', 'defaultMode') and isinstance(entry, str)
+                   and entry.isprintable() and len(entry) <= 100 else name) for entry in entries]
     return found
 
 
@@ -463,8 +492,8 @@ def unanswered(reason):
 def verdict(prove, settings, without=None):
     """Claude's answer about these settings, as (reason or None, None), or why the check could not finish, as (None, why).
 
-    A crash is tried once more. It is an answer about one plugin only when Claude crashes both times with it, and takes
-    the settings `without` it. One crash never is, nor is a check that runs out of time."""
+    A crash is tried once more. It is an answer about the plugins in these settings only when Claude crashes both times
+    with them, and takes the settings `without` them. One crash never is, nor is a check that runs out of time."""
     try:
         reason = prove(settings)
         if crashed(reason):
@@ -479,15 +508,6 @@ def verdict(prove, settings, without=None):
 
 def crashed(reason):
     return bool(unanswered(reason)) and EMPTY_HOME in reason
-
-
-def without(name, key, reason, universes=()):
-    """`universes`: those that require this plugin. A refusal that the planner passes on gets its hint there."""
-    hint = (f'. {name} is required here, so turning it off is not enough: run '
-            + ' and '.join(f'mv2 -u {shlex.quote(str(universe))} plugins require {name} --off' for universe in universes)
-            + ' too' if universes else '')
-    return (f'plugin {name} sets {key}, and the agent would start without it: {reason}. Fix the settings, or turn one off '
-            f'with mv2 plugins disable NAME{hint}')
 
 
 def unproved(what, why, who, key):

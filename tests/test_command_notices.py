@@ -17,16 +17,36 @@ from test_native_backends import NativeBackendTest
 
 
 class CommandNoticeTest(NativeBackendTest):
+    def test_runner_cannot_use_a_fallback_with_unconfirmed_weaker_limits(self):
+        """An available connected plan cannot authorize weaker limits on a runner-selected fallback."""
+        requirements.change(self.root, 'guard', True)
+        launch, proxy = self.fallback_fixture(False, False)
+        request = {**read(launch / 'request.json'), 'proved_plugins': ['guard'],
+                   'weaker_limits_policy': {'ask': True, 'target': ['worker']}}
+        request['fallback'].update(proved_plugins=['guard'], weakened_limits=[
+            {'plugin': 'guard', 'what': 'Extra write access.', 'by': 'settings.json',
+             'keep': 'Remove the added entry.', 'fingerprint': 'fallback'},
+        ])
+        write(launch / 'request.json', request)
+        with patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
+                patch.object(rpc, 'LaunchProxy', return_value=proxy), \
+                patch.object(runner, 'process_started', return_value=None), \
+                patch.object(runner, 'launch_diagnostic', return_value={}), \
+                patch.object(runner.subprocess, 'Popen') as child:
+            self.assertEqual(runner.main(), 1)
+        child.assert_not_called()
+        self.assertIn('Plugin guard has weaker limits.', agents.runtime(self.directory)['error'])
+        self.assertEqual(read(launch / 'request.json'), request)
+
     def test_runner_fallback_has_to_prove_required_plugins_itself(self):
         """The runner must not reuse the bridge proof for the plain child when policy changes."""
         requirements.change(self.root, 'sandbox', True)
-        for removed in (False, True):
-            with self.subTest(removed=removed):
+        for refusal in (None, 'required launch plugins sandbox', 'Plugin guard needs a live connection.'):
+            with self.subTest(refusal=refusal):
                 launch, proxy = self.fallback_fixture(False, False)
                 request = {**read(launch / 'request.json'), 'proved_plugins': ['sandbox']}
-                expected = 'required launch plugins sandbox'
-                if removed:
-                    request.update(fallback=None, fallback_refusal=expected)
+                if refusal:
+                    request.update(fallback=None, fallback_refusal=refusal)
                 write(launch / 'request.json', request)
                 with patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
                         patch.object(rpc, 'LaunchProxy', return_value=proxy), \
@@ -36,7 +56,7 @@ class CommandNoticeTest(NativeBackendTest):
                     self.assertEqual(runner.main(), 1)
                 child.assert_not_called()
                 self.assertEqual(read(launch / 'request.json'), request)
-                self.assertIn(expected, agents.runtime(self.directory)['error'])
+                self.assertIn(refusal or 'required launch plugins sandbox', agents.runtime(self.directory)['error'])
 
     def test_startup_retry_is_once_after_exit_and_before_any_readiness_or_delivery(self):
         """A retry cannot repeat accepted work or mistake native errors for runner notices; shared-pane output and generation races otherwise lose retries or duplicate turns."""
@@ -277,8 +297,9 @@ class CommandNoticeTest(NativeBackendTest):
     def test_launch_commands_report_omitted_plugins_without_inspect(self):
         """An omission recorded by the selected plan can be invisible to the caller of spawn, resume or wake."""
         plan = LaunchPlan()
-        plan.skip('alpha', 'QA_BOTH conflicts with beta')
-        plan.skip('beta', 'QA_BOTH conflicts with alpha')
+        plan.skip('alpha', 'it has observe access here', starts=True)
+        plan.skip('beta', 'it has spend access here', starts=True)
+        self.assertEqual(len(plan.problems), 2)
         original = self.adapter.command
 
         def command(context):

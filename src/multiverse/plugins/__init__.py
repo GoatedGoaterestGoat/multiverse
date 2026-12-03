@@ -152,10 +152,11 @@ def problems(root, reserved=(), wait=None):
     """Why plugins here are not working, as sentences: for `mv2 doctor` and the dashboard."""
     found_problems = []
     usable = []
-    settings_problem = config.load(root, observed=True).problem
-    if settings_problem:
-        found_problems.append(f"plugins.json cannot be used, so every plugin is off here until it is repaired: "
-                              f"{settings_problem}")
+    if root is not None:
+        from . import requirements
+        found_problems += [f"{problem}, so every plugin is off there until it is repaired, and no agent can start there "
+                           "or in a universe below: fix the file, or move it away to start over, which turns off the "
+                           "plugins it listed" for problem in requirements.damaged(root)]
     waiting_uninstalled = dict(not_installed(root))
     found_problems.extend(not_installed_message(name, legacy) for name, legacy in waiting_uninstalled.items())
     for name, failure in sorted(_failed_conversions(root).items()):
@@ -168,11 +169,6 @@ def problems(root, reserved=(), wait=None):
     for found in entries(root):
         if found.manifest is not None and found.manifest.events:
             found_problems.extend(host.gave_up(root, found.name))  # a handler given up on, in the last day
-        for source, directory, state in found.set_aside:
-            if state == "changed":  # a fork the person trusted, edited since: the other copy runs, and they hear so
-                found_problems.append(f"{found.name}: this universe's copy changed since it was trusted, so the "
-                                      f"{found.source} {found.name} runs instead; review it, then run "
-                                      f"mv2 plugins trust {found.name}")
     pending = None
     for found in entries(root):
         legacy = (found.manifest.settings.legacy if found.manifest is not None and found.manifest.settings is not None
@@ -186,19 +182,21 @@ def problems(root, reserved=(), wait=None):
                     else "it is converted the next time mv2 runs here, or now with mv2 plugins migrate --apply")
             found_problems.append(f"{found.name}: {legacy} is still here and not converted yet: {then}.")
             continue
-        if found.on and found.state == "missing" and (found.name in waiting_uninstalled or found.name in KNOWN):
-            continue  # said above with what to do about its old file, or, with none waiting, a note (notes())
+        if found.on and found.state == "missing" and found.name in waiting_uninstalled:
+            continue  # said above with what to do about its old file
         if found.on and found.state == "missing":
             if pending is None:
                 try:
                     pending = submodules()
                 except Exception:
                     pending = {}
-            hint = f"; it is a submodule of this mv2 checkout: run mv2 plugins install {found.name}" \
-                if found.name in pending else ""
+            hint = (f"; it is a submodule of this mv2 checkout: run mv2 plugins install {found.name}"
+                    if found.name in pending else f"; run mv2 plugins install {found.name}, which needs access to its "
+                    f"repository, or turn it off with mv2 plugins disable {found.name}" if found.name in KNOWN else "")
             found_problems.append(found.problem + hint)
         elif found.on and found.state not in ("on", "loaded", "safe-mode"):
-            found_problems.append(found.problem or f"{found.name} is {found.state}")
+            found_problems.append((found.problem or f"{found.name} is {found.state}")
+                                  + (f" (in {root})" if found.state == "unusable" else ""))
         elif found.on and found.state in ("on", "loaded"):
             usable.append(found)
             if minimum_problem := below_minimum(root, found):
@@ -273,20 +271,14 @@ def _orphan_secrets(root):
 
 
 def notes(root):
-    """What doctor says without counting it a problem: a KNOWN optional plugin that is on here but not installed,
-    with no old settings file waiting (then nothing is lost: it only does not run). A template's plugins.json
-    can turn compaction on, and a checkout without access to its repository cannot install it."""
-    waiting = dict(not_installed(root))
+    """What doctor says without counting it a problem."""
     unknown = config.load(root, observed=True).unknown
     newer = ([f"plugins.json has fields this mv2 does not know: {', '.join(unknown)}; update mv2 to use them"]
              if unknown else [])
     ignored = [f"{name}: {legacy} is here but ignored: its settings were converted to "
                f"{settings_files.path(root, name).relative_to(root).as_posix()} already; remove {legacy}"
                for name, legacy in reappeared(root)]
-    return newer + ignored + [f"{found.name} is on here but not installed (an optional plugin: mv2 plugins install "
-                    f"{found.name}, which needs access to its repository)"
-                    for found in entries(root)
-                    if found.on and found.state == "missing" and found.name in KNOWN and found.name not in waiting]
+    return newer + ignored
 
 
 def doctor(root, universe_for):
@@ -879,6 +871,13 @@ def _local_url(url):
     return bool(url) and (url.startswith(("/", "./", "../", "~", "file:")))
 
 
+def unchosen(root, name, request, minimum):
+    """Whether plugins.json in `root` turns on a plugin that isn't installed yet, with no grant recorded, though it can
+    work with less access than it asks for: installing it would give it access nobody chose."""
+    settings = config.load(root, observed=True) if root is not None else config.Config()
+    return bool(settings.enabled.get(name)) and name not in settings.access and request != minimum
+
+
 def install(name):
     """Initialize the checkout's submodule for plugin `name` (git submodule update --init); never prompts."""
     import os
@@ -930,7 +929,8 @@ def below_minimum(root, found):
     if level is None or levels.rank(level) >= levels.rank(minimum):
         return None
     return (f"{found.name} is on but held back below its minimum here: it has {level} access and needs at least "
-            f"{minimum}; {loader.raise_hint(root, found.name, minimum)}")
+            f"{minimum}; {loader.raise_hint(root, found.name, minimum)}, or turn it off with mv2 plugins disable "
+            f"{found.name}")
 
 
 def entry_access(root, name):
@@ -1063,13 +1063,14 @@ def install_preview(source, root=None, here=False):
         raise PluginError(f"Nothing was installed: {error}") from None
 
 
-def install_confirm(key, root=None):
+def install_confirm(key, root=None, grant=None):
     """Install, or update to, exactly what preview `key` showed (the person's yes): {name, version, commit,
-    target, placement, updated, packages}."""
+    target, placement, updated, packages, granted}. Where universe `root` already turns the plugin on and records no
+    grant, `grant` is recorded, or the least it can work with."""
     from . import installer
     _person_only(root, "installs", "mv2 plugins install")
     try:
-        result = installer.confirm(key, root)
+        result = installer.confirm(key, root, grant)
     except installer.InstallError as error:
         raise PluginError(str(error)) from None
     loader._entries.clear()
@@ -1127,8 +1128,14 @@ def _grant_for(root, found, grant):
         if levels.rank(grant) > levels.rank(wanted.request):
             raise PluginError(f"{found.name} asks for at most {wanted.request} access")
         if levels.rank(grant) < levels.rank(wanted.minimum):
-            raise PluginError(f"{found.name} needs at least {wanted.minimum} access"
-                              + (f": {wanted.why}" if wanted.why else ""))
+            raise not_granted(found)
+    settings = config.load(root, observed=True)
+    if not found.on and settings.ceiling is not None and levels.rank(settings.ceiling) < levels.rank(wanted.minimum):
+        raise not_granted(found, root=root)
+    recorded = settings.access.get(found.name)
+    if not found.on and grant is None and recorded is not None and levels.rank(recorded) < levels.rank(wanted.minimum):
+        raise not_granted(found, f"{recorded} is recorded here; run mv2 plugins enable {found.name} --grant "
+                                 f"{wanted.minimum}")
     if from_agent(root):
         if grant is not None and levels.rank(grant) > levels.rank(wanted.minimum):
             raise PluginError(f"An agent can turn {found.name} on with at most {wanted.minimum} access. "
@@ -1136,6 +1143,15 @@ def _grant_for(root, found, grant):
         if grant is None and wanted.minimum != wanted.request:
             return wanted.minimum
     return grant
+
+
+def not_granted(found, why=None, *, root=None):
+    """The PluginError of a plugin that isn't turned on because it wasn't granted the least access it can work with:
+    `why`, or what caps every plugin below that in `root`, or the plugin's own reason."""
+    wanted = found.manifest.access
+    why = why or (loader.cap_hint(root, found, wanted.minimum) if root is not None else None) or wanted.why
+    return PluginError(f"{found.name} wasn't turned on: it needs at least {wanted.minimum} access, which wasn't granted"
+                       + (f" ({why})" if why else ""))
 
 
 def set_grant(root, name, level):
@@ -1209,16 +1225,17 @@ def dashboard_panels(root):
     return found
 
 
-def universe_copy(root, name):
-    """The directory of this universe's own copy of plugin NAME (in its plugins/), or None: found whatever another
-    source also provides, which entries() would choose while that copy is not trusted."""
+def universe_copy(root, name, place=False):
+    """The directory of this universe's own copy of plugin NAME (in its plugins/), or with `place` its entry there, which
+    may be a link or in one; None when it has none: found whatever another source also provides, which entries() would
+    choose while that copy is not trusted."""
     for directory in loader._plugin_directories(Path(root) / "plugins"):
         try:
-            if manifests.load(directory).name == name:
-                return directory.resolve()
+            found = manifests.load(directory).name == name
         except manifests.ManifestError:
-            if directory.name == name:
-                return directory.resolve()
+            found = directory.name == name
+        if found:
+            return Path(root).resolve() / "plugins" / directory.name if place else directory.resolve()
     return None
 
 
@@ -1300,6 +1317,8 @@ def set_enabled(root, name, on, grant=None):
                     or not registry._pinned_at(admitted[0], admitted[1])):
                 raise PluginError(f"{name} couldn't be recorded and pinned as it was admitted, so it was left off; "
                                   f"try again")
+        elif on and not was_on and not from_agent(root):  # the person's choice of another copy than was recorded
+            registry.record(root, entries(root), person=True, forget=name)
         try:
             config.set_enabled(root, name, bool(on), grant=grant if on else None,
                                no_raise_from=found.manifest.access.request if on and from_agent(root)
@@ -1342,7 +1361,7 @@ def required_here(root):
     from ..errors import LaunchRefused
     from . import requirements
     try:
-        return {"effective": list(requirements.required_for(root)), "problem": None}
+        return {"effective": sorted(requirements.required_by(root)), "problem": None}
     except LaunchRefused as error:
         return {"effective": [], "problem": str(error)}
 
