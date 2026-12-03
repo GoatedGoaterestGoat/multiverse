@@ -1640,16 +1640,36 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             shown = await d.open_plugins()
             table = shown.query_one("#plugins-table", DataTable)
 
-            def row():
+            def lines():
                 area = table.region
-                texts = [strip.crop(area.x, area.right).text
-                         for strip in d.app.screen._compositor.render_strips()[area.y:area.bottom]]
-                return next((" ".join(text.split()) for text in texts if "guard-" in text), "")
+                return [" ".join(strip.crop(area.x, area.right).text.split())
+                        for strip in d.app.screen._compositor.render_strips()[area.y:area.bottom]]
+
+            def row():
+                return next((line for line in lines() if "guard-" in line), "")
+
+            def drawn():
+                return " ".join(lines())
 
             for width, whole in ((120, True), (40, False), (120, True)):
                 with self.subTest("a long name leaves the label in view", width=width):
                     await d.pilot.resize_terminal(width, 30)
                     await d.until(lambda: "on on · required" in row() and (long in row()) is whole, "the whole label")
+                    with self.subTest("a draw right after a fill, before the table measures its cells", width=width):
+                        shown.fill()
+                        lines()
+                        await d.settle()
+                        self.assertIn("on on · required", row())
+            for width, name in ((36, "guard-with…"), (35, "guard-wit…"), (30, "guard…")):
+                for state, said in (("on", f"{name} on on"), ("failed", "guard… on failed")):
+                    with self.subTest("a narrower window has the label on its own line", width=width, state=state):
+                        with mock.patch.object(shown.service, "listing", return_value=[
+                                {**item, "state": state} for item in shown.items]):
+                            await d.pilot.resize_terminal(width, 30)
+                            shown.load()
+                            await d.until(lambda: "required" in drawn() and said in drawn(), "the whole label")
+            await d.pilot.resize_terminal(120, 30)
+            await d.until(lambda: f"{long} on on · required" in row(), "one line again")
             with self.subTest("a resize while a question is open"):
                 shown.busy = True
                 await d.pilot.resize_terminal(40, 30)
@@ -1669,6 +1689,23 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(shown.stale, {long})
                 shown.load()
                 await d.until(lambda: not shown.stale, "a read that works")
+            with self.subTest("a slow read after a resize isn't started again"):
+                gate, real = threading.Event(), shown.service.listing
+                with mock.patch.object(shown.service, "listing",
+                                       side_effect=lambda root: gate.wait(20) and real(root)) as read:
+                    try:
+                        await d.pilot.resize_terminal(60, 30)
+                        shown.follow()
+                        for _ in range(3):  # not d.until or d.settle: they wait for the held read
+                            await asyncio.sleep(0.1)
+                            shown.follow()
+                        await asyncio.sleep(0.1)
+                        self.assertEqual(read.call_count, 1)
+                    finally:
+                        gate.set()
+                    await d.until(lambda: "on on · required" in row(), "the whole label")
+            await d.pilot.resize_terminal(100, 30)
+            await d.until(lambda: shown.width == shown.row_width() and long in row(), "the wide list")
             with self.subTest("no read without a new width"):
                 with mock.patch.object(shown.service, "listing", wraps=shown.service.listing) as read:
                     await d.pilot.resize_terminal(100, 34)
@@ -1683,6 +1720,16 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             table = shown.query_one("#plugins-table", DataTable)
             with self.subTest("beside a scroll bar"):
                 await d.until(lambda: len(shown.items) > 30 and table.show_vertical_scrollbar, "the scroll bar")
+                table.move_cursor(row=[item["name"] for item in shown.items].index(long), animate=False)
+                await d.until(lambda: "on on · required" in row(), "the whole label")
+        async with self.dashboard(size=(40, 90)) as d:
+            shown = await d.open_plugins()
+            table = shown.query_one("#plugins-table", DataTable)
+            with self.subTest("a scroll bar that comes with a lower window"):
+                await d.until(lambda: len(shown.items) > 30 and "on on · required" in row(), "the whole label")
+                self.assertFalse(table.show_vertical_scrollbar)
+                await d.pilot.resize_terminal(40, 24)
+                await d.until(lambda: table.show_vertical_scrollbar, "the scroll bar")
                 table.move_cursor(row=[item["name"] for item in shown.items].index(long), animate=False)
                 await d.until(lambda: "on on · required" in row(), "the whole label")
         plugins.set_required(self.root, long, False)

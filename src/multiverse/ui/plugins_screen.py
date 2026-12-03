@@ -11,6 +11,7 @@ event loop, and a failure shows on the screen's error line.
 import asyncio
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import work
 from textual.binding import Binding
@@ -185,7 +186,7 @@ class PluginsScreen(ModalScreen):
         # current records (one per update: a second failed reread never lets the first go).
         self.held, self.stale = None, set()
         self.hold_note = None  # (text, "held" or "stale"): the status line last shown about a hold, and whose
-        self.width = 0  # the table's, when its names were last cut to it
+        self.width = self.lines = 0  # a row's width when its names were last cut to it, and the lines of all rows
         self.reads = 0  # list reads started: only the latest shows what it read
         self.note = None  # a status line a plugin screen left
 
@@ -209,18 +210,24 @@ class PluginsScreen(ModalScreen):
     def follow(self):
         """Read the list again when a plugin finished loading (or failed to), plugins.json changed from outside
         (a grant, an access_ceiling, a plugin turned on or off), a secret was set or cleared anywhere (another
-        terminal's mv2 plugins secret), or the table's width changed (names are cut to it), since it was read. Never
+        terminal's mv2 plugins secret), or a row's width changed (names are cut to it), since it was read. Never
         while a chooser or a screen of its own is open on top, or a change it started is under way: the next tick
         catches up."""
         if self.busy or self.opening or self.app.screen is not self:
             return
         stamp, secrets_stamp = self.read_stamp(), self.read_secrets_stamp()
-        width = self.query_one("#plugins-table", DataTable).size.width
+        width = self.row_width()
         if (loader.generation() != self.generation or stamp != self.stamp or secrets_stamp != self.secrets_stamp
                 or (self.items and width != self.width)):
             self.generation, self.stamp, self.secrets_stamp = loader.generation(), stamp, secrets_stamp
             self.width = width  # before the read, so a slow one isn't started again by the next tick
             self.load()
+
+    def row_width(self):
+        """The cells a row has: the table's, less the scroll bar where the rows reach the table's half of the dialog
+        (reckoned, because it shows only after they are drawn)."""
+        table = self.query_one("#plugins-table", DataTable)
+        return (table.size.width or 200) - (2 if self.lines + 2 > table.parent.size.height // 2 else 0)
 
     def read_stamp(self):
         """The stamps of this universe's plugins.json and of those above, whose requirements hold here too."""
@@ -365,21 +372,27 @@ class PluginsScreen(ModalScreen):
             self.release_note("stale")
         keep = keep or (self.selected() or {}).get("name")
         table.clear()
-        for column in table.ordered_columns:  # clear() keeps the widest they have been
-            column.content_width = len(str(column.label))
-        states = [state_text(item) + (" · required" if item.get("required") else "") for item in self.items]
-        # A narrow terminal cuts a long name, not a state: the details have the whole name. 10: Here and the padding;
-        # 2: the scroll bar, which comes only after this, where the rows reach the table's half of the dialog.
-        self.width = table.size.width
-        bar = 2 if len(states) + 2 > table.parent.size.height // 2 else 0
-        room = max(7, (self.width or 200) - 10 - bar - max(map(len, states), default=5))
-        for item, state in zip(self.items, states):
-            name = clean(item["name"])
-            # Text, not str: a plugin's words are never Rich markup.
-            table.add_row(*(Text(cell) for cell in (
-                name if len(name) <= room else name[:room - 1] + "…", "on" if item["on"] else "off",
-                state, clean(item.get("version") or "—"),
-                str(len(item.get("errors") or ())) if item.get("errors") else "")), key=item["name"])
+        # A narrow terminal cuts a long name, not a state: the details have the whole name. Where that leaves the names
+        # too little, "required" goes on a line of its own. 10: Here and the padding.
+        for mark in (" · required", "\nrequired"):
+            states = [state_text(item) + (mark if item.get("required") else "") for item in self.items]
+            self.lines = sum(state.count("\n") + 1 for state in states)
+            self.width = self.row_width()
+            room = self.width - 10 - max((len(line) for state in states for line in state.split("\n")), default=5)
+            if room >= 7:
+                break
+        room = max(6, room)  # the header's own width
+        names = [clean(item["name"]) for item in self.items]
+        rows = [(name if len(name) <= room else name[:room - 1] + "…", "on" if item["on"] else "off", state,
+                 clean(item.get("version") or "—"), str(len(item["errors"])) if item.get("errors") else "")
+                for item, name, state in zip(self.items, names, states)]
+        # clear() keeps the widest the columns have been. Their new widths are set before a row is added: the table
+        # measures a row only later, and cells drawn before that would stay cut to the old width.
+        for index, column in enumerate(table.ordered_columns):
+            column.content_width = max(cell_len(line) for cell in (str(column.label), *(row[index] for row in rows))
+                                       for line in cell.split("\n"))
+        for item, row in zip(self.items, rows):  # Text, not str: a plugin's words are never Rich markup
+            table.add_row(*map(Text, row), height=row[2].count("\n") + 1, key=item["name"])
         if keep and any(item["name"] == keep for item in self.items):
             table.move_cursor(row=[item["name"] for item in self.items].index(keep), animate=False)
         self.describe_selected()
