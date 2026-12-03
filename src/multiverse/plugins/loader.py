@@ -787,9 +787,14 @@ def _also_taken(places, root, linked):
 def reviewable(directory, name):
     """Whether plugin `name` is there, with a plugin.json that can be read: what mv2 plugins trust NAME takes."""
     try:
-        return manifests.load(directory).name == name
-    except (manifests.ManifestError, OSError):
+        return _manifest_now(directory).name == name
+    except (manifests.ManifestError, OSError, ValueError, RecursionError):
         return False
+
+
+def _manifest_now(directory):
+    """The manifest in `directory`, read so that a pipe put there is never waited on."""
+    return manifests.load_bytes(directory, trust.read_regular(Path(directory) / manifests.FILE, raw=True))
 
 
 def _what_happened(place, path, name):
@@ -805,12 +810,12 @@ def _what_happened(place, path, name):
             return "leads to a folder that is gone"
         if not os.path.lexists(place / manifests.FILE):
             return "has no plugin.json any more"
-        now = manifests.load(place).name
+        now = _manifest_now(place).name
     except (FileNotFoundError, NotADirectoryError):
         return GONE
     except (OSError, RuntimeError):
         return "can't be read"
-    except manifests.ManifestError:
+    except (manifests.ManifestError, ValueError):
         return "has a plugin.json that can't be used"
     if now != name:
         return f"now calls itself {now}"

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -662,6 +663,31 @@ class TrustForkTest(PluginTestCase):
                 with self.assertRaises(LaunchRefused) as refused:
                     launch(new)
                 self.assertNotIn("plugins trust guard", str(refused.exception))
+                config.set_enabled(new, "guard", False)
+        for where in ("there", "moved"):
+            with self.subTest("a pipe at plugin.json is never waited on", where=where):
+                root = universe(f"pipe-{where}")
+                (root / "plugins" / "guard" / "plugin.json").unlink()
+                os.mkfifo(root / "plugins" / "guard" / "plugin.json")
+                new = there / "subverses" / root.name if where == "moved" else root
+                said = []
+
+                def use():
+                    if where == "moved":
+                        said.append(move.cli_run(self.root, target=root.name, destination=str(there), subverse=True))
+                    try:
+                        launch(new)
+                    except LaunchRefused as refused:
+                        said.append(str(refused))
+                thread = threading.Thread(target=use, daemon=True)
+                thread.start()
+                thread.join(20)
+                waiting = thread.is_alive()
+                if waiting:  # let it go, so that nothing is left behind
+                    os.close(os.open(new / "plugins" / "guard" / "plugin.json", os.O_RDWR | os.O_NONBLOCK))
+                self.assertFalse(waiting)
+                self.assertIn("Plugin guard can't be in this launch", said[-1])
+                self.assertNotIn("plugins trust guard", " ".join(said))
                 config.set_enabled(new, "guard", False)
         with self.subTest("a move that is done is said, whatever the listing after it meets"):
             root = universe("listed")
