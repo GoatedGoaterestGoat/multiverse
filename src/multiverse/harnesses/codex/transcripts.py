@@ -173,6 +173,7 @@ class CodexFact(RowFact):
 @dataclass(frozen=True, kw_only=True)
 class CodexView(TranscriptView):
     native_id: str
+    text_hashes: tuple[str | None, ...]
 
 
 # Codex still reports explicit edges. The stored-turn provenance flag is not part of its saved row format.
@@ -740,7 +741,8 @@ def project_turn_event(session, view, transition, *, reader=None):
     if (not isinstance(view, CodexView) or view.source.state != 'supported'
             or view.native_id != session.native_id or view.source.home != session.home):
         return TurnProjection()
-    active = anchor = row = None
+    active = anchor = row = candidate = None
+    ambiguous = False
     anchors = matches = 0
     ending = isinstance(transition, TurnEnded)
     # Check the whole validated history for duplicate identities, with no second
@@ -750,9 +752,14 @@ def project_turn_event(session, view, transition, *, reader=None):
         fact = view.rows[index]
         if fact.kind in ('event_msg/task_started', 'event_msg/turn_started'):
             active = fact.native_turn
-        if (active == transition.turn and fact.native_turn in (None, active)
-                and fact.label in ('prompt', 'command')):
-            anchor, anchors = fact.position, anchors + 1
+            candidate, ambiguous = None, False
+        if active == transition.turn and fact.native_turn in (None, active):
+            if fact.label in ('prompt', 'command'):
+                anchor, anchors = fact.position, anchors + 1
+            if (not ending and fact.kind == 'response_item/message' and fact.label in ('prompt', 'mid_turn')):
+                # Do not choose between multiple unclaimed inputs by text.
+                ambiguous = candidate is not None
+                candidate = index
         if transition.ref is None or fact.native_turn != transition.turn:
             continue  # A recovered end cannot borrow the previous occurrence.
         if ending:
@@ -762,8 +769,14 @@ def project_turn_event(session, view, transition, *, reader=None):
                 matches += 1
                 if fact.ends_turn:
                     row = fact.position
-        elif fact.user_item_thread == session.native_id and fact.user_item_id == transition.ref:
-            row, matches = fact.position, matches + 1
+        elif fact.user_item_thread == session.native_id and fact.user_item_id is not None:
+            chosen = None
+            if active == transition.turn and candidate is not None and not ambiguous:
+                input_hash, echo_hash = view.text_hashes[candidate], view.text_hashes[index]
+                if input_hash is None or echo_hash is None or input_hash == echo_hash:
+                    chosen, candidate = view.rows[candidate].position, None
+            if fact.user_item_id == transition.ref:
+                row, matches = chosen, matches + 1
     return TurnProjection(turn_position=anchor if anchors == 1 else None,
                           row_position=row if matches == 1 else None)
 
@@ -802,7 +815,7 @@ def view(session, *, tip=None, reader=None):
                           size=sum(item.fact.size for item in entries),
                           updated_at=next((item.fact.at for item in reversed(entries) if item.fact.at), None)),
                           rows=facts, history=history, context_from=context, tip=latest, gap=gap,
-                          history_version=version)
+                          history_version=version, text_hashes=tuple(item.text_hash for item in entries))
 
 
 def same_file_prefix(before, after):
