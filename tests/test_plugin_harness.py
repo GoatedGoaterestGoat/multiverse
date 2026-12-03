@@ -700,10 +700,10 @@ class ResolveTest(PluginTestCase):
                 time.sleep(0.01)
             return real(found)
 
-        def gave_up(root, wait=None):
+        def gave_up(root, wait=None, patient=None):
             return active(root, wait=0)
 
-        def ended_since(root, wait=None):
+        def ended_since(root, wait=None, patient=None):
             found = gave_up(root)
             for entry in loader.entries(root):
                 ended(entry)

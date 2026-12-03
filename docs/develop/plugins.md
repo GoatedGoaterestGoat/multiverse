@@ -576,7 +576,7 @@ Don't declare mv2 as a dependency, so installing the plugin never replaces the m
 
 | Plugin code | Time limit | When it raises or runs out of time |
 | --- | --- | --- |
-| Import and `register(mv)` | 10 s | Past 10 s, the plugin is `failed` for now, and its load goes on: the result is used when it ends. For the next 10 minutes, later processes wait for it at most 0.5 s, and launches it would be in are refused while it still loads. A load that raises, or a registration the API refuses, leaves it `failed` until its files change or another process tries it |
+| Import and `register(mv)` | 10 s | Past 10 s, the plugin is `failed` for now, and its load goes on: the result is used when it ends. For the next 10 minutes, later processes wait for it at most 0.5 s. A launch that the plugin would be in always waits the full 10 s, and is refused if it still hasn't loaded. A load that raises, or a registration the API refuses, leaves it `failed` until its files change or another process tries it |
 | A column | 2 s per refresh, for all its rows | The cell shows `—`, or `…` while a slow pass still runs |
 | A panel; inspector lines | 2 s; 2 s each and 4 s together | One line saying why; `unavailable` |
 | A palette action | 30 s | A status line saying it failed |

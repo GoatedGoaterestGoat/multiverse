@@ -18,6 +18,7 @@ never share modules and nothing is added to sys.path. Each loaded plugin is kept
 for the life of the process. Whether it counts in a universe is decided there,
 from that universe's plugins.json, every time.
 """
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import hashlib
 import importlib
@@ -1410,13 +1411,17 @@ def generation():
     return _generation
 
 
-def active(root, wait=None):
+in_launch = ContextVar("in_launch", default=False)  # its plugins were loaded before it took its lock
+
+
+def active(root, wait=None, patient=None):
     """The plugins on in this universe, loaded, sorted by name. One that fails to load is left out.
 
     Every plugin not loaded yet starts loading at once, side by side, and this waits for them at most `wait`
-    seconds in all (default: until each load ends, within LOAD_SECONDS); one still loading then is left out of
-    this answer only. What must include every plugin (a launch plan) waits; what shows a plugin on its next
-    refresh (the dashboard) waits REFRESH_WAIT, so a register() that hangs costs its first screen that at most."""
+    seconds in all (default: until each load ends, within LOAD_SECONDS, but briefly for one that hung before, unless it
+    may add to a launch of the harness `patient`); one still loading then is left out of this answer only. What shows a
+    plugin on its next refresh (the dashboard) waits REFRESH_WAIT, so a register() that hangs costs its first screen
+    that at most."""
     if safe_mode():
         return []
     usable = [found for found in entries(root) if found.usable]
@@ -1425,11 +1430,15 @@ def active(root, wait=None):
             load(found, wait=0)  # starts its load in the background, unless it is loaded already
         except PluginError:
             pass
+    if wait is None and in_launch.get():
+        wait = KNOWN_SLOW_WAIT
     deadline = None if wait is None else time.monotonic() + max(0.0, wait)
     result = []
     for found in usable:
         try:
-            result.append(load(found, wait=None if deadline is None else max(0.0, deadline - time.monotonic())))
+            # Patient: each has its whole time, counted from when its own load started.
+            result.append(load(found, wait=LOAD_SECONDS + 1 if patient and found.manifest.launches(patient) else
+                               None if deadline is None else max(0.0, deadline - time.monotonic())))
         except PluginError:
             continue
     return result

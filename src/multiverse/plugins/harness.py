@@ -10,6 +10,7 @@ refuses it; one that does not fit this harness's version stays out with the
 reason. What mv2 and the harness definition set always stays; two plugins that
 want different values refuse the launch, so a plugin's name never decides.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 from itertools import combinations
@@ -23,7 +24,7 @@ import subprocess
 import sys
 
 from . import access as levels, agent_files, loader
-from .manifest import LATER_CORE_ITEMS, NAMED_LAUNCHES
+from .manifest import FAMILIES, LATER_CORE_ITEMS, NAMED_LAUNCHES
 from ..errors import LaunchRefused
 from ..store import is_file_replaced
 
@@ -492,6 +493,21 @@ def _limits_not_lost(info, checks, answers, error):
                        + " and ".join(f"mv2 plugins disable {name}" for name in sorted(names)))
 
 
+@contextmanager
+def loaded_for_launch(root, family):
+    """Load the plugins on here, those that may be in this launch waited for in full, before it takes its lock; inside,
+    one that appears since is waited for briefly, so nothing holds it for a load. What fails is the plan's to report."""
+    try:
+        loader.active(root, patient=family if family in FAMILIES else None)
+    except Exception:
+        pass
+    token = loader.in_launch.set(True)
+    try:
+        yield
+    finally:
+        loader.in_launch.reset(token)
+
+
 def _unusable(root, family, taking_part):
     """{name: (version, why) or None} of the plugins on here that cannot take part: not installed, not trusted as they
     are, settings that cannot be used, code that failed to load, or that had not loaded when the launch stopped waiting
@@ -512,8 +528,7 @@ def _unusable(root, family, taking_part):
         else:
             contributes = manifest.launches(family)
         if entry.usable:
-            # Not loaded after what this launch waits (a plugin that hung before is waited for briefly). Its load may
-            # have ended since, either way.
+            # Not loaded after what this launch waits. Its load may have ended since, either way.
             why = ("it is still loading: its import or register() has not finished" if loader.loading(entry)
                    else "its load ended too late for this launch") + "; try again"
         elif entry.state == "failed":

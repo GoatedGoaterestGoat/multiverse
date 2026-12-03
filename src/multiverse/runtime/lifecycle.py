@@ -461,8 +461,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
     universe.slug(harness)
     harness_dir = root / "harnesses" / harness
     try:
-        from ..plugins.harness import check_switches
-        check_switches(root)  # before anything of a launch is loaded or prepared, for every harness
+        from ..plugins import harness as plugin_harness
+        plugin_harness.check_switches(root)  # before anything of a launch is loaded or prepared, for every harness
         adapter = harnesses.load(root, harness)
     except LaunchRefused as error:
         if not resume and task:
@@ -499,7 +499,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
         launch_lock = existing_lock
     else:
         launch_lock = lambda path: lock(path, create_parent=False)
-    with launch_lock(agent_dir / ".launch.lock"):
+    with plugin_harness.loaded_for_launch(root, getattr(adapter, 'family', None)), \
+            launch_lock(agent_dir / ".launch.lock"):
         missing_notices = []
         previous_observation = None
         if resume:

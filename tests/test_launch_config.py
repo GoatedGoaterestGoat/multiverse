@@ -231,6 +231,35 @@ class LaunchConfigTest(BaseTest):
                     request = read(directory / 'launches' / launch['runtime']['launch_id'] / 'request.json')
                     self.assertNotIn('weaker_limits_policy', request)
 
+    def test_plugins_are_loaded_before_a_launch_takes_its_lock(self):
+        """A slow plugin may take 10 s, and loaded any later it would hold the agent's launch lock for all of it."""
+        from multiverse.plugins import loader
+        worker = self.start(name='worker')
+        directory = agents.directory(self.root, worker['id'])
+        message = mailbox.append_message(directory, 'wake', {'kind': 'person'}, delivery='steer')
+        mailbox.update_message(directory, message['id'], submission_state='pending')
+        active, locked = loader.active, lifecycle.lock
+        for path, options in (('spawn', {'name': 'other'}), ('resume', {'resume': worker['id']}),
+                              ('wake', {'resume': worker['id'], 'resume_message_id': message['id']})):
+            with self.subTest(path=path):
+                events = []
+
+                def load(root, wait=None, patient=None):
+                    events.append('brief' if loader.in_launch.get() else f'full for {patient}')
+                    return active(root, wait, patient)
+
+                def take(file, *args, **kwargs):  # a spawn's own lock is its new record's
+                    events.append('lock') if Path(file).name == '.launch.lock' else None
+                    return locked(file, *args, **kwargs)
+                with patch.object(loader, 'active', load), patch.object(lifecycle, 'lock', take), \
+                        patch.object(PlanAdapter, 'family', 'claude', create=True):
+                    try:
+                        self.start(**options)
+                    except (ValueError, RuntimeError):
+                        pass  # what comes after the load isn't this test's
+                self.assertEqual(events[:2], ['full for claude', 'lock'])
+                self.assertLessEqual(set(events[2:]), {'brief', 'lock'})
+
     def test_damaged_plugin_switches_refuse_launches_before_preparation(self):
         """A custom adapter can skip plugin planning, and a refused wake must keep its input."""
         worker = self.start(name='worker')

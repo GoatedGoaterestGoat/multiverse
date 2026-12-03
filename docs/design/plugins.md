@@ -954,14 +954,18 @@ for now, and the Plugins screen, `mv2 plugins` and `doctor` say so; it never
 hangs `mv2`. Its load goes on: what it ends with lands when it ends, so a slow
 cold import is loaded then. The hang is also remembered against the plugin's
 files (`~/.multiverse/plugin-load-timeouts.json`): for the next 10 minutes,
-processes wait for it at most 0.5 s, and launches it would be in are refused while
-it still loads; it is
-forgotten once it loads, its files change or the 10 minutes pass. A late
+processes wait for it at most 0.5 s. A launch is the exception: it always waits
+the full 10 s for a plugin that may be in it, since a command that ends sooner would never let the load finish
+and clear the record. It is refused only if the plugin still hasn't loaded then.
+A launch loads its plugins before it takes the agent's launch lock, so a slow one
+never holds the lock. One turned on after that is waited for at most 0.5 s; if it
+isn't loaded by then, that launch is refused. The record is
+forgotten once the plugin loads, its files change or the 10 minutes pass. A late
 result is kept only while it is still the plugin's latest attempt with the
 files it started with: after an edit, the new code loads (under a package of
 its own), and the old load's result is dropped when it ends. A caller waits
 for a plugin still loading only up to a deadline counted from when its load
-started: a launch plan waits until it ends; the dashboard's refreshes (columns,
+started: a launch waits until it ends, for each plugin; the dashboard's refreshes (columns,
 panels, inspector lines) wait at most `loader.REFRESH_WAIT` (0.5 s) in all, so
 its first screen is drawn while a slow plugin loads, and the plugin shows on
 the refresh after it has. Meanwhile the Plugins screen lists it as `loading`,
