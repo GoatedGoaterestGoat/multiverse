@@ -115,7 +115,8 @@ class BaseTemplateTest(unittest.TestCase):
         import os
         from multiverse import harnesses
         environment = dict(os.environ)
-        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
+        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6",
+                                "claude-haiku-5-5"},
                               ("fable", "opus", "sonnet", "haiku"), "claude-opus-4-7"),
                    "codex": ({"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"}, (), "gpt-6-sol"),
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
@@ -168,9 +169,9 @@ class Silicon23CompactionTest(unittest.TestCase):
                 self.assertEqual((root / SETTINGS).read_bytes(), before)
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
-    def test_claude_gets_the_templates_budget_and_everything_else_the_plugins_defaults(self):
-        """The plugin ignores a key it doesn't know, so a misspelled one leaves Claude's budget at 0 and every
-        compaction summarizes far more than meant, with only a settings note to say why."""
+    def test_claude_gets_the_templates_budget_and_fallback_and_everything_else_the_plugins_defaults(self):
+        """The plugin ignores a key it doesn't know and a fallback model the harness won't run, so a misspelled key or a
+        model missing from the template's subset takes effect as nothing, with only a settings note to say why."""
         support = plugin_module(COMPACTION, "support")
         used = {}
         for template in ("base", "Silicon23"):
@@ -183,7 +184,8 @@ class Silicon23CompactionTest(unittest.TestCase):
             used[template] = claude, [support.config.load(root).for_harness(name) for name in ("codex", "pi", "agy")]
         (plain, others), (claude, same) = used["base"], used["Silicon23"]
         self.assertEqual(plain.default.budget, 0)
-        self.assertEqual(claude, replace(plain, default=replace(plain.default, budget=150000)))
+        self.assertEqual(claude, replace(plain, default=replace(plain.default, budget=150000),
+                                         builder=replace(plain.builder, fallback_model="claude-sonnet-4-6")))
         self.assertEqual(same, others)
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
