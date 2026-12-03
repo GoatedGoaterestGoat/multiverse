@@ -367,20 +367,34 @@ def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None
         if not failed and not queued:
             return None, 0
         _, _, messages = _messages(agent_dir)
-        failures = paused = 0
+        failures = inbox_failures = paused = 0
+        retired = cache(lambda: _retired_targets(agent_dir))
         for _, message in messages:
             if message.get('schema') != 2 or message.get('delivery') not in ('steer', 'follow-up'):
                 continue
             identifier = message.get('id')
             if identifier in failed and not (is_final and is_final(message, states[identifier])):
                 failures += 1
+                state = states[identifier]
+                value = _last_receipt_value(state)
+                if (isinstance(value, dict) and value.get('read_inbox') is True
+                        and _failed_inbox_status(message, state, retired) == 'waiting'):
+                    inbox_failures += 1
             if identifier in queued:
                 target = states[identifier].get('target_session') or message.get('target_session')
                 if target == paused_native_id:
                     paused += 1
                     queued.remove(identifier)
-    problem = (f'{failures} {"message" if failures == 1 else "messages"} not delivered: '
-               f'mv2 deliver {name} --retry or --dismiss') if failures else None
+    if not failures:
+        return None, paused
+    summary = f'{failures} {"message" if failures == 1 else "messages"} not delivered'
+    retry = f'mv2 deliver {name} --retry or --dismiss'
+    if not inbox_failures:
+        return f'{summary}: {retry}', paused
+    saved = 'message' if inbox_failures == 1 else 'messages'
+    problem = f'{summary}. Have {name} run mv2 inbox to read {inbox_failures} saved {saved}.'
+    if failures > inbox_failures:
+        problem += f' For the other {failures - inbox_failures}, run {retry}.'
     return problem, paused
 
 

@@ -5,7 +5,8 @@
 
 `access` records the level a person granted a plugin here (1.13); a plugin that
 is on with none recorded has what its manifest requests. `access_ceiling` caps
-every plugin here (observe makes a read-only universe).
+every plugin here (observe makes a read-only universe). `required` names the plugins
+no agent may start without (1.23, plugins/requirements.py), and is never read here.
 
 It is the only on/off switch for a plugin. A missing file, or a plugin it does
 not name, means the plugin's manifest default. There is no inheritance between
@@ -22,7 +23,7 @@ from .manifest import check_name
 
 FILE = "plugins.json"
 # "keys" chose between plugins' dashboard keys, which are gone; a file that still has it reads as before.
-KNOWN_FIELDS = {"schema", "enabled", "theme", "keys", "events", "access", "access_ceiling"}
+KNOWN_FIELDS = {"schema", "enabled", "theme", "keys", "events", "access", "access_ceiling", "required"}
 
 
 @dataclass(frozen=True)

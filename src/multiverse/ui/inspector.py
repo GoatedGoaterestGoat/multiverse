@@ -4,12 +4,13 @@ from datetime import datetime
 from pathlib import Path
 
 from rich.cells import cell_len
+from rich.console import Console
 from rich.text import Text
 from textual import work
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Static
 
-from ..display import clean, live_label, paused_queue_line, phase_label, summary_label
+from ..display import age, clean, launch_refusal, live_label, paused_queue_line, phase_label, summary_label
 from .columns import summary_text
 from . import theme
 from .plugin_service import in_daemon
@@ -94,7 +95,7 @@ class Inspector(Vertical):
             members = [a for a in self.app.snapshot["agents"] if within(a, Path(row["path"]))]
             self.query_one("#inspect-group", Static).update(active_work(members, accent))
         else:
-            state = agent_state(row)
+            state = None
             live = row.get("live", "unknown")
             if live != "alive":
                 self.query_one("#pane-scroll").border_title = "TERMINAL · " + live.upper()
@@ -105,7 +106,7 @@ class Inspector(Vertical):
                     self.query_one('#pane-scroll').border_title = 'SAVED LAUNCH OUTPUT'
                 self.query_one("#preview", Static).update(Text('\n'.join(
                     clean(line) for line in (row.get('reason') or message).splitlines())))
-        self.query_one("#inspect-state", Static).update(state)
+        self.show_state(state)
         if changed:
             self.plugin_revision = self.inbox_revision = self.prompts_revision = None
             self.show_plugin_lines([])
@@ -115,6 +116,17 @@ class Inspector(Vertical):
         self.inbox_if_needed()
         self.prompts_if_needed()
         self.capture_if_needed()
+
+    def show_state(self, text=None):
+        """The state block: a folder's counts as given, or the agent's facts, fitted to the rows they have. (A resize
+        fills the table again, and with it this block: see AgentTable.on_resize.)"""
+        widget, tall = self.query_one("#inspect-state", Static), False
+        if text is None:
+            width = widget.content_size.width or self.content_size.width or self.app.size.width - 2
+            rows = (5, 7) if self.app.has_class("drawer") else (10, 10) if self.app.has_class("short") else (10, 16)
+            text, tall = fitted_state(self.row, width, *rows)
+        widget.set_class(tall, "tall")
+        widget.update(text)
 
     def show_plugin_lines(self, lines):
         widget = self.query_one("#inspect-plugins", Static)
@@ -365,15 +377,17 @@ def fallback(state, row):
 
 
 def plugin_outcomes(row):
-    """(text, whether any is a problem): from the launch's plugin record, any harness, each plugin it left out and
-    why, each plugin's problem and its mode outcome, in name order; then the record's problems no plugin entry
-    says (a known plugin that is not installed has no entry), then its own error. What the harness's fallback
-    reason already says, as it did for launches recorded before plugin outcomes left it, is not repeated."""
+    """(text, whether any is a problem): from the launch's plugin record, any harness. Problems come first, so a short
+    terminal never cuts one for a routine part: each plugin left out and why and each plugin's problem, in name
+    order, then the record's problems no plugin entry says (a known plugin that is not installed has no entry), then
+    its own error. After them, in name order, the plugins that only don't fit this launch, the mode outcomes and the
+    single values the harness kept. What the harness's fallback reason already says, as it did for launches recorded
+    before plugin outcomes left it, is not repeated."""
     record = (row.get("runtime") or {}).get("plugins")
     if not isinstance(record, dict):
         return "", False
     said = str(((row.get("runtime") or {}).get("native_mode") or {}).get("fallback_reason") or "")
-    parts, trouble, entries = [], False, []
+    problems, routine, entries = [], [], []
     found = record.get("plugins") if isinstance(record.get("plugins"), dict) else {}
     for name, detail in sorted(found.items()):
         if not isinstance(detail, dict):
@@ -382,34 +396,48 @@ def plugin_outcomes(row):
         if detail.get("state") == "skipped":
             reason = str(detail.get("reason") or "no reason given")
             if reason not in said:
-                parts.append(f"{name} left out: {reason}")
-                trouble = True
+                if detail.get("informational") is True:  # one that only doesn't fit is no problem
+                    routine.append(f"{name} is not part of this launch: {reason}")
+                else:
+                    problems.append(f"{name} left out: {reason}")
             continue
         if detail.get("problem") and str(detail["problem"]) not in said:
-            parts.append(f"{name}: {detail['problem']}")
-            trouble = True
+            problems.append(f"{name}: {detail['problem']}")
         if detail.get("mode"):
-            parts.append(f"{name}: {detail['mode']}")
+            routine.append(f"{name}: {detail['mode']}")
+        for item in detail.get("overridden") if isinstance(detail.get("overridden"), list) else ():
+            if isinstance(item, dict) and all(isinstance(item.get(part), str) and item[part].strip()
+                                              for part in ("key", "by")):
+                routine.append(f"{name}: {item['key']} kept from {item['by']}")
     for problem in record.get("problems") if isinstance(record.get("problems"), list) else ():
         if problem and not any(str(problem) in text or text in str(problem) for text in entries) and str(problem) not in said:
-            parts.append(str(problem))
-            trouble = True
+            problems.append(str(problem))
     if record.get("error") and str(record["error"]) not in said:
-        parts.append(str(record["error"]))
-        trouble = True
-    return " · ".join(clean(part) for part in parts), trouble
+        problems.append(str(record["error"]))
+    return " · ".join(clean(part) for part in (*problems, *routine)), bool(problems)
 
 
 def plugins_line(state, row):
-    """One line for what the launch's plugins came to: a problem in yellow, a plugin's reduced mode in plain text."""
+    """One line for what the launch's plugins came to, in yellow when any of it is a problem."""
     text, trouble = plugin_outcomes(row)
     if text:
+        for folder in {str(row.get("universe") or ""), str(Path(row.get("universe") or ".").resolve())}:
+            if len(folder) > 1:  # a path in this universe reads from its folder: a short terminal has no room for more
+                text = text.replace(folder + "/", "")
         state.append("\nPlugins: " + text, style=theme.YELLOW if trouble else theme.SUBTEXT0)
 
 
 def launch_error(state, row):
     if row.get('launch_error'):
         state.append('\n' + clean(row['launch_error'].splitlines()[0]), style=f'bold {theme.RED}')
+
+
+def launch_refused(state, row):
+    """A resume mv2 refused because a required plugin could not be proved: mv2 inspect's reason, with its age."""
+    if found := launch_refusal(row):
+        ago = age(found["at"])
+        state.append("\nLaunch refused" + (f" {ago} ago: " if ago else ": ") + clean(found["reason"]),
+                     style=f"bold {theme.RED}")
 
 
 def relay_loss(state, row):
@@ -441,12 +469,36 @@ def versions(state, row):
 
 
 # What is wrong comes right after who the agent is: the block is short, and a cut must take the routine lines.
-AGENT_FACTS = (identity, damage, launch_error, relay_loss, restart_required, paused, fallback, plugins_line, progress, focused,
-               context, native_mode, versions)
+WRONG_FACTS = (identity, damage, launch_error, launch_refused, relay_loss, restart_required, paused, fallback,
+               plugins_line)
+AGENT_FACTS = (*WRONG_FACTS, progress, focused, context, native_mode, versions)
+CUT = " … v shows the rest"
 
 
-def agent_state(row):
+def agent_state(row, facts=AGENT_FACTS):
     state = Text(style=theme.SUBTEXT0)
-    for fact in AGENT_FACTS:
+    for fact in facts:
         fact(state, row)
     return state
+
+
+def attention(row):
+    """What is wrong, in full, for `v`: the facts it doesn't list under a heading of their own."""
+    return agent_state(row, (damage, launch_error, relay_loss, restart_required, paused)).plain.strip()
+
+
+def fitted_state(row, width, rows, trouble_rows):
+    """(the agent's state block, whether it needs the taller size). What is wrong gets up to `trouble_rows` rows, and,
+    when it still doesn't fit, its last row ends with a pointer to v, so no cut hides that there is more. Routine
+    facts after it are cut silently, as before: v lists them too."""
+    wrong, width = agent_state(row, WRONG_FACTS), max(1, width)
+    lines = wrong.wrap(Console(width=width), width)
+    if len(lines) <= trouble_rows:
+        return agent_state(row), len(lines) > rows
+    kept = [line.copy() for line in lines[:trouble_rows]]
+    for line in kept:
+        line.rstrip()
+    kept[-1].truncate(max(0, width - cell_len(CUT)))
+    kept[-1].rstrip()
+    kept[-1].append(CUT[:width], style=theme.OVERLAY1)
+    return Text("\n", style=theme.SUBTEXT0).join(kept), True

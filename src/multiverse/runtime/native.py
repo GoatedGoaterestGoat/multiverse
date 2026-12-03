@@ -19,6 +19,7 @@ import inspect
 from uuid import uuid4
 
 from .. import harnesses
+from ..errors import WakeNeedsInbox
 from ..plugins.access import Denied
 from . import effects, launch_files
 from ..harnesses.types import (NativeResult, CommandSpec, SessionHandle, Message, NativeEndpoint,
@@ -1363,7 +1364,8 @@ def send_or_wake(root, reference, message_id, retry=False, *, new_message=False)
 def _wake_failure(directory, message_id, error):
     _, tracking = message_record(directory, message_id)
     receipt = {'state': 'error', 'ok': False, 'reason': f'Could not wake agent: {error}',
-               'value': {'wake_refused': True, **({'repair_terminal': True} if isinstance(error, Unreachable) else {}),
+               'value': {'wake_refused': True, **({'read_inbox': True} if isinstance(error, WakeNeedsInbox) else {}),
+                         **({'repair_terminal': True} if isinstance(error, Unreachable) else {}),
                          **({'repair_runtime': str(error.file)}
                    if isinstance(error, records.RecordError) and error.file.name == 'runtime.json' else {})}}
     # If startup was registered, uncertainty belongs to the runner. Never

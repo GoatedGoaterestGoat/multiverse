@@ -373,70 +373,74 @@ The dashboard's `K` (Shift+k) opens a confirmation and calls the same kill tool;
 `K Kill`, while `d` remains available through the help screen. `r` resumes either
 end state. Header and group live counts include agents that are ending.
 
-### Codex bridge resume permissions
+### Codex launch inputs and permissions
 
-Bridge resume accepts `--dangerously-bypass-approvals-and-sandbox`,
-`--sandbox` / `-s` (`read-only`, `workspace-write`, `danger-full-access`) and
-`--ask-for-approval` / `-a` (`on-request`, `never`) in shared `args` or
-`resume_args`. Long `--flag=value` and attached short values are supported.
-The adapter removes these flags from the remote resume CLI arguments and the
-relay applies their explicit values as `sandbox` and `approvalPolicy` on the
-exact `thread/resume` request. Bypass sets `danger-full-access` plus `never`,
-with the same precedence as the native CLI. Malformed/duplicate values fail
-before launching. Spawn arguments and plain launches retain native CLI behavior.
+The persistent adapter parses the harness argument arrays before rendering
+the recipe or the literal session and input operands. Native model and
+effort aliases use core's selection before validation and persistence.
+Matching workspace and scalar selections collapse to one argument.
+`-c` uses Codex's literal dotted paths and TOML values. Explicit developer
+instructions compose with the managed bootstrap and accepted plugin text.
+Plain launches check the combined, encoded instructions against the
+platform's per-argument limit before startup.
+Codex's other config keys retain native precedence.
 
-The old blanket refusal from `81eca5c` forced bypass into `spawn_args`, which
-omits it on resume. That allowed a plain full-access session to return through
-the bridge with `workspace-write` restrictions, including blocked Unix sockets
-and read-only `.git`. Put grants needed on both spawn and resume in `args`.
-For a trusted environment where full access is intended, for example:
+Connected spawn plans map explicit sandbox and approval aliases into the
+initial `thread/start`. The reply still has to match the exact workspace
+and requested grant settings. Plain launches retain native approval
+config such as `untrusted` and granular rules. An automatic bridge
+selection uses plain mode and reports why when it cannot carry the
+approval policy. An explicit read-only sandbox leaves out mv2's
+incompatible writable-folder flag and explains which agent commands
+need approval. The narrow startup retry still requires the checked
+diagnostic for mv2's own grant.
 
-```json
-{"schema": 2, "adapter": "codex", "settings": {
-  "inbox_bridge": true,
-  "args": ["--dangerously-bypass-approvals-and-sandbox"]
-}}
-```
+Check shell environment policy at the tool boundary. The Codex config
+reply uses null for unset policy fields. Omit them before applying the
+checks and composing the launch policy. Native filtering
+applies excludes before the named `set` values, then applies the include
+allowlist after those values. The relay preserves the native legacy or
+canonical filter representation and restores only launch-scoped identity.
+Each mode verifies its own tool identity. Doctor checks the bridge's
+selected storage variables along with its agent identity. A filter that
+preserves the bridge identity can prevent fallback to plain.
 
-No-flag resume is unchanged: the relay leaves native TUI permission fields as
-received and does not infer a grant from `spawn_args` or local defaults. This
-is not a guarantee that a prior full-access launch stays full-access: native
-TUI settings may restore a different policy. Installed Codex 0.159.3 returned
-to `workspace-write` when the bypass was removed in an isolated test. Explicit
-shared `args` avoids relying on that behavior. Profiles, `--approve-for-me`,
-`--add-dir` and writable-root config overrides remain unsupported on bridge
-resume; use `spawn_args` for those initial settings or explicitly choose plain.
-Auto falls back for incompatible `--profile`, `--add-dir` and `--approve-for-me`
-resume flags; required bridge mode rejects them before launch. Writable-root
-config overrides on resume remain errors.
+For a shared resume, `thread/read` can report that the exact thread is
+currently unloaded. A different client can load it again before the TUI's
+`thread/resume`. The resume reply exposes neither effective developer
+instructions nor tool config. Codex reports ignored overrides in daemon
+tracing, outside the reply. Shared resume keeps the live connection and
+records the limit of this verification in the launch notices when the
+settings are unchanged, including when mv2's own startup text changes.
+Compare the person's and plugins' settings with the last launch for this
+agent. Older records use their saved launch request and startup text
+when available. If no comparison is possible, report that limit and
+still confirm explicitly requested model settings from the native reply.
+The connected pass checks the final plugin selection and refuses changes
+that the exact conversation cannot confirm, including instructions and
+tool settings such as explicit environment removals. A changed setting
+that requires confirmation cannot trigger automatic plain fallback.
+The initial reply must confirm a changed model or effort and the
+requested grants before input. A resume that omits grant overrides
+retains the conversation's saved grants. A refusal keeps the earlier
+comparison point and any saved wake message. A successful attachment
+remains the comparison point after connection loss. A queued wake
+requires the bridge. Plain resume remains available on unchecked releases.
+In-terminal navigation uses its separately checked conversation and grant
+rules.
 
-Before accepting the native reply, the relay verifies that each requested
-permission matches the effective `sandbox` and `approvalPolicy` returned by
-app-server. Bridged launches remain in `starting` until validated binding;
-new launches save incoming steer/follow-up messages until that validation completes. A
-mismatch records an actionable runtime error, closes that client connection,
-and prevents new mv2 input for the unvalidated launch. No automatic downgrade,
-empty model turn, turn-time grant fallback, or shared-daemon restart is used.
-
-A shared Codex conversation keeps its current native grants. Multiple clients
-of that conversation are normal: whichever client drives it, it is the same mv2
-agent doing the work. When explicit requested grants differ from the effective
-native reply, mv2 reports both values and refuses input for that attachment. Use
-the conversation's current grants or deliberately change them through supported
-Codex controls before a new mv2 resume. mv2 never forces an unload, detaches an
-outside client, or restarts the daemon to change permissions. Manual attachment
-does not require an idle conversation; automatic recovery retains its separate
-idle-only safety requirements.
-
-Verification uses an installed Codex 0.163.0 TUI, a disposable native home and
-a local scripted provider: a plain full-access launch and two successive
-explicit bridge resumes kept the same native UUID, wrote inside `.git` and
-bound a Unix socket. Existing no-flag native timing tests retain their
-workspace-write behavior. Separate protocol tests cover an ignored loaded
-thread grant, missing effective permissions, malformed flags, plain argv,
-no-flag pass-through, and input refusal before binding. A model-free native
-probe also verified idle unsubscribe/unload followed by a changed resume grant
-without restarting the daemon.
+Codex plans both launch modes with the selected executable version in
+`LaunchInfo`. Bridge mode plans in the first pass, including environment
+and Codex setting size limits, including contributions that the daemon
+may later exclude. It reuses the same callback answers in the connected
+pass. The greeting can exclude entries that supply session settings or
+instructions. If every entry a plugin supplied is excluded, its launch
+contribution is left out too. Admission and conflict decisions from the
+first pass still apply. A person override suppresses only the overlapping
+config or MCP field. The record contains names and reasons for additions and
+omissions. An optional MCP command that cannot connect is a native
+connection failure. Invalid configuration and authentication selectors
+are handled during planning.
 
 ## Shared tools and delivery results
 
@@ -1656,16 +1660,144 @@ It is not `--add-dir`: since Claude Code 2.1.330 that flag stops the launch at a
 "Adding a new directory" dialog when the folder is under no folder the person
 trusts, because Claude then also loads the folder's own skills, commands and
 agents. The setting grants only access to the files, needs no dialog and trusts
-nothing on the person's behalf. Claude keeps only the last `--settings`, so when
-the harness's `args`, `spawn_args` or `resume_args`, as the launch renders them,
-hold anything shaped like their own (even after a `--`, which Claude can take as another flag's value), the
-adapter leaves theirs alone and gives the folder with `--add-dir` instead, as before
-(with that dialog on 2.1.330 when the folder isn't under a trusted one), and the
-bridge's `crossSessionInbound` is lost to theirs as it always was. A harness with
-its own launch recipe (schema 1) passes exactly the flags its recipe names. The
-rule is deliberately broad: an argument that only looks like `--settings`, such
-as a prompt after `--`, also gets `--add-dir`, which keeps both grants as before,
-whereas missing a real one would lose the agent's folder. `send` reads the key Claude publishes for that socket and
+nothing on the person's behalf. A harness with its own launch recipe (schema 1)
+passes exactly the flags its recipe names.
+
+`claude/launch.py` reads the definition's flags as Claude's own parser does, from
+the unexpanded `args` and mode arguments, with Claude 2.1.335's whole option table.
+mv2's command comes from its recipe alone, and the kept flags follow it, so order
+decides nothing. A flag the table lacks is passed on. If it is the last word, the
+name follows once more as `--name=NAME`, so a flag that takes a value can swallow
+nothing that matters. One in front of a flag mv2 manages is refused.
+
+`claude/native_settings.py` merges `native_settings` and every `--settings` into
+one object, with mv2's folder grant, `crossSessionInbound` (bridge only) and the
+launch's identity variables in `env`. The variables are there because a project's
+`.claude/settings.json` can set the same names and would win over the process
+environment (2.1.334). `PATH` is not among them, since a project may extend it.
+Core learns `MV2_TMUX_SOCKET` only when the terminal exists, after the command is
+built, so `finalize_launch_argv` adds it then. Its longest form is counted in the
+size of the settings.
+
+The payload is on the command line, where other users can see it, by the user's
+decision of 2026-12-02; the user page warns about secrets. A private file was the
+other choice.
+
+Measured on 2.1.334, and why the code does what it does:
+
+| Claude | mv2 |
+| --- | --- |
+| Only the last `--settings` counts. | One merged payload. |
+| One bad value, such as a permission mode or a `deny` that is text, drops every setting. Interactive Claude stops at a dialog whose default starts without them. | Claude loads a copy first. The copy's `outputStyle` is a marker that the reply to an initialize request must name. |
+| A number in `deny`, `Bash(`, or a bad hook drops only that part (seven kinds of bad hook tried). Only the debug log says so. | A local check of the shapes, and the log's skip lines. |
+| A bad `sandbox.enabled` stops the start. An unavailable sandbox only warns. | The reply must say `sandbox_enabled`. |
+| A misspelled key or tool name is ignored silently. | Can't be caught; the user page says so. |
+| `Read(/x)` and a relative sandbox path are read from the settings file's folder. In inline JSON they match nothing. A relative `additionalDirectories` entry is read from where Claude runs, in both. | A file's paths are written in full; inline ones are refused. |
+| `--setting-sources ''` alone still runs hooks in the settings; with `--safe-mode` it doesn't. | The check passes both, in an empty home with its own `CLAUDE_CONFIG_DIR` and a nearly empty environment. |
+| `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` and `gcpAuthRefresh` run even then, the last three when `env` chooses their provider. | The copy has no sign-in command and no `env`. mv2 checks their types itself. |
+| Safe mode keeps the instructions and the folder grant. | An auto launch may start plain in it. |
+
+The check takes 0.2 to 4 s and no model call. Proofs are kept under a hash of the
+executable's path, time and size, its version, the settings with stand-ins for
+mv2's own values, and the managed settings files. On Linux a sandbox is checked at
+every launch, since its programs may be removed later. One launch has 30 s for all its
+checks, the person's settings first.
+
+mv2 checks the program the agent's pane will start: found on the launch's `PATH`,
+which begins with mv2's own folder, and from the workspace when it is a relative path.
+
+A check may not finish: it runs out of time, Claude isn't found or is too old, or it
+crashes or gives no usable answer. A crash is tried once more if time allows. One crash
+is never an answer. Then:
+
+- **No limits in this launch's settings:** it starts with all of them, and the launch's
+  problems say which were not checked. They may turn out bad, and Claude may then
+  ignore all of mv2's settings.
+- **Limits from the person or any plugin:** the launch is refused, naming what failed
+  and what to try. A refused wake keeps its message.
+
+A limit is any sandbox setting, a permission setting other than `allow` and
+`additionalDirectories`, any hook of the person's, a plugin's hook outside
+`native_settings.WATCHING`, or a key mv2 doesn't know. `Stop`, `SubagentStop` and
+`PreCompact` hooks can hold something up too. Counting them as no limit is a choice, so
+that a plugin like compaction still starts.
+
+Only what travels in `--settings` counts. One bad value can take that away, but Claude
+kept the rules in its user, project and local files (run on 2.1.334). The managed file
+wasn't run. [Claude's docs](https://code.claude.com/docs/en/settings) say that nothing
+in `--settings` overrides it. They don't mention an invalid `--settings`.
+
+When Claude refuses a plugin's settings, or crashes with them twice and not without
+them, that plugin is left out. If its settings hold limits, alone or refused together
+with another plugin's, the launch is refused.
+
+`claude/proof.py` says which plugins a connected command holds in full, for
+`CommandSpec.proved_plugins`. It reads the finished words and variables, and the
+planner's accepted offers, never the display record. A plugin is proved when:
+
+- it adds something, reports no problem, and no part of it was left out
+- every key of its settings is in the one `--settings`, and every entry of its lists
+- each of its folders is passed by mv2 and holds a Claude plugin. Claude runs only
+  the first of two plugins with one name, so the second isn't proved
+- each of its variables has its value, and the settings' `env` doesn't change it
+- Claude's own settings files don't switch it off. A user, project or local file can:
+  `disableAllHooks` stops its hooks and `enabledPlugins` its folder (run on 2.1.334).
+  `--settings` wins over those files. In a subfolder or a worktree Claude also reads the
+  local file at the top of the repository or the main checkout, which wins over the
+  folder's own (18 cases run). In a bare repository's worktree it reads
+  the local file beside the common Git directory only when that directory is named
+  `.git` (10 cases run), and in a submodule's worktree none (6 cases run). mv2 reads it for a person's sandbox too. The managed file
+  wins over `--settings`: one that sets a plugin's value differently, or any
+  `allowManaged...Only` key, leaves it unproved. Only lists that Claude's docs say add up
+  may differ: hooks, permission rules and folders, and sandbox file paths
+- every check of this launch's settings finished, if it sets any
+
+For each other plugin it says why, in `CommandSpec.plugin_proof_problems`: the file that
+switches it off or can't be read, the part that is missing, or why Claude's check didn't
+finish. A reason never holds a value. For `mv2 doctor`, `required_plugin_problem` gives a
+reason that shows without running Claude or a plugin: no live connection, hooks turned
+off, or a settings file that can't be read.
+
+What it doesn't show: a flag of the person's, such as `--permission-mode`, can override a
+plugin's mode. Managed settings can also come from device management or a server, which
+mv2 doesn't read. And a project's `.claude/settings.json` can loosen a sandbox. Run as a
+sandboxed shell command on 2.1.334, with the sandbox in `--settings`:
+
+| The project file adds | Sandbox alone | With `allowUnsandboxedCommands: false` |
+| --- | --- | --- |
+| `allowWrite`, an `Edit` rule or a folder | opened | held |
+| `allowRead`, `excludedCommands` or `enabled: false` | held | held |
+
+A sandboxed command can't write that file. The Write tool can, with `bypassPermissions`.
+
+A plain launch proves none. Once the terminal exists, `finalize_launch_argv` changes
+only mv2's own variable in the settings.
+
+When those files can't be read, a plugin whose settings hold limits is never left out:
+the launch is refused. One without limits that could loosen a sandbox is left out.
+
+A plugin's settings are compared with the sandbox in force: the definition's, then
+Claude's user, project, local and managed files. Only entries already there,
+additional denials and `allowUnsandboxedCommands: false`, `failIfUnavailable: true`
+or `network.strictAllowlist: true` pass. An allow rule counts as loosening, since
+Claude adds `Edit` and `WebFetch` rules to the sandbox. A rule or denial starting
+with `!`, which may undo another, leaves its plugin out. So does a change of the
+provider of the launch's model.
+
+When one plugin sets a sandbox and another would open it, the launch is refused, so
+only what really opens it counts. Run as a sandboxed shell command on 2.1.334:
+
+| Added by the other plugin | The sandbox |
+| --- | --- |
+| `Edit(//path/**)` allowed, `additionalDirectories`, `filesystem.allowRead` | opened |
+| `defaultMode: bypassPermissions` | opened, unless `allowUnsandboxedCommands` is false |
+| `Edit`, `Read(//path)`, `Bash`, `Bash(echo:*)` or an MCP tool allowed, `defaultMode: acceptEdits` | held |
+
+Not run, and counted as opening it: `Write`, `MultiEdit` and `NotebookEdit` rules with
+a path, `WebFetch` rules, `defaultMode: auto`, and any other `sandbox` key that isn't
+proved to keep or tighten it.
+
+`send` reads the key Claude publishes for that socket and
 writes one message at `next` priority, addressed to the exact session UUID. Its
 framed text sits between `<<MV2 steer id=UUID>>` (or `follow-up`) and `<</MV2>>`:
 the mode, which the mod honors, and the message ID for its receipt. The mod acts
@@ -2196,7 +2328,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.334; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.335; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

@@ -32,7 +32,7 @@ from pathlib import Path
 import time
 
 from . import access as levels, agent_files, harness, loader, manifest, run_records, settings as settings_files
-from .harness import Contribution, LaunchInfo, SessionInfo
+from .harness import Contribution, LaunchInfo, SessionInfo, native_settings_hash
 from ..store import exists_replaced, retry_missing, is_file_replaced
 
 VERSION = loader.API_VERSION
@@ -1359,6 +1359,21 @@ def _sender_kind(sender):
     return "person" if _person(sender) else "unknown"
 
 
+def _sender(message):
+    """A message's sender as mv2 recorded it, with its `kind`, and `universe` only for an agent's where recorded. One
+    mv2 can't read is unknown."""
+    sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+    kind = _sender_kind(sender)
+    universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
+    return {**sender, "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}
+
+
+def _listed(message):
+    """One message as inbox() and history() list it."""
+    return {**{key: message[key] for key in ("at", "from", "text", "delivery") if key in message},
+            "from": _sender(message)}
+
+
 @dataclass(frozen=True)
 class Message:
     """One message a one-shot run builds (1.14): role "user" or "assistant", its blocks in order."""
@@ -2123,24 +2138,21 @@ class Agent:
                 if not self.directory.is_dir():  # removed meanwhile: gone, and never made again by this read
                     raise AgentGone(f"{self.name} is gone") from None
                 raise
-        sender = found.get("from") if isinstance(found.get("from"), dict) else {}
-        kind = _sender_kind(sender)
-        universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
-        text = found.get("text")
+        sender, text = _sender(found), found.get("text")
         return {"at": found.get("at"), "delivery": found.get("delivery"), "as_user": found.get("as_user") is True,
                 "text": text if isinstance(text, str) else None,
                 "outcome": mailbox.outcome(found, tracking, self.directory),
-                "from": {**{key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender},
-                         "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}}
+                "from": {key: sender[key] for key in ("name", "agent_id", "plugin", "kind", "universe")
+                         if key in sender}}
 
     def inbox(self):
-        """Unread inbox-only messages, left unread (needs messages.read): [{at, from, text, delivery}]."""
+        """Unread inbox-only messages, left unread (needs messages.read): [{at, from, text, delivery}]. `from` has the
+        sender's `kind` and `universe` (1.23), as agent.message() gives them."""
         self._plugin._need("messages.read")
         from ..universe import mailbox
         with _acting(self._plugin._loaded, "observe", self.universe, "reading the inbox"):
             found = _call(mailbox.inbox, self.directory, limit=None, peek=True)
-        return [{key: message[key] for key in ("at", "from", "text", "delivery") if key in message}
-                for message in found["messages"]]
+        return [_listed(message) for message in found["messages"]]
 
     def _transcript(self, call, what, **arguments):
         """A transcript read (observe, transcripts.read) through core, for this agent's own universe."""
@@ -2216,12 +2228,12 @@ class Agent:
 
     def history(self, last=20):
         """The last `last` messages, read or not, oldest first (needs messages.read): [{at, from, text, delivery,
-        unread}]. `unread` (1.20) says whether the agent's inbox would still show it; reading marks nothing read."""
+        unread}]. `unread` (1.20) says whether the agent's inbox would still show it; reading marks nothing read.
+        `from` has the sender's `kind` and `universe` (1.23), as agent.message() gives them."""
         self._plugin._need("messages.read")
         if type(last) is not int or last <= 0:
             raise Error("history takes a positive number of messages: last=20")
         from ..universe import mailbox
         with _acting(self._plugin._loaded, "observe", self.universe, "reading message history"):
             found = _call(mailbox.inbox, self.directory, limit=None, all_messages=True, last=last, unread=True)
-        return [{**{key: message[key] for key in ("at", "from", "text", "delivery") if key in message},
-                 "unread": message["unread"]} for message in found["messages"]]
+        return [{**_listed(message), "unread": message["unread"]} for message in found["messages"]]

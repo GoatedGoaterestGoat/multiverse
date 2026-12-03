@@ -2081,6 +2081,32 @@ class ApiTest(PluginTestCase):
                 found = worker.message(sent["id"])["from"]
                 self.assertEqual((found["kind"], found["universe"]), (kind, universe))
                 self.assertEqual(found["name"], sender["name"])  # what mv2 recorded, as before
+                self.assertLessEqual(set(found), {"name", "agent_id", "plugin", "kind", "universe"})
+                mailbox.append_message(directory, f"listed {label}", sender, "inbox-only", as_user=as_user)
+                for [listed] in (worker.history(last=1), worker.inbox()[-1:]):  # the same in every reading (1.23)
+                    self.assertEqual(listed["text"], f"listed {label}")
+                    self.assertEqual(listed["from"], {**sender, "kind": kind, "universe": universe})
+
+    def test_a_message_with_no_readable_sender_is_still_listed(self):
+        """A damaged or old message has no sender mv2 can read: inbox() and history() still list it, as unknown (1.23);
+        a break raises there, so a plugin sees none of the agent's messages."""
+        from multiverse.universe import mailbox
+        self.write_plugin("reader", {"module": "plugin", "permissions": ["agents.read", "messages.read"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("reader")
+        worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root)
+        directory = self.agent("worker")
+        worker = worker.agent("worker")
+        for sender in (None, "someone", ["x"]):
+            with self.subTest(sender=sender):
+                sent = mailbox.append_message(directory, "words", {"name": "user"}, "inbox-only")
+                path = directory / "inbox.jsonl"
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[-1]["from"] = sender
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                for found in (worker.history(last=1)[0], worker.inbox()[-1], worker.message(sent["id"])):
+                    self.assertEqual((found["text"], found["from"]["kind"], found["from"]["universe"]),
+                                     ("words", "unknown", None))
 
     def test_an_ask_that_isnt_answered_says_why_in_a_code(self):
         """agent.ask refuses with api.AskError and a code that is the same for every harness (1.22); else a plugin matches each harness's wording, which changes."""

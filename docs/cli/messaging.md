@@ -157,7 +157,8 @@ retry and no longer counts as a delivery problem in list, inspect or doctor.
 
 `--check` also reports failures and exits nonzero while any checked
 message failed. A damaged session journal or unloadable harness gives each affected message its own error; the remaining messages are still checked. Record errors name their file. Back up and repair a damaged `sessions.jsonl`, or restore an intact copy, before retrying. A submission needs its authoritative journal even when the saved message targets the current session; mv2 cannot assume that a torn transition left that pointer current. Reading an already saved failure does not need that transition proof. It does not resend them. List, inspect and doctor show how many
-messages were not delivered and advise `mv2 deliver NAME --retry or --dismiss`.
+messages were not delivered. They point to `mv2 inbox` for messages the agent
+needs to read there and give retry or dismiss advice for the other failures.
 
 Older definite refusals receive the same classification when list, inspect and
 doctor count failures; reading does not rewrite the ledger. If `deliver --retry`

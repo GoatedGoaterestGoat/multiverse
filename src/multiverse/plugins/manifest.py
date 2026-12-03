@@ -160,6 +160,15 @@ class Manifest:
     python: str | None = None  # its requirements file, relative to its directory (1.20)
     secrets: tuple = ()  # Secret, in the manifest's order (1.20)
 
+    def launches(self, family):
+        """Whether this plugin may add to a launch of this harness, told from the manifest alone: by what it ships for
+        it, or by code that extends `launch`, for the harnesses it names (every one, when it names none)."""
+        if self.harnesses.get(family):
+            return True
+        named = {*self.harnesses, *(name.removeprefix("harness.") for name in self.permissions
+                                    if name.startswith("harness."))}
+        return "launch" in self.extends and (family in named or not named)
+
     def permitted(self, permission):
         """Whether the manifest asks for `permission`: listed, or, for one with "access" and no "permissions",
         carried by the level it requests."""

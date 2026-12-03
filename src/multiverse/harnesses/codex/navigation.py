@@ -120,6 +120,8 @@ class Selection:
         if not isinstance(home, str) or not Path(home).is_absolute():
             raise local_error('Conversation navigation needs recorded storage; use a normal mv2 resume first', identifier)
         settings = {**self.root.settings, 'native_id': target}
+        settings.pop('resume_checks', None)
+        settings.pop('unconfirmed_resume', None)
         if target is None:
             settings['navigation_grants'] = deepcopy(self.root.current_grants)
         parser = LaunchProtocol(settings)

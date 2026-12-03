@@ -13,6 +13,10 @@ import stat
 from uuid import UUID
 
 
+# These files can be written before a launch has any native startup evidence.
+PREPARATION_FILES = frozenset(('bootstrap.md', 'task.md', 'pi-bootstrap.md'))
+
+
 def record_paths(root):
     """An existing agent folder remains an identity even if its file vanished."""
     folder = root / 'state' / 'agents'
@@ -26,7 +30,7 @@ def orphaned(directory):
     """Leftovers have no claim without agent records or native startup evidence.
 
     Do not use exists(): permission and other inspection errors must propagate.
-    Main's lost-spawn race could leave only bootstrap/task files in launches.
+    A lost spawn can leave only bootstrap and task files in launches.
     """
     for name in ('properties.json', 'runtime.json', 'sessions.jsonl'):
         try:
@@ -46,7 +50,7 @@ def orphaned(directory):
             return False
         # Unknown evidence stays conservative, including registration and roles.
         for path in launch.iterdir():
-            if path.name in ('bootstrap.md', 'task.md'):
+            if path.name in PREPARATION_FILES:
                 continue
             if path.name == '.connections.lock':
                 info = path.lstat()

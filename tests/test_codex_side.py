@@ -204,12 +204,14 @@ class CodexSideTest(unittest.TestCase):
                     'parentThreadId': None, 'attachedToThreadId': None, 'forkedFromId': None,
                     'threadSource': 'user', 'environments': deepcopy(local if value is None else value), **changes}
         def bound(**changes):
-            root = LaunchProtocol({**self.settings, 'navigation_cli': [0, 169, 0], 'navigation_home': '/private/codex'})
+            root = LaunchProtocol({**self.settings, 'navigation_cli': [0, 169, 0], 'navigation_home': '/private/codex',
+                                   'resume_checks': {'model_reasoning_effort': 'high'}})
             owner = [False]
             view = root.for_connection('canonical', lambda: owner[0])
             self.initialize(view, 'codex/0.169.0')
             view.outgoing({'id': 2, 'method': 'thread/resume', 'params': {'threadId': self.main}})
-            view.incoming({'id': 2, 'result': {'thread': selected(self.main, **changes), **deepcopy(policy)}})
+            view.incoming({'id': 2, 'result': {'thread': selected(self.main, **changes),
+                                              'reasoningEffort': 'high', **deepcopy(policy)}})
             owner[0] = True
             view.after_bind('/fixture/native.sock')
             return root, view
@@ -241,9 +243,11 @@ class CodexSideTest(unittest.TestCase):
                 event = view.navigation('outgoing', forwarded)
                 view.navigation_done(event, {'token': 'admitted'})
                 response = {'id': 20, 'result': {'thread': selected(target, path='/private/codex/sessions/rollout.jsonl',
-                    status={'type': 'idle'}, canAcceptDirectInput=True), 'cwd': '/fixture/workspace', **deepcopy(policy)}}
+                    status={'type': 'idle'}, canAcceptDirectInput=True), 'cwd': '/fixture/workspace',
+                    'reasoningEffort': 'medium', **deepcopy(policy)}}
                 view.incoming(response)
                 self.assertEqual(view.navigation('incoming', response)['action'], 'commit')
+                self.assertEqual(root.settings['resume_checks'], {'model_reasoning_effort': 'high'})
         root, view = bound()
         view.outgoing({'id': 20, 'method': 'thread/resume', 'params': {'threadId': self.main,
             'environments': deepcopy(local)}})

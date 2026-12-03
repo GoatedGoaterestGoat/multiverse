@@ -9,11 +9,15 @@ Antigravity's `statusLine` and `.agents/hooks.json` handlers:
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import errno
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import socket
 import stat
 import subprocess
@@ -37,6 +41,10 @@ LS_FILE = 'agy-ls.json'
 FOLLOWUPS_FILE = 'agy-followups.json'
 FOLLOWUPS_LOCK = '.agy-followups.lock'
 STATUS_CACHE_FILE = 'agy-status-cache.json'
+USER_STATUSLINE_FILE = 'agy-user-statusline.json'
+USER_STATUSLINE_TIMEOUT = 1.0
+USER_STATUSLINE_MAX_BYTES = 16 * 1024
+_monotonic = time.monotonic
 SESSION_STATE_FILE = 'agy-session-state.json'
 RECEIPTS_DIR = 'agy-receipts'
 MAX_RECORD_BYTES = 1 << 16
@@ -2494,14 +2502,45 @@ def _status_line_text(directory: Path, properties: dict, facts: dict) -> str:
     return ' · '.join(parts)
 
 
-def _flush_idle_followup(directory: Path, launch_id: str, properties: dict, conv_id: str) -> bool:
+def _harness_executable(root: Path | None, harness_name: object) -> str:
+    """Resolve the `agy` executable from read-only universe `harnesses/<name>/harness.json`, defaulting to `'agy'`."""
+    if root is None or not isinstance(harness_name, str) or not harness_name:
+        return 'agy'
+    if '/' in harness_name or '\\' in harness_name or harness_name in ('.', '..'):
+        return 'agy'
+    path = root / 'harnesses' / harness_name / 'harness.json'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return 'agy'
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return 'agy'
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            fd = -1
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return 'agy'
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(data, dict) or data.get('adapter') != 'agy':
+        return 'agy'
+    settings = data.get('settings')
+    exe = settings.get('executable') if isinstance(settings, dict) else None
+    return exe if isinstance(exe, str) and exe.strip() and '\0' not in exe else 'agy'
+
+
+def _flush_idle_followup(
+    directory: Path, launch_id: str, properties: dict, conv_id: str, *, agy_executable: str | None = None,
+) -> bool:
     """Wake an idle session via a hidden `agentapi` ping so `PreInvocation` injects the queued head as `USER_INPUT`.
 
     Re-checks and reaps bounded delivery state (`idle_flushed`, stale `wake_pending` / `agentapi_submitting`,
     and sticky `turn_active`) under the queue lock before claiming. Sets a self-expiring `idle_flushed` marker
     on claim so consecutive idle statusLine callbacks cannot send a second wake ping before the turn starts.
     """
-    from multiverse.runtime import launch_files
     queue_path, lock_path = _followups_paths(directory, launch_id)
     if not queue_path.exists():
         return False
@@ -2586,14 +2625,10 @@ def _flush_idle_followup(directory: Path, launch_id: str, properties: dict, conv
         if claimed_id is None:
             return False
 
-        executable = 'agy'
-        try:
-            req = launch_files.read_request(directory, launch_id)
-            argv = req.get('argv')
-            if isinstance(argv, list) and argv and isinstance(argv[0], str) and argv[0]:
-                executable = argv[0]
-        except (OSError, ValueError):
-            pass
+        if isinstance(agy_executable, str) and agy_executable.strip() and '\0' not in agy_executable:
+            executable = agy_executable
+        else:
+            executable = _harness_executable(_universe_root(directory), properties.get('harness'))
 
         child_env = {k: v for k, v in os.environ.items()
                      if not k.startswith('MV2_') and k not in PARENT_AGY}
@@ -2672,7 +2707,7 @@ def _has_flushable_followup(directory: Path, launch_id: str, conv_id: str, *,
     return flushable
 
 
-def kick_idle_flush_if_ready(agent_dir, launch_id: str, conv_id: str) -> bool:
+def kick_idle_flush_if_ready(agent_dir, launch_id: str, conv_id: str, *, agy_executable: str | None = None) -> bool:
     """Spawn detached `flush-idle` if the session is currently idle and a queued FIFO head is flushable."""
     directory = Path(agent_dir)
     try:
@@ -2695,10 +2730,10 @@ def kick_idle_flush_if_ready(agent_dir, launch_id: str, conv_id: str) -> bool:
         'MV2_UNIVERSE': str(root),
         'MV2_AGENT_ID': directory.name,
         'MV2_LAUNCH_ID': launch_id,
-    })
+    }, agy_executable=agy_executable)
 
 
-def _spawn_idle_flush(source) -> bool:
+def _spawn_idle_flush(source, *, agy_executable: str | None = None) -> bool:
     """Launch `flush-idle` in its own session so statusLine returns at once and agy cannot cancel in-flight bookkeeping."""
     helper_env = {k: v for k, v in os.environ.items() if k not in PARENT_AGY}
     for key, value in source.items():
@@ -2708,9 +2743,12 @@ def _spawn_idle_flush(source) -> bool:
     existing_pp = helper_env.get('PYTHONPATH', '')
     if src_root not in existing_pp.split(os.pathsep):
         helper_env['PYTHONPATH'] = f'{src_root}{os.pathsep}{existing_pp}' if existing_pp else src_root
+    argv = [sys.executable, str(Path(__file__).resolve()), 'flush-idle']
+    if isinstance(agy_executable, str) and agy_executable.strip() and '\0' not in agy_executable:
+        argv.extend(['--agy-exe', agy_executable])
     try:
         subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), 'flush-idle'],
+            argv,
             env=helper_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -2723,7 +2761,7 @@ def _spawn_idle_flush(source) -> bool:
         return False
 
 
-def handle_flush_idle(env=None) -> bool:
+def handle_flush_idle(env=None, *, agy_executable: str | None = None) -> bool:
     """Entry point for the detached `flush-idle` helper process."""
     source = os.environ if env is None else env
     root_raw = source.get('MV2_UNIVERSE')
@@ -2744,7 +2782,7 @@ def handle_flush_idle(env=None) -> bool:
     conv_id = properties.get('native_session_id')
     if not isinstance(conv_id, str) or not conv_id:
         return False
-    return _flush_idle_followup(directory, launch_id, properties, conv_id)
+    return _flush_idle_followup(directory, launch_id, properties, conv_id, agy_executable=agy_executable)
 
 
 def _ensure_bridge_ready(directory: Path, launch_id: str, facts: dict) -> None:
@@ -2773,7 +2811,7 @@ def _ensure_bridge_ready(directory: Path, launch_id: str, facts: dict) -> None:
         pass
 
 
-def handle_statusline(payload: dict, env=None) -> str:
+def handle_statusline(payload: dict, env=None, *, agy_executable: str | None = None) -> str:
     """Process one Antigravity statusLine JSON event and return the rendered line."""
     source = os.environ if env is None else env
     root_raw = source.get('MV2_UNIVERSE')
@@ -2851,11 +2889,15 @@ def handle_statusline(payload: dict, env=None) -> str:
     if status != 'idle':
         _clear_idle_flushed(directory, launch_id)
     elif flushable:
-        _spawn_idle_flush(source)
+        _spawn_idle_flush(source, agy_executable=agy_executable)
     return _status_line_text(directory, properties, facts)
 
 
-def handle_hook(event: str, payload: dict, env=None, *, expected_launch_id: str | None = None) -> dict:
+def handle_hook(
+    event: str, payload: dict, env=None, *,
+    expected_launch_id: str | None = None,
+    agy_executable: str | None = None,
+) -> dict:
     """Process one Antigravity hook event (`SessionStart`, `PreInvocation`, `Stop`)."""
     source = os.environ if env is None else env
     root_raw = source.get('MV2_UNIVERSE')
@@ -3078,21 +3120,286 @@ def handle_hook(event: str, payload: dict, env=None, *, expected_launch_id: str 
                 and read_ls_info(directory, launch_id) is not None
             )
         if should_flush:
-            _spawn_idle_flush(source)
+            _spawn_idle_flush(source, agy_executable=agy_executable)
         return {}
 
     return {}
+
+
+def user_statusline_digest(command: str) -> str:
+    """SHA-256 hex digest of a launch's approved user statusLine command string."""
+    return hashlib.sha256(command.encode('utf-8')).hexdigest()
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
+
+
+def read_user_statusline(agent_dir, launch_id: str, *, expected_sha256: str | None = None) -> str | None:
+    """Read this launch's private `agy-user-statusline.json` command only if it matches `expected_sha256`."""
+    if not _is_sha256_hex(expected_sha256):
+        return None
+    try:
+        canonical = normalize_session_id(launch_id)
+    except ValueError:
+        return None
+    record = _read_private_json(Path(agent_dir) / 'launches' / canonical / USER_STATUSLINE_FILE, require_private_mode=True)
+    if not isinstance(record, dict) or record.get('schema') != 1:
+        return None
+    command = record.get('command')
+    if not isinstance(command, str) or not command.strip() or '\0' in command:
+        return None
+    if not hmac.compare_digest(user_statusline_digest(command), expected_sha256):
+        return None
+    return command
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.2)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_user_statusline(
+    command: str,
+    raw_stdin: bytes,
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = USER_STATUSLINE_TIMEOUT,
+    max_bytes: int = USER_STATUSLINE_MAX_BYTES,
+) -> str:
+    """Run the person's statusLine command via `sh -c` with identical input/cwd/env, bounded to `timeout`.
+
+    Returns stdout (without trailing line breaks) on exit 0 within budget, or '' on failure/timeout/oversize.
+    Kills the child's entire process group on timeout or oversize so no background child leaks or hangs stdout.
+    """
+    if not isinstance(command, str) or not command.strip() or '\0' in command:
+        return ''
+    budget = float(timeout)
+    if budget <= 0:
+        return ''
+    child_env = dict(os.environ if env is None else env)
+    try:
+        proc = subprocess.Popen(
+            ['/bin/sh', '-c', command],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=child_env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        return ''
+
+    deadline = time.monotonic() + budget
+    chunks = bytearray()
+    timed_out = False
+    exceeded = False
+    selector = selectors.DefaultSelector()
+    try:
+        stdin_pipe = proc.stdin
+        stdout_pipe = proc.stdout
+        if stdin_pipe is not None:
+            if raw_stdin:
+                os.set_blocking(stdin_pipe.fileno(), False)
+                selector.register(stdin_pipe, selectors.EVENT_WRITE, 'stdin')
+            else:
+                try:
+                    stdin_pipe.close()
+                except OSError:
+                    pass
+                stdin_pipe = None
+        if stdout_pipe is not None:
+            os.set_blocking(stdout_pipe.fileno(), False)
+            selector.register(stdout_pipe, selectors.EVENT_READ, 'stdout')
+
+        sent = 0
+        total = len(raw_stdin)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            for key, _ in selector.select(timeout=min(remaining, 0.1)):
+                if key.data == 'stdin':
+                    try:
+                        written = os.write(key.fd, raw_stdin[sent:sent + 16384])
+                        sent += written
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        sent = total
+                    if sent >= total:
+                        selector.unregister(key.fileobj)
+                        try:
+                            key.fileobj.close()
+                        except OSError:
+                            pass
+                        stdin_pipe = None
+                elif key.data == 'stdout':
+                    try:
+                        data = os.read(key.fd, 8192)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        data = b''
+                    if not data:
+                        selector.unregister(key.fileobj)
+                        try:
+                            key.fileobj.close()
+                        except OSError:
+                            pass
+                        stdout_pipe = None
+                        continue
+                    chunks.extend(data)
+                    if len(chunks) > max_bytes:
+                        exceeded = True
+                        break
+            if exceeded:
+                break
+    finally:
+        for key in list(selector.get_map().values()):
+            try:
+                selector.unregister(key.fileobj)
+            except (KeyError, ValueError):
+                pass
+            try:
+                key.fileobj.close()
+            except OSError:
+                pass
+        selector.close()
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if timed_out or exceeded:
+            _kill_process_group(proc)
+
+    if timed_out or exceeded:
+        return ''
+    remaining = deadline - time.monotonic()
+    try:
+        rc = proc.wait(timeout=max(0.0, remaining))
+    except BaseException:
+        _kill_process_group(proc)
+        return ''
+    if rc != 0:
+        return ''
+    text = chunks.decode('utf-8', errors='replace').rstrip('\r\n')
+    return text if text.strip() else ''
+
+
+def _parse_flag_options(args: list[str], start: int) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    idx = start
+    while idx < len(args):
+        token = args[idx]
+        if token in ('--launch-id', '--user-statusline-sha256', '--agy-exe') and idx + 1 < len(args):
+            parsed[token] = args[idx + 1]
+            idx += 2
+            continue
+        for flag in ('--launch-id=', '--user-statusline-sha256=', '--agy-exe='):
+            if token.startswith(flag):
+                parsed[flag[:-1]] = token[len(flag):]
+                break
+        idx += 1
+    return parsed
+
+
+def render_statusline(
+    raw_stdin: bytes,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+    user_timeout: float = USER_STATUSLINE_TIMEOUT,
+    expected_user_sha256: str | None = None,
+    agy_executable: str | None = None,
+    started: float | None = None,
+) -> str:
+    """Process mv2's statusLine lifecycle update first, then run any verified user statusLine command."""
+    t0 = _monotonic() if started is None else float(started)
+    source = os.environ if env is None else env
+    try:
+        text = raw_stdin.decode('utf-8', errors='replace')
+        payload = json.loads(text) if text.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except Exception:
+        payload = {}
+
+    mv2_line = ''
+    try:
+        mv2_line = handle_statusline(payload, env=source, agy_executable=agy_executable) or ''
+    except Exception:
+        mv2_line = ''
+
+    user_out = ''
+    if _is_sha256_hex(expected_user_sha256):
+        try:
+            root_raw = source.get('MV2_UNIVERSE')
+            agent_id = source.get('MV2_AGENT_ID')
+            launch_id = source.get('MV2_LAUNCH_ID')
+            if root_raw and agent_id and launch_id:
+                from multiverse.universe import agents
+                directory = agents.directory(Path(root_raw), agent_id, allow_damaged=True)
+                user_cmd = read_user_statusline(directory, launch_id, expected_sha256=expected_user_sha256)
+                remaining = float(user_timeout) - max(0.0, _monotonic() - t0)
+                if user_cmd and remaining > 0:
+                    user_out = run_user_statusline(
+                        user_cmd, raw_stdin, cwd=cwd, env=source, timeout=remaining,
+                    )
+        except Exception:
+            user_out = ''
+
+    if mv2_line and user_out:
+        return f'{mv2_line}\n{user_out}'
+    return mv2_line or user_out
 
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     mode = args[0] if args else ''
     if mode == 'flush-idle':
+        opts = _parse_flag_options(args, 1)
         try:
-            handle_flush_idle()
+            handle_flush_idle(agy_executable=opts.get('--agy-exe'))
         except Exception:
             pass
         return 0
+
+    if mode == 'statusline':
+        started = _monotonic()
+        opts = _parse_flag_options(args, 1)
+        try:
+            raw_bytes = sys.stdin.buffer.read(1 << 20)
+        except Exception:
+            raw_bytes = b''
+        try:
+            output = render_statusline(
+                raw_bytes,
+                expected_user_sha256=opts.get('--user-statusline-sha256'),
+                agy_executable=opts.get('--agy-exe'),
+                started=started,
+            )
+            if output:
+                print(output, flush=True)
+        except Exception:
+            pass  # Never fail non-zero: 30 consecutive failures disable Antigravity's statusLine.
+        return 0
+
     try:
         raw = sys.stdin.read(1 << 20)
         payload = json.loads(raw) if raw.strip() else {}
@@ -3101,29 +3408,15 @@ def main(argv=None) -> int:
     except Exception:
         payload = {}
 
-    if mode == 'statusline':
-        try:
-            line = handle_statusline(payload)
-            if line:
-                print(line, flush=True)
-        except Exception:
-            pass  # Never fail non-zero: 30 consecutive failures disable Antigravity's statusLine.
-        return 0
-
     if mode == 'hook':
         event = args[1] if len(args) > 1 else ''
-        expected_launch_id = None
-        idx = 2
-        while idx < len(args):
-            if args[idx] == '--launch-id' and idx + 1 < len(args):
-                expected_launch_id = args[idx + 1]
-                idx += 2
-                continue
-            if args[idx].startswith('--launch-id='):
-                expected_launch_id = args[idx].split('=', 1)[1]
-            idx += 1
+        opts = _parse_flag_options(args, 2)
         try:
-            response = handle_hook(event, payload, expected_launch_id=expected_launch_id)
+            response = handle_hook(
+                event, payload,
+                expected_launch_id=opts.get('--launch-id'),
+                agy_executable=opts.get('--agy-exe'),
+            )
         except Exception:
             response = {}
         print(json.dumps(response, ensure_ascii=False), flush=True)

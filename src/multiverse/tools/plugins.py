@@ -11,16 +11,17 @@ from .. import plugins, universe
 from ..plugins import access as levels, loader, manifest as manifests, settings as settings_files, trust
 from ..store import is_file_replaced
 
-ACTIONS = ("list", "info", "enable", "disable", "grant", "settings", "trust", "untrust", "check", "host", "events",
-           "install", "update", "remove", "migrate", "new", "packages", "secrets", "secret", "prune")
+ACTIONS = ("list", "info", "enable", "disable", "grant", "settings", "trust", "untrust", "require", "check", "host",
+           "events", "install", "update", "remove", "migrate", "new", "packages", "secrets", "secret", "prune")
 HOST_ACTIONS = ("status", "start", "stop", "restart")
-NAMED = ("info", "enable", "disable", "grant", "settings", "trust", "untrust", "packages", "secrets", "secret")
+NAMED = ("info", "enable", "disable", "grant", "settings", "trust", "untrust", "require", "packages", "secrets",
+         "secret")
 
 
 def configure(parser):
     parser.add_argument("plugin_action", nargs="?", default="list", choices=ACTIONS, metavar="ACTION",
-                        help="list (default), info, enable, disable, grant, settings, trust, untrust, check, host, "
-                             "events, install, update, remove, migrate, new, packages, secrets, secret or prune")
+                        help="list (default), info, enable, disable, grant, settings, trust, untrust, require, check, "
+                             "host, events, install, update, remove, migrate, new, packages, secrets, secret or prune")
     parser.add_argument("name", nargs="?", help="The plugin (for check: its directory; for host: start, stop, restart or status; "
                                                "for new: the new plugin's name; for install: a git URL[@REF][#PATH] "
                                                "or a plugin's folder; for update: NAME[@REF]; for prune: the plugin "
@@ -49,6 +50,8 @@ def configure(parser):
                         help="secret: remove this universe's value (a parent's, if set, is used again)")
     parser.add_argument("--here", action="store_true",
                         help="install, update, remove: in this universe's plugins/, not your personal plugins")
+    parser.add_argument("--off", action="store_true",
+                        help="require: take it back, so agents here may start without the plugin again")
     parser.add_argument("--yes", action="store_true",
                         help="install, update, prune: go ahead without asking (the person only), after showing what it "
                              "is")
@@ -81,7 +84,7 @@ def _changes(assignments, removals):
 
 def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=(), prune=False, apply=False,
         recursive=False, directory=None, load=False, level=None, grant=None, install_packages=False, approved=None,
-        clear=False, secret_value=None, extra=(), here=False, yes=False, json=False):
+        clear=False, secret_value=None, extra=(), here=False, yes=False, off=False, json=False):
     """`approved`: the folder name of the package list the person said yes to on a terminal (cli_run).
     `secret_value` comes only from cli_run's hidden prompt or stdin, never from an argument."""
     if plugin_action not in ACTIONS:
@@ -103,6 +106,8 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
         raise ValueError("--grant belongs to mv2 plugins enable; to change a grant: mv2 plugins grant NAME LEVEL")
     if (apply or recursive) and plugin_action != "migrate":
         raise ValueError("--apply and --recursive belong to mv2 plugins migrate")
+    if off and plugin_action != "require":
+        raise ValueError("--off belongs to mv2 plugins require")
     if directory and plugin_action != "new":
         raise ValueError("--dir belongs to mv2 plugins new")
     if install_packages and plugin_action not in ("enable", "packages"):
@@ -237,6 +242,9 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
         installed = plugins.install_packages(root, name, approved=approved) if wanted else None
         return {"universe": str(root), "name": name, "packages": packages, "install": installed,
                 **({"now": plugins.packages_state(root, name)} if installed else {})}
+    if plugin_action == "require":
+        return {"universe": str(root), "name": name, "on": not off,
+                "required": list(plugins.set_required(root, name, not off)), **plugins.required_here(root)}
     if plugin_action in ("enable", "disable"):
         packages = plugins.packages_state(root, name) if plugin_action == "enable" else None
         installed = None
@@ -464,7 +472,7 @@ def check(directory, load=False):
 
 def cli_run(root=None, *, plugin_action="list", name=None, assignments=(), removals=(), prune=False, apply=False,
             recursive=False, directory=None, load=False, level=None, grant=None, install_packages=False, clear=False,
-            extra=(), here=False, yes=False, json=False):
+            extra=(), here=False, yes=False, off=False, json=False):
     secret_value = _read_secret(root, name, level) if (plugin_action == "secret" and not clear and name and level
                                                         and not extra) else None
     approved = None
@@ -486,7 +494,7 @@ def cli_run(root=None, *, plugin_action="list", name=None, assignments=(), remov
     result = run(root, plugin_action=plugin_action, name=name, assignments=assignments, removals=removals, prune=prune,
                  apply=apply, recursive=recursive, directory=directory, load=load, level=level, grant=grant,
                  install_packages=install_packages, approved=approved, clear=clear, secret_value=secret_value,
-                 extra=extra, here=here, yes=yes)
+                 extra=extra, here=here, yes=yes, off=off)
     if json:
         return result
     if plugin_action in ("install", "update", "prune") and result.get("needs_yes"):
@@ -870,6 +878,17 @@ def text(action, result):
             lines.append("Left as they are:")
             lines.extend(f"  {_shown(item['path'])}: {item['why']}" for item in left)
         return "\n".join(lines)
+    if action == "require":
+        name, here = result["name"], ", ".join(result["effective"])
+        lines = [f"{name} is required in {result['universe']}: no agent starts here, or in a universe below, without "
+                 f"it. Agents that are running keep running." if result["on"] else
+                 f"{name} is no longer required by {result['universe']}."]
+        if result["problem"]:
+            lines.append(f"! {result['problem']}")
+        elif not result["on"] and name in result["effective"]:
+            lines.append("A universe above still requires it, so it is still required here.")
+        lines.append(f"Required here now: {here or 'nothing'}.")
+        return "\n".join(lines)
     if action == "list":
         rows = result["plugins"]
         if not rows:
@@ -879,6 +898,8 @@ def text(action, result):
         for item in rows:
             line = f'{item["name"]:{width}}  {_state(item):11}  {item["source"] or "-":8}  {item["version"] or "-":8}  {item["description"]}'
             lines.append(line.rstrip())
+            if item.get("required"):
+                lines.append("  required: no agent here starts without it")
             for override in item.get("overrides", []):
                 lines.append(f'  overrides the {override["source"]} {item["name"]} ({override["directory"]})')
             if item["problem"]:

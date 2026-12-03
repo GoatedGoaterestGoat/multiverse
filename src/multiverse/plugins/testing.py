@@ -843,6 +843,10 @@ class PluginTestCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, environment, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # What is required is read in the account's own home too (1.23): the test's, never the user's.
+        patcher = mock.patch("multiverse.plugins.requirements._account_home", lambda: self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         loader.reset()
         self.addCleanup(loader.reset)
         if not self.bundled:

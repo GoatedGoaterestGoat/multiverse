@@ -2,7 +2,6 @@
 from pathlib import Path
 import json
 import shlex
-import tomllib
 from ..base import ConfiguredAdapter
 from functools import partial
 from dataclasses import replace
@@ -13,7 +12,7 @@ from ..types import (SessionHandle, Message, Executor, Capability, CommandSpec, 
 from .launch import launch_settings, tui_arguments, plain_arguments
 from .protocol import (check_connection, send_message, get_delivery, stop_session, recovery_check,
                        RECOVERY_MAX_REQUESTS, continue_queued, CONTINUATION_MAX_REQUESTS)
-from ..types import BridgeUnavailable
+from ..types import BridgeUnavailable, LaunchRefused
 
 
 class CodexAdapter(ConfiguredAdapter):
@@ -24,6 +23,7 @@ class CodexAdapter(ConfiguredAdapter):
     resume_prompt_args = ('{task}',)
     storage_env = ('CODEX_HOME', 'CODEX_SQLITE_HOME')
     ask_snapshot_only = True
+    plans_bootstrap = True
 
     def transcript_view(self, session, *, tip=None, reader=None):
         from .transcripts import view
@@ -157,21 +157,109 @@ class CodexAdapter(ConfiguredAdapter):
         from .pane import display
         return display(text)
 
-    def _configure_launch(self):
-        if self.settings.get('inbox_bridge') is True:
-            for key in ('args', 'spawn_args', 'resume_args'):
-                if any(arg == '--remote' or arg.startswith('--remote=') or arg == '--no-daemon'
-                       for arg in self.settings.get(key, [])):
-                    raise ValueError('inbox_bridge conflicts with a custom --remote or --no-daemon argument')
+    def _flags(self, context):
+        from .launch_flags import launch_flags
+        return launch_flags(self.launch_arguments(context.mode), context.mode, context.values['workspace'],
+                            values={**context.values, 'model': context.model or ''},
+                            definition=context.check.definition if context.check else None)
+
+    def _checked_flags(self, check):
+        from .launch_flags import launch_flags
+        workspace = str(check.workspace)
+        # Doctor cannot render an agent path or socket for an unbound check.
+        # Retain known placeholder spelling where no launch value exists yet.
+        class Values(dict):
+            def __missing__(self, key):
+                return '{' + key + '}'
+        values = Values(workspace=workspace, model=check.model or '')
+        values.update(check.values)
+        return launch_flags(self.launch_arguments(check.mode), check.mode, workspace,
+                            values=values, definition=check.definition)
+
+    def select_launch_options(self, check, *, explicit_model, explicit_effort):
+        flags = self._checked_flags(check)
+        if explicit_effort == 'default' and 'effort' in flags.selections:
+            raise LaunchRefused('Codex --effort default conflicts with a configured model_reasoning_effort. '
+                                'Remove the raw override to use Codex’s default.')
+        model, effort = flags.apply_selection(explicit_model, None if explicit_effort == 'default' else explicit_effort)
+        return model or check.model, effort or check.effort
+
+    def validate_launch(self, check):
+        from .launch_flags import prove_tool_identity
+        from .identity import STABLE, VOLATILE, bridge_tool_keys
+        flags = self._checked_flags(check)
+        policy = flags.shell
+        self._validate_tool_settings(policy)
+        setting = getattr(self, 'settings', {}).get('inbox_bridge')
+        if setting is False and check.operation == 'queue-wake':
+            raise LaunchRefused('Queued wake delivery requires its native bridge')
+        requires_bridge = setting is True or check.operation == 'queue-wake'
+        plain_error = None
+        if not requires_bridge:
+            plain_keys = (STABLE - {'MV2_IDENTITY_MODE'}) | VOLATILE | {'MV2_RUN_DIR'}
+            if check.environment.get('HOME') is not None:
+                plain_keys |= {'HOME'}
+            try:
+                prove_tool_identity(policy, plain_keys, restored=True)
+                return
+            except LaunchRefused as error:
+                if setting is False:
+                    raise
+                plain_error = error
+        try:
+            self._bridge_preflight(flags, check.environment)
+            prove_tool_identity(policy, bridge_tool_keys(check.environment, getattr(check, 'storage_keys', None)), restored=True)
+        except (BridgeUnavailable, LaunchRefused) as error:
+            raise LaunchRefused(str(plain_error or error)) from None
+
+    def _validate_tool_settings(self, policy):
+        from .launch_flags import policy_lists
+        from ..launch_config import managed_environment
+        policy_lists(policy)
+        for key in policy.get('set', {}):
+            if managed_environment(key, storage=self.storage_env):
+                raise LaunchRefused(f'Codex shell_environment_policy.set cannot replace {key}.')
+
+    def _base_command(self, context, flags):
+        from .launch_flags import APPROVALS
+        from .plugins import toml_value
+        model, effort = flags.apply_selection(context.model, context.effort)
+        recipe = self.launch_arguments(context.mode).recipe
+        options = [*flags.options]
+        if 'sandbox' in flags.selections:
+            options.extend(('--sandbox', flags.selections['sandbox']))
+        if 'approval' in flags.selections:
+            approval = flags.selections['approval']
+            if approval in APPROVALS:
+                options.extend(('--ask-for-approval', approval))
+            else:
+                options.extend(('-c', 'approval_policy=' + toml_value(approval)))
+        own_root = str(Path(context.values['agent_dir']).resolve())
+        options += [item for root in flags.selections.get('roots', []) if root != own_root
+                    for item in ('--add-dir', root)]
+        # Config operands retain native literal-dot precedence. Format the
+        # recipe exactly once, then add the already rendered user options.
+        command = super()._launch_command(replace(context, model=model), recipe=recipe)
+        argv = list(command.argv)
+        position = argv.index('--') if '--' in argv else len(argv)
+        if effort is not None:
+            options.extend(('-c', 'model_reasoning_effort=' + json.dumps(effort)))
+        options += flags.config_argv(omit=('developer_instructions',))
+        argv[position:position] = options
+        self._validate_tool_settings(flags.shell)
+        command = replace(command, argv=tuple(tui_arguments(argv)), attachment=AttachmentSpec(mouse=True))
+        overrides = flags.effective_config()
+        if effort is not None:
+            overrides['model_reasoning_effort'] = effort
+        if '--no-alt-screen' in options:
+            overrides['tui.alternate_screen'] = 'never'
+        inputs = {'config': overrides, 'instructions': flags.explicit.get('developer_instructions'),
+                  'unset': getattr(self, 'settings', {}).get('unset_env', ()), 'shell': flags.shell}
+        return command, inputs
 
     def _launch_command(self, context):
-        command = super()._launch_command(context)
-        if context.effort is not None:
-            argv = list(command.argv)
-            position = argv.index('--') if '--' in argv else len(argv)
-            argv[position:position] = ['-c', 'model_reasoning_effort=' + json.dumps(context.effort)]
-            command = replace(command, argv=tuple(argv))
-        command = replace(command, argv=tuple(tui_arguments(command.argv)), attachment=AttachmentSpec(mouse=True))
+        flags = self._flags(context)
+        command, inputs = self._base_command(context, flags)
         from .plugins import prepare, codex_version, CHECKED_VERSION, version_text
         from .refusal import SCREEN_VERSIONS
         version = codex_version(command.argv[0], context.values['workspace'])
@@ -183,59 +271,132 @@ class CodexAdapter(ConfiguredAdapter):
         setting = getattr(self, 'settings', {}).get('inbox_bridge')
         policy = 'auto' if setting is None else 'required' if setting else 'plain'
         plain = None
-        if setting is not True:
+        from . import resume_settings
+        before = (resume_settings.previous(context, self.bootstrap)
+                  if context.mode == 'resume' and setting is not False else (None, None))
+        resume_guard = ('codex-shared-resume-refusal', self.name)
+        if context.check and context.executor is None:
+            context.check.cache.pop(resume_guard, None)
+        queue_wake = context.check is not None and context.check.operation == 'queue-wake'
+        plain_base = plain_error = None
+        if setting is not True and not queue_wake:
+            plain_context = replace(context, environment=context.plain_environment or context.environment)
+            try:
+                plain_base = self._plain_tool_policy(command, plain_context, inputs['shell'])
+            except LaunchRefused as error:
+                if setting is False:
+                    raise
+                plain_error = error
+        if plain_base is not None:
             from .identity import storage_environment
-            additions = prepare(context, command, settings=getattr(self, 'settings', {}), harness_name=self.name)
-            plain_command = additions.apply(command)
-            argv, removable = plain_arguments(command.argv, self.spec[context.mode], context.values)
+            additions = prepare(plain_context, plain_base, flags=inputs, cli=version, harness_name=self.name)
+            argv, removable = plain_arguments(plain_base.argv, self.launch_arguments(context.mode).recipe,
+                                             context.values)
+            if flags.selections.get('sandbox') == 'read-only' and removable:
+                command_plain = replace(plain_base, argv=tuple(argv), notices=(*plain_base.notices,
+                    self._read_only_notice(context)))
+                removable = False
+            else:
+                command_plain = plain_base
+            plain_command = additions.apply(command_plain)
             retry = None
             if removable:
-                name = json.dumps(context.values['name'])
-                directory = json.dumps(context.values['agent_dir'])
-                retry_argv = additions.apply(replace(command, argv=tuple(argv))).argv
-                retry = StartupRetrySpec(retry_argv, (*plain_command.notices,
-                    f"Codex runs this folder read-only, so {name}'s agent folder ({directory}) is not writable; "
-                    "session-bind, report and inbox need approval to write there; with approval policy never, they fail. "
-                    "To allow it, give the harness --sandbox workspace-write."))
+                retry_argv = additions.apply(replace(plain_base, argv=tuple(argv))).argv
+                retry = StartupRetrySpec(retry_argv, (*plain_command.notices, self._read_only_notice(context)))
             plain = replace(plain_command, startup_retry=retry,
-                            environment={**plain_command.environment, **storage_environment(context)},
+                            environment={**plain_command.environment, **storage_environment(plain_context)},
                             native_mode={'policy': policy, 'mode': 'plain', 'fallback_reason': None})
         if setting is False:
+            if queue_wake:
+                raise LaunchRefused('Queued wake delivery requires its native bridge')
             return plain
         try:
-            bridge = self._bridge_command(command, context, cli_version=version)
+            bridge = self._bridge_command(command, context, flags, inputs, cli_version=version, before=before[1])
         except BridgeUnavailable as error:
-            if setting is True:
-                raise
+            pending = context.check.cache.get(resume_guard) if context.check else None
+            if pending:
+                raise LaunchRefused(pending) from None
+            if plain is None:
+                reason = f'{error}. Plain launch is also unavailable. {plain_error}' if plain_error else str(error)
+                raise LaunchRefused(reason) from None
             return replace(plain, native_mode={**plain.native_mode, 'fallback_reason': str(error)})
-        return replace(bridge, native_mode={'policy': policy, 'mode': 'bridge', 'fallback_reason': None},
-                       fallback=plain if setting is None else None)
+        selection = {'policy': policy, 'mode': 'bridge', 'fallback_reason': None}
+        if before[0]:
+            selection[resume_settings.BASELINE] = before[0]
+        settings = bridge.rpc_proxy.settings
+        guard = settings.get('unconfirmed_resume') or (
+            resume_settings.refusal(settings['resume_checks']) if settings.get('resume_checks') else None)
+        if guard:
+            if context.check and context.executor is None:
+                context.check.cache[resume_guard] = guard
+            plain = None
+        return replace(bridge, native_mode=selection, fallback=plain if setting is None else None)
 
-    def _bridge_command(self, command, context, *, cli_version=None):
-        settings = getattr(self, 'settings', {})
-        args = [*settings.get('args', []), *settings.get(context.mode + '_args', [])]
-        if any(arg == '--remote' or arg.startswith('--remote=') or arg == '--no-daemon' for arg in args):
-            raise BridgeUnavailable('Codex bridge conflicts with a custom --remote or --no-daemon argument')
-        unsupported = {'--approve-for-me', '--not-so-yolo', '--profile', '-p'}
-        if any(arg.split('=', 1)[0] in unsupported or arg.startswith('-p') and not arg.startswith('--') for arg in args):
-            raise BridgeUnavailable('Codex bridge cannot map explicit profile or automatic-review overrides without changing grants; '
-                                    'use plain mode or select an explicit sandbox and approval policy')
-        from .plugins import overrides
-        permission_keys = {'approval_policy', 'approvals_reviewer', 'default_permissions', 'sandbox_mode',
-                           'permissions', 'network', 'sandbox_workspace_write'}
-        for key, _ in overrides(args):
+    def _plain_tool_policy(self, command, context, policy):
+        from .launch_flags import prove_tool_identity
+        from .plugins import toml_value
+        from ..launch_config import REQUIRED_ENV
+        if not policy:
+            return command
+        # An explicit native policy can filter inherited input before set.
+        # Put back only identity known to this launch, never arbitrary env.
+        values = {key: value for key, value in context.environment.items() if key in REQUIRED_ENV}
+        prove_tool_identity(policy, values, restored=True)
+        if not values:
+            return command
+        argv = list(command.argv)
+        index = argv.index('--') if '--' in argv else len(argv)
+        argv[index:index] = [item for key, value in values.items() for item in (
+            '-c', f'shell_environment_policy.set.{key}={toml_value(value)}')]
+        return replace(command, argv=tuple(argv))
+
+    def _read_only_notice(self, context):
+        name = json.dumps(context.values['name'])
+        directory = json.dumps(context.values['agent_dir'])
+        return (f"Codex runs this folder read-only, so {name}'s agent folder ({directory}) is not writable. "
+                "session-bind, report and inbox need approval to write there. They fail with approval policy never. "
+                "To allow these commands, give the harness --sandbox workspace-write.")
+
+    def _bridge_preflight(self, flags, environment):
+        from .launch_flags import APPROVALS, WORKLOAD_ENV
+        if '--no-daemon' in flags.options:
+            raise BridgeUnavailable('Codex --no-daemon requests a plain launch')
+        if any(environment.get(key) is not None for key in WORKLOAD_ENV):
+            raise BridgeUnavailable('Codex workload identity cannot use the bridge’s remote endpoint')
+        if 'approval' in flags.selections and flags.selections['approval'] not in APPROVALS:
+            raise BridgeUnavailable('Codex bridge cannot map this native approval_policy. Use plain mode to keep it.')
+        if {'--approve-for-me', '--profile', '--oss', '--local-provider', '--code-mode-host'} & set(flags.options):
+            raise BridgeUnavailable('Codex bridge cannot map this native profile or provider override '
+                                    'without changing the launch. Use compatible flags or select plain mode.')
+        permission_keys = {'approvals_reviewer', 'default_permissions', 'permissions', 'network', 'sandbox_workspace_write'}
+        for key in flags.explicit:
             if key.split('.')[0] in permission_keys and key != 'sandbox_workspace_write.writable_roots':
                 raise BridgeUnavailable(f'Codex bridge cannot map explicit permission config {key!r} without changing grants; '
                                         'use plain mode or select an explicit sandbox and approval policy')
-        if context.mode == 'resume':
-            unsupported = {'--add-dir'}
-            if any(arg.split('=', 1)[0] in unsupported or arg.startswith('-p') and not arg.startswith('--') for arg in args):
-                raise BridgeUnavailable('Codex bridge resume does not support writable-directory, profile or automatic-review overrides. '
-                                        'Bridge resume uses native saved permissions and TUI settings. '
-                                        'Use plain mode or put initial-only settings in spawn_args; configuration is unchanged.')
+
+    def _bridge_command(self, command, context, flags, inputs, *, cli_version=None, before=None):
+        from . import resume_settings
+        environment = {**context.environment, **command.environment, **dict.fromkeys(command.unset_env)}
+        try:
+            self._bridge_preflight(flags, environment)
+        except BridgeUnavailable as error:
+            session = context.check.session if context.check else None
+            if (context.mode == 'resume' and session and (session.native_mode or {}).get('mode') == 'bridge'
+                    and '--no-daemon' not in flags.options):
+                raise LaunchRefused(f'{error} Restore the previous shared settings or start a new conversation.') from None
+            raise
+        configured_roots = resume_settings.writable_roots(flags, context.values['workspace'], context.values['agent_dir'])
+        retain_roots = False
+        if context.mode == 'resume' and configured_roots is not None:
+            retain_roots = resume_settings.retains_roots(before, configured_roots)
+            if not retain_roots:
+                reason = resume_settings.refusal([resume_settings.WRITABLE_ROOTS])
+                if context.check and context.check.session:
+                    raise LaunchRefused(reason)
+                raise BridgeUnavailable(reason)
         from .launch import remote_arguments
         # Validate explicit grants before contacting the native service.
-        remote_arguments(command.argv, context)
+        remote_arguments(command.argv, context, retain_roots=retain_roots)
         native_settings = {}
         if context.executor:
             try:
@@ -264,48 +425,69 @@ class CodexAdapter(ConfiguredAdapter):
         storage = storage_environment(context)
         tool_context = replace(context, environment={
             **{key: value for key, value in context.environment.items() if not key.startswith('MV2_')}, **stable})
-        from .plugins import prepare, overrides
-        additions = prepare(tool_context, command, bridge=True, daemon=native_settings.get('daemon_version'),
-                            final=context.executor is not None, settings=getattr(self, 'settings', {}),
+        from .plugins import prepare, merge_config, config_tree
+        from .launch_flags import prove_tool_identity
+        bridge_inputs = {**inputs, 'binding_bootstrap': self.bootstrap}
+        additions = prepare(tool_context, command, flags=bridge_inputs, cli=cli_version, bridge=True,
+                            daemon=native_settings.get('daemon_version'), final=context.executor is not None,
                             harness_name=self.name)
         command = additions.apply(command)
         argv = list(command.argv)
-        argv, bootstrap, roots, permissions = remote_arguments(argv, context)
+        argv, bootstrap, roots, permissions = remote_arguments(argv, context, retain_roots=retain_roots)
         # Bridge registration is the generation-owned relay's job. Cached old
         # bootstrap instructions are handled by core's already-bound verifier.
-        explicit_instructions = any(key == 'developer_instructions' for key, _ in overrides(args))
-        if self.bootstrap and not explicit_instructions:
-            bootstrap = bootstrap.replace(self.bootstrap, '').strip()
         position = argv.index('--') if '--' in argv else len(argv)
         workspace_policy = native_settings.get('workspace_policy', {})
         options = ['--remote', 'unix://' + context.values['control_socket'] if context.endpoint else 'unix://']
-        if context.executor:
-            excludes = list(native_settings['exclude'])
-            roots = list(dict.fromkeys([*native_settings['writable_roots'], *roots]))
-            # Preserve literal per-launch exclusions as well as native project/user config.
-            for index, arg in enumerate(argv[:position]):
-                value = argv[index + 1] if arg in ('-c', '--config') and index + 1 < len(argv) else (
-                    arg[len('--config='):] if arg.startswith('--config=') else
-                    arg[2:].removeprefix('=') if arg.startswith('-c') and not arg.startswith('--') else '')
-                key, _, literal = value.partition('=')
-                if key == 'shell_environment_policy.exclude':
-                    extra = tomllib.loads('value=' + literal)['value']
-                    if not isinstance(extra, list) or any(not isinstance(v, str) for v in extra):
-                        raise ValueError('shell_environment_policy.exclude must be an array of strings')
-                    excludes.extend(extra)
-                elif key == 'shell_environment_policy':
-                    raise ValueError('Shared daemon mode requires individual shell_environment_policy keys; configuration unchanged')
-            excludes = list(dict.fromkeys([*excludes, 'MV2_*', *command.unset_env]))
-            options += ['-c', 'shell_environment_policy.exclude=' + json.dumps(excludes)]
-        # Harness/plugin variables can contain credentials. Pass them to native
-        # shell tools in the session RPC, never as process-list-visible flags.
-        from .plugins import merge_config
+        roots = list(dict.fromkeys([*native_settings.get('writable_roots', []), *roots]))
         from .turn_events import task_digest
-        session_config = merge_config(
-            {'shell_environment_policy': {'set': dict(command.environment)}} if command.environment else {},
-            additions.session_config)
+        user_config = additions.user_config
+        user_config.pop('shell_environment_policy', None)
+        user_config.pop('developer_instructions', None)
+        if retain_roots:
+            user_config.pop('sandbox_workspace_write', None)
         argv[position:position] = options
-        return CommandSpec(tuple(argv), command.unset_env, notices=command.notices,
+        native_policy = native_settings.get('shell_policy', {'exclude': native_settings['exclude']}
+                                             if native_settings.get('exclude') else {})
+        snapshot = resume_settings.requested(argv,
+            config_tree(inputs['config'].items()), additions.session_config,
+            inputs['shell'], command.environment, permissions, instructions=additions.instructions,
+            extra_flags=tuple(flag for flag in ('--search', '--dangerously-bypass-hook-trust') if flag in flags.options),
+            writable_roots=configured_roots, unset_env=command.unset_env, native_shell=native_policy)
+        resume_checks = {}
+        unconfirmed = None
+        if context.mode == 'resume' and context.check and context.check.session:
+            visible = {'model'} if context.model or 'model' in flags.selections else set()
+            visible.update(inputs['config'])
+            try:
+                resume_checks = resume_settings.checks(before, snapshot, explicitly_requested=visible)
+            except LaunchRefused as error:
+                # Early plugin eligibility knows the executable only. The
+                # connected pass has the daemon's exact projected settings.
+                if context.executor is not None:
+                    raise
+                unconfirmed = str(error)
+        policy = merge_config(native_policy, inputs['shell'])
+        try:
+            prove_tool_identity(policy, stable, restored=True)
+        except LaunchRefused as error:
+            # An incapable bridge does not authorize a plain wake with the
+            # unconfirmed settings. Check this before offering a fallback.
+            if unconfirmed or resume_checks:
+                raise LaunchRefused(unconfirmed or resume_settings.refusal(resume_checks)) from None
+            raise BridgeUnavailable(str(error)) from None
+        from .identity import exclude_tool_environment
+        policy = exclude_tool_environment(policy, command.unset_env)
+        tool_set = {**command.environment, **policy.get('set', {})}
+        policy = {**policy, 'set': tool_set}
+        session_config = merge_config(additions.session_config, {'shell_environment_policy': policy})
+        notices = command.notices
+        if context.mode == 'resume':
+            notices = (*notices, 'Codex does not confirm that it reapplied mv2 startup text or unchanged launch settings '
+                       'on shared resume.')
+            if before is None and context.check and context.check.session and context.check.session.launch_id:
+                notices = (*notices, 'Prior Codex launch settings are unavailable for comparison.')
+        return CommandSpec(tuple(argv), command.unset_env, notices=notices,
                            environment=command.environment, plugins=command.plugins,
                            agent_identity=self.agent_identity_policy(),
                            attachment=AttachmentSpec('service', 'binding', 'idle-existing-service', True, True),
@@ -320,8 +502,10 @@ class CodexAdapter(ConfiguredAdapter):
                                 'agent_environment': stable,
                                 'storage_keys': context.storage_keys,
                                 'plugin_mcp_environment': additions.mcp_environment,
-                                'plugin_user_config': merge_config(additions.user_config,
-                                    {'model_reasoning_effort': context.effort} if context.effort is not None else {}),
+                                'plugin_user_config': user_config,
+                                'requested_settings': snapshot,
+                                **({'resume_checks': resume_checks} if resume_checks else {}),
+                                **({'unconfirmed_resume': unconfirmed} if unconfirmed else {}),
                                 'navigation_cli': cli_version,
                                 'turn_task_digest': task_digest(context.values.get('task')),
                                 'navigation_home': storage['CODEX_HOME'],

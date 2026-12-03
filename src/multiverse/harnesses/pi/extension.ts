@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer, type Server } from "node:net";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { TranscriptReceipts } from "./transcript.ts";
 
 const exec = promisify(execFile);
@@ -37,6 +38,12 @@ export default function multiverse(pi: any, run = exec) {
       { env: pythonEnv(), timeout: 10000, maxBuffer: 2 * 1024 * 1024 });
   }
   function report(error: unknown) { context?.ui?.notify(`Multiverse: ${error}`, "warning"); }
+  function reportCommandName() {
+    const commands = pi.getCommands?.().filter((command: any) => command.source === "extension");
+    const own = commands?.find((command: any) => /^multiverse:\d+$/.test(command.name)
+      && command.sourceInfo?.path === fileURLToPath(import.meta.url));
+    if (own) report(`Pi renamed /multiverse to /${own.name} because the command name is already in use.`);
+  }
   async function reportStatus(value: string) {
     if (!closed) try { await runtimeUpdate("--status", value); } catch (error) { report(error); }
   }
@@ -126,6 +133,7 @@ export default function multiverse(pi: any, run = exec) {
       closed = false;
       await runtimeUpdate("--status", "idle", "--bridge", "pi-socket-v1");
     } catch (error) { close(); report(error); }
+    if (!closed) reportCommandName();
   });
   pi.on("agent_start", async () => { await reportStatus("working"); });
   pi.on("agent_settled", async () => { await reportStatus("idle"); });

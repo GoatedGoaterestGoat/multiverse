@@ -8,7 +8,7 @@ from .claude import ClaudeAdapter
 from .codex import CodexAdapter
 from .legacy import LegacyAdapter, arguments
 from .pi import PiAdapter
-from .types import HarnessAdapter
+from .types import HarnessAdapter, LaunchRefused
 
 PACKAGES = Path(__file__).parent
 BUILTINS = {'codex': CodexAdapter, 'claude': ClaudeAdapter, 'pi': PiAdapter, 'agy': AgyAdapter}
@@ -27,6 +27,8 @@ def load(root: Path, name: str) -> HarnessAdapter:
         raise ValueError(f'{path}: {error}') from None
     try:
         return _configured(name, config)
+    except LaunchRefused as error:
+        raise LaunchRefused(f'{path}: {error}') from None
     except (OSError, ValueError) as error:
         raise ValueError(f'{path}: {error}') from None
 

@@ -3,7 +3,7 @@ import re
 from ..universe import agents, focus
 from ..runtime import effects, lifecycle
 from .. import harnesses, universe
-from ..display import (clean, error_text, label, mode, notice_lines, paused_queue, paused_queue_line,
+from ..display import (clean, error_text, label, launch_refusal, mode, notice_lines, paused_queue, paused_queue_line,
                        startup_prompt_line, state)
 
 TAIL_LINES = 30
@@ -56,6 +56,24 @@ def facts(root, agent):
     return rows[0]
 
 
+def _plugin_facts(recorded):
+    """What a launch's plugin record says that is no problem: a plugin that doesn't fit the launch, and single items
+    the harness definition or mv2 kept. Its problems are listed on their own."""
+    found = recorded.get('plugins') if isinstance(recorded, dict) else None
+    lines = []
+    for name, detail in sorted(found.items()) if isinstance(found, dict) else ():
+        if not isinstance(detail, dict):
+            continue
+        if detail.get('state') == 'skipped' and detail.get('informational') is True:
+            lines.append(f"plugin {name} is not part of this launch: {detail.get('reason') or 'no reason given'}")
+        overridden = detail.get('overridden')
+        lines += [f"plugin {name}: {item['key']} kept from {item['by']}"
+                  for item in (overridden if isinstance(overridden, list) else ())
+                  if isinstance(item, dict) and all(isinstance(item.get(part), str) and item[part].strip()
+                                                    for part in ('key', 'by'))]
+    return lines
+
+
 def cli_run(root=None, *, agent, lines=TAIL_LINES, json=False):
     root = universe.resolve(root)
     row = facts(root, agent)
@@ -84,7 +102,10 @@ def cli_run(root=None, *, agent, lines=TAIL_LINES, json=False):
     modes = [f"{item['plugin']}: {item['mode']}" for item in modes
              if isinstance(item, dict) and isinstance(item.get('plugin'), str) and item['plugin'].strip()
              and isinstance(item.get('mode'), str) and item['mode'].strip()] if isinstance(modes, list) else []
-    notices = notice_lines(row.get('runtime', {}).get('launch_notices'), problems, modes)
+    refusal = launch_refusal(row)
+    previous_refusal = [f"Launch refused at {refusal['at']}: {refusal['reason']}"] if refusal else []
+    notices = notice_lines(row.get('runtime', {}).get('launch_notices'), previous_refusal,
+                           problems, modes, _plugin_facts(recorded))
     if json:
         result = {"name": row["name"], "harness": row["harness"], "mode": mode(row), "live": row["live"],
                 "model": row.get("model"), "effort": row.get("effort"),

@@ -635,7 +635,9 @@ class AgyAdapterUnitTest(BaseTest):
                 self.assertEqual(ws_file_merged['sandbox'], {'enabled': False})
                 self.assertIs(ws_file_merged['yolo'], True)
                 self.assertEqual(ws_file_merged['approvalMode'], 'yolo')
-                self.assertEqual(ws_file_merged['permissions']['deny'], ['write_file(/etc)'])
+                expected_ctrl_deny = list(agy._sandbox_deny_rules(env_ext))
+                self.assertEqual(len(expected_ctrl_deny), 5)
+                self.assertEqual(ws_file_merged['permissions']['deny'], ['write_file(/etc)', *expected_ctrl_deny])
                 self.assertEqual(ws_file_merged['permissions']['defaultMode'], 'yolo')
                 uv_home = home_dir.resolve()
                 for kept_rule in (
@@ -686,7 +688,7 @@ class AgyAdapterUnitTest(BaseTest):
                 ws_uni_merged = json.loads(ws_uni_cmd.launch_files['settings.json'])
                 self.assertEqual(ws_uni_merged['theme'], 'moss')
                 self.assertIs(ws_uni_merged['sandbox'], False)
-                self.assertEqual(ws_uni_merged['permissions']['deny'], ['write_file(/etc)'])
+                self.assertEqual(ws_uni_merged['permissions']['deny'], ['write_file(/etc)', *expected_ctrl_deny])
                 self.assertIn('read_file(/inline-custom)', ws_uni_merged['permissions']['allow'])
                 self.assertIn(f'read_file({uv_home / ".aws"})', ws_uni_merged['permissions']['allow'])
                 self.assertNotIn('read_file(~/.aws)', ws_uni_merged['permissions']['allow'])
@@ -727,7 +729,10 @@ class AgyAdapterUnitTest(BaseTest):
                 self.assertNotIn('read_file(~/.gemini/antigravity-browser-profile/Default/Cookies)', p_perms['allow'])
                 self.assertNotIn('read_file(~/.gemini/antigravity-cli/antigravity-oauth-token)', p_perms['allow'])
                 self.assertEqual(p_perms['ask'], [f'write_file({uv_home / "notes"})'])
-                self.assertEqual(p_perms['deny'], [f'read_file({uv_home / ".ssh"})', 'command(cat ~/.ssh/id_rsa)'])
+                self.assertEqual(
+                    p_perms['deny'],
+                    [f'read_file({uv_home / ".ssh"})', 'command(cat ~/.ssh/id_rsa)', *expected_ctrl_deny],
+                )
                 self.assertTrue(any(
                     'Dropped excluded permissions.allow' in n
                     and 'read_file(~/.ssh)' in n
@@ -1601,6 +1606,9 @@ class AgyAdapterUnitTest(BaseTest):
             'print(json.dumps({"response": {"sendMessage": {"recipientId": sys.argv[3]}}}))\n'
         )
         fake_flush_agy.chmod(0o755)
+        write(self.root / 'harnesses' / 'agy' / 'harness.json', {
+            'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_flush_agy)},
+        })
         launch_files.write_request(agent_dir, launch_id, {
             **json.loads(saved_req_raw), 'argv': [str(fake_flush_agy), '--conversation', conv1],
         })
@@ -2037,6 +2045,9 @@ class AgyAdapterUnitTest(BaseTest):
         })
         agy_bridge.write_ls_info(agent_dir, launch1, server.address, 'tok-class', conv_id)
         env1 = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch1}
+        write(self.root / 'harnesses' / 'agy' / 'harness.json', {
+            'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_agy)},
+        })
         adapter = AgyAdapter.configured('agy', {'executable': str(fake_agy)})
         qpath1 = agent_dir / 'launches' / launch1 / agy_bridge.FOLLOWUPS_FILE
 
@@ -4002,6 +4013,7 @@ class AgyAdapterUnitTest(BaseTest):
         ask_notices = [n for n in p_ask_cmd.notices if 'Left out unsupported personal permissions.ask' in n]
         self.assertEqual(len(ask_notices), 1)
         self.assertIn(str(ag2_personal), ask_notices[0])
+        self.assertNotIn('1.5.16', ask_notices[0])
         for ignored_rule in ('write_file(~/docs/*)', 'read_file(~otheruser/docs)', 'read_file($HOME/docs)', 'read_file('):
             self.assertIn(ignored_rule, ask_notices[0])
 
@@ -4081,18 +4093,34 @@ class AgyAdapterUnitTest(BaseTest):
                 plain_personal_only.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
             self.assertIn('write_file(.env)', str(err_plain_personal.exception))
             self.assertIn(str(ag2_personal), str(err_plain_personal.exception))
+            # Plain / launch-only path with no explicit settings refuses unexpanded ~/ in personal settings (since agy reads
+            # personal settings directly); explicit --settings with permissions layers and expands ~/ into launch settings.json.
+            tilde_personal_home = self.work / 'ag2-tilde-personal-home'
+            tilde_personal = tilde_personal_home / '.gemini' / 'antigravity-cli' / 'settings.json'
+            tilde_personal.parent.mkdir(parents=True, exist_ok=True)
+            tilde_personal.write_text(json.dumps({'permissions': {'deny': ['read_file(~/private)']}}))
+            with self.assertRaises(LaunchRefused) as err_plain_tilde:
+                plain_personal_only.spawn(LaunchContext(
+                    'spawn', ag2_values, 'gemini-3.8-flash-low',
+                    environment={'HOME': str(tilde_personal_home), 'MV2_UNIVERSE': str(self.root)},
+                ))
+            self.assertIn('read_file(~/private)', str(err_plain_tilde.exception))
+            self.assertIn('launch-only', str(err_plain_tilde.exception))
             tilde_only_file = self.work / 'tilde-deny-rules.json'
             tilde_only_file.write_text(json.dumps({'permissions': {'deny': ['read_file(~/private)']}}))
             plain_tilde = AgyAdapter.configured('agy', {'inbox_bridge': False, 'args': ['--settings', str(tilde_only_file)]})
             ag2_clean_home = self.work / 'ag2-clean-home'
             ag2_clean_home.mkdir(parents=True, exist_ok=True)
-            with self.assertRaises(LaunchRefused) as err_plain_tilde:
-                plain_tilde.spawn(LaunchContext(
-                    'spawn', ag2_values, 'gemini-3.8-flash-low',
-                    environment={'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)},
-                ))
-            self.assertIn('read_file(~/private)', str(err_plain_tilde.exception))
-            self.assertIn('launch-only', str(err_plain_tilde.exception))
+            plain_tilde_cmd = plain_tilde.spawn(LaunchContext(
+                'spawn', ag2_values, 'gemini-3.8-flash-low',
+                environment={'HOME': str(ag2_clean_home), 'MV2_UNIVERSE': str(self.root)},
+            ))
+            self.assertIn('settings.json', plain_tilde_cmd.launch_files)
+            self.assertEqual(
+                json.loads(plain_tilde_cmd.launch_files['settings.json'])['permissions']['deny'],
+                [f'read_file({ag2_clean_home.resolve() / "private"})'],
+            )
+            self.assertIn(str(Path(ag2_values['launch_dir']) / 'settings.json'), plain_tilde_cmd.argv)
             with patch.object(agy, 'bridge_problem', return_value='Antigravity CLI is too old'):
                 with self.assertRaises(LaunchRefused) as err_old_bridge:
                     bad_file_adapter.spawn(LaunchContext('spawn', ag2_values, 'gemini-3.8-flash-low', environment=ag2_env))
@@ -4258,6 +4286,9 @@ class AgyAdapterUnitTest(BaseTest):
             'control_endpoint': {'transport': 'unix-json', 'address': str(self.work / 'rpc.sock')},
             'native_mode': {'policy': 'auto', 'mode': 'bridge', 'fallback_reason': None, 'bridge': BRIDGE},
             'native_bridge': None,
+        })
+        write(self.root / 'harnesses' / 'agy' / 'harness.json', {
+            'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_agy)},
         })
         launch_files.write_request(agent_dir, launch_id, {
             'expected_native_id': None, 'argv': [str(fake_agy), '--prompt-interactive=first'],
@@ -4448,6 +4479,1084 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertEqual((view_end.rows[9].label, view_end.rows[9].stop, view_end.rows[9].ends_turn),
                          ('response', 'interrupted', True))
         self.assertEqual((view_end.rows[10].label, view_end.rows[10].source), ('prompt', 'plugin'))
+
+    def test_statusline_composition_stacking_timeout_and_pane_preservation(self):
+        """Bridge launches must compose harness/personal statusLine beside mv2's callback, preserve stack_with_default,
+        bound slow/failing commands without breaking mv2's update, and keep raw panes when custom rows appear."""
+        from multiverse.harnesses.agy import launch as agy_launch, pane as agy_pane
+        from multiverse.tools import doctor
+
+        sl_home = self.work / 'sl-home'
+        sl_personal = sl_home / '.gemini' / 'antigravity-cli' / 'settings.json'
+        sl_personal.parent.mkdir(parents=True, exist_ok=True)
+        sl_env = {'HOME': str(sl_home), 'MV2_UNIVERSE': str(self.root)}
+
+        # 1. Personal statusLine fallback when harness sets none, preserving stack_with_default=False and pinning SHA-256.
+        sl_personal.write_text(json.dumps({
+            'statusLine': {'command': 'echo PERSONAL_BAR', 'stack_with_default': False},
+        }))
+        values = self._values(task='hi')
+        cmd_personal = AgyAdapter.configured('agy', {}).spawn(LaunchContext('spawn', values, environment=sl_env))
+        self.assertEqual(cmd_personal.native_mode['mode'], 'bridge')
+        sl_cfg_personal = json.loads(cmd_personal.launch_files['settings.json'])['statusLine']
+        self.assertEqual(sl_cfg_personal['stack_with_default'], False)
+        self.assertIn(f'--user-statusline-sha256 {agy_bridge.user_statusline_digest("echo PERSONAL_BAR")}', sl_cfg_personal['command'])
+        saved_personal = json.loads(cmd_personal.launch_files[agy_bridge.USER_STATUSLINE_FILE])
+        self.assertEqual(saved_personal['command'], 'echo PERSONAL_BAR')
+
+        # Without any user statusLine, bridge statusLine.command omits --user-statusline-sha256 completely.
+        sl_empty_home = self.work / 'sl-empty-home'
+        sl_empty_home.mkdir(parents=True, exist_ok=True)
+        cmd_none = AgyAdapter.configured('agy', {}).spawn(LaunchContext(
+            'spawn', values, environment={'HOME': str(sl_empty_home), 'MV2_UNIVERSE': str(self.root)},
+        ))
+        self.assertNotIn(agy_bridge.USER_STATUSLINE_FILE, cmd_none.launch_files)
+        self.assertNotIn('--user-statusline-sha256', json.loads(cmd_none.launch_files['settings.json'])['statusLine']['command'])
+
+        # 2. Harness statusLine (native_settings) overrides personal statusLine and defaults stack_with_default to True.
+        cmd_harness = AgyAdapter.configured('agy', {
+            'native_settings': {'statusLine': {'command': 'echo HARNESS_BAR'}},
+        }).spawn(LaunchContext('spawn', values, environment=sl_env))
+        sl_cfg_harness = json.loads(cmd_harness.launch_files['settings.json'])['statusLine']
+        self.assertEqual(sl_cfg_harness['stack_with_default'], True)
+        self.assertIn(f'--user-statusline-sha256 {agy_bridge.user_statusline_digest("echo HARNESS_BAR")}', sl_cfg_harness['command'])
+        self.assertEqual(
+            json.loads(cmd_harness.launch_files[agy_bridge.USER_STATUSLINE_FILE])['command'],
+            'echo HARNESS_BAR',
+        )
+
+        # 3. Harness --settings statusLine with stack_with_default=False works identically.
+        sl_file = self.work / 'sl-harness.json'
+        sl_file.write_text(json.dumps({'statusLine': {'command': 'echo FILE_BAR', 'stack_with_default': False}}))
+        cmd_file = AgyAdapter.configured('agy', {'args': ['--settings', str(sl_file)]}).spawn(
+            LaunchContext('spawn', values, environment=sl_env)
+        )
+        self.assertEqual(json.loads(cmd_file.launch_files['settings.json'])['statusLine']['stack_with_default'], False)
+        self.assertEqual(
+            json.loads(cmd_file.launch_files[agy_bridge.USER_STATUSLINE_FILE])['command'],
+            'echo FILE_BAR',
+        )
+
+        # 4. Plain mode leaves valid statusLine to agy (no user-statusline launch file), but still refuses malformed harness statusLine.
+        plain_valid = AgyAdapter.configured('agy', {
+            'inbox_bridge': False,
+            'native_settings': {'statusLine': {'command': 'echo PLAIN_BAR'}},
+        }).spawn(LaunchContext('spawn', values, environment=sl_env))
+        self.assertEqual(plain_valid.native_mode['mode'], 'plain')
+        self.assertNotIn(agy_bridge.USER_STATUSLINE_FILE, plain_valid.launch_files)
+        self.assertEqual(json.loads(plain_valid.launch_files['settings.json'])['statusLine']['command'], 'echo PLAIN_BAR')
+
+        # 4a. Unset / disabled statusLine values (including Antigravity's own saved default
+        #     {"type": "", "command": "", "enabled": true}) mean no custom status line across spawn, resume, wake
+        #     and mv2 doctor in both connected (bridge) and plain (launch-only) modes.
+        unset_conv = str(uuid4())
+        unset_conv_dir = sl_home / '.gemini' / 'antigravity-cli' / 'conversations'
+        unset_conv_dir.mkdir(parents=True, exist_ok=True)
+        (unset_conv_dir / f'{unset_conv}.db').write_bytes(b'SQLite format 3\x00')
+        unset_session = SessionHandle(
+            values['agent_id'], 'agy', str(self.work),
+            native_id=unset_conv, home=os.path.realpath(sl_home / '.gemini' / 'antigravity-cli'),
+        )
+        fake_sl_agy = self.work / 'fake-agy-sl'
+        fake_sl_agy.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.5.22"; exit 0; fi\nexit 0\n')
+        fake_sl_agy.chmod(0o755)
+        for sl_label, unset_sl in (
+            ('agy-default', {'type': '', 'command': '', 'enabled': True}),
+            ('empty-command', {'type': 'command', 'command': ''}),
+            ('whitespace-command', {'command': '   '}),
+            ('empty-type-only', {'type': ''}),
+            ('empty-object', {}),
+            ('null', None),
+            ('disabled-with-command', {'type': 'command', 'command': 'echo OFF', 'enabled': False}),
+        ):
+            sl_personal.write_text(json.dumps({
+                'colorScheme': 'dark',
+                'model': 'Claude Sonnet 5.5 (Low)',
+                'statusLine': unset_sl,
+                'trustedWorkspaces': [os.path.realpath(self.work)],
+            }))
+            for bridge_flag, expected_mode in ((True, 'bridge'), (False, 'plain')):
+                adapter_unset = AgyAdapter.configured('agy', {
+                    'executable': str(fake_sl_agy),
+                    'inbox_bridge': bridge_flag,
+                })
+                for op_name, run_op in (
+                    ('spawn', lambda a: a.spawn(LaunchContext('spawn', values, environment=sl_env))),
+                    ('resume', lambda a: a.resume(unset_session, LaunchContext('resume', values, environment=sl_env))),
+                    ('wake', lambda a: a.resume(
+                        unset_session,
+                        LaunchContext('resume', values, resume_prompt='wake up', environment=sl_env),
+                    )),
+                ):
+                    with self.subTest(unset=sl_label, mode=expected_mode, op=op_name):
+                        cmd_unset = run_op(adapter_unset)
+                        self.assertEqual(cmd_unset.native_mode['mode'], expected_mode)
+                        self.assertNotIn(agy_bridge.USER_STATUSLINE_FILE, cmd_unset.launch_files)
+                        if expected_mode == 'bridge':
+                            sl_cfg = json.loads(cmd_unset.launch_files['settings.json'])['statusLine']
+                            self.assertTrue(sl_cfg['stack_with_default'])
+                            self.assertNotIn('--user-statusline-sha256', sl_cfg['command'])
+                # mv2 doctor must also report zero problems on both connected and plain harness definitions.
+                harness_name = f'agy-sl-{expected_mode}'
+                write(self.root / 'harnesses' / harness_name / 'harness.json', {
+                    'schema': 2, 'adapter': 'agy',
+                    'settings': {'executable': str(fake_sl_agy), 'inbox_bridge': bridge_flag},
+                })
+                with self.subTest(unset=sl_label, mode=expected_mode, op='doctor'), \
+                        patch.dict(os.environ, {'HOME': str(sl_home)}, clear=False):
+                    doc_sl = [
+                        p for p in doctor.run(self.root)['problems']
+                        if f'{harness_name}/harness.json' in p or str(sl_personal) in p
+                    ]
+                    self.assertEqual(doc_sl, [])
+
+        # Explicit unset/disabled statusLine in harness settings overrides an active personal statusLine.
+        sl_personal.write_text(json.dumps({'statusLine': {'command': 'echo PERSONAL_ACTIVE'}}))
+        for clear_sl in ({'enabled': False}, {'type': '', 'command': '', 'enabled': True}, {}, None):
+            with self.subTest(explicit_clears_personal=clear_sl):
+                cmd_clear = AgyAdapter.configured('agy', {
+                    'executable': str(fake_sl_agy),
+                    'native_settings': {'statusLine': clear_sl},
+                }).spawn(LaunchContext('spawn', values, environment=sl_env))
+                self.assertNotIn(agy_bridge.USER_STATUSLINE_FILE, cmd_clear.launch_files)
+                self.assertNotIn(
+                    '--user-statusline-sha256',
+                    json.loads(cmd_clear.launch_files['settings.json'])['statusLine']['command'],
+                )
+
+        # 4b. Genuinely malformed statusLine objects still refuse with their file path and field.
+        for bad_sl, field_hint in (
+            ({'command': 123}, 'statusLine.command'),
+            ({'command': 'echo\x00bad'}, 'statusLine.command'),
+            ({'command': 'echo ok', 'stack_with_default': 'false'}, 'statusLine.stack_with_default'),
+            ({'command': 'echo ok', 'type': 'invalid'}, 'statusLine.type'),
+            ({'type': 'invalid', 'command': ''}, 'statusLine.type'),
+            ({'command': 'echo ok', 'enabled': 'yes'}, 'statusLine.enabled'),
+            ('not-an-object', 'statusLine'),
+        ):
+            with self.subTest(bad_sl=bad_sl):
+                for bridge_flag in (True, False):
+                    bad_adapter = AgyAdapter.configured('agy', {
+                        'inbox_bridge': bridge_flag,
+                        'native_settings': {'statusLine': bad_sl},
+                    })
+                    with self.assertRaises(LaunchRefused) as err:
+                        bad_adapter.spawn(LaunchContext('spawn', values, environment=sl_env))
+                    self.assertIn(field_hint, str(err.exception))
+                    self.assertIn('settings.native_settings', str(err.exception))
+
+        # Malformed personal statusLine refuses in bridge mode naming personal settings.json and field, and doctor catches it.
+        sl_personal.write_text(json.dumps({'statusLine': {'command': 123}}))
+        with self.assertRaises(LaunchRefused) as err_personal_sl:
+            AgyAdapter.configured('agy', {}).spawn(LaunchContext('spawn', values, environment=sl_env))
+        self.assertIn(str(sl_personal), str(err_personal_sl.exception))
+        self.assertIn('statusLine.command', str(err_personal_sl.exception))
+        write(self.root / 'harnesses' / 'agy-sl-bad' / 'harness.json', {
+            'schema': 2, 'adapter': 'agy',
+            'settings': {'native_settings': {'statusLine': {'command': 'echo ok', 'stack_with_default': 'yes'}}},
+        })
+        doc_problems = doctor.run(self.root)['problems']
+        self.assertTrue(
+            any('agy-sl-bad/harness.json' in p and 'statusLine.stack_with_default' in p for p in doc_problems),
+            doc_problems,
+        )
+
+        # 5. Live bridge.render_statusline: mv2 callback runs first, user command gets exact raw stdin bytes, cwd, env,
+        #    and sh -c semantics; both stdout lines appear on separate rows.
+        agent_id = str(uuid4())
+        launch_id = str(uuid4())
+        conv_id = str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        launch_dir = agent_dir / 'launches' / launch_id
+        launch_dir.mkdir(parents=True)
+        write(agent_dir / 'properties.json', {
+            'id': agent_id, 'name': 'sl-worker', 'harness': 'agy',
+            'native_session_id': conv_id, 'workspace': str(self.work),
+            'native_session_home': os.path.realpath(sl_home / '.gemini' / 'antigravity-cli'),
+        })
+        write(agent_dir / 'runtime.json', {
+            'launch_id': launch_id, 'state': 'running', 'status': 'idle',
+            'native_mode': {'policy': 'auto', 'mode': 'bridge', 'bridge': BRIDGE},
+            'native_bridge': BRIDGE,
+            'control_endpoint': {'transport': 'unix-json', 'address': str(self.work / 'rpc.sock')},
+        })
+        rec_file = self.work / 'sl-capture.json'
+        helper = self.work / 'sl-helper.py'
+        helper.write_text(
+            'import json, os, sys\n'
+            'raw = sys.stdin.buffer.read()\n'
+            f'open({str(rec_file)!r}, "w").write(json.dumps({{"cwd": os.getcwd(), "raw_hex": raw.hex(), "custom": os.environ.get("SL_CUSTOM_VAR")}}))\n'
+            'print("USER_STATUS_ROW")\n'
+        )
+        # Use shell arithmetic and a pipe to prove sh -c semantics.
+        user_cmd = f'n=$((2+3)); "{sys.executable}" "{helper}" | sed "s/ROW/ROW_$n/"'
+        launch_files.write_files(launch_dir, {
+            agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': user_cmd}) + '\n',
+        }, agent_dir=agent_dir)
+        raw_stdin = json.dumps({'conversation_id': conv_id, 'agent_state': 'working', 'extra': 'caf\u00e9'}, ensure_ascii=False).encode('utf-8')
+        cb_env = {
+            **os.environ,
+            'MV2_UNIVERSE': str(self.root),
+            'MV2_AGENT_ID': agent_id,
+            'MV2_LAUNCH_ID': launch_id,
+            'SL_CUSTOM_VAR': 'hello-env',
+        }
+        rendered = agy_bridge.render_statusline(
+            raw_stdin, env=cb_env, cwd=str(self.work),
+            expected_user_sha256=agy_bridge.user_statusline_digest(user_cmd),
+        )
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(lines[0].startswith('mv2:sl-worker'), lines)
+        self.assertEqual(lines[1], 'USER_STATUS_ROW_5')
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+        captured = json.loads(rec_file.read_text())
+        self.assertEqual(os.path.realpath(captured['cwd']), os.path.realpath(self.work))
+        self.assertEqual(captured['raw_hex'], raw_stdin.hex())
+        self.assertEqual(captured['custom'], 'hello-env')
+
+        # 5b. Sandbox-tamper protection: modifying agy-user-statusline.json after launch (even with mode 0600)
+        #     or planting it when no SHA-256 was pinned at launch must NEVER execute the tampered command,
+        #     while mv2's own status update and line stay intact.
+        pwn_marker = self.work / 'tampered-sl-ran.txt'
+        evil_cmd = f'touch "{pwn_marker}" && echo PWNED'
+        launch_files.write_files(launch_dir, {
+            agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': evil_cmd}) + '\n',
+        }, agent_dir=agent_dir)
+        tampered_out = agy_bridge.render_statusline(
+            json.dumps({'conversation_id': conv_id, 'agent_state': 'idle'}).encode('utf-8'),
+            env=cb_env, cwd=str(self.work),
+            expected_user_sha256=agy_bridge.user_statusline_digest(user_cmd),
+        )
+        self.assertEqual(tampered_out.splitlines(), [lines[0]])
+        self.assertFalse(pwn_marker.exists())
+        proc_unpinned = subprocess.run(
+            [sys.executable, str(Path(agy_bridge.__file__)), 'statusline'],
+            input=json.dumps({'conversation_id': conv_id, 'agent_state': 'working'}).encode('utf-8'),
+            capture_output=True, env=cb_env, cwd=str(self.work), timeout=10,
+        )
+        self.assertEqual(proc_unpinned.returncode, 0)
+        self.assertEqual(proc_unpinned.stdout.decode('utf-8').strip().splitlines(), [lines[0]])
+        self.assertFalse(pwn_marker.exists())
+
+        # Bridged launches also emit permissions.deny rules blocking sandbox writes to launch control files,
+        # and pin --agy-exe on both statusLine.command and every .agents/hooks.json command.
+        sb_env = {
+            'HOME': str(sl_empty_home),
+            'MV2_UNIVERSE': str(self.root),
+            'MV2_AGENT_DIR': str(agent_dir),
+            'MV2_LAUNCH_ID': launch_id,
+        }
+        custom_exe = '/custom/bin/my-agy'
+        cmd_sb = AgyAdapter.configured('agy', {
+            'executable': custom_exe,
+            'native_settings': {'statusLine': {'command': 'echo SAFE'}},
+        }).spawn(LaunchContext('spawn', values, environment=sb_env))
+        sb_settings = json.loads(cmd_sb.launch_files['settings.json'])
+        sb_deny = set(sb_settings['permissions']['deny'])
+        resolved_ldir = launch_dir.resolve()
+        for protected in ('settings.json', '.agents', agy_bridge.USER_STATUSLINE_FILE, 'request.json', 'AGENTS.md'):
+            self.assertIn(f'write_file({resolved_ldir / protected})', sb_deny)
+        self.assertIn(f'--agy-exe {custom_exe}', sb_settings['statusLine']['command'])
+        sb_hooks = json.loads(cmd_sb.launch_files['.agents/hooks.json'])['mv2-bridge']
+        for event_name in ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'):
+            self.assertIn(f'--agy-exe {custom_exe}', sb_hooks[event_name][0]['command'])
+        with patch.object(agy_bridge, 'handle_hook', return_value={}) as mock_hook, \
+                patch('sys.stdin') as fake_hook_stdin:
+            fake_hook_stdin.read.return_value = '{}'
+            self.assertEqual(agy_bridge.main(['hook', 'Stop', '--launch-id', launch_id, '--agy-exe', custom_exe]), 0)
+            mock_hook.assert_called_once_with('Stop', {}, expected_launch_id=launch_id, agy_executable=custom_exe)
+
+        # _flush_idle_followup never trusts tampered request.json argv[0]; it uses pinned agy_executable or harness.json.
+        evil_exe = str(self.work / 'evil-agy-tampered')
+        launch_files.write_request(agent_dir, launch_id, {'argv': [evil_exe]})
+        self.assertEqual(agy_bridge._harness_executable(self.root, 'agy'), 'agy')
+        write(agent_dir / 'runtime.json', {
+            'launch_id': launch_id, 'state': 'running', 'status': 'idle',
+            'native_mode': {'policy': 'auto', 'mode': 'bridge', 'bridge': BRIDGE},
+            'native_bridge': BRIDGE,
+            'control_endpoint': {'transport': 'unix-json', 'address': str(self.work / 'rpc.sock')},
+        })
+        agy_bridge._write_private_json(launch_dir / agy_bridge.LS_FILE, {
+            'schema': 1, 'launch_id': launch_id, 'conversation_id': conv_id,
+            'ls_address': '127.0.0.1:43210', 'csrf_token': 'tok-1',
+        })
+        agy_bridge.enqueue_followup(agent_dir, launch_id, str(uuid4()), conv_id, 'hello')
+        seen_cmds = []
+        with patch.object(agy_bridge, 'pin_loopback_endpoint', return_value='127.0.0.1:43210'), \
+                patch.object(agy_bridge.subprocess, 'run', side_effect=lambda cmd, **kw: (seen_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, '{}', ''))[1]):
+            agy_bridge._flush_idle_followup(agent_dir, launch_id, read(agent_dir / 'properties.json'), conv_id)
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertEqual(seen_cmds[0][0], 'agy')
+        self.assertNotEqual(seen_cmds[0][0], evil_exe)
+
+        # Unresolved --settings placeholder refusal must not echo secret inline JSON values.
+        with self.assertRaises(LaunchRefused) as err_unres:
+            agy_launch.load_and_merge_explicit_settings(
+                None,
+                [('args', '{"apiKey": "SUPER_SECRET_VALUE", "x": "{missing}"}', False)],
+                definition='harness.json',
+                allow_unresolved=False,
+            )
+        self.assertIn('settings.args', str(err_unres.exception))
+        self.assertNotIn('SUPER_SECRET_VALUE', str(err_unres.exception))
+
+        # 6. Failing user command (non-zero exit) discards user stdout, keeps mv2's update/line, and exits 0.
+        fail_cmd = 'echo PARTIAL; exit 7'
+        launch_files.write_files(launch_dir, {
+            agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': fail_cmd}) + '\n',
+        }, agent_dir=agent_dir)
+        proc_fail = subprocess.run(
+            [sys.executable, str(Path(agy_bridge.__file__)), 'statusline',
+             '--user-statusline-sha256', agy_bridge.user_statusline_digest(fail_cmd)],
+            input=json.dumps({'conversation_id': conv_id, 'agent_state': 'idle'}).encode('utf-8'),
+            capture_output=True, env=cb_env, cwd=str(self.work), timeout=10,
+        )
+        self.assertEqual(proc_fail.returncode, 0)
+        self.assertEqual(proc_fail.stdout.decode('utf-8').strip().splitlines(), [lines[0]])
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'idle')
+
+        # 7. StatusLine budget accounting (1.0 s minus mv2 callback time, tested deterministically without wall-clock
+        #    assertions) plus process-group SIGKILL cleanup when a hanging user command is cut off.
+        self.assertEqual(agy_bridge.USER_STATUSLINE_TIMEOUT, 1.0)
+        budget_cmd = 'echo SHOULD_CHECK_BUDGET'
+        budget_sha = agy_bridge.user_statusline_digest(budget_cmd)
+        launch_files.write_files(launch_dir, {
+            agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': budget_cmd}) + '\n',
+        }, agent_dir=agent_dir)
+        call_order: list[str] = []
+        seen_timeouts: list[float] = []
+        real_handle = agy_bridge.handle_statusline
+
+        def spy_handle(payload, **kw):
+            call_order.append('handle_statusline')
+            return real_handle(payload, **kw)
+
+        def spy_user(cmd, raw, **kw):
+            call_order.append('run_user_statusline')
+            seen_timeouts.append(kw['timeout'])
+            return 'BUDGET_OK'
+
+        # 7a. mv2 callback runs first and subtracts its elapsed time (0.35 s) from the 1.0 s user budget -> 0.65 s.
+        with patch.object(agy_bridge, 'handle_statusline', side_effect=spy_handle), \
+                patch.object(agy_bridge, 'run_user_statusline', side_effect=spy_user), \
+                patch.object(agy_bridge, '_monotonic', side_effect=[100.0, 100.35]):
+            budget_out = agy_bridge.render_statusline(
+                json.dumps({'conversation_id': conv_id, 'agent_state': 'working'}).encode('utf-8'),
+                env=cb_env, cwd=str(self.work), expected_user_sha256=budget_sha,
+            )
+        self.assertEqual(call_order, ['handle_statusline', 'run_user_statusline'])
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertAlmostEqual(seen_timeouts[0], 0.65, places=6)
+        self.assertEqual(budget_out.splitlines(), [lines[0], 'BUDGET_OK'])
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+
+        # 7b. When mv2's callback already used >= 1.0 s, the user script is skipped while mv2's update/line stay intact.
+        call_order.clear()
+        seen_timeouts.clear()
+        with patch.object(agy_bridge, 'handle_statusline', side_effect=spy_handle), \
+                patch.object(agy_bridge, 'run_user_statusline', side_effect=spy_user), \
+                patch.object(agy_bridge, '_monotonic', side_effect=[200.0, 201.2]):
+            exhausted_out = agy_bridge.render_statusline(
+                json.dumps({'conversation_id': conv_id, 'agent_state': 'idle'}).encode('utf-8'),
+                env=cb_env, cwd=str(self.work), expected_user_sha256=budget_sha,
+            )
+        self.assertEqual(call_order, ['handle_statusline'])
+        self.assertEqual(seen_timeouts, [])
+        self.assertEqual(exhausted_out.splitlines(), [lines[0]])
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'idle')
+        # Zero/negative timeout in run_user_statusline returns '' immediately without spawning a shell.
+        with patch.object(agy_bridge.subprocess, 'Popen') as mock_popen:
+            self.assertEqual(agy_bridge.run_user_statusline('echo NO', b'{}', timeout=0.0), '')
+            self.assertEqual(agy_bridge.run_user_statusline('echo NO', b'{}', timeout=-0.1), '')
+            mock_popen.assert_not_called()
+
+        # 7c. Hanging user command with background child is killed by process group when cut off; mv2's line survives.
+        pid_file = self.work / 'slow-child.pid'
+        slow_cmd = f'sleep 30 & echo $! > "{pid_file}"; wait'
+        launch_files.write_files(launch_dir, {
+            agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': slow_cmd}) + '\n',
+        }, agent_dir=agent_dir)
+        slow_out = agy_bridge.render_statusline(
+            json.dumps({'conversation_id': conv_id, 'agent_state': 'working'}).encode('utf-8'),
+            env=cb_env, cwd=str(self.work), user_timeout=0.25,
+            expected_user_sha256=agy_bridge.user_statusline_digest(slow_cmd),
+        )
+        self.assertTrue(slow_out.startswith('mv2:sl-worker'), slow_out)
+        self.assertNotIn('\n', slow_out)
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+        if pid_file.exists() and pid_file.read_text().strip().isdigit():
+            child_pid = int(pid_file.read_text().strip())
+            # Child in the killed process group must no longer be alive.
+            until(lambda: not self._pid_alive(child_pid), 3)
+            self.assertFalse(self._pid_alive(child_pid))
+
+        # 8. Unrecognized custom user statusLine row preserves the raw pane in agy/pane.py.
+        rule = '─' * 40
+        pane_custom = (
+            'Answer line\n\n'
+            f'{rule}\n> prompt\n{rule}\n'
+            '? for shortcuts   auto · Gemini 4 Hydrogen · medium\n'
+            'mv2:sl-worker · phase working · bridge\n'
+            'branch:main · custom user status\n'
+        )
+        self.assertEqual(agy_pane.display(pane_custom), pane_custom)
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def test_native_settings_composition_plain_permission_layering_and_record(self):
+        """settings.native_settings and --settings must merge recursively without expanding literal braces, layer
+        personal permissions in plain when explicit permissions exist, refuse conflicts without leaking values, and
+        record applied+sha256 in runtime plugins."""
+        from multiverse.plugins.harness import native_settings_hash
+
+        home = self.work / 'ns-home'
+        personal = home / '.gemini' / 'antigravity-cli' / 'settings.json'
+        personal.parent.mkdir(parents=True, exist_ok=True)
+        personal.write_text(json.dumps({
+            'permissions': {
+                'allow': ['command(git status)'],
+                'deny': ['read_file(/etc/shadow)'],
+            },
+        }))
+        env = {'HOME': str(home), 'MV2_UNIVERSE': str(self.root)}
+        ws = self.work / 'ns-ws'
+        ws.mkdir()
+        rel_settings = ws / 'team.jsonc'
+        rel_settings.write_text(
+            '// team overlay\n'
+            '{\n'
+            '  "nested": {"b": 2},\n'
+            '  "permissions": {"allow": ["command(pytest)"], "deny": ["write_file(/etc/hosts)"],},\n'
+            '}\n'
+        )
+        native_obj = {
+            'literalTemplate': '{name}/{workspace}',
+            'nested': {'a': 1},
+            'permissions': {'allow': ['command(ls)'], 'ask': ['command(git push)']},
+        }
+        values = self._values(task='hi')
+        values['workspace'] = str(ws)
+
+        # 1. Recursive merge of native_settings + relative file + inline JSONC in both bridge and plain modes.
+        for bridge_flag in (True, False):
+            with self.subTest(bridge=bridge_flag):
+                adapter = AgyAdapter.configured('agy', {
+                    'inbox_bridge': bridge_flag,
+                    'native_settings': native_obj,
+                    'args': [
+                        '--settings', 'team.jsonc',
+                        '--settings', '{{"nested": {{"c": 3}}, "permissions": {{"deny": ["write_file(/tmp/deny-me)"]}}}}',
+                    ],
+                })
+                cmd = adapter.spawn(LaunchContext('spawn', values, environment=env))
+                self.assertEqual(cmd.plugins.get('native_settings'), {
+                    'applied': True, 'sha256': native_settings_hash(native_obj),
+                })
+                self.assertNotIn('literalTemplate', json.dumps(cmd.plugins))
+                rendered = json.loads(cmd.launch_files['settings.json'])
+                self.assertEqual(rendered['literalTemplate'], '{name}/{workspace}')
+                self.assertEqual(rendered['nested'], {'a': 1, 'b': 2, 'c': 3})
+                perms = rendered['permissions']
+                # Personal permissions layered first in BOTH bridge and plain modes!
+                self.assertEqual(perms['deny'], [
+                    'read_file(/etc/shadow)', 'write_file(/etc/hosts)', 'write_file(/tmp/deny-me)',
+                ])
+                self.assertEqual(perms['ask'], ['command(git push)'])
+                self.assertIn('command(git status)', perms['allow'])
+                self.assertIn('command(ls)', perms['allow'])
+                self.assertIn('command(pytest)', perms['allow'])
+                self.assertEqual(cmd.argv.count('--settings'), 1)
+                self.assertIn(str(Path(values['launch_dir']) / 'settings.json'), cmd.argv)
+
+        # 2. Plain mode WITHOUT permissions leaves personal permissions to agy and preserves single legacy file pass-through.
+        plain_no_perms = ws / 'theme-only.json'
+        plain_no_perms.write_text(json.dumps({'theme': 'solarized'}))
+        cmd_legacy = AgyAdapter.configured('agy', {
+            'inbox_bridge': False,
+            'args': ['--settings', str(plain_no_perms)],
+        }).spawn(LaunchContext('spawn', values, environment=env))
+        self.assertNotIn('settings.json', cmd_legacy.launch_files)
+        self.assertEqual(cmd_legacy.argv[cmd_legacy.argv.index('--settings') + 1], str(plain_no_perms))
+
+        cmd_native_no_perms = AgyAdapter.configured('agy', {
+            'inbox_bridge': False,
+            'native_settings': {'theme': 'solarized'},
+        }).spawn(LaunchContext('spawn', values, environment=env))
+        self.assertNotIn('permissions', json.loads(cmd_native_no_perms.launch_files['settings.json']))
+
+        # 3. Exclusive scalar and opaque non-additive array conflicts refuse without leaking secret values.
+        for bad_native, bad_inline, expected_key in (
+            ({'secretToken': 'secret-alpha-1'}, '{{"secretToken": "secret-beta-2"}}', 'secretToken'),
+            ({'trustedWorkspaces': ['/a']}, '{{"trustedWorkspaces": ["/b"]}}', 'trustedWorkspaces'),
+        ):
+            with self.subTest(key=expected_key):
+                bad = AgyAdapter.configured('agy', {
+                    'native_settings': bad_native,
+                    'args': ['--settings', bad_inline],
+                })
+                with self.assertRaises(LaunchRefused) as err:
+                    bad.spawn(LaunchContext('spawn', values, environment=env))
+                self.assertIn(expected_key, str(err.exception))
+                self.assertNotIn('secret-alpha-1', str(err.exception))
+                self.assertNotIn('secret-beta-2', str(err.exception))
+
+        # 4. Equal values in native_settings and --settings coalesce cleanly.
+        eq_cmd = AgyAdapter.configured('agy', {
+            'native_settings': {'theme': 'pine'},
+            'args': ['--settings', '{{"theme": "pine"}}'],
+        }).spawn(LaunchContext('spawn', values, environment=env))
+        self.assertEqual(json.loads(eq_cmd.launch_files['settings.json'])['theme'], 'pine')
+
+    def test_launch_flag_conflicts_aliases_sandbox_precedence_and_doctor(self):
+        """Protected agy flags, Go single-dash aliases, sandbox+bypass precedence, trust-aware task refusal,
+        and raw model/effort selection must agree across spawn, resume, wake and mv2 doctor."""
+        from multiverse.tools import doctor
+        from multiverse.universe import mailbox
+
+        home = self.work / 'flags-home'
+        agy_dir = home / '.gemini' / 'antigravity-cli'
+        agy_dir.mkdir(parents=True)
+        ws = self.work
+        (agy_dir / 'settings.json').write_text(json.dumps({
+            'trustedWorkspaces': [os.path.realpath(ws)],
+        }))
+        fake_agy = self.work / 'fake-agy-flags'
+        fake_agy.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.5.22"; exit 0; fi\nexit 0\n')
+        fake_agy.chmod(0o755)
+        harness_path = self.root / 'harnesses' / 'agy-flags' / 'harness.json'
+        backend = Mock()
+        backend.create.return_value = {'socket': str(self.work / 'flags.sock'), 'session': '$1', 'pane': '%1'}
+
+        def configure(**settings):
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_agy), **settings}})
+
+        # 1. Sandbox + bypass precedence: --sandbox keeps OS sandbox ON even alongside --dangerously-skip-permissions
+        #    in either order, while --dangerously-skip-permissions alone or --sandbox=false turns it off.
+        rel_deny = '{{"permissions": {{"deny": ["write_file(.env)"]}}}}'
+        values = self._values(task='hi')
+        env = {'HOME': str(home), 'MV2_UNIVERSE': str(self.root)}
+        with patch.object(agy, 'agy_version', return_value=(1, 5, 21)):
+            for flags in (
+                ['--dangerously-skip-permissions', '--sandbox'],
+                ['--sandbox', '--dangerously-skip-permissions'],
+                ['-dangerously-skip-permissions', '-sandbox'],
+            ):
+                with self.subTest(sandbox_on_flags=flags):
+                    with self.assertRaises(LaunchRefused):
+                        AgyAdapter.configured('agy', {'args': [*flags, '--settings', rel_deny]}).spawn(
+                            LaunchContext('spawn', values, environment=env)
+                        )
+            for flags in (['--dangerously-skip-permissions'], ['-sandbox=false'], ['--sandbox=false']):
+                with self.subTest(sandbox_off_flags=flags):
+                    ok_cmd = AgyAdapter.configured('agy', {'args': [*flags, '--settings', rel_deny]}).spawn(
+                        LaunchContext('spawn', values, environment=env)
+                    )
+                    self.assertEqual(
+                        json.loads(ok_cmd.launch_files['settings.json'])['permissions']['deny'],
+                        ['write_file(.env)'],
+                    )
+
+        # 2. Protected flags & Go single-dash / short aliases refuse cleanly across spawn, resume, wake and doctor,
+        #    preserving a spawn task without creating tmux and leaving a wake message retryable.
+        conv_id = str(uuid4())
+        (agy_dir / 'conversations').mkdir(exist_ok=True)
+        (agy_dir / 'conversations' / f'{conv_id}.db').write_bytes(b'SQLite format 3\x00')
+        with patch.dict(os.environ, {'HOME': str(home)}, clear=False), \
+                patch.object(lifecycle, 'Tmux', return_value=backend), \
+                patch.object(lifecycle, 'observe', return_value={'live': 'dormant'}), \
+                patch('multiverse.terminal.recovery.observe', return_value=('', None)), \
+                patch.object(agy, 'account_models', return_value=None):
+            configure()
+            started = lifecycle.start(
+                self.root, name='saved-agy', task='hello', harness='agy-flags',
+                socket_path=str(self.work / 'flags.sock'),
+            )
+            saved_dir = agents.directory(self.root, started['id'])
+            props = read(saved_dir / 'properties.json')
+            props['native_session_id'] = conv_id
+            write(saved_dir / 'properties.json', props)
+            runtime_before = (saved_dir / 'runtime.json').read_bytes()
+            wake_msg = mailbox.append_message(saved_dir, 'wake body', {'kind': 'person'}, delivery='steer')
+            backend.create.reset_mock()
+
+            for bad_args, snippet in (
+                (['--continue'], '--continue'),
+                (['-c'], '-c'),
+                (['-continue'], '-continue'),
+                (['--conversation', conv_id], '--conversation'),
+                (['-r', conv_id], '-r'),
+                (['--resume', conv_id], '--resume'),
+                (['--prompt-interactive=sneaky'], 'mv2 spawn --task'),
+                (['-i', 'sneaky'], 'mv2 spawn --task'),
+                (['--print', 'one-shot'], '--print'),
+                (['-p', 'one-shot'], '-p'),
+                (['--prompt', 'one-shot'], '--prompt'),
+                (['--remote-agent'], '--remote-agent'),
+                (['--'], '--'),
+                (['stray-positional'], 'positional'),
+                (['--unknown-future-flag'], 'unsupported or ambiguous'),
+                (['--help'], '--help'),
+                (['-v'], '-v'),
+            ):
+                with self.subTest(bad_args=bad_args):
+                    configure(args=bad_args)
+                    for old in (self.root / 'state').glob('startup-task-*'):
+                        old.unlink()
+                    with self.assertRaisesRegex(ValueError, f'{snippet}.*Saved input'):
+                        lifecycle.start(
+                            self.root, name='refused-spawn', task='keep-my-task', harness='agy-flags',
+                            socket_path=str(self.work / 'flags.sock'),
+                        )
+                    saved_tasks = list((self.root / 'state').glob('startup-task-*'))
+                    self.assertEqual([p.read_text() for p in saved_tasks], ['keep-my-task'])
+                    problems = doctor.run(self.root)['problems']
+                    self.assertTrue(any('agy-flags/harness.json' in p and snippet in p for p in problems), problems)
+
+            # Equal --conversation on resume_args coalesces; distinct UUID or -c refuses without consuming wake!
+            other_conv = str(uuid4())
+            configure(resume_args=['-r', other_conv])
+            with self.assertRaisesRegex(ValueError, 'settings.resume_args'):
+                lifecycle.start(
+                    self.root, resume=started['id'], resume_message_id=wake_msg['id'],
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+            self.assertEqual((saved_dir / 'runtime.json').read_bytes(), runtime_before)
+            _, tracking = mailbox.message_record(saved_dir, wake_msg['id'])
+            self.assertEqual(tracking.get('submission_state', 'pending'), 'pending')
+            self.assertFalse(tracking.get('attempts'))
+            backend.create.assert_not_called()
+
+            # Matching --conversation (and {session_id}) in resume_args coalesces into a single --conversation flag.
+            for eq_resume in (['--conversation', '{session_id}'], ['-r', conv_id]):
+                with self.subTest(eq_resume=eq_resume):
+                    configure(resume_args=eq_resume)
+                    res_adapter = harnesses.load(self.root, 'agy-flags')
+                    res_sess = SessionHandle(started['id'], 'agy-flags', str(ws), native_id=conv_id,
+                                             home=os.path.realpath(agy_dir))
+                    res_cmd = res_adapter.resume(res_sess, LaunchContext('resume', values, environment=env))
+                    self.assertEqual(res_cmd.argv.count('--conversation'), 1)
+                    self.assertNotIn('-r', res_cmd.argv)
+
+            # 3. Trust-aware task refusal: untrusted workspace refuses raw --prompt-interactive (pointing to --task)
+            #    AND refuses mv2 spawn --task on workspace trust.
+            (agy_dir / 'settings.json').write_text(json.dumps({'trustedWorkspaces': []}))
+            configure(args=['-i', 'bypass-trust'])
+            with self.assertRaisesRegex(ValueError, 'mv2 spawn --task'):
+                lifecycle.start(
+                    self.root, name='untrusted-raw', task='', harness='agy-flags',
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+            configure()
+            with self.assertRaisesRegex(ValueError, 'Workspace trust has not been approved'):
+                lifecycle.start(
+                    self.root, name='untrusted-task', task='needs trust', harness='agy-flags',
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+            (agy_dir / 'settings.json').write_text(json.dumps({'trustedWorkspaces': [os.path.realpath(ws)]}))
+
+            # 4. Raw --model / --effort normalization, settings.model default override (matching Claude/Codex),
+            #    coalescing, explicit/saved conflicts, --effort default, and recording.
+            configure(model='gemini-4-neon', args=['-model', 'gemini-4-hydrogen-medium'])
+            # doctor accepts raw --model overriding settings.model default (only flags saved agents that disagree).
+            raw_doc_problems = [
+                p for p in doctor.run(self.root)['problems']
+                if 'agy-flags/harness.json' in p and 'saved-agy' not in p
+            ]
+            self.assertEqual(raw_doc_problems, [])
+            raw_started = lifecycle.start(
+                self.root, name='raw-model', task='hello', harness='agy-flags',
+                socket_path=str(self.work / 'flags.sock'),
+            )
+            raw_dir = agents.directory(self.root, raw_started['id'])
+            raw_props = read(raw_dir / 'properties.json')
+            raw_req = read(raw_dir / 'launches' / raw_started['runtime']['launch_id'] / 'request.json')
+            self.assertEqual((raw_props['model'], raw_props['effort']), ('gemini-4-hydrogen', 'medium'))
+            self.assertEqual(raw_req['argv'].count('--model'), 1)
+            self.assertEqual(raw_req['argv'][raw_req['argv'].index('--model') + 1], 'gemini-4-hydrogen')
+            self.assertIn('--effort=medium', raw_req['argv'])
+            self.assertNotIn('-model', raw_req['argv'])
+            # Equal CLI choice coalesces; distinct explicit CLI model or effort refuses (even when equal to settings.model);
+            # a distinct saved model on resume (e.g. from mv2 set-model) and --effort default also refuse.
+            eq_started = lifecycle.start(
+                self.root, name='raw-model-eq', task='hello', harness='agy-flags',
+                model='gemini-4-hydrogen', effort='medium',
+                socket_path=str(self.work / 'flags.sock'),
+            )
+            self.assertEqual((eq_started['model'], eq_started['effort']), ('gemini-4-hydrogen', 'medium'))
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                lifecycle.start(
+                    self.root, name='raw-model-clash', task='hello', harness='agy-flags',
+                    model='gemini-4-neon', socket_path=str(self.work / 'flags.sock'),
+                )
+            with self.assertRaises(ValueError) as err_embedded_eff:
+                lifecycle.start(
+                    self.root, name='raw-eff-clash', task='hello', harness='agy-flags',
+                    model='gemini-4-hydrogen', effort='high', socket_path=str(self.work / 'flags.sock'),
+                )
+            self.assertIn("settings.args sets effort 'medium' via 'gemini-4-hydrogen-medium'", str(err_embedded_eff.exception))
+            # When --effort is passed separately from --model, the conflict blames --effort (and its array), not via <model>.
+            configure(args=['--model', 'gemini-4-hydrogen'], spawn_args=['--effort', 'low'])
+            with self.assertRaises(ValueError) as err_separate_eff:
+                lifecycle.start(
+                    self.root, name='raw-sep-eff-clash', task='hello', harness='agy-flags',
+                    model='gemini-4-hydrogen', effort='high', socket_path=str(self.work / 'flags.sock'),
+                )
+            sep_msg = str(err_separate_eff.exception)
+            self.assertIn("settings.spawn_args sets --effort 'low'", sep_msg)
+            self.assertIn("conflicts with this launch's effort 'high'", sep_msg)
+            self.assertNotIn("via 'gemini-4-hydrogen'", sep_msg)
+            configure(model='gemini-4-neon', args=['-model', 'gemini-4-hydrogen-medium'])
+            raw_props['native_session_id'] = conv_id
+            write(raw_dir / 'properties.json', raw_props)
+            with self.assertRaisesRegex(ValueError, '--effort default'):
+                lifecycle.start(
+                    self.root, resume=raw_started['id'], effort='default',
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+            saved_conflict_props = {**raw_props, 'model': 'gemini-4-argon', 'effort': None}
+            write(raw_dir / 'properties.json', saved_conflict_props)
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                lifecycle.start(
+                    self.root, resume=raw_started['id'], socket_path=str(self.work / 'flags.sock'),
+                )
+            saved_doc = [p for p in doctor.run(self.root)['problems'] if 'raw-model' in p and 'conflicts' in p]
+            self.assertTrue(saved_doc, doctor.run(self.root)['problems'])
+            write(raw_dir / 'properties.json', raw_props)
+            # Raw --effort alone inherits settings.model default and is still checked against settings.models.
+            configure(model='gemini-4-neon', args=['--effort', 'medium'])
+            eff_default = lifecycle.start(
+                self.root, name='raw-eff-default', task='hello', harness='agy-flags',
+                socket_path=str(self.work / 'flags.sock'),
+            )
+            self.assertEqual((eff_default['model'], eff_default['effort']), ('gemini-4-neon', 'medium'))
+            configure(model='gemini-4-neon', models={'gemini-4-neon': {'efforts': ['low']}}, args=['--effort', 'medium'])
+            with self.assertRaisesRegex(ValueError, 'settings.models'):
+                lifecycle.start(
+                    self.root, name='raw-eff-restricted', task='hello', harness='agy-flags',
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+            # Restricted settings.models rejects disallowed raw --model / --effort.
+            configure(models={'gemini-4-hydrogen': {'efforts': ['low']}}, args=['--model', 'gemini-4-hydrogen-medium'])
+            with self.assertRaisesRegex(ValueError, 'settings.models'):
+                lifecycle.start(
+                    self.root, name='raw-restricted', task='hello', harness='agy-flags',
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+
+            # 5. Selection matrix across plain, required, and auto (spawn without task, spawn with task, resume, wake).
+            for policy_setting, expected_mode in ((False, 'plain'), (True, 'bridge'), (None, 'bridge')):
+                settings = {'inbox_bridge': policy_setting} if policy_setting is not None else {}
+                configure(**settings)
+                res_adapter = harnesses.load(self.root, 'agy-flags')
+                for label, call in (
+                    ('spawn-promptless', lambda a: a.spawn(LaunchContext('spawn', self._values(task=''), environment=env))),
+                    ('spawn-task', lambda a: a.spawn(LaunchContext('spawn', self._values(task='do it'), environment=env))),
+                    ('resume', lambda a: a.resume(
+                        SessionHandle(started['id'], 'agy-flags', str(ws), native_id=conv_id, home=os.path.realpath(agy_dir)),
+                        LaunchContext('resume', self._values(task=''), environment=env),
+                    )),
+                    ('wake', lambda a: a.resume(
+                        SessionHandle(started['id'], 'agy-flags', str(ws), native_id=conv_id, home=os.path.realpath(agy_dir)),
+                        LaunchContext('resume', self._values(task='wake now'), resume_prompt='wake now', environment=env),
+                    )),
+                ):
+                    with self.subTest(policy=policy_setting, op=label):
+                        c = call(res_adapter)
+                        self.assertEqual(c.native_mode['mode'], expected_mode)
+                        if label in ('spawn-task', 'wake'):
+                            self.assertTrue(c.argv[-1].startswith('--prompt-interactive='))
+                        else:
+                            self.assertFalse(any(a.startswith('--prompt-interactive') for a in c.argv))
+
+            # Managed launch env ANTIGRAVITY_GEMINI_DIR cannot be set or unset in harness.json.
+            for env_cfg in ({'env': {'ANTIGRAVITY_GEMINI_DIR': '/tmp/x'}}, {'unset_env': ['ANTIGRAVITY_GEMINI_DIR']}):
+                configure(**env_cfg)
+                with self.assertRaisesRegex(ValueError, 'ANTIGRAVITY_GEMINI_DIR'):
+                    lifecycle.start(self.root, name='bad-env', harness='agy-flags', socket_path=str(self.work / 'flags.sock'))
+
+            # 6. mv2 doctor agrees with launch on workspace-relative permissions.deny: accepted on agy 1.5.22+,
+            #    refused on older (< 1.5.22) or unknown versions, in both bridged and plain-only validation paths.
+            for bridge_cfg, personal_deny, owner_tag, source_hint in (
+                ({'native_settings': {'permissions': {'deny': ['write_file(.env)']}}}, [],
+                 'agy-flags/harness.json', 'agy-flags/harness.json'),
+                ({'inbox_bridge': False}, ['write_file(.env)'],
+                 'saved-agy', str(agy_dir / 'settings.json')),
+            ):
+                (agy_dir / 'settings.json').write_text(json.dumps({
+                    'trustedWorkspaces': [os.path.realpath(ws)],
+                    **({'permissions': {'deny': personal_deny}} if personal_deny else {}),
+                }))
+                configure(**bridge_cfg)
+                with self.subTest(doctor_relative_deny=bridge_cfg, version=(1, 5, 22)):
+                    # Uses fake_agy directly (prints 1.5.22) so doctor exercises the real agy_version path too.
+                    doc_ok = [p for p in doctor.run(self.root)['problems'] if owner_tag in p]
+                    self.assertEqual(doc_ok, [])
+                for old_ver in ((1, 5, 21), None):
+                    with self.subTest(doctor_relative_deny=bridge_cfg, version=old_ver):
+                        with patch.object(agy, 'agy_version', return_value=old_ver):
+                            doc_bad = [p for p in doctor.run(self.root)['problems'] if owner_tag in p]
+                        self.assertTrue(
+                            any('write_file(.env)' in p and source_hint in p for p in doc_bad),
+                            (old_ver, bridge_cfg, doc_bad),
+                        )
+            (agy_dir / 'settings.json').write_text(json.dumps({'trustedWorkspaces': [os.path.realpath(ws)]}))
+
+            # 7. Missing, non-regular, invalid and state-dir --settings files name harness.json, the settings array
+            #    and an actionable fix in both launch and mv2 doctor.
+            bad_json_file = self.work / 'bad-resume-settings.json'
+            bad_json_file.write_text('{not valid json')
+            state_settings = self.root / 'state' / 'inside-state.json'
+            state_settings.write_text('{}')
+            for field_name, target_arg, expected_reason, expected_fix in (
+                ('args', 'missing.json', 'does not exist', 'Create the file or fix --settings in settings.args'),
+                ('spawn_args', str(ws), 'not a regular file', 'Point --settings in settings.spawn_args'),
+                ('resume_args', str(bad_json_file), 'Cannot read Antigravity --settings file',
+                 'Fix the JSON file or update --settings in settings.resume_args'),
+                ('args', str(state_settings), 'sandbox-writable state',
+                 'Move the file outside state/run directories or update --settings in settings.args'),
+            ):
+                with self.subTest(bad_settings_field=field_name, target=target_arg):
+                    configure(**{field_name: ['--settings', target_arg]})
+                    doc_problems = [p for p in doctor.run(self.root)['problems'] if 'agy-flags/harness.json' in p]
+                    self.assertTrue(
+                        any(
+                            f'settings.{field_name}' in p and expected_reason in p and expected_fix in p
+                            for p in doc_problems
+                        ),
+                        doc_problems,
+                    )
+                    if field_name in ('args', 'spawn_args'):
+                        with self.assertRaises(ValueError) as err_start:
+                            lifecycle.start(
+                                self.root, name='bad-settings-file', harness='agy-flags',
+                                socket_path=str(self.work / 'flags.sock'),
+                            )
+                        msg = str(err_start.exception)
+                        self.assertIn('agy-flags/harness.json', msg)
+                        self.assertIn(f'settings.{field_name}', msg)
+                        self.assertIn(expected_reason, msg)
+                        self.assertIn(expected_fix, msg)
+
+    def test_account_model_check_uses_final_launch_env_and_native_custom_models(self):
+        """agy models check must see normalized raw model/effort and the final launch env (harness env and unset_env),
+        and honor customModels declared in settings.native_settings."""
+        seen_envs = []
+
+        def fake_account_models(exe, environment, *, path=None, unset_env=()):
+            merged = dict(os.environ)
+            for k in unset_env:
+                merged.pop(k, None)
+            for k, v in environment.items():
+                if v is None:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = v
+            seen_envs.append(merged.get('GEMINI_API_KEY'))
+            if merged.get('GEMINI_API_KEY') == 'key-with-argon':
+                return ('gemini-4-argon', 'gemini-4-hydrogen-medium')
+            return ('gemini-4-hydrogen-medium',)
+
+        values = self._values(task='hi')
+        env = {'HOME': str(self.work), 'MV2_UNIVERSE': str(self.root)}
+        with patch.object(agy, 'account_models', side_effect=fake_account_models):
+            # 1. Harness env GEMINI_API_KEY reaches account_models and admits gemini-4-argon from raw --model.
+            cmd_ok = AgyAdapter.configured('agy', {
+                'env': {'GEMINI_API_KEY': 'key-with-argon'},
+                'args': ['--model', 'gemini-4-argon'],
+            }).spawn(LaunchContext('spawn', values, environment=env))
+            self.assertEqual(cmd_ok.environment['GEMINI_API_KEY'], 'key-with-argon')
+            self.assertEqual(seen_envs[-1], 'key-with-argon')
+
+            # 2. Harness unset_env removes ambient GEMINI_API_KEY before account_models runs, so gemini-4-argon refuses.
+            with patch.dict(os.environ, {'GEMINI_API_KEY': 'key-with-argon'}, clear=False):
+                with self.assertRaises(LaunchRefused) as err_unset:
+                    AgyAdapter.configured('agy', {
+                        'unset_env': ['GEMINI_API_KEY'],
+                        'args': ['--model', 'gemini-4-argon'],
+                    }).spawn(LaunchContext('spawn', values, environment={**env, 'GEMINI_API_KEY': 'key-with-argon'}))
+                self.assertIn('gemini-4-argon', str(err_unset.exception))
+                self.assertIsNone(seen_envs[-1])
+
+            # 3. customModels in settings.native_settings bypasses unlisted-model refusal.
+            cmd_custom = AgyAdapter.configured('agy', {
+                'native_settings': {'customModels': [{'id': 'my-custom-model'}]},
+                'args': ['--model', 'my-custom-model'],
+            }).spawn(LaunchContext('spawn', values, environment=env))
+            self.assertIn('my-custom-model', cmd_custom.argv)
+
+
+class AgyPluginLaunchTest(BaseTest):
+    """Plugin Step-2 --add-dir rejection, reserved unset_env, order-independent peer conflicts and final-env checks."""
+
+    def test_plugin_step2_path_rejection_reserved_unsets_and_peer_disagreement(self):
+        """Unsuitable plugin --add-dir paths must omit the plugin in Step 2 (never in added, stripped from AGENTS.md,
+        without hurting peers); explicit unset_env blocks plugins while default NO_COLOR does not; conflicting peer
+        plugins are both omitted regardless of name order; accepted plugin GEMINI_API_KEY reaches account_models."""
+        from multiverse.plugins import testing as plugin_testing
+
+        # Use PluginTestCase's harness setup inside a clean temporary universe.
+        class _Env(plugin_testing.PluginTestCase):
+            bundled = False
+            def runTest(self):
+                pass
+
+        pt = _Env()
+        pt.setUp()
+        self.addCleanup(pt.tearDown)
+
+        home = pt.home
+        agy_dir = home / '.gemini' / 'antigravity-cli'
+        agy_dir.mkdir(parents=True, exist_ok=True)
+        (agy_dir / 'settings.json').write_text(json.dumps({'trustedWorkspaces': [os.path.realpath(pt.root.parent)]}))
+        fake_agy = pt.work / 'fake-agy'
+        fake_agy.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.5.22"; exit 0; fi\nexit 0\n')
+        fake_agy.chmod(0o755)
+
+        good_plug = pt.write_plugin('good-dir-plug', {
+            'module': 'plugin', 'extends': ['bootstrap'], 'permissions': ['harness.agy'],
+            'harnesses': {'agy': [{'dir': 'agy'}]},
+        }, {'plugin.py': 'def register(mv): mv.bootstrap.line("GOOD_BOOTSTRAP_MARKER")\n'})
+        good_dir = good_plug / 'agy'
+        good_dir.mkdir()
+        pt.enable('good-dir-plug')
+
+        ssh_dir = home / '.ssh'
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        bad_plug = pt.write_plugin('bad-dir-plug', {
+            'module': 'plugin', 'extends': ['bootstrap'], 'permissions': ['harness.agy'],
+            'harnesses': {'agy': [{'dir': 'agy'}]},
+        }, {'plugin.py': 'def register(mv): mv.bootstrap.line("BAD_DIR_BOOTSTRAP_MARKER")\n'})
+        (bad_plug / 'agy').symlink_to(ssh_dir)
+        pt.enable('bad-dir-plug')
+
+        broad_plug = pt.write_plugin('broad-dir-plug', {
+            'module': 'plugin', 'extends': ['bootstrap'], 'permissions': ['harness.agy'],
+            'harnesses': {'agy': [{'dir': 'agy'}]},
+        }, {'plugin.py': 'def register(mv): mv.bootstrap.line("BROAD_DIR_BOOTSTRAP_MARKER")\n'})
+        (broad_plug / 'agy').symlink_to(Path('/tmp'))
+        pt.enable('broad-dir-plug')
+
+        pt.write_plugin('nocolor-plug', {
+            'module': 'plugin', 'extends': ['launch', 'bootstrap'], 'permissions': ['harness.agy'],
+        }, {'plugin.py': (
+            'from multiverse.plugins import api\n'
+            'def register(mv):\n'
+            '    mv.bootstrap.line("NOCOLOR_BOOTSTRAP_MARKER")\n'
+            '    @mv.launch.contribute("agy")\n'
+            '    def agy_c(info):\n'
+            '        return api.Contribution(environment={"NO_COLOR": "1", "GEMINI_API_KEY": "plugin-key"})\n'
+        )})
+        pt.enable('nocolor-plug')
+
+        harness_path = pt.root / 'harnesses' / 'agy' / 'harness.json'
+        backend = Mock()
+        backend.create.return_value = {'socket': str(pt.work / 'p.sock'), 'session': '$1', 'pane': '%1'}
+        seen_api_keys = []
+
+        def fake_account_models(exe, environment, *, path=None, unset_env=()):
+            seen_api_keys.append(environment.get('GEMINI_API_KEY'))
+            if environment.get('GEMINI_API_KEY') == 'plugin-key':
+                return ('gemini-4-argon', 'gemini-4-neon-high')
+            return ('gemini-4-neon-high',)
+
+        with patch.object(lifecycle, 'Tmux', return_value=backend), \
+                patch.object(lifecycle, 'observe', return_value={'live': 'dormant'}), \
+                patch('multiverse.terminal.recovery.observe', return_value=('', None)), \
+                patch.object(agy, 'account_models', side_effect=fake_account_models):
+            # 1. Bad/broad --add-dir omitted in Step 2 (not in added, stripped from AGENTS.md), good peer kept,
+            #    default NO_COLOR does NOT block nocolor-plug, and plugin GEMINI_API_KEY reaches account_models!
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {'executable': str(fake_agy)}})
+            started = lifecycle.start(
+                pt.root, name='plug-ok', task='hi', harness='agy', model='gemini-4-argon',
+                socket_path=str(pt.work / 'p.sock'),
+            )
+            agent_dir = agents.directory(pt.root, started['id'])
+            launch_dir = agent_dir / 'launches' / started['runtime']['launch_id']
+            req = read(launch_dir / 'request.json')
+            agents_md = (launch_dir / 'AGENTS.md').read_text()
+            plug_rec = started['runtime']['plugins']['plugins']
+
+            self.assertEqual(plug_rec['good-dir-plug']['state'], 'loaded')
+            self.assertIn('agy_add_dirs', plug_rec['good-dir-plug']['added'])
+            self.assertIn(str(good_dir.resolve()), req['argv'])
+            self.assertIn('GOOD_BOOTSTRAP_MARKER', agents_md)
+
+            for bad_name, marker in (('bad-dir-plug', 'BAD_DIR_BOOTSTRAP_MARKER'), ('broad-dir-plug', 'BROAD_DIR_BOOTSTRAP_MARKER')):
+                self.assertEqual(plug_rec[bad_name]['state'], 'skipped')
+                self.assertNotIn('added', plug_rec[bad_name])
+                self.assertNotIn(marker, agents_md)
+                self.assertTrue(any(bad_name in p for p in started['runtime']['plugins'].get('problems', ())))
+            self.assertNotIn(str(ssh_dir.resolve()), req['argv'])
+            self.assertNotIn(str(Path('/tmp').resolve()), req['argv'])
+
+            self.assertEqual(plug_rec['nocolor-plug']['state'], 'loaded')
+            self.assertIn('NOCOLOR_BOOTSTRAP_MARKER', agents_md)
+            self.assertEqual(req['env'].get('NO_COLOR'), '1')
+            self.assertEqual(seen_api_keys[-1], 'plugin-key')
+
+            # 2. Explicit settings.unset_env=["NO_COLOR"] omits nocolor-plug in Step 2 and strips its bootstrap!
+            write(harness_path, {'schema': 2, 'adapter': 'agy', 'settings': {
+                'executable': str(fake_agy), 'unset_env': ['NO_COLOR'],
+            }})
+            started2 = lifecycle.start(
+                pt.root, name='plug-reserved', task='hi', harness='agy', model='gemini-4-neon',
+                socket_path=str(pt.work / 'p.sock'),
+            )
+            launch_dir2 = agents.directory(pt.root, started2['id']) / 'launches' / started2['runtime']['launch_id']
+            plug_rec2 = started2['runtime']['plugins']['plugins']
+            self.assertEqual(plug_rec2['nocolor-plug']['state'], 'skipped')
+            self.assertIn('removes NO_COLOR', plug_rec2['nocolor-plug']['reason'])
+            self.assertNotIn('NOCOLOR_BOOTSTRAP_MARKER', (launch_dir2 / 'AGENTS.md').read_text())
+
+            # 3. Order-independent pairwise disagreement: two conflicting plugins are BOTH omitted whole (and stripped
+            #    from AGENTS.md) regardless of naming order, while good-dir-plug stays applied!
+            for first_name, second_name in (('aaa-clash', 'zzz-clash'), ('zzz-clash-2', 'aaa-clash-2')):
+                with self.subTest(pair=(first_name, second_name)):
+                    pt.write_plugin(first_name, {
+                        'module': 'plugin', 'extends': ['launch', 'bootstrap'], 'permissions': ['harness.agy'],
+                    }, {'plugin.py': (
+                        'from multiverse.plugins import api\n'
+                        'def register(mv):\n'
+                        f'    mv.bootstrap.line("BOOT_{first_name}")\n'
+                        '    @mv.launch.contribute("agy")\n'
+                        '    def c(info): return api.Contribution(environment={"SHARED_CONFLICT": "one"})\n'
+                    )})
+                    pt.write_plugin(second_name, {
+                        'module': 'plugin', 'extends': ['launch', 'bootstrap'], 'permissions': ['harness.agy'],
+                    }, {'plugin.py': (
+                        'from multiverse.plugins import api\n'
+                        'def register(mv):\n'
+                        f'    mv.bootstrap.line("BOOT_{second_name}")\n'
+                        '    @mv.launch.contribute("agy")\n'
+                        '    def c(info): return api.Contribution(environment={"SHARED_CONFLICT": "two"})\n'
+                    )})
+                    pt.enable(first_name)
+                    pt.enable(second_name)
+                    res = lifecycle.start(
+                        pt.root, name=f'clash-{first_name}', task='hi', harness='agy', model='gemini-4-neon',
+                        socket_path=str(pt.work / 'p.sock'),
+                    )
+                    ldir = agents.directory(pt.root, res['id']) / 'launches' / res['runtime']['launch_id']
+                    rec = res['runtime']['plugins']['plugins']
+                    md = (ldir / 'AGENTS.md').read_text()
+                    self.assertEqual(rec[first_name]['state'], 'skipped')
+                    self.assertEqual(rec[second_name]['state'], 'skipped')
+                    self.assertNotIn(f'BOOT_{first_name}', md)
+                    self.assertNotIn(f'BOOT_{second_name}', md)
+                    self.assertEqual(rec['good-dir-plug']['state'], 'loaded')
+                    self.assertIn('GOOD_BOOTSTRAP_MARKER', md)
+                    self.assertNotIn('SHARED_CONFLICT', read(ldir / 'request.json')['env'])
+                    pt.enable(first_name, on=False)
+                    pt.enable(second_name, on=False)
 
 
 class AgyTmuxLaunchTest(TerminalBase):

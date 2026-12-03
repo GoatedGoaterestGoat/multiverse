@@ -19,7 +19,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Label, Static
 
 from ..display import clean
-from ..plugins import access as plugin_access, loader, packages as plugin_packages
+from ..plugins import access as plugin_access, loader, packages as plugin_packages, requirements
 from ..plugins.settings import DELETE
 from .columns import COLUMNS
 from .plugin_service import universe_name
@@ -127,6 +127,8 @@ def describe(item):
     overridden = {str(over.get("directory")) for over in item.get("overrides") or ()}
     for over in item.get("overrides") or ():
         lines.append(f"Overrides the {clean(over.get('source'))} {clean(item['name'])} plugin ({clean(over.get('directory'))})")
+    if item.get("required"):  # even when it is off: that is why no agent starts
+        lines.append("Required: no agent here starts without it")
     if item.get("description"):
         lines.append(clean(item["description"]))
     record = item.get("install")
@@ -199,7 +201,7 @@ class PluginsScreen(ModalScreen):
     def on_mount(self):
         self.service = self.service or self.app.plugin_service
         self.query_one("#plugins-table", DataTable).add_columns("Plugin", "Here", "State", "Version", "Errors")
-        self.generation, self.stamp = loader.generation(), file_stamp(self.root / "plugins.json")
+        self.generation, self.stamp = loader.generation(), self.read_stamp()
         self.secrets_stamp = self.read_secrets_stamp()
         self.load()
         self.set_interval(1.0, self.follow)
@@ -211,10 +213,14 @@ class PluginsScreen(ModalScreen):
         top, or a change it started is under way: the next tick catches up."""
         if self.busy or self.opening or self.app.screen is not self:
             return
-        stamp, secrets_stamp = file_stamp(self.root / "plugins.json"), self.read_secrets_stamp()
+        stamp, secrets_stamp = self.read_stamp(), self.read_secrets_stamp()
         if loader.generation() != self.generation or stamp != self.stamp or secrets_stamp != self.secrets_stamp:
             self.generation, self.stamp, self.secrets_stamp = loader.generation(), stamp, secrets_stamp
             self.load()
+
+    def read_stamp(self):
+        """The stamps of this universe's plugins.json and of those above, whose requirements hold here too."""
+        return tuple(file_stamp(universe / "plugins.json") for universe in requirements.chain(self.root))
 
     def read_secrets_stamp(self):
         """The secret store's stamp (a stat, never a value), or None when it can't be read."""
@@ -358,7 +364,8 @@ class PluginsScreen(ModalScreen):
         for item in self.items:
             # Text, not str: a plugin's words are never Rich markup.
             table.add_row(*(Text(cell) for cell in (
-                clean(item["name"]), "on" if item["on"] else "off", state_text(item), clean(item.get("version") or "—"),
+                clean(item["name"]), "on" if item["on"] else "off",
+                state_text(item) + (" · required" if item.get("required") else ""), clean(item.get("version") or "—"),
                 str(len(item.get("errors") or ())) if item.get("errors") else "")), key=item["name"])
         if keep and any(item["name"] == keep for item in self.items):
             table.move_cursor(row=[item["name"] for item in self.items].index(keep), animate=False)

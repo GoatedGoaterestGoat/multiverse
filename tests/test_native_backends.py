@@ -1,6 +1,8 @@
 """A non-Codex service uses the same launch, observation and recovery boundary."""
+from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 import asyncio
+import io
 import json
 from itertools import product
 from pathlib import Path
@@ -513,7 +515,16 @@ class NativeBackendTest(BaseTest):
                     attachment=AttachmentSpec(mouse=fb_attach_mouse) if fb_attach_mouse else None,
                     mouse=fb_mouse,
                 )
-                req['fallback'] = asdict(fb_spec)
+                if req_mouse is None:
+                    req['fallback'] = asdict(fb_spec)  # Compatibility with an already released runner request.
+                else:
+                    fb_spec = replace(fb_spec, environment={'MODE_LOCAL': 'plain', 'PLAIN_ONLY': 'yes'},
+                                      unset_env=('REMOVE_ON_PLAIN',))
+                    primary = CommandSpec(('bridge',), fallback=fb_spec,
+                                          environment={'MODE_LOCAL': 'bridge', 'BRIDGE_ONLY': 'yes'})
+                    common = {**req['env'], 'REMOVE_ON_BRIDGE': 'keep'}
+                    prepared = lifecycle._request(['bridge'], common, primary, None, None)
+                    req.update(env=prepared['env'], fallback=prepared['fallback'])
                 write(launch / 'request.json', req)
                 proxy = Mock()
                 proxy.protocol.bound = False
@@ -521,7 +532,8 @@ class NativeBackendTest(BaseTest):
                 process = Mock(pid=321)
                 process.poll.return_value = process.wait.return_value = 0
                 self.backend.run.reset_mock()
-                with patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
+                output = io.StringIO()
+                with redirect_stdout(output), patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
                      patch.object(rpc, 'LaunchProxy', return_value=proxy), \
                      patch.object(runner, 'process_started', return_value=None), \
                      patch.object(runner.subprocess, 'Popen', return_value=process), \
@@ -534,3 +546,14 @@ class NativeBackendTest(BaseTest):
                 else:
                     self.backend.run.assert_called_once_with(*expected_call)
                 self.assertEqual(read(launch / 'request.json')['mouse'], expected_saved)
+                self.assertIn('Starting without the live connection. Native launch relay unavailable: relay unavailable.',
+                              output.getvalue().splitlines())
+                if req_mouse is not None:
+                    selected = read(launch / 'request.json')
+                    env = selected['env']
+                    self.assertNotIn('BRIDGE_ONLY', env)
+                    self.assertEqual(env['MODE_LOCAL'], 'plain')
+                    self.assertEqual(env['PLAIN_ONLY'], 'yes')
+                    self.assertEqual(env['MV2_AGENT_ID'], common['MV2_AGENT_ID'])
+                    self.assertEqual(selected['unset_env'], ['REMOVE_ON_PLAIN'])
+                    self.assertIn('relay unavailable', selected['native_mode']['fallback_reason'])

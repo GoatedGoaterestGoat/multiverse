@@ -10,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import json
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -121,15 +122,23 @@ def catalog_entries(root):
     return result
 
 
-def bootstrap_lines(root):
+def bootstrap_lines(root, *, omit=()):
     """Lines plugins on here add to an agent's bootstrap, in plugin-name order."""
     # Registration cannot add bootstrap lines without declaring this extension point.
     if not any("bootstrap" in manifest.extends for manifest in loader.manifest_records(root)):
         return []
     lines = []
     for loaded in loader.active(root):
-        lines.extend(loaded.registrations.bootstrap)
+        if not omit or loaded.name not in omit:
+            lines.extend(loaded.registrations.bootstrap)
     return lines
+
+
+def bootstrap_fragments(root):
+    """Startup lines with their owners, for an already prepared plan and its retries."""
+    if not any("bootstrap" in manifest.extends for manifest in loader.manifest_records(root)):
+        return ()
+    return tuple((loaded.name, line) for loaded in loader.active(root) for line in loaded.registrations.bootstrap)
 
 
 def _record(root, current):
@@ -154,6 +163,7 @@ def problems(root, reserved=(), wait=None):
         if failure.get("file") and legacy.is_file() and _fingerprint(legacy) == failure.get("fingerprint"):
             found_problems.append(f"{name}: {failure['file']} could not be converted ({failure.get('reason')}); "
                                   f"it is unchanged: fix it and run mv2 plugins migrate --apply")
+    found_problems.extend(_required_problems(root))
     from . import host
     for found in entries(root):
         if found.manifest is not None and found.manifest.events:
@@ -366,6 +376,7 @@ def listing(root, wait=loader.REFRESH_WAIT):
     stopped = host.left_stopped(root)
     from . import packages
     clashing = packages.clashes([found.manifest for found in current if found.on and found.manifest is not None])
+    required = set(required_here(root)["effective"])
     result = []
     for found in current:
         manifest = found.manifest
@@ -384,6 +395,7 @@ def listing(root, wait=loader.REFRESH_WAIT):
                 "version": manifest.version if manifest else None,
                 "description": manifest.description if manifest else "",
                 "default": manifest.default if manifest and found.source == "bundled" else "off",
+                "required": found.name in required,  # no agent here starts without it (1.23)
                 "problem": problem, "errors": recent.get(found.name, []) + (
                     host.gave_up(root, found.name) if manifest is not None and manifest.events else []) + (
                     [_left_stopped(found.name, stopped[found.name])] if found.name in stopped else []),
@@ -1306,6 +1318,81 @@ def set_enabled(root, name, on, grant=None):
                     admitted=admitted if on and not preparing else None,
                     forget=name if not on and not from_agent(root) else None)
     return {"name": name, "on": bool(on), "installed": installed, "granted": grant if on else None}
+
+
+def set_required(root, name, on):
+    """Say that no agent here may start without plugin `name`, or take it back (the person only; requirements.py).
+    Returns the names this universe requires then. A plugin must be found here to be required."""
+    from . import requirements
+    root = Path(root)
+    if from_agent(root):
+        raise PluginError(f"Only the person changes which plugins are required: ask them to run mv2 plugins require "
+                          f"{name}" + ("" if on else " --off"))
+    manifests.check_name(name)
+    if on:
+        manifest = entry(root, name).manifest  # a name mistyped here would stop every agent
+        if manifest is not None and not manifest.launches("claude"):
+            raise PluginError(f"{name} adds nothing to a Claude launch, so mv2 could never prove that it is there and "
+                              f"no agent could start. Nothing was changed")
+    return requirements.change(root, name, on)
+
+
+def required_here(root):
+    """{"effective": the plugins a launch here must have, "problem": why that can't be told, or None}."""
+    from ..errors import LaunchRefused
+    from . import requirements
+    try:
+        return {"effective": list(requirements.required_for(root)), "problem": None}
+    except LaunchRefused as error:
+        return {"effective": [], "problem": str(error)}
+
+
+def why_unavailable(root, name, found=None):
+    """Why plugin `name` can't be in any launch in this universe, with the fix, or None when it may be. Runs no plugin
+    code. `found`: {name: entry}, when the caller has them."""
+    root = Path(root).resolve()
+    item = {item.name: item for item in entries(root)}.get(name) if found is None else found.get(name)
+    if item is None or item.state == "missing":
+        return "it isn't found here"
+    if not item.on:
+        return f"it is off; run mv2 -u {shlex.quote(str(root))} plugins enable {name}"
+    if item.state not in ("on", "loaded"):
+        return item.problem or f"it is {item.state}"
+    try:
+        level = loader.access_level(root, item)
+    except PluginError as error:
+        return str(error)
+    if level != "act":
+        return f"it has {level or 'no'} access here, and launches need act" + (
+            f" ({loader.raise_hint(root, name, 'act')})" if level else "")
+    return None
+
+
+def required_plugin_problems(root, names):
+    """{name: why_unavailable()} of those plugins that can't be in any launch here, for a launch refused without them."""
+    found = {item.name: item for item in entries(root)}
+    return {name: why for name in names if (why := why_unavailable(root, name, found))}
+
+
+def _required_problems(root):
+    """Why no agent can start here for a required plugin, as far as can be told without running its code."""
+    from ..errors import LaunchRefused
+    from . import requirements
+    said = [f"{path} names no universe, so it requires nothing; remove it if you don't need it"
+            for path in requirements.unknown_files()]
+    root = Path(root).resolve()
+    try:
+        required = requirements.required_by(root)
+    except LaunchRefused as error:
+        return [str(error), *said]
+    found = {item.name: item for item in entries(root)} if required else {}
+    for name, universes in sorted(required.items()):
+        why = why_unavailable(root, name, found)
+        if why is None:
+            continue
+        by = "" if root in universes else f" (by {universes[0]})"
+        said.append(f"{name} is required in {root}{by}, so no agent can start there: {why}")
+    return said
 
 
 def _own_choice(root, found):

@@ -26,14 +26,14 @@ from textual.widgets import DataTable, Footer, Input, OptionList, Static, TextAr
 from textual.css.query import NoMatches
 from textual.worker import WorkerFailed
 
-from ..display import clean, model_label, phase_label, summary_label
+from ..display import clean, launch_refusal, model_label, phase_label, summary_label
 from ..plugins import loader
 from . import columns, theme
 from .backend import LocalBackend, usage_identity, usage_key
 from .commands import AgentCommands
 from .editing import TreeEditing
 from .fleet import FleetView
-from .inspector import Inspector, plugin_outcomes
+from .inspector import Inspector, attention, plugin_outcomes
 from .panels import LocalView
 from .stale import CodeWatch
 from .plugin_service import PluginService, error_text, in_daemon, plugin_of, universe_name
@@ -860,20 +860,25 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
         if self.ready() and (row := self.visible_rows.get(self.selected_key)):
             fields = (("summary", "CURRENT WORK"), ("task", "INITIAL PROMPT"), ("phase", "REPORTED PHASE"),
                       ("live", "TERMINAL"), ("status", "HARNESS STATUS"), ("focus_line", "FOCUS"),
-                      ("launch_mode", "LAUNCH MODE"), ("fallback_reason", "FALLBACK"), ("plugin_outcomes", "PLUGINS"),
+                      ("attention", "NEEDS ATTENTION"), ("launch_refused", "LAUNCH REFUSED"),
+                      ("launch_mode", "LAUNCH MODE"),
+                      ("fallback_reason", "FALLBACK"), ("plugin_outcomes", "PLUGINS"),
                       ("reason", "OBSERVATION"), ("last_answer", "LAST ANSWER"),
                       ("usage_detail", "NATIVE SESSION USAGE"), ("universe", "UNIVERSE"), ("id", "AGENT ID")) if self.selected else (
                           ("description", "DESCRIPTION"), ("path", "CONFIGURATION & STATE"), ("total", "AGENTS INCLUDING SUBVERSES"))
             mode = (row.get("runtime") or {}).get("native_mode") if self.selected else None
+            refused = launch_refusal(row) if self.selected else None
             row = {**row, "launch_mode": f"{mode['mode']} ({mode['policy']})" if mode else "",
                    **({"phase": phase_label(row) or "—", "summary": summary_label(row) or "—"} if self.selected else {}),
                    "fallback_reason": (mode or {}).get("fallback_reason") or "",
+                   "attention": attention(row) if self.selected else "",
+                   "launch_refused": f"{refused['at']}: {refused['reason']}" if refused else "",
                    "plugin_outcomes": plugin_outcomes(row)[0] if self.selected else "",
                    # the whole outcome of the last answer sent from here, which the inspector may cut short
                    "last_answer": (self.prompt_outcomes.get(row.get("id")) or ("",))[0] if self.selected else ""}
             content = "\n\n".join(f"{label}\n{row.get(key, '—')}" for key, label in fields
-                                    if key not in ("task", "launch_mode", "fallback_reason", "plugin_outcomes",
-                                                   "last_answer")
+                                    if key not in ("task", "attention", "launch_refused", "launch_mode",
+                                                   "fallback_reason", "plugin_outcomes", "last_answer")
                                     or row.get(key))
             self.push_screen(Details(row["name"], content))
 

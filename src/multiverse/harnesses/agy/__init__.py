@@ -36,9 +36,10 @@ from uuid import uuid4
 from ...plugins import harness as plugin_harness
 from ...store import now, read, retry_missing
 from ..base import ConfiguredAdapter, PARENT_AGY
-from ..types import (AttachmentSpec, Capability, CommandSpec, LaunchRefused, NativeEndpoint, NativeResult,
-                     RestartRequired, ShellCallbackResult, normalize_session_id)
+from ..types import (AttachmentSpec, Capability, CommandSpec, LaunchCheck, LaunchRefused, NativeEndpoint,
+                     NativeResult, RestartRequired, ShellCallbackResult, normalize_session_id)
 from . import bridge as agy_bridge
+from . import launch as agy_launch
 from . import models as agy_models
 from . import pane as agy_pane
 from . import storage
@@ -103,7 +104,8 @@ _EFFORT_LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
 _MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
-def account_models(executable: str, environment: Mapping[str, str], *, path: str | None = None) -> tuple[str, ...] | None:
+def account_models(executable: str, environment: Mapping[str, str | None], *, path: str | None = None,
+                   unset_env: Sequence[str] = ()) -> tuple[str, ...] | None:
     """The model IDs `agy models` lists for the account the launch signs in as, or None when it can't tell.
 
     Listing calls no model; it takes about 2 s. One that fails (an agy that isn't signed in exits 1 at once) or
@@ -112,7 +114,15 @@ def account_models(executable: str, environment: Mapping[str, str], *, path: str
     A process reuses an answer for the same agy binary, home and API key for `ACCOUNT_MODELS_SECONDS`, so a batch of
     launches lists once, while one that runs for days (the dashboard, the plugin host) sees a changed plan.
     """
-    env = {key: value for key, value in {**os.environ, **environment}.items() if key not in PARENT_AGY}
+    merged = dict(os.environ)
+    for key in (*PARENT_AGY, *unset_env):
+        merged.pop(key, None)
+    for key, value in environment.items():
+        if value is None:
+            merged.pop(key, None)
+        elif key not in PARENT_AGY:
+            merged[key] = value
+    env = {key: value for key, value in merged.items() if isinstance(value, str)}
     agy_root = storage.agy_home(env)
     if not any((agy_root / name).exists() for name in AGY_USED_FILES):
         return None
@@ -248,13 +258,15 @@ def _bridge_command(*args: str) -> str:
     return shlex.join([sys.executable, str(Path(__file__).with_name('bridge.py')), *args])
 
 
-def _hooks_config(launch_id: str | None = None) -> str:
-    extra: tuple[str, ...] = ()
+def _hooks_config(launch_id: str | None = None, *, agy_executable: str | None = None) -> str:
+    extra: list[str] = []
     if isinstance(launch_id, str) and launch_id:
         try:
-            extra = ('--launch-id', normalize_session_id(launch_id))
+            extra.extend(('--launch-id', normalize_session_id(launch_id)))
         except ValueError:
-            extra = ()
+            pass
+    if isinstance(agy_executable, str) and agy_executable.strip() and '\0' not in agy_executable:
+        extra.extend(('--agy-exe', agy_executable))
     config = {
         'mv2-bridge': {
             'SessionStart': [
@@ -274,151 +286,8 @@ def _hooks_config(launch_id: str | None = None) -> str:
     return json.dumps(config, indent=2, ensure_ascii=False) + '\n'
 
 
-def _strip_jsonc(text: str) -> str:
-    """Strip JSONC `//` line comments, `/* ... */` block comments, and trailing commas outside strings."""
-    out = []
-    idx = 0
-    length = len(text)
-    in_string = False
-    escaped = False
-    while idx < length:
-        ch = text[idx]
-        if in_string:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            idx += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            idx += 1
-            continue
-        if ch == '/' and idx + 1 < length and text[idx + 1] == '/':
-            idx += 2
-            while idx < length and text[idx] not in ('\n', '\r'):
-                idx += 1
-            continue
-        if ch == '/' and idx + 1 < length and text[idx + 1] == '*':
-            end = text.find('*/', idx + 2)
-            if end < 0:
-                raise ValueError('Unterminated block comment in JSONC')
-            out.extend('\n' for c in text[idx:end + 2] if c == '\n')
-            idx = end + 2
-            continue
-        out.append(ch)
-        idx += 1
-    no_comments = ''.join(out)
-    cleaned = []
-    idx = 0
-    length = len(no_comments)
-    in_string = False
-    escaped = False
-    while idx < length:
-        ch = no_comments[idx]
-        if in_string:
-            cleaned.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            idx += 1
-            continue
-        if ch == '"':
-            in_string = True
-            cleaned.append(ch)
-            idx += 1
-            continue
-        if ch == ',':
-            look = idx + 1
-            while look < length and no_comments[look] in ' \t\r\n':
-                look += 1
-            if look < length and no_comments[look] in '}]':
-                idx += 1
-                continue
-        cleaned.append(ch)
-        idx += 1
-    return ''.join(cleaned)
-
-
-def _extract_user_settings(
-    argv: list[str],
-    *,
-    forbidden_roots: Sequence[Path] = (),
-    sources: dict[str, str] | None = None,
-) -> tuple[list[str], dict]:
-    """Remove any user `--settings` flag from `argv` and load its JSON/JSONC object for merging."""
-    kept = []
-    merged = {}
-    index = 0
-    while index < len(argv):
-        arg = argv[index]
-        raw_value = None
-        advance = 1
-        if arg == '--settings':
-            if index + 1 >= len(argv):
-                raise ValueError('Antigravity --settings flag requires a JSON object or file path')
-            raw_value = argv[index + 1]
-            advance = 2
-        elif arg.startswith('--settings='):
-            raw_value = arg.split('=', 1)[1]
-        if raw_value is not None:
-            if raw_value.lstrip().startswith('{'):
-                source_label = 'harness.json --settings'
-                try:
-                    loaded = json.loads(_strip_jsonc(raw_value))
-                except ValueError as error:
-                    raise ValueError(f'Invalid inline Antigravity --settings JSON: {error}') from None
-            else:
-                source_label = raw_value
-                candidate = Path(raw_value).expanduser()
-                try:
-                    resolved_candidate = candidate.resolve()
-                except (OSError, RuntimeError) as error:
-                    raise ValueError(f'Cannot resolve Antigravity --settings file {raw_value!r}: {error}') from None
-                if any(resolved_candidate == root or resolved_candidate.is_relative_to(root) for root in forbidden_roots):
-                    raise ValueError(
-                        f'Antigravity --settings file cannot live inside sandbox-writable state: {raw_value!r}'
-                    )
-                try:
-                    fd = os.open(candidate, os.O_RDONLY | os.O_NONBLOCK)
-                except FileNotFoundError:
-                    raise ValueError(f'Antigravity --settings file does not exist: {raw_value!r}') from None
-                except OSError as error:
-                    raise ValueError(f'Cannot read Antigravity --settings file {raw_value!r}: {error}') from None
-                try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        raise ValueError(f'Antigravity --settings path is not a regular file: {raw_value!r}')
-                    os.set_blocking(fd, True)
-                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
-                        fd = -1
-                        loaded = json.loads(_strip_jsonc(handle.read()))
-                except ValueError as error:
-                    if str(error).startswith('Antigravity --settings'):
-                        raise
-                    raise ValueError(f'Cannot read Antigravity --settings file {raw_value!r}: {error}') from None
-                except OSError as error:
-                    raise ValueError(f'Cannot read Antigravity --settings file {raw_value!r}: {error}') from None
-                finally:
-                    if fd >= 0:
-                        os.close(fd)
-            if not isinstance(loaded, dict):
-                raise ValueError(f'Antigravity --settings {raw_value!r} must be a JSON object')
-            if sources is not None:
-                for key in loaded:
-                    sources[key] = source_label
-            merged.update(loaded)
-            index += advance
-            continue
-        kept.append(arg)
-        index += 1
-    return kept, merged
+_strip_jsonc = agy_launch.strip_jsonc
+_sandbox_enabled_for_argv = agy_launch.sandbox_enabled_for_argv
 
 
 _BROAD_READ_ROOTS = frozenset((
@@ -546,30 +415,6 @@ def _is_valid_relative_sandbox_deny_path(path_str: str, workspace: Path | None) 
         except OSError:
             return False
     return True
-
-
-def _sandbox_enabled_for_argv(argv: Sequence[str]) -> bool:
-    """True unless CLI argv disables Antigravity 1.5.16's OS sandbox (`--dangerously-skip-permissions` or `--sandbox=false`).
-
-    Live probes on agy 1.5.16 show exebox runs by default (even with no `--sandbox` flag and even when
-    settings.json sets `sandbox: false` or `sandbox: {"enabled": false}`); only CLI flags turn exebox off.
-    """
-    enabled = True
-    for arg in argv[1:]:
-        if arg == '--dangerously-skip-permissions':
-            return False
-        if arg.startswith('--dangerously-skip-permissions='):
-            if arg.split('=', 1)[1].strip().lower() in ('1', 't', 'true'):
-                return False
-        elif arg == '--sandbox':
-            enabled = True
-        elif arg.startswith('--sandbox='):
-            val = arg.split('=', 1)[1].strip().lower()
-            if val in ('0', 'f', 'false'):
-                enabled = False
-            elif val in ('1', 't', 'true'):
-                enabled = True
-    return enabled
 
 
 def _prepare_permission_rule(
@@ -1115,6 +960,42 @@ def _sandbox_allow_rules(environment: Mapping[str, str] | None) -> tuple[str, ..
     return tuple(final_rules)
 
 
+def _sandbox_deny_rules(environment: Mapping[str, str] | None) -> tuple[str, ...]:
+    """Deny writes to this launch's immutable control files inside the writable launch folder."""
+    if not environment:
+        return ()
+    home_raw = environment.get('HOME')
+    home_dir = Path(home_raw).resolve() if isinstance(home_raw, str) and home_raw and os.path.isabs(home_raw) else None
+    mv2_universe = environment.get('MV2_UNIVERSE')
+    agent_dir_raw = environment.get('MV2_AGENT_DIR')
+    launch_id_raw = environment.get('MV2_LAUNCH_ID')
+    if not (isinstance(mv2_universe, str) and mv2_universe and os.path.isabs(mv2_universe)
+            and isinstance(agent_dir_raw, str) and agent_dir_raw and os.path.isabs(agent_dir_raw)
+            and isinstance(launch_id_raw, str) and launch_id_raw
+            and '/' not in launch_id_raw and '\\' not in launch_id_raw and launch_id_raw not in ('.', '..')):
+        return ()
+    try:
+        root = Path(mv2_universe).resolve()
+        state_root = root / 'state'
+        if state_root.is_symlink():
+            return ()
+        state_resolved = state_root.resolve()
+        if not state_resolved.is_relative_to(root) or _is_sensitive_path(state_resolved, home_dir):
+            return ()
+        launch_path = (Path(agent_dir_raw) / 'launches' / launch_id_raw).resolve()
+    except (OSError, RuntimeError):
+        return ()
+    if not launch_path.is_relative_to(state_resolved) or _is_sensitive_path(launch_path, home_dir):
+        return ()
+    return (
+        f'write_file({launch_path / "settings.json"})',
+        f'write_file({launch_path / ".agents"})',
+        f'write_file({launch_path / agy_bridge.USER_STATUSLINE_FILE})',
+        f'write_file({launch_path / "request.json"})',
+        f'write_file({launch_path / "AGENTS.md"})',
+    )
+
+
 def _load_personal_settings(environment: Mapping[str, str] | None) -> dict:
     """Read `~/.gemini/antigravity-cli/settings.json` read-only: `{}` when absent, `ValueError` when unreadable."""
     path = storage.agy_home(environment) / 'settings.json'
@@ -1146,10 +1027,8 @@ def _load_personal_settings(environment: Mapping[str, str] | None) -> dict:
     return loaded
 
 
-def _load_personal_permissions(environment: Mapping[str, str] | None) -> dict:
-    """Read personal `permissions` from `~/.gemini/antigravity-cli/settings.json` read-only so `--settings` preserves them."""
-    path = storage.agy_home(environment) / 'settings.json'
-    loaded = _load_personal_settings(environment)
+def _extract_personal_permissions(loaded: Mapping[str, object], path: Path) -> dict:
+    """Extract and validate `permissions` from already-loaded personal settings."""
     raw_perms = loaded.get('permissions')
     if raw_perms is None:
         return {}
@@ -1166,6 +1045,12 @@ def _load_personal_permissions(environment: Mapping[str, str] | None) -> dict:
         else:
             perms[key] = value
     return perms
+
+
+def _load_personal_permissions(environment: Mapping[str, str] | None) -> dict:
+    """Read personal `permissions` from `~/.gemini/antigravity-cli/settings.json` read-only so `--settings` preserves them."""
+    path = storage.agy_home(environment) / 'settings.json'
+    return _extract_personal_permissions(_load_personal_settings(environment), path)
 
 
 def _process_derived_rule(
@@ -1210,7 +1095,7 @@ def _format_permission_refusal(
             )
         else:
             deny_part = (
-                f'Antigravity 1.5.16 needs an absolute path with no glob{tilde_hint} for permissions.deny '
+                f'This Antigravity version needs an absolute path with no glob{tilde_hint} for permissions.deny '
                 '(its OS sandbox rejects non-absolute or globbed deny rules and fails every sandboxed command)'
             )
         lead = f'{deny_part} and a non-glob path for permissions.ask' if has_ask else deny_part
@@ -1340,9 +1225,12 @@ def _validate_plain_permissions(
     sandbox_on: bool,
     personal_source: str,
     override_source: str,
+    rule_sources: Mapping[str, Mapping[str, str]] | None = None,
     relative_deny_ok: bool = False,
 ) -> None:
     """Refuse launch-only (`plain`) launches when personal or harness `--settings` deny/ask rules would cripple or fail."""
+    if override is not None and not isinstance(override, Mapping):
+        raise LaunchRefused(f'{override_source}: Antigravity settings "permissions" must be a JSON object')
     refused: list[tuple[str, str, str]] = []
     for key in ('deny', 'ask'):
         value = personal.get(key) if isinstance(personal, Mapping) else None
@@ -1357,13 +1245,20 @@ def _validate_plain_permissions(
                         relative_deny_ok=relative_deny_ok,
                     )
     if isinstance(override, Mapping):
+        for key in ('allow', 'ask', 'deny'):
+            value = override.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise LaunchRefused(f'{override_source}: Antigravity settings "permissions.{key}" must be a list of strings')
         for key in ('deny', 'ask'):
             value = override.get(key)
             if isinstance(value, list):
+                key_sources = rule_sources.get(key, {}) if rule_sources else {}
                 for item in value:
                     if isinstance(item, str):
                         _process_person_rule(
-                            item, key, home_dir, source=override_source, from_personal=False,
+                            item, key, home_dir, source=key_sources.get(item, override_source), from_personal=False,
                             workspace=workspace, dropped=None, invalid=None,
                             ignored_personal=None, refused=refused, extra_sensitive=None,
                             sandbox_on=sandbox_on, expand_tilde=False,
@@ -1383,23 +1278,26 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                        sandbox_on: bool = True,
                        personal_source: str = '~/.gemini/antigravity-cli/settings.json',
                        override_source: str = 'harness.json --settings',
+                       rule_sources: Mapping[str, Mapping[str, str]] | None = None,
                        extra_sensitive: Sequence[Path] | None = None,
+                       expand_tilde: bool = True,
                        relative_deny_ok: bool = False) -> dict | None:
-    """Layer personal, harness `--settings`, and mv2 `allow_rules` with Antigravity sandbox safety.
+    """Layer personal, harness settings, and mv2 `allow_rules` with Antigravity sandbox safety.
 
-    Every rule expands leading `~` / `~/` against `home_dir` before exclusion checks run.
+    When `expand_tilde` is True (materialized launch `settings.json`), every rule expands leading `~` / `~/` against
+    `home_dir` before exclusion checks run.
     - `allow`: protected credential paths go to `dropped`; unsupported/malformed allow rules go to `invalid`.
     - `deny`: when `sandbox_on` is True, globbed, unexpandable, symlink or malformed deny rules (and non-absolute
       deny rules when `not relative_deny_ok`, i.e. agy < 1.5.22 or unknown version) raise `LaunchRefused` naming each
       rule and source file; when `sandbox_on` is False (`--dangerously-skip-permissions` / `--sandbox=false`), absolute
       and workspace-relative non-glob deny rules stay enforced while globbed/unexpandable rules are left out with a
-      notice for personal settings and raise `LaunchRefused` for harness `--settings`.
+      notice for personal settings and raise `LaunchRefused` for harness settings.
     - `ask`: absolute and workspace-relative non-glob rules stay enforced; globs, unexpandable paths and malformed
       rules are left out with a notice when from personal settings (plain agy ignores them) and raise
-      `LaunchRefused` when passed through harness `--settings`.
+      `LaunchRefused` when passed through harness settings.
     """
     if override is not None and not isinstance(override, dict):
-        raise ValueError('Antigravity settings "permissions" must be a JSON object')
+        raise LaunchRefused(f'{override_source}: Antigravity settings "permissions" must be a JSON object')
     if not personal and override is None and not allow_rules:
         return None
     perms: dict[str, object] = {}
@@ -1412,7 +1310,7 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                     item, key, home_dir, source=personal_source, from_personal=True,
                     workspace=workspace, dropped=dropped, invalid=invalid,
                     ignored_personal=ignored_personal, refused=refused, extra_sensitive=extra_sensitive,
-                    sandbox_on=sandbox_on, expand_tilde=True, relative_deny_ok=relative_deny_ok,
+                    sandbox_on=sandbox_on, expand_tilde=expand_tilde, relative_deny_ok=relative_deny_ok,
                 )
                 if cleaned is not None and cleaned not in kept:
                     kept.append(cleaned)
@@ -1427,14 +1325,17 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                 if value is None:
                     continue
                 if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-                    raise ValueError(f'Antigravity settings "permissions.{key}" must be a list of strings')
+                    raise LaunchRefused(
+                        f'{override_source}: Antigravity settings "permissions.{key}" must be a list of strings'
+                    )
                 existing = list(perms.get(key) or ())
+                key_sources = rule_sources.get(key, {}) if rule_sources else {}
                 for item in value:
                     cleaned = _process_person_rule(
-                        item, key, home_dir, source=override_source, from_personal=False,
+                        item, key, home_dir, source=key_sources.get(item, override_source), from_personal=False,
                         workspace=workspace, dropped=dropped, invalid=invalid,
                         ignored_personal=ignored_personal, refused=refused, extra_sensitive=extra_sensitive,
-                        sandbox_on=sandbox_on, expand_tilde=True, relative_deny_ok=relative_deny_ok,
+                        sandbox_on=sandbox_on, expand_tilde=expand_tilde, relative_deny_ok=relative_deny_ok,
                     )
                     if cleaned is not None and cleaned not in existing:
                         existing.append(cleaned)
@@ -1443,7 +1344,7 @@ def _merge_permissions(personal: Mapping[str, object], override: object, allow_r
                 perms[key] = value
     if refused:
         raise LaunchRefused(_format_permission_refusal(
-            refused, sandbox_on=sandbox_on, expand_tilde=True, relative_deny_ok=relative_deny_ok,
+            refused, sandbox_on=sandbox_on, expand_tilde=expand_tilde, relative_deny_ok=relative_deny_ok,
         ))
     if allow_rules:
         allow = list(perms.get('allow') or ())
@@ -1464,24 +1365,193 @@ def _settings_config(base: dict, allow_rules: Sequence[str] = (),
                      sandbox_on: bool = True,
                      personal_source: str = '~/.gemini/antigravity-cli/settings.json',
                      override_source: str = 'harness.json --settings',
+                     rule_sources: Mapping[str, Mapping[str, str]] | None = None,
+                     statusline_stack_with_default: bool = True,
+                     user_statusline_sha256: str | None = None,
+                     agy_executable: str | None = None,
+                     deny_rules: Sequence[str] = (),
                      extra_sensitive: Sequence[Path] | None = None,
                      relative_deny_ok: bool = False) -> str:
     merged = dict(base)
+    sl_args: list[str] = ['statusline']
+    if isinstance(agy_executable, str) and agy_executable.strip() and '\0' not in agy_executable:
+        sl_args.extend(('--agy-exe', agy_executable))
+    if isinstance(user_statusline_sha256, str) and user_statusline_sha256:
+        sl_args.extend(('--user-statusline-sha256', user_statusline_sha256))
     merged['statusLine'] = {
         'type': 'command',
-        'command': _bridge_command('statusline'),
-        'stack_with_default': True,
+        'command': _bridge_command(*sl_args),
+        'stack_with_default': statusline_stack_with_default,
     }
     perms = _merge_permissions(
         personal_permissions or {}, merged.get('permissions'), allow_rules,
         home_dir=home_dir, workspace=workspace, dropped=dropped, invalid=invalid,
         ignored_personal=ignored_personal, sandbox_on=sandbox_on,
         personal_source=personal_source, override_source=override_source,
-        extra_sensitive=extra_sensitive, relative_deny_ok=relative_deny_ok,
+        rule_sources=rule_sources, extra_sensitive=extra_sensitive, relative_deny_ok=relative_deny_ok,
     )
+    if deny_rules:
+        if perms is None:
+            perms = {}
+        deny = list(perms.get('deny') or ())
+        for rule in deny_rules:
+            if rule not in deny:
+                deny.append(rule)
+        perms['deny'] = deny
     if perms is not None:
         merged['permissions'] = perms
     return json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
+
+
+def _permission_notices(
+    dropped_rules: Sequence[str],
+    invalid_rules: Sequence[str],
+    ignored_personal: Sequence[tuple[str, str]],
+    personal_settings_source: str,
+) -> list[str]:
+    notices: list[str] = []
+    if dropped_rules:
+        unique_dropped = list(dict.fromkeys(dropped_rules))
+        label = 'rule' if len(unique_dropped) == 1 else 'rules'
+        notices.append(
+            f'Dropped excluded permissions.allow {label} covering protected credential paths: '
+            f'{", ".join(unique_dropped)}.'
+        )
+    if invalid_rules:
+        unique_invalid = [rule if rule.strip() else repr(rule) for rule in dict.fromkeys(invalid_rules)]
+        label = 'rule' if len(unique_invalid) == 1 else 'rules'
+        notices.append(
+            f'Dropped unsupported permissions.allow {label} (Antigravity file allow rules require absolute '
+            f'paths or ~/ without globs): {", ".join(unique_invalid)}.'
+        )
+    if ignored_personal:
+        for bucket in ('permissions.deny', 'permissions.ask'):
+            bucket_rules = [
+                rule if rule.strip() else repr(rule)
+                for b, rule in dict.fromkeys(ignored_personal) if b == bucket
+            ]
+            if not bucket_rules:
+                continue
+            label = 'rule' if len(bucket_rules) == 1 else 'rules'
+            notices.append(
+                f'Left out unsupported personal {bucket} {label} from {personal_settings_source} '
+                f'(Antigravity ignores globs, unexpandable paths and malformed rules here): '
+                f'{", ".join(bucket_rules)}.'
+            )
+    return notices
+
+
+def _safe_str_env(environment: Mapping[str, object] | None) -> dict[str, str]:
+    if not isinstance(environment, Mapping):
+        return {}
+    return {k: v for k, v in environment.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _safe_home_dir(environment: Mapping[str, object] | None) -> Path | None:
+    if not isinstance(environment, Mapping):
+        return None
+    home_raw = environment.get('HOME')
+    if isinstance(home_raw, str) and home_raw and os.path.isabs(home_raw):
+        try:
+            return Path(home_raw).resolve()
+        except (OSError, RuntimeError):
+            return None
+    return None
+
+
+def _forbidden_settings_roots(
+    environment: Mapping[str, object] | None,
+    home_dir: Path | None,
+    *,
+    definition: str | Path | None = None,
+) -> tuple[Path, ...]:
+    roots: list[Path] = []
+    uni_candidates: list[Path] = []
+    if isinstance(environment, Mapping):
+        raw_uni = environment.get('MV2_UNIVERSE')
+        if isinstance(raw_uni, str) and raw_uni and os.path.isabs(raw_uni):
+            try:
+                uni_candidates.append(Path(raw_uni).resolve())
+            except (OSError, RuntimeError):
+                pass
+        raw_run = environment.get('MV2_RUN_DIR')
+        if isinstance(raw_run, str) and raw_run and os.path.isabs(raw_run):
+            try:
+                roots.append(Path(raw_run).resolve())
+            except (OSError, RuntimeError):
+                pass
+    if definition:
+        try:
+            def_path = Path(definition)
+            if def_path.is_absolute():
+                for parent in def_path.resolve().parents:
+                    if (parent / 'universe.json').is_file():
+                        uni_candidates.append(parent)
+                        break
+        except (OSError, RuntimeError):
+            pass
+    for uni_root in uni_candidates:
+        roots.append(uni_root / 'state')
+        top = uni_root
+        while top.parent.name == 'subverses' and (top.parent.parent / 'universe.json').is_file():
+            top = top.parent.parent
+        if top != uni_root:
+            roots.append(top / 'state')
+    if home_dir is not None:
+        roots.append(home_dir / '.multiverse' / 'run')
+        roots.append(home_dir / '.multiverse' / 'tmux-servers')
+    return tuple(dict.fromkeys(roots))
+
+
+def _agy_plugin_dir_problem(
+    directory: object,
+    home_dir: Path | None,
+    *,
+    extra_sensitive: Sequence[Path] | None,
+) -> tuple[str | None, str | None]:
+    """Validate one plugin `harnesses.agy` directory; returns `(expanded_abs_path, None)` or `(None, reason)`."""
+    if not isinstance(directory, str) or not directory.strip() or '\0' in directory or '\n' in directory or '\r' in directory:
+        return None, 'its Antigravity --add-dir path must be a nonempty single-line string'
+    expanded = _expand_tilde_path(directory, home_dir)
+    if expanded is None or not os.path.isabs(expanded):
+        return None, f'its Antigravity --add-dir path {directory!r} must be an absolute path'
+    try:
+        resolved = Path(expanded).resolve()
+    except (OSError, RuntimeError):
+        return None, f'its Antigravity --add-dir path {directory!r} could not be resolved'
+    if _is_sensitive_path(resolved, home_dir, extra_sensitive=extra_sensitive):
+        return None, f'its Antigravity --add-dir path {directory!r} touches a protected credential or home root'
+    if resolved in _BROAD_READ_ROOTS:
+        return None, f'its Antigravity --add-dir path {directory!r} is too broad a filesystem root'
+    return expanded, None
+
+
+class _AgyLaunchChecks(plugin_harness.LaunchChecks):
+    """Step-2 plugin checks for Antigravity launches: reserved harness unsets and `--add-dir` path safety."""
+
+    def __init__(
+        self,
+        *,
+        home_dir: Path | None,
+        extra_sensitive: Sequence[Path] | None,
+        reserved: frozenset[str],
+    ):
+        self.home_dir = home_dir
+        self.extra_sensitive = extra_sensitive
+        self.reserved = reserved
+
+    def check(self, offer):
+        if not offer.agy_add_dirs:
+            return offer
+        expanded: list[str] = []
+        for directory in offer.agy_add_dirs:
+            clean, reason = _agy_plugin_dir_problem(
+                directory, self.home_dir, extra_sensitive=self.extra_sensitive,
+            )
+            if reason is not None:
+                raise plugin_harness.Omit(reason)
+            expanded.append(clean)
+        return replace(offer, agy_add_dirs=tuple(expanded))
 
 
 def _nonempty_tail(text: str, limit: int) -> list[str]:
@@ -1552,9 +1622,12 @@ class AgyAdapter(ConfiguredAdapter):
     delivery_attempt_ids = False
     package = Path(__file__).parent
     supports_bridge = True
+    supports_native_settings = True
+    plans_bootstrap = True
     family = 'agy'
     bridge_policy = 'auto'
     storage_env = ()
+    managed_launch_environment = ('ANTIGRAVITY_GEMINI_DIR',)
     # `--effort LEVEL`: Antigravity's own flag for the current session only; never edits settings.json.
     supports_launch_effort = True
 
@@ -1565,12 +1638,125 @@ class AgyAdapter(ConfiguredAdapter):
         adapter.bridge_policy = 'auto' if raw is None else 'required' if raw is True else 'plain'
         return adapter
 
+    def select_launch_options(self, check: LaunchCheck, *, explicit_model=None, explicit_effort=None):
+        """Normalize and check raw `--model` / `--effort` flags before validation, rendering and recording."""
+        asked_effort = None if explicit_effort == 'default' else (
+            explicit_effort if explicit_effort is not None else check.effort
+        )
+        parsed = agy_launch.parse_explicit_arguments(
+            self.launch_arguments(check.mode),
+            mode=check.mode,
+            definition=str(check.definition),
+            values=check.values,
+            workspace=check.workspace,
+            session_id=check.session.native_id if check.session else None,
+            requested_model=explicit_model,
+            requested_effort=asked_effort,
+            explicit_effort=explicit_effort,
+            default_model=check.model,
+            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
+        )
+        return parsed.model, parsed.effort
+
+    def validate_launch(self, check: LaunchCheck):
+        """Read-only preflight shared by launch preparation and `mv2 doctor`."""
+        definition = str(check.definition)
+        parsed = agy_launch.parse_explicit_arguments(
+            self.launch_arguments(check.mode),
+            mode=check.mode,
+            definition=definition,
+            values=check.values,
+            workspace=check.workspace,
+            session_id=check.session.native_id if check.session else None,
+            requested_model=check.model,
+            requested_effort=check.effort,
+            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
+        )
+        str_env = _safe_str_env(check.environment)
+        home_dir = _safe_home_dir(str_env)
+        forbidden_roots = _forbidden_settings_roots(str_env, home_dir, definition=check.definition)
+        extra_sensitive = _extra_sensitive_paths(str_env)
+        merged = agy_launch.load_and_merge_explicit_settings(
+            getattr(self, 'native_settings', None),
+            parsed.settings_operands,
+            definition=definition,
+            workspace=check.workspace,
+            home_dir=home_dir,
+            forbidden_roots=forbidden_roots,
+            allow_unresolved=True,
+        )
+        if 'statusLine' in merged.settings:
+            sl_source = merged.sources.get('statusLine', f'{definition}: settings.native_settings')
+            agy_launch.validate_statusline(merged.settings['statusLine'], source=sl_source)
+
+        policy = self.bridge_policy
+        exe = self.launch_arguments(check.mode).recipe[0]
+        exe_path = str_env.get('PATH')
+        problem = None if policy == 'plain' else bridge_problem(exe, path=exe_path)
+        if problem is not None and policy == 'required':
+            raise LaunchRefused(problem)
+        bridge = policy != 'plain' and problem is None
+
+        personal_path = storage.agy_home(str_env) / 'settings.json'
+        personal_source = str(personal_path)
+        personal_settings: dict = {}
+        personal_permissions: dict = {}
+        try:
+            personal_settings = _load_personal_settings(str_env)
+            personal_permissions = _extract_personal_permissions(personal_settings, personal_path)
+        except ValueError as error:
+            if bridge and policy == 'required':
+                raise LaunchRefused(str(error)) from None
+            if bridge:
+                bridge = False
+            personal_settings = {}
+            personal_permissions = {}
+
+        if bridge and 'statusLine' not in merged.settings and 'statusLine' in personal_settings:
+            agy_launch.validate_statusline(personal_settings['statusLine'], source=personal_source)
+
+        override_source = merged.sources.get('permissions', f'{definition}: settings.native_settings')
+        workspace_root = Path(check.workspace) if check.workspace else None
+        has_deny = bool(
+            (isinstance(personal_permissions, Mapping) and personal_permissions.get('deny'))
+            or (isinstance(merged.settings.get('permissions'), Mapping) and merged.settings['permissions'].get('deny'))
+        )
+        cli_version = agy_version(exe, path=exe_path) if (parsed.sandbox_on and has_deny) else None
+        relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
+        if bridge or 'permissions' in merged.settings:
+            _merge_permissions(
+                personal_permissions, merged.settings.get('permissions'), (),
+                home_dir=home_dir, workspace=workspace_root,
+                sandbox_on=parsed.sandbox_on,
+                personal_source=personal_source,
+                override_source=override_source,
+                rule_sources=merged.permission_rule_sources,
+                extra_sensitive=extra_sensitive,
+                expand_tilde=True,
+                relative_deny_ok=relative_deny_ok,
+            )
+        else:
+            _validate_plain_permissions(
+                personal_permissions, None,
+                home_dir=home_dir, workspace=workspace_root,
+                sandbox_on=parsed.sandbox_on,
+                personal_source=personal_source,
+                override_source=override_source,
+                relative_deny_ok=relative_deny_ok,
+            )
+
     def spawn(self, context):
-        command = super().spawn(context)
-        return self._finalize(command, context, has_prompt=bool(context.values.get('task')))
+        spawn_ctx = replace(context, mode='spawn')
+        return self._finalize(spawn_ctx, has_prompt=bool(spawn_ctx.values.get('task')))
 
     def resume(self, session, context):
-        command = super().resume(session, context)
+        if 'resume' not in self.spec:
+            raise ValueError('Harness does not support resume')
+        if session.harness != self.name:
+            raise ValueError('Resume session belongs to a different harness')
+        if not session.native_id:
+            raise ValueError('No native session ID recorded. Bind the exact native session ID with '
+                             '`mv2 session-bind --agent AGENT --session-id UUID` before resuming; no fallback is used.')
         native_id = normalize_session_id(session.native_id)
         home = (session.home if isinstance(session.home, str) and os.path.isabs(session.home)
                 else str(storage.agy_home(context.environment)))
@@ -1584,17 +1770,32 @@ class AgyAdapter(ConfiguredAdapter):
             raise ValueError(
                 f'Cannot read Antigravity storage under {home}; restore read access before resuming'
             )
-        return self._finalize(command, context, has_prompt=context.resume_prompt is not None)
+        values = {**context.values, 'agent_id': session.agent_id,
+                  'session_id': native_id, 'session_file': session.session_file or '',
+                  'workspace': session.workspace}
+        resume_ctx = replace(context, mode='resume', values=values)
+        return self._finalize(resume_ctx, has_prompt=resume_ctx.resume_prompt is not None, session=session)
 
-    def _account_model_problem(self, argv, context, environment, path) -> str | None:
+    def _account_model_problem(
+        self,
+        model: str | None,
+        effort: str | None,
+        executable: str,
+        context,
+        environment: Mapping[str, str | None],
+        path: str | None,
+        *,
+        personal_settings: Mapping[str, object] | None,
+        explicit_settings: Mapping[str, object],
+    ) -> str | None:
         """Refuse a model this account's agy doesn't list, unless `customModels` in its settings may define it."""
-        model = context.model.strip() if isinstance(context.model, str) and context.model.strip() else None
-        if model is None:
+        selected = model.strip() if isinstance(model, str) and model.strip() else None
+        if selected is None:
             return None
-        ids = account_models(argv[0], environment, path=path)
+        ids = account_models(executable, environment, path=path)
         if ids is None:
             return None
-        problem = account_model_problem(model, getattr(context, 'effort', None) or None, ids)
+        problem = account_model_problem(selected, effort or None, ids)
         if problem is None:
             return None
         if context.mode == 'resume':
@@ -1602,17 +1803,38 @@ class AgyAdapter(ConfiguredAdapter):
             problem += f' Give it one with mv2 set-model {name} --model MODEL (and --effort), then try again.'
         else:
             problem += ' Pick one with --model (and --effort).'
-        try:
-            personal = _load_personal_settings(environment)
-            _, launch_settings = _extract_user_settings(list(argv))
-        except ValueError:
+        if personal_settings is None:
             return None
-        if 'customModels' in personal or 'customModels' in launch_settings:
+        if 'customModels' in personal_settings or 'customModels' in explicit_settings:
             return None
         return problem
 
-    def _finalize(self, command: CommandSpec, context, *, has_prompt: bool) -> CommandSpec:
-        argv = list(command.argv)
+    def _finalize(self, context, *, has_prompt: bool, session=None) -> CommandSpec:
+        definition = str(context.check.definition) if context.check is not None else 'harness.json'
+        raw_workspace = context.values.get('workspace')
+        workspace_root = None
+        if isinstance(raw_workspace, str) and raw_workspace and os.path.isabs(raw_workspace):
+            try:
+                workspace_root = Path(raw_workspace).resolve()
+            except (OSError, RuntimeError):
+                workspace_root = None
+
+        parsed = agy_launch.parse_explicit_arguments(
+            self.launch_arguments(context.mode),
+            mode=context.mode,
+            definition=definition,
+            values=context.values,
+            workspace=workspace_root,
+            session_id=session.native_id if session is not None else None,
+            requested_model=context.model,
+            requested_effort=getattr(context, 'effort', None),
+            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
+        )
+        base_command = self._launch_command(
+            replace(context, model=parsed.model),
+            recipe=self.launch_arguments(context.mode).recipe,
+        )
+        argv = list(base_command.argv)
         prompt_arg = None
         if has_prompt:
             # Locate our `--prompt-interactive=...` argument so we always keep it last on argv.
@@ -1623,20 +1845,17 @@ class AgyAdapter(ConfiguredAdapter):
                     prompt_arg = argv.pop(idx)
                     break
 
+        if parsed.kept_args:
+            argv[1:1] = list(parsed.kept_args)
+        if parsed.effort:
+            argv.append(f'--effort={parsed.effort}')
+
         launch_dir = context.values.get('launch_dir') or (
             str(Path(context.values['bootstrap_file']).parent) if context.values.get('bootstrap_file') else ''
         )
-        effort = getattr(context, 'effort', None)
-        if effort:
-            argv.append(f'--effort={effort}')
-        launch_files = {'AGENTS.md': context.values.get('bootstrap', '')}
         policy = self.bridge_policy
         raw_path = (context.environment or {}).get('PATH')
         exe_path = raw_path if isinstance(raw_path, str) else None
-        problem = None if policy == 'plain' else bridge_problem(argv[0], path=exe_path)
-        if problem is not None and policy == 'required':
-            raise ValueError(problem)
-        bridge = policy != 'plain' and problem is None
         sandbox_env = dict(context.environment or {})
         extra_notices: list[str] = []
         if context.mode == 'resume':
@@ -1667,169 +1886,203 @@ class AgyAdapter(ConfiguredAdapter):
                         )
                 except (OSError, RuntimeError, ValueError):
                     sandbox_env.pop('MV2_RUN_DIR', None)
-        model_problem = self._account_model_problem(argv, context, sandbox_env, exe_path)
-        if model_problem is not None:
-            raise LaunchRefused(model_problem)
-        home_raw = sandbox_env.get('HOME')
-        home_dir = Path(home_raw).resolve() if isinstance(home_raw, str) and home_raw and os.path.isabs(home_raw) else None
-        raw_workspace = context.values.get('workspace')
-        workspace_root = None
-        if isinstance(raw_workspace, str) and raw_workspace and os.path.isabs(raw_workspace):
-            try:
-                workspace_root = Path(raw_workspace).resolve()
-            except (OSError, RuntimeError):
-                workspace_root = None
-        forbidden_settings_roots: list[Path] = []
-        uni_root = None
-        raw_uni = sandbox_env.get('MV2_UNIVERSE')
-        if isinstance(raw_uni, str) and raw_uni and os.path.isabs(raw_uni):
-            try:
-                uni_root = Path(raw_uni).resolve()
-                forbidden_settings_roots.append(uni_root / 'state')
-                top = uni_root
-                while top.parent.name == 'subverses' and (top.parent.parent / 'universe.json').is_file():
-                    top = top.parent.parent
-                if top != uni_root:
-                    forbidden_settings_roots.append(top / 'state')
-            except (OSError, RuntimeError):
-                uni_root = None
-        raw_run = sandbox_env.get('MV2_RUN_DIR')
-        if isinstance(raw_run, str) and raw_run and os.path.isabs(raw_run):
-            try:
-                forbidden_settings_roots.append(Path(raw_run).resolve())
-            except (OSError, RuntimeError):
-                pass
-        if home_dir is not None:
-            forbidden_settings_roots.append(home_dir / '.multiverse' / 'tmux-servers')
-        sandbox_on = _sandbox_enabled_for_argv(argv)
-        user_settings = {}
-        user_settings_sources: dict[str, str] = {}
-        personal_permissions = {}
-        personal_settings_source = str(storage.agy_home(sandbox_env) / 'settings.json')
-        user_settings_loaded = False
-        personal_loaded = False
-        if bridge:
-            plain_argv = list(argv)
-            bridge_argv, user_settings = _extract_user_settings(
-                argv, forbidden_roots=forbidden_settings_roots, sources=user_settings_sources,
-            )
-            user_settings_loaded = True
-            try:
-                personal_permissions = _load_personal_permissions(sandbox_env)
-            except ValueError as error:
-                if policy == 'required':
-                    raise
+
+        home_dir = _safe_home_dir(sandbox_env)
+        forbidden_roots = _forbidden_settings_roots(sandbox_env, home_dir, definition=definition)
+        extra_sensitive = _extra_sensitive_paths(sandbox_env)
+
+        # Always read and validate all explicit harness settings in both bridge and plain modes.
+        merged = agy_launch.load_and_merge_explicit_settings(
+            getattr(self, 'native_settings', None),
+            parsed.settings_operands,
+            definition=definition,
+            workspace=workspace_root,
+            home_dir=home_dir,
+            forbidden_roots=forbidden_roots,
+        )
+        has_explicit_statusline = 'statusLine' in merged.settings
+        explicit_statusline = None
+        if has_explicit_statusline:
+            sl_source = merged.sources.get('statusLine', f'{definition}: settings.native_settings')
+            explicit_statusline = agy_launch.validate_statusline(merged.settings['statusLine'], source=sl_source)
+
+        problem = None if policy == 'plain' else bridge_problem(argv[0], path=exe_path)
+        if problem is not None and policy == 'required':
+            raise LaunchRefused(problem)
+        bridge = policy != 'plain' and problem is None
+
+        personal_path = storage.agy_home(sandbox_env) / 'settings.json'
+        personal_settings_source = str(personal_path)
+        personal_settings: dict | None = {}
+        personal_permissions: dict = {}
+        try:
+            personal_settings = _load_personal_settings(sandbox_env)
+            personal_permissions = _extract_personal_permissions(personal_settings, personal_path)
+        except ValueError as error:
+            if bridge and policy == 'required':
+                raise LaunchRefused(str(error)) from None
+            if bridge:
                 bridge = False
                 problem = str(error)
-                argv = plain_argv
-            else:
-                personal_loaded = True
-                argv = bridge_argv
+            personal_settings = None
+            personal_permissions = {}
 
+        selected_statusline = None
+        if bridge:
+            if has_explicit_statusline:
+                selected_statusline = explicit_statusline
+            elif isinstance(personal_settings, dict) and 'statusLine' in personal_settings:
+                selected_statusline = agy_launch.validate_statusline(
+                    personal_settings['statusLine'], source=personal_settings_source,
+                )
+
+        explicit_unset = (
+            frozenset(self.settings.get('unset_env', ()))
+            if isinstance(getattr(self, 'settings', None), Mapping)
+            else frozenset()
+        )
+        checks = _AgyLaunchChecks(home_dir=home_dir, extra_sensitive=extra_sensitive, reserved=explicit_unset)
         plan = plugin_harness.plan_for(
             context, 'agy', self.name,
             version=lambda: agy_version(argv[0], path=exe_path),
             bridge=bridge,
-            base_environment=command.environment,
+            base_environment=base_command.environment,
+            checks=checks,
+            native_settings=getattr(self, 'native_settings', None) or None,
         )
-        extra_sensitive = _extra_sensitive_paths(sandbox_env)
+        bootstrap_ctx = context.with_bootstrap(plan.omitted if plan is not None else ())
+        launch_files = {'AGENTS.md': bootstrap_ctx.values.get('bootstrap', '')}
+
+        command = base_command
         if plan is not None:
             for directory in plan.agy_add_dirs:
-                expanded_add = _expand_tilde_path(directory, home_dir) if isinstance(directory, str) else None
-                if expanded_add is None or not os.path.isabs(expanded_add):
-                    continue
-                try:
-                    resolved_add = Path(expanded_add).resolve()
-                except (OSError, RuntimeError):
-                    continue
-                if _is_sensitive_path(resolved_add, home_dir, extra_sensitive=extra_sensitive) or resolved_add in _BROAD_READ_ROOTS:
-                    continue
-                argv.extend(['--add-dir', expanded_add])
+                argv.extend(['--add-dir', directory])
             command = replace(command, environment=plan.environment, plugins=plan.record())
 
+        # Check account model availability in the final launch environment (after harness unsets and accepted plugins).
+        account_env: dict[str, str | None] = dict(sandbox_env)
+        for key in command.unset_env:
+            if key != 'HOME':
+                account_env[key] = None
+        account_env.update(command.environment)
+        if 'HOME' in sandbox_env:
+            account_env['HOME'] = sandbox_env['HOME']
+        model_problem = self._account_model_problem(
+            parsed.model, parsed.effort, argv[0], context, account_env, exe_path,
+            personal_settings=personal_settings, explicit_settings=merged.settings,
+        )
+        if model_problem is not None:
+            raise LaunchRefused(model_problem)
+
+        override_source = merged.sources.get('permissions', f'{definition}: settings.native_settings')
+        has_deny = bool(
+            (isinstance(personal_permissions, Mapping) and personal_permissions.get('deny'))
+            or (isinstance(merged.settings.get('permissions'), Mapping) and merged.settings['permissions'].get('deny'))
+        )
+        cli_version = agy_version(argv[0], path=exe_path) if (parsed.sandbox_on and has_deny) else None
+        relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
         if not bridge:
-            if not user_settings_loaded:
-                try:
-                    _, user_settings = _extract_user_settings(argv, sources=user_settings_sources)
-                except ValueError:
-                    user_settings = {}
-            if not personal_loaded and (problem is None or 'personal settings' not in problem):
-                try:
-                    personal_permissions = _load_personal_permissions(sandbox_env)
-                except ValueError:
-                    personal_permissions = {}
-            has_deny = bool(
-                (isinstance(personal_permissions, Mapping) and personal_permissions.get('deny'))
-                or (isinstance(user_settings.get('permissions'), Mapping) and user_settings['permissions'].get('deny'))
-            )
-            cli_version = agy_version(argv[0], path=exe_path) if (sandbox_on and has_deny) else None
-            relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
-            _validate_plain_permissions(
-                personal_permissions, user_settings.get('permissions'),
-                home_dir=home_dir, workspace=workspace_root, sandbox_on=sandbox_on,
-                personal_source=personal_settings_source,
-                override_source=user_settings_sources.get('permissions', 'harness.json --settings'),
-                relative_deny_ok=relative_deny_ok,
-            )
+            if not merged.settings:
+                _validate_plain_permissions(
+                    personal_permissions, None,
+                    home_dir=home_dir, workspace=workspace_root, sandbox_on=parsed.sandbox_on,
+                    personal_source=personal_settings_source, override_source=override_source,
+                    relative_deny_ok=relative_deny_ok,
+                )
+            elif 'permissions' not in merged.settings:
+                _validate_plain_permissions(
+                    personal_permissions, None,
+                    home_dir=home_dir, workspace=workspace_root, sandbox_on=parsed.sandbox_on,
+                    personal_source=personal_settings_source, override_source=override_source,
+                    relative_deny_ok=relative_deny_ok,
+                )
+                if merged.single_legacy_file is not None and merged.settings == merged.single_legacy_loaded:
+                    argv.extend(['--settings', merged.single_legacy_file])
+                else:
+                    launch_files['settings.json'] = json.dumps(merged.settings, indent=2, ensure_ascii=False) + '\n'
+                    if launch_dir:
+                        argv.extend(['--settings', str(Path(launch_dir) / 'settings.json')])
+            else:
+                dropped_rules: list[str] = []
+                invalid_rules: list[str] = []
+                ignored_personal: list[tuple[str, str]] = []
+                perms = _merge_permissions(
+                    personal_permissions, merged.settings.get('permissions'), (),
+                    home_dir=home_dir, workspace=workspace_root,
+                    dropped=dropped_rules, invalid=invalid_rules, ignored_personal=ignored_personal,
+                    sandbox_on=parsed.sandbox_on,
+                    personal_source=personal_settings_source,
+                    override_source=override_source,
+                    rule_sources=merged.permission_rule_sources,
+                    extra_sensitive=extra_sensitive,
+                    expand_tilde=bool(launch_dir),
+                    relative_deny_ok=relative_deny_ok,
+                )
+                extra_notices.extend(_permission_notices(
+                    dropped_rules, invalid_rules, ignored_personal, personal_settings_source,
+                ))
+                plain_payload = dict(merged.settings)
+                if perms is not None:
+                    plain_payload['permissions'] = perms
+                else:
+                    plain_payload.pop('permissions', None)
+                if (merged.single_legacy_file is not None and not personal_permissions
+                        and not dropped_rules and not invalid_rules
+                        and plain_payload == merged.single_legacy_loaded):
+                    argv.extend(['--settings', merged.single_legacy_file])
+                else:
+                    launch_files['settings.json'] = json.dumps(plain_payload, indent=2, ensure_ascii=False) + '\n'
+                    if launch_dir:
+                        argv.extend(['--settings', str(Path(launch_dir) / 'settings.json')])
             if prompt_arg is not None:
                 argv.append(prompt_arg)
             return replace(
                 command,
                 argv=tuple(argv),
+                notices=tuple(extra_notices),
                 launch_files=launch_files,
                 mouse=True,
                 runner_listen=True,
                 native_mode={'policy': policy, 'mode': 'plain', 'fallback_reason': problem},
             )
 
+        user_statusline_sha256: str | None = None
+        if selected_statusline is not None:
+            launch_files[agy_bridge.USER_STATUSLINE_FILE] = json.dumps(
+                {'schema': 1, 'command': selected_statusline['command']}, indent=2, ensure_ascii=False,
+            ) + '\n'
+            user_statusline_sha256 = agy_bridge.user_statusline_digest(selected_statusline['command'])
+            stack_with_default = selected_statusline['stack_with_default']
+        else:
+            stack_with_default = True
+
         allow_rules = _sandbox_allow_rules(sandbox_env)
-        dropped_rules: list[str] = []
-        invalid_rules: list[str] = []
-        ignored_personal: list[tuple[str, str]] = []
-        cli_version = agy_version(argv[0], path=exe_path) if sandbox_on else None
-        relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
+        deny_rules = _sandbox_deny_rules(sandbox_env)
+        dropped_rules = []
+        invalid_rules = []
+        ignored_personal = []
         launch_files['settings.json'] = _settings_config(
-            user_settings, allow_rules, personal_permissions,
+            merged.settings, allow_rules, personal_permissions,
             home_dir=home_dir, workspace=workspace_root,
             dropped=dropped_rules, invalid=invalid_rules, ignored_personal=ignored_personal,
-            sandbox_on=sandbox_on,
+            sandbox_on=parsed.sandbox_on,
             personal_source=personal_settings_source,
-            override_source=user_settings_sources.get('permissions', 'harness.json --settings'),
+            override_source=override_source,
+            rule_sources=merged.permission_rule_sources,
+            statusline_stack_with_default=stack_with_default,
+            user_statusline_sha256=user_statusline_sha256,
+            agy_executable=argv[0],
+            deny_rules=deny_rules,
             extra_sensitive=extra_sensitive,
             relative_deny_ok=relative_deny_ok,
         )
-        if dropped_rules:
-            unique_dropped = list(dict.fromkeys(dropped_rules))
-            label = 'rule' if len(unique_dropped) == 1 else 'rules'
-            extra_notices.append(
-                f'Dropped excluded permissions.allow {label} covering protected credential paths: '
-                f'{", ".join(unique_dropped)}.'
-            )
-        if invalid_rules:
-            unique_invalid = [rule if rule.strip() else repr(rule) for rule in dict.fromkeys(invalid_rules)]
-            label = 'rule' if len(unique_invalid) == 1 else 'rules'
-            extra_notices.append(
-                f'Dropped unsupported permissions.allow {label} (Antigravity file allow rules require absolute '
-                f'paths or ~/ without globs): {", ".join(unique_invalid)}.'
-            )
-        if ignored_personal:
-            for bucket in ('permissions.deny', 'permissions.ask'):
-                bucket_rules = [
-                    rule if rule.strip() else repr(rule)
-                    for b, rule in dict.fromkeys(ignored_personal) if b == bucket
-                ]
-                if not bucket_rules:
-                    continue
-                label = 'rule' if len(bucket_rules) == 1 else 'rules'
-                extra_notices.append(
-                    f'Left out unsupported personal {bucket} {label} from {personal_settings_source} '
-                    f'(plain Antigravity 1.5.16 ignores globs, unexpandable paths and malformed rules here): '
-                    f'{", ".join(bucket_rules)}.'
-                )
+        extra_notices.extend(_permission_notices(
+            dropped_rules, invalid_rules, ignored_personal, personal_settings_source,
+        ))
         hook_launch_id = sandbox_env.get('MV2_LAUNCH_ID')
         if not isinstance(hook_launch_id, str) or not hook_launch_id:
             hook_launch_id = Path(launch_dir).name if launch_dir else None
-        launch_files['.agents/hooks.json'] = _hooks_config(hook_launch_id)
+        launch_files['.agents/hooks.json'] = _hooks_config(hook_launch_id, agy_executable=argv[0])
         if launch_dir:
             argv.extend(['--settings', str(Path(launch_dir) / 'settings.json')])
         if prompt_arg is not None:
@@ -2204,7 +2457,10 @@ class AgyAdapter(ConfiguredAdapter):
             agent_dir, session.launch_id, message.id, session.native_id, claim_token=claim_token, mode=mode,
         )
         if claim == 'queued':
-            agy_bridge.kick_idle_flush_if_ready(agent_dir, session.launch_id, session.native_id)
+            agy_bridge.kick_idle_flush_if_ready(
+                agent_dir, session.launch_id, session.native_id,
+                agy_executable=self.launch_arguments('spawn').recipe[0],
+            )
             return NativeResult(
                 'native_queued',
                 'Queued for user-input delivery by Antigravity hooks',

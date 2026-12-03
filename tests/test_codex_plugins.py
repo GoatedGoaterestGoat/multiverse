@@ -5,7 +5,7 @@ import os
 import shutil
 import shlex
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ from multiverse.harnesses.codex.plugins import CHECKED_VERSION, version_text
 from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.codex import plugins as codex
 from multiverse.harnesses.codex.launch import LaunchProtocol, launch_settings
-from multiverse.harnesses.types import LaunchContext, NativeEndpoint, NativeResult, SessionHandle
+from multiverse.harnesses.types import LaunchCheck, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, SessionHandle
 from multiverse.plugins import loader
 from multiverse.plugins.testing import PluginTestCase
 
@@ -279,7 +279,7 @@ class CodexPluginsTest(PluginTestCase):
             config = self.config(command)
             self.assertNotIn('model_verbosity', config)
             self.assertNotIn('mcp_servers', config)
-            self.assertIn('conflicting', self.detail(command, 'a')['reason'])
+            self.assertIn('both were left out', self.detail(command, 'a')['reason'])
             self.assertIn('collision', self.detail(command)['reason'])
 
     def test_launch_effort_wins_in_plain_bridge_and_plugin_config(self):
@@ -298,6 +298,10 @@ class CodexPluginsTest(PluginTestCase):
                                 if configured:
                                     settings[mode + '_args'] = ['-c', 'model_reasoning_effort="medium"']
                                 context = replace(self.context, model='gpt-5.4', effort=effort)
+                                if configured and effort:
+                                    with self.assertRaisesRegex(LaunchRefused, 'conflicts'):
+                                        self.command(settings, mode=mode, context=context)
+                                    continue
                                 command = self.command(settings, mode=mode, context=context)
                                 expected = effort or ('medium' if configured else 'low' if plugin else None)
                                 for candidate in (command, command.fallback):
@@ -318,9 +322,7 @@ class CodexPluginsTest(PluginTestCase):
                                             'model_reasoning_effort': 'xhigh'}}}
                                     snapshot = deepcopy(request)
                                     sent = protocol.outgoing(request)
-                                    # No mv2 effort leaves the TUI/native config alone, except existing
-                                    # explicit harness config overlapping a plugin contribution.
-                                    wanted = effort or ('medium' if configured and plugin else 'xhigh')
+                                    wanted = effort or ('medium' if configured else 'xhigh')
                                     self.assertEqual(sent['params']['config']['model_reasoning_effort'], wanted)
                                     self.assertEqual(request, snapshot)
         self.disable('demo')
@@ -344,18 +346,19 @@ class CodexPluginsTest(PluginTestCase):
                     command = self.command({mode + '_args': flags}, mode=mode)
                     self.assertEqual(self.config(command)['model_verbosity'], 'high')
                     self.assertIn('model_verbosity', self.detail(command)['suppressed'])
-                    position = command.argv.index(flags[-1]) - len(flags) + 1
-                    self.assertEqual(command.argv[position:position + len(flags)], tuple(flags))
+                    self.assertEqual(command.argv.count('model_verbosity="high"'), 1)
         self.add_plugin(fields={'instructions': 'notes.md',
                                 'config': {'tui.animations': True, 'tui.notifications': True}},
                         files={'notes.md': 'plugin text'})
-        for key in ('tui', 'tui.animations.child'):
-            with self.subTest('parent and descendant', key=key):
-                command = self.command({'args': ['-c', key + '=false', '-c', 'developer_instructions="user text"']})
-                self.assertIn('tui.animations', self.detail(command)['suppressed'])
-                self.assertIn('instructions', self.detail(command)['suppressed'])
-                self.assertEqual(self.config(command)['developer_instructions'], 'user text')
-                self.assertNotIn('plugin text', ' '.join(command.argv))
+        with self.subTest('native table and instructions compose'):
+            command = self.command({'args': ['-c', 'tui={{animations=false}}',
+                                              '-c', 'developer_instructions="user text"']})
+            self.assertIn('tui.animations', self.detail(command)['suppressed'])
+            instructions = self.config(command)['developer_instructions']
+            self.assertIn('core bootstrap\n\nuser text', instructions)
+            self.assertIn('plugin text', instructions)
+            self.assertFalse(self.config(command)['tui']['animations'])
+            self.assertTrue(self.config(command)['tui']['notifications'])
         with self.subTest('no alt screen'):
             self.add_plugin(fields={'config': {'tui.alternate_screen': 'always'}})
             command = self.command({'args': ['--no-alt-screen']})
@@ -407,34 +410,37 @@ class CodexPluginsTest(PluginTestCase):
         hands config to a Codex that misreads it."""
         with self.subTest('CLI and daemon bounds are independent'):
             self.add_plugin(entries=[{'min_version': '0.162.1', 'max_version': '0.162.1',
-                'config': {'model_verbosity': 'low', 'tui.animations': True}}])
+                'config': {'model_verbosity': 'low', 'tui.animations': False}},
+                {'min_version': '0.162.1', 'max_version': '0.162.1',
+                 'config': {'tui.notifications': True}}])
             command = self.command({'inbox_bridge': None}, daemon=(0, 163, 0))
             self.assertNotIn('model_verbosity', command.rpc_proxy.settings['plugin_config'])
-            self.assertNotIn('tui', self.config(command))
-            self.assertEqual(command.plugins['plugins']['demo']['state'], 'skipped')
+            self.assertEqual(self.config(command)['tui'], {'notifications': True})
+            self.assertEqual(self.detail(command)['state'], 'skipped')
+            self.assertEqual(command.plugins['plugins']['demo']['state'], 'loaded')
             self.assertEqual(self.config(command.fallback)['model_verbosity'], 'low')
             self.assertIsNot(command.plugins, command.fallback.plugins)
             self.assertEqual(self.detail(command.fallback)['cli_version'], '0.162.1')
             self.assertIn('0.162.1', str(command.plugins))
-        with self.subTest('daemon entry fits when the CLI is outside'):
+        with self.subTest('daemon version cannot admit a plugin that failed initial executable qualification'):
             self.add_plugin(entries=[{'min_version': '0.163.0', 'max_version': '0.163.0',
                 'config': {'model_verbosity': 'low'}}])
             command = self.command({'inbox_bridge': None}, daemon=(0, 163, 0))
-            self.assertEqual(command.rpc_proxy.settings['plugin_config']['model_verbosity'], 'low')
+            self.assertNotIn('model_verbosity', command.rpc_proxy.settings['plugin_config'])
             self.assertNotIn('model_verbosity', self.config(command.fallback))
-            self.assertEqual(self.detail(command)['daemon_version'], '0.163.0')
+            self.assertTrue(command.plugins['plugins']['demo']['informational'])
         with self.subTest('unknown daemon'):
             self.add_plugin(fields={'config': {'model_verbosity': 'low', 'tui.animations': True},
                 'instructions': 'notes.md', 'mcp_servers': {'tools': {'command': 'python3'}}},
                 files={'notes.md': 'plugin'})
             command = self.command({'inbox_bridge': True}, daemon=None)
-            self.assertEqual(command.rpc_proxy.settings['plugin_config'], {})
+            self.assertNotIn('model_verbosity', command.rpc_proxy.settings['plugin_config'])
             self.assertEqual(command.rpc_proxy.settings['bootstrap'], 'core bootstrap')
             self.assertIn('version could not be read', str(self.detail(command)['skipped']))
-            self.assertTrue(self.config(command)['tui']['animations'])
+            self.assertNotIn('tui', self.config(command))
             initial = self.command({'inbox_bridge': True}, final=False)
-            self.assertEqual(initial.plugins['plugins'], {})
-            self.assertEqual(initial.rpc_proxy.settings['plugin_config'], {})
+            self.assertTrue(self.detail(initial)['awaiting_daemon_version'])
+            self.assertIn('model_verbosity', initial.rpc_proxy.settings['plugin_config'])
         with self.subTest('old or unknown CLI'):
             self.add_plugin(fields={'mcp_servers': {'tools': {'command': 'python3'}},
                                     'config': {'model_verbosity': 'low'}})
@@ -444,7 +450,7 @@ class CodexPluginsTest(PluginTestCase):
                 self.assertIn('0.162.1', str(self.detail(command)['skipped']))
             with patch.object(codex, 'codex_version', return_value=None):
                 command = self.command()
-                self.assertEqual(self.detail(command)['state'], 'skipped')
+                self.assertEqual(command.plugins['plugins']['demo']['state'], 'skipped')
         self.disable('demo')
         with self.subTest('failed bridge contributor'):
             self.write_plugin('broken', {'module': 'plugin', 'extends': ['launch'], 'permissions': ['harness.codex'],
@@ -461,7 +467,7 @@ def register(mv):
             command = self.command({'inbox_bridge': None})
             record = command.plugins['plugins']['broken']
             self.assertEqual(record['state'], 'skipped')
-            self.assertIn('bridge contribution failed', record['reason'])
+            self.assertIn('its launch contribution failed: RuntimeError', record['reason'])
             self.assertNotIn('tui', self.config(command))
             self.assertTrue(self.config(command.fallback)['tui']['animations'])
         with self.subTest('server release parser'):
@@ -475,6 +481,219 @@ def register(mv):
             with self.assertRaises(StopIteration) as stop:
                 plan.send({'result': {'config': {}}})
             self.assertEqual(stop.exception.value.value['daemon_version'], (0, 163, 0))
+
+    def test_plugin_conflicts_omit_whole_offers_after_explicit_field_overrides(self):
+        """A Codex default conflict must not leave the losing plugin’s environment or bootstrap."""
+        for name, verbosity in (('alpha', 'low'), ('beta', 'high')):
+            self.write_plugin(name, {'module': 'plugin', 'extends': ['launch'], 'permissions': ['harness.codex'],
+                'harnesses': {'codex': [{'config': {'model_verbosity': verbosity}}]}},
+                files={'plugin.py': f"""
+from multiverse.plugins import api
+
+def register(mv):
+    @mv.launch.contribute('codex')
+    def contribute(info):
+        return api.Contribution(environment={{{name.upper()!r}: 'kept'}})
+"""})
+            self.enable(name)
+        loader.reset()
+        contexts = []
+        def bootstrap(omitted):
+            contexts.append(omitted)
+            return 'core'
+        context = replace(self.context, bootstrap_for=bootstrap)
+        for bridge in (False, True, None):
+            for explicit in ([], ['--config=model_verbosity="medium"']):
+                with self.subTest(bridge=bridge, explicit=explicit):
+                    contexts.clear()
+                    command = self.command({'inbox_bridge': bridge, 'args': explicit}, context=context)
+                    for candidate in (command, command.fallback):
+                        if candidate is None:
+                            continue
+                        expected = {'ALPHA', 'BETA'} if explicit else set()
+                        self.assertEqual(expected, set(candidate.environment) & {'ALPHA', 'BETA'})
+                        records = candidate.plugins['plugins']
+                        for name in ('alpha', 'beta'):
+                            if explicit:
+                                self.assertIn({'key': 'model_verbosity', 'by': 'the launch settings'},
+                                              records[name]['overridden'])
+                            else:
+                                self.assertIn('both were left out', records[name]['reason'])
+                    self.assertTrue(contexts)
+                    self.assertTrue(all(omitted == (set() if explicit else {'alpha', 'beta'})
+                                        for omitted in contexts))
+
+    def test_refuse_oversized_bridge_before_service_or_pane(self):
+        """A bridge-only overflow must use task refusal in the first preparation."""
+        from multiverse.runtime import lifecycle, native
+        from multiverse.store import write
+        self.addCleanup(loader.reset)
+        for index in range(4):
+            self.write_plugin(f'big-{index}', {'module': 'plugin', 'extends': ['launch'],
+                'permissions': ['harness.codex']}, files={'plugin.py': f"""
+from multiverse.plugins import api
+
+def register(mv):
+    @mv.launch.contribute('codex')
+    def contribute(info):
+        if info.bridge:
+            return api.Contribution(environment={{'BIG_{index}': 'x' * (25 * 1024)}})
+        return api.Contribution()
+"""})
+            self.enable(f'big-{index}')
+        loader.reset()
+        for required in (False, True):
+            with self.subTest(required=required):
+                definition = self.root / 'harnesses' / 'codex' / 'harness.json'
+                settings = {'inbox_bridge': True} if required else {}
+                write(definition, {'schema': 2, 'adapter': 'codex', 'settings': settings})
+                with patch.object(native, 'start_shared_service') as daemon, \
+                     patch.object(lifecycle.Tmux, 'ensure') as pane:
+                    with self.assertRaisesRegex(ValueError, r'96 KiB.*big-0'):
+                        lifecycle.start(self.root, 'oversized', 'Keep this startup task.', 'codex')
+                daemon.assert_not_called()
+                pane.assert_not_called()
+                self.assertFalse(any(path.is_file() and json.loads(path.read_text()).get('name') == 'oversized'
+                                     for path in (self.root / 'state' / 'agents').glob('*/properties.json')))
+        tasks = list((self.root / 'state').glob('startup-task-*.md'))
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual({task.read_text() for task in tasks}, {'Keep this startup task.'})
+
+    def test_bridge_preparation_keeps_one_answer_and_projects_final_daemon_fields(self):
+        """Rechecking daemon fields can run a plugin twice or revive a removed contribution."""
+        called = self.work / 'contribution-calls'
+        self.write_plugin('observe', {'module': 'plugin', 'extends': ['launch'],
+            'permissions': ['harness.codex'], 'harnesses': {'codex': [
+                {'max_version': '0.162.1', 'config': {'tui.animations': True, 'model_verbosity': 'low'}}]}},
+            files={'plugin.py': f"""
+from pathlib import Path
+from multiverse.plugins import api
+
+def register(mv):
+    @mv.launch.contribute('codex')
+    def contribute(info):
+        with Path({str(called)!r}).open('a') as out:
+            print(info.bridge, info.version, file=out)
+        return api.Contribution(environment={{'OUTCOME': 'bridged' if info.bridge else 'plain'}},
+                                problem='A guarded plugin problem', mode='A guarded plugin mode')
+"""})
+        self.enable('observe')
+        loader.reset()
+        check = LaunchCheck('spawn', 'spawn', self.root / 'harnesses' / 'custom-codex' / 'harness.json',
+                            Path(self.values['workspace']), self.context.environment)
+        context = replace(self.context, check=check, plugin_answers={})
+        for final in (False, True):
+            command = self.command({'inbox_bridge': None}, daemon=(0, 163, 0), final=final, context=context)
+            config = command.rpc_proxy.settings['plugin_config']
+            self.assertEqual(config.get('model_verbosity'), None if final else 'low')
+            self.assertEqual(command.environment.get('OUTCOME'), None if final else 'bridged')
+            record = command.plugins['plugins']['observe']
+            self.assertEqual(record['state'], 'skipped' if final else 'loaded')
+            self.assertEqual('problem' in record, not final)
+            self.assertEqual('mode' in record, not final)
+            self.assertEqual('A guarded plugin problem' in command.plugins.get('problems', []), not final)
+            self.assertEqual(bool(command.plugins.get('modes')), not final)
+            self.assertEqual(command.fallback.environment['OUTCOME'], 'plain')
+        # Rebuilding the mode plan must still reuse this launch's callback answers.
+        check.cache.clear()
+        matching = self.command({'inbox_bridge': None}, context=context)
+        self.assertEqual(matching.rpc_proxy.settings['plugin_config']['model_verbosity'], 'low')
+        self.assertEqual(matching.environment['OUTCOME'], 'bridged')
+        self.assertEqual(called.read_text().splitlines(), ['False (0, 162, 1)', 'True (0, 162, 1)'])
+
+    def test_total_instructions_budget_counts_each_bridge_plugin(self):
+        """An oversized set of individually valid instructions can bypass the argv limit on a bridge."""
+        for index in range(3):
+            self.add_plugin(f'instructions-{index}', {'instructions': 'notes.md'},
+                            files={'notes.md': 'x' * (25 * 1024)})
+        command = self.command({'inbox_bridge': True}, final=False)
+        self.assertEqual(command.rpc_proxy.settings['bootstrap'].count('<plugin_instructions '), 3)
+        self.add_plugin('instructions-3', {'instructions': 'notes.md'}, files={'notes.md': 'x' * (25 * 1024)})
+        with self.assertRaisesRegex(LaunchRefused, r'Codex settings.*96 KiB.*instructions-0'):
+            self.command({'inbox_bridge': True}, final=False)
+
+    def test_shared_resume_refuses_changed_unverifiable_plugin_settings(self):
+        """Changing a plugin must not silently keep its old settings on the attached conversation."""
+        from multiverse.runtime.launch_files import ensure_launch_dir, write_request
+
+        settings = {'inbox_bridge': True}
+        self.add_plugin(fields={'config': {'model_verbosity': 'low'}})
+        original = self.command(settings)
+        launch = self.context.environment['MV2_LAUNCH_ID']
+        ensure_launch_dir(self.agent, launch)
+        request = {'argv': list(original.argv), 'rpc_proxy': asdict(original.rpc_proxy),
+                   'env': self.context.environment, 'unset_env': list(original.unset_env)}
+        session = SessionHandle('target', 'custom-codex', self.values['workspace'], launch_id=launch,
+                                native_id=self.values['session_id'], native_mode={'mode': 'bridge'},
+                                native_relay={'state': 'ready'})
+        for recorded_snapshot in (True, False):
+            with self.subTest(recorded_snapshot=recorded_snapshot):
+                if not recorded_snapshot:
+                    request['rpc_proxy']['settings'].pop('requested_settings')
+                write_request(self.agent, launch, request)
+                check = LaunchCheck('resume', 'resume', self.root / 'harnesses' / 'custom-codex' / 'harness.json',
+                                    Path(self.values['workspace']), self.context.environment, session=session)
+                context = replace(self.context, check=check)
+                command = self.command(settings, mode='resume', context=context)
+                self.assertEqual(command.native_mode['mode'], 'bridge')
+                self.assertNotIn('resume_checks', command.rpc_proxy.settings)
+        self.add_plugin(fields={'config': {'model_verbosity': 'high'}})
+        context = replace(context, check=replace(context.check, cache={}))
+        with self.assertRaisesRegex(LaunchRefused, 'model_verbosity'):
+            self.command(settings, mode='resume', context=context)
+
+    def test_plain_instructions_check_the_complete_argument_at_the_platform_limit(self):
+        """Individually small instruction sources can together exceed the OS argument limit."""
+        self.add_plugin(fields={'instructions': 'notes.md'}, files={'notes.md': 'Use café.\nCheck the facts.'})
+        settings = {'args': ['-c', 'developer_instructions="Custom instruction"']}
+        prefix = 'developer_instructions='
+        baseline = next(arg for arg in self.command(settings).argv if arg.startswith(prefix))
+        limit = 128 * 1024 - 1
+        bootstrap = 'core bootstrap' + 'x' * (limit - len(baseline.encode()))
+
+        def with_bootstrap(text):
+            return replace(self.context, values={**self.values, 'bootstrap_json': json.dumps(text)})
+
+        with patch('multiverse.plugins.harness.ARGUMENT_BYTES', limit):
+            command = self.command(settings, context=with_bootstrap(bootstrap))
+            argument = next(arg for arg in command.argv if arg.startswith(prefix))
+            self.assertEqual(len(argument.encode()), limit)
+            self.assertIn('Custom instruction', argument)
+            self.assertIn('Check the facts.', argument)
+            with self.assertRaisesRegex(LaunchRefused, r'argument is 131072 bytes.*131071 bytes'):
+                self.command(settings, context=with_bootstrap(bootstrap + 'x'))
+            bridged = self.command({**settings, 'inbox_bridge': True}, context=with_bootstrap(bootstrap + 'x'))
+            self.assertFalse(any(arg.startswith(prefix) for arg in bridged.argv))
+            self.assertIn('Check the facts.', bridged.rpc_proxy.settings['bootstrap'])
+
+    def test_native_startup_validation_leaves_only_valid_optional_mcp_and_no_plugin_auth(self):
+        """An omitted or disconnected plugin must never stop or re-route the native process."""
+        self.add_plugin('invalid', {'mcp_servers': {'tools': {'command': 'missing', 'startup_timeout_sec': 2**64}}})
+        self.add_plugin('optional', {'mcp_servers': {'tools': {'command': 'missing'}}})
+        self.write_plugin('auth', {'module': 'plugin', 'extends': ['launch'], 'permissions': ['harness.codex']},
+            files={'plugin.py': """
+from multiverse.plugins import api
+
+def register(mv):
+    @mv.launch.contribute('codex')
+    def contribute(info):
+        return api.Contribution(environment={'OPENAI_FEDERATION_RULE_ID': 'test-value'})
+"""})
+        self.enable('auth')
+        loader.reset()
+        for bridge in (False, True, None):
+            with self.subTest(bridge=bridge):
+                command = self.command({'inbox_bridge': bridge})
+                for choice in (command, command.fallback):
+                    if choice is None:
+                        continue
+                    records = choice.plugins['plugins']
+                    self.assertEqual(records['invalid']['state'], 'skipped')
+                    self.assertEqual(records['auth']['state'], 'skipped')
+                    self.assertNotIn('OPENAI_FEDERATION_RULE_ID', choice.environment)
+                    servers = self.config(choice)['mcp_servers']
+                    self.assertEqual(set(servers), {'mv2_optional_tools'})
+                    self.assertFalse(servers['mv2_optional_tools']['required'])
 
     @unittest.skipUnless(shutil.which('codex'), 'Codex CLI is not installed')
     def test_generated_config_is_honoured_by_a_private_codex(self):

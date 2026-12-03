@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from functools import cache
 import inspect
 import json
 import math
@@ -16,13 +17,16 @@ import tempfile
 from shlex import quote
 
 from .. import display, harnesses, source, universe
-from ..harnesses.types import LaunchContext, SessionHandle, NativeResult, BridgeUnavailable, LaunchRefused, ModelCheck, RestartRequired
+from ..errors import WakeNeedsInbox
+from ..harnesses import launch_config
+from ..harnesses.types import LaunchBootstrap, LaunchCheck, LaunchContext, SessionHandle, NativeResult, BridgeUnavailable, LaunchRefused, ModelCheck, RestartRequired
 from ..store import exists_replaced, retry_missing, existing_lock, lock, missing_records, now, read, uid, write
 from ..terminal.tmux import ChildInspectionTimeout, Tmux, observe, observation_key, owned, status_setup
 from ..universe import agents, blocked, catalog, focus, mailbox, records, storage as storage_records
 from ..universe.agents import check_available_name, directory, runtime, update_runtime
 from ..universe.mailbox import message_record, update_message
 from . import effects, launch_files, native, paths, attachments, agent_identity, registration, missing_runtime, storage_adoption
+from . import required_plugins
 from . import model_choices as model_policy
 
 TEARDOWN_TIMEOUT = 10
@@ -360,6 +364,8 @@ def plugins_record(root, command):
 
 def plain_fallback(command, error):
     if command.fallback is None:
+        if command.fallback_refusal:
+            raise required_plugins.Refused(command.fallback_refusal) from error
         raise error
     return replace(command.fallback,
                    native_mode={**(command.fallback.native_mode or {}), 'fallback_reason': str(error)})
@@ -451,7 +457,12 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                                             else 'MV2_TMUX_SOCKET'))
     universe.slug(harness)
     harness_dir = root / "harnesses" / harness
-    adapter = harnesses.load(root, harness)
+    try:
+        adapter = harnesses.load(root, harness)
+    except LaunchRefused as error:
+        if not resume and task:
+            raise _task_refusal(root, task, str(error)) from None
+        raise
     if (effort not in (None, 'default') or effort is None and properties.get('effort') is not None) \
             and getattr(adapter, 'supports_launch_effort', False) is not True:
         raise _effort_problem(f'Harness {harness} does not support --effort for an individual launch', properties, effort)
@@ -558,6 +569,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             if _queue_wake:
                 resume_prompt = None
         effort_notices = []
+        effort_record = {'name': properties['name'], 'effort': properties.get('effort')}
         model_changed = resume and requested_model is not None and requested_model != properties.get('model')
         if effort == 'default':
             if properties.get('effort') is not None:
@@ -565,14 +577,31 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             properties['effort'] = None
         elif effort is not None:
             properties['effort'] = effort
-        if properties.get('effort') is not None and not model:
-            raise _effort_problem('Give --model with --effort when this launch has no recorded model', properties, effort)
         session = SessionHandle.from_records(properties, previous or {}, agent_dir) if resume else None
         launch_id = planned_launch
         launch = agent_dir / "launches" / launch_id
-        bootstrap = catalog.bootstrap(root, properties)
-        if adapter.bootstrap:
-            bootstrap += "\n" + adapter.bootstrap.strip() + "\n"
+        @cache
+        def render_bootstrap(omitted=frozenset(), include_plugins=True):
+            text = catalog.bootstrap(root, properties, omit_plugins=omitted, include_plugins=include_plugins)
+            if adapter.bootstrap:
+                text += "\n" + adapter.bootstrap.strip() + "\n"
+            return text
+
+        # Adapters that choose plugins per mode render their own bootstrap after
+        # planning. Keep the existing early bootstrap for adapters using the recipe as-is.
+        bootstrap = render_bootstrap(include_plugins=getattr(adapter, 'plans_bootstrap', False) is not True)
+        @cache
+        def bootstrap_parts():
+            from ..plugins import bootstrap_fragments
+
+            try:
+                lines = bootstrap_fragments(root)
+            except Exception:
+                lines = ()
+            base = catalog.bootstrap(root, properties, include_plugins=False)
+            tail = "\n" + adapter.bootstrap.strip() + "\n" if adapter.bootstrap else ''
+            return LaunchBootstrap(base, lines, tail)
+
         values = _values(properties, bootstrap, agent_dir, harness, harness_dir, launch, workdir, model, service_dir)
         if resume:
             values['task'] = resume_prompt or ''
@@ -608,11 +637,24 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             values['session_id'] = properties.get('native_session_id') or ''
         storage = _storage_environment(adapter, properties, environment, ambient, resume and not start_fresh, agent_dir, previous,
                                        storage_notices, socket_path=storage_socket)
+        storage_keys = tuple(key for key in storage if key != 'HOME')
         environment = {key: value for key, value in environment.items() if key not in storage}
         environment.update({key: value for key, value in storage.items() if value is not None})
+        operation = ('queue-wake' if _queue_wake else 'wake' if resume_message_id is not None or resume_prompt is not None
+                     else mode)
+        plain_environment = {**{key: value for key, value in ambient.items() if key not in storage},
+                             **{key: value for key, value in storage.items() if value is not None}, **target}
+        check_environment = launch_config.validation_environment(
+            adapter, plain_environment, storage if resume and not start_fresh else None)
+        check = LaunchCheck(operation=operation, mode=mode, definition=harness_dir / 'harness.json',
+                            workspace=workdir, environment=check_environment,
+                            has_task=bool(values['task'] or resume_message_id), session=session,
+                            model=model, effort=properties.get('effort'), values=values, storage_keys=storage_keys)
         context = LaunchContext(mode, values, model, environment, resume_prompt=resume_prompt,
-                                agent_environment=agent_environment, storage_keys=tuple(key for key in storage if key != 'HOME'),
-                                effort=properties.get('effort'))
+                                agent_environment=agent_environment, storage_keys=storage_keys,
+                                effort=properties.get('effort'), check=check, bootstrap_for=render_bootstrap,
+                                bootstrap_parts=bootstrap_parts, plain_environment=plain_environment,
+                                plugin_answers={})
         home_hook = native.adapter_hook(adapter, 'session_home')
         home = home_hook(context.environment) if home_hook else None
         if home is not None:
@@ -638,12 +680,32 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
         notices = display.notice_lines(missing_notices, ignored_settings, effort_notices, [item.notice for item in storage_notices],
                     _resume_notices(adapter, session, ambient, context.environment, storage,
                                     fresh_start=not any(item.fresh_start for item in storage_notices)) if resume and session else [])
+        explicit_model = requested_model or (properties.get('model') if resume else None)
+        explicit_effort = effort if effort is not None else effort_record['effort']
+        choose_options = True
         resolved_model = None
         while True:
             try:
-                command = (effects.call(adapter, 'resume', session, context) if resume and not fresh
-                           else effects.call(adapter, 'spawn', context))
+                check = replace(check, session=session, model=context.model, effort=context.effort, values=context.values)
+                if choose_options:
+                    check = select_launch_options(adapter, check, explicit_model=explicit_model, explicit_effort=explicit_effort)
+                    model = check.model
+                    if check.effort != context.effort:
+                        properties['effort'] = check.effort
+                    context = replace(context, model=model, effort=check.effort, values=check.values)
+                    choose_options = False
+                if check.effort is not None and not model:
+                    raise LaunchRefused(str(_effort_problem(
+                        'Give --model with --effort when this launch has no recorded model', effort_record, effort)))
+                context = replace(context, check=check)
+                validate_launch_inputs(adapter, check)
+                command = required_plugins.select(root, _prepare_command(adapter, session, context), family=family)
+            except WakeNeedsInbox:
+                raise
             except LaunchRefused as error:
+                if resume and isinstance(error, required_plugins.Refused) and previous.get('launch_id'):
+                    update_runtime(agent_dir, previous['launch_id'],
+                                   required_plugin_refusal={'at': now(), 'reason': str(error)})
                 if resume or not values['task']:
                     raise ValueError(str(error)) from None
                 raise _task_refusal(root, values['task'], str(error)) from None
@@ -665,9 +727,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             command = _storage_command(command, selected_storage)
             if properties.get('effort') is not None:
                 if getattr(adapter, 'supports_launch_effort', False) is not True:
-                    raise _effort_problem(f'Harness {harness} does not support --effort for an individual launch', properties, effort)
+                    raise _effort_problem(f'Harness {harness} does not support --effort for an individual launch', effort_record, effort)
                 if native.adapter_hook(adapter, 'check_model') is None:
-                    raise _effort_problem(f'Harness {harness} cannot validate the model and effort for this launch', properties, effort)
+                    raise _effort_problem(f'Harness {harness} cannot validate the model and effort for this launch', effort_record, effort)
             # Unrestricted launches without effort keep the native harness's model acceptance policy.
             if model_policy.restricted(adapter) or properties.get('effort') is not None:
                 check_environment = {**environment, **dict.fromkeys(command.unset_env, None), **command.environment}
@@ -677,15 +739,22 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                         # The policy already names the allowed choices. A native default may itself be forbidden.
                         raise ValueError(checked.reason or 'The model and effort are not allowed by the harness settings')
                     if properties.get('effort') is not None:
+                        reason = checked.reason or 'The harness refused this model and effort'
                         if model_changed and effort is None and not model_policy.restricted(adapter):
-                            default = effects.call(adapter, 'check_model', model, environment=check_environment)
+                            # Dropping an inherited effort must not drop an equivalent choice from the definition.
+                            without_saved = select_launch_options(adapter, replace(check, effort=None),
+                                                                  explicit_model=explicit_model, explicit_effort=None)
+                            if without_saved.effort is not None:
+                                raise ValueError(f'{check.definition}: {reason}')
+                            default = (effects.call(adapter, 'check_model', model, environment=check_environment)
+                                       if without_saved.model == model else None)
                             if isinstance(default, ModelCheck) and default.ok is True:
                                 notices.append(f"Dropped recorded effort {properties['effort']!r}: model {model!r} does not take it. "
                                                'Using the harness default.')
                                 properties['effort'] = None
                                 context = replace(context, effort=None)
                                 continue  # Reprepare once without the inherited flag; nothing has launched or been saved.
-                        raise _effort_problem(checked.reason or 'The harness refused this model and effort', properties, effort)
+                        raise _effort_problem(reason, effort_record, effort)
                     raise ValueError(checked.reason or 'The harness refused this model')
                 if model_policy.restricted(adapter) and checked.model != model:
                     if resolved_model is not None:
@@ -697,8 +766,6 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             storage = selected_storage
             break
         properties['native_storage_environment'] = storage
-        if _queue_wake:
-            command = replace(command, fallback=None)
         if command.shared_service and command.shared_service.identity:
             identity = asdict(command.shared_service.identity)
             if resume and not start_fresh and properties.get('native_service_identity') not in (None, identity):
@@ -709,9 +776,10 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             native.validate_recovery_command(command, session)
             command = replace(command, fallback=None)
         _validate_launch_files(command)
-        argv = list(command.argv)
-        if not shutil.which(argv[0]):
-            raise ValueError(f'Harness executable not found: {argv[0]}')
+        executable = command.argv[0]
+        # The runner uses the pane's cwd and this launch's PATH, including mv2's bin directory.
+        if launch_config.launch_executable(executable, workspace=workdir, environment=target) is None:
+            raise ValueError(f'Harness executable not found: {executable}')
         task_trust = bool(values['task']) and native.adapter_hook(adapter, 'workspace_trust') is not None
         if task_trust:
             problem = task_trust_problem(adapter, workdir, {**command.environment, **context.environment})
@@ -740,16 +808,11 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             if command.launch_files:
                 _write_launch_files(launch, command.launch_files, agent_dir=agent_dir)
                 staged_files = dict(command.launch_files)
-            env = {key: value for key, value in target.items() if key != "PATH"}
-            if resume:
-                env.update(saved)
-            env = {key: value for key, value in env.items() if key not in storage}
-            env.update({key: value for key, value in storage.items() if value is not None})
+            # Only identity and the selected storage are shared between modes.
+            env = {**{key: value for key, value in storage.items() if value is not None}, **target}
             env["HOME"] = context.environment.get("HOME") or str(Path.home())
-            # Persist adapter-selected storage so resume cannot accidentally switch
-            # accounts/history when launched by a different monitor environment.
+            # Persist adapter-selected service storage separately for subsequent resumes.
             if command.shared_service:
-                env.update(command.shared_service.environment)
                 properties['native_environment'] = dict(command.shared_service.environment)
             properties.update(model=model, updated_at=now())
             if start_fresh:
@@ -810,7 +873,6 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             progress = registration.Progress(launch)
             progress.mark('preparing terminal status')
             prepared_status = status_setup(root, properties, launch_id, family)
-            env['PATH'] = target['PATH']
             shared_endpoint = None
             if command.shared_service:
                 progress.mark('preparing native service')
@@ -852,12 +914,13 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             if command.shared_service:
                 progress.mark('preparing native attachment')
                 executor = native.NativeExecutor(workdir, properties, runtime(agent_dir))
-            context = LaunchContext(mode, values, model, env, shared_endpoint, executor, resume_prompt=resume_prompt,
-                                    agent_environment=agent_environment, storage_keys=tuple(key for key in storage if key != 'HOME'),
-                                    effort=properties.get('effort'))
+            service_env = command.shared_service.environment if command.shared_service else {}
+            context = replace(context, environment={**service_env, **env}, plain_environment=env,
+                              endpoint=shared_endpoint, executor=executor)
             if command.shared_service:
                 try:
-                    command = _storage_command(effects.call(adapter, 'resume', session, context) if resume and not fresh else effects.call(adapter, 'spawn', context), storage)
+                    command = _storage_command(_prepare_command(adapter, session, context), storage)
+                    command = required_plugins.select(root, command, family=family)
                     if _recovery:
                         native.validate_recovery_command(command, session)
                         command = replace(command, fallback=None)
@@ -868,6 +931,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                     if service_directory_created:
                         shutil.rmtree(service_dir)
                         service_directory_created = False
+            if native.adapter_hook(adapter, 'finalize_launch_argv') is not None:
+                command = _finalize_launch_argv(adapter, command, tmux_socket=terminal["socket"])
+            command = required_plugins.select(root, command, family=family)
             _validate_launch_files(command)
             model_policy.require_command(root, adapter, model, properties.get('effort'),
                                          {**environment, **context.environment}, command)
@@ -934,13 +1000,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                            attachment=asdict(command.attachment) if command.attachment else None,
                            launch_notices=selected_notices,
                            startup_delivery='waiting' if endpoint else None)
-            # Adapter variables never override this launch's identity.
-            env = {**command.environment, **env}
-            if command.shell_callback:
-                env['MV2_SHELL_CALLBACK'] = '1'
-            else:
-                env.pop('MV2_SHELL_CALLBACK', None)
-            launch_files.write_request(agent_dir, launch_id, {**_request(argv, env, command, endpoint, None if _queue_wake else resume_message_id),
+            launch_files.write_request(agent_dir, launch_id, {**_request(
+                                           argv, env, command, endpoint, None if _queue_wake else resume_message_id,
+                                           family=family),
                                            'task_launch': not resume and bool(values['task'].strip()),
                                            **({'task_trust': True} if task_trust else {}),
                                            'expected_native_id': properties.get('native_session_id') if resume and not fresh else None,
@@ -991,7 +1053,10 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             recovery = (f"Resume this agent by its full UUID: {properties['id']}"
                         if resume
                         else "The native session has not started; retry spawn with a unique name")
-            raise RuntimeError(f"Agent {properties['name']!r} ({properties['id']}) launch failed: {error}. "
+            problem = str(error).rstrip()
+            if not problem.endswith(('.', '!', '?')):
+                problem += '.'
+            raise RuntimeError(f"Agent {properties['name']!r} ({properties['id']}) launch failed: {problem} "
                                f"Failed record preserved. {recovery}.") from error
     if wait:
         result = wait_ready(root, agent_dir, launch_id, adapter, wait_timeout)
@@ -999,8 +1064,68 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
         result = screen_wait(root, agent_dir, launch_id)
     else:
         result = launch_result(root, agent_dir)
-    notices = display.notice_lines(result.get('notices'), result.get('runtime', {}).get('launch_notices'))
+    facts = result.get('runtime', {})
+    notices = display.notice_lines(result.get('notices'), facts.get('launch_notices'),
+                                   display.launch_fallback(facts.get('native_mode')))
     return {**result, 'notices': notices} if notices else result
+
+
+def select_launch_options(adapter, check, *, explicit_model, explicit_effort):
+    """Apply an adapter's read-only model and effort selection before checking or rendering the launch."""
+    if native.adapter_hook(adapter, 'select_launch_options') is None:
+        return check
+    selected = effects.call(adapter, 'select_launch_options', check,
+                            explicit_model=explicit_model, explicit_effort=explicit_effort)
+    if not isinstance(selected, tuple) or len(selected) != 2:
+        raise LaunchRefused(f'{check.definition}: The adapter must select a model and an effort')
+    model, effort = selected
+    if model is not None and (not isinstance(model, str) or not model.strip() or '\0' in model):
+        raise LaunchRefused(f'{check.definition}: The adapter selected an invalid model name')
+    if effort is not None:
+        if (not isinstance(effort, str) or not effort or effort == 'default'
+                or any(character.isspace() or ord(character) < 32 for character in effort)):
+            raise LaunchRefused(f'{check.definition}: The adapter selected an invalid effort level')
+        if getattr(adapter, 'supports_launch_effort', False) is not True:
+            raise LaunchRefused(f'{check.definition}: This adapter does not support --effort for an individual launch')
+        if model is None:
+            raise LaunchRefused(f'{check.definition}: Give --model with --effort when this launch has no recorded model')
+    return replace(check, model=model, effort=effort, values={**check.values, 'model': model or ''})
+
+
+def validate_launch_inputs(adapter, check):
+    """The same read-only check for launch preparation and doctor."""
+    try:
+        launch_config.validate_environment(adapter)
+    except LaunchRefused as error:
+        raise LaunchRefused(f'{check.definition}: {error}') from None
+    if native.adapter_hook(adapter, 'validate_launch') is not None:
+        effects.call(adapter, 'validate_launch', check)
+
+
+def _prepare_command(adapter, session, context):
+    if context.mode == 'resume':
+        command = effects.call(adapter, 'resume', session, context)
+    else:
+        command = effects.call(adapter, 'spawn', context)
+    return launch_config.select_command(adapter, command, queue_wake=context.check.operation == 'queue-wake')
+
+
+def _finalize_launch_argv(adapter, command, *, tmux_socket):
+    """Put the owned socket into the prepared argv of each possible startup."""
+    def finalize(candidate):
+        argv = effects.call(adapter, 'finalize_launch_argv', candidate, tmux_socket=tmux_socket)
+        if (not isinstance(argv, tuple) or not argv or argv[0] != candidate.argv[0]
+                or any(not isinstance(value, str) or '\0' in value for value in argv)):
+            raise ValueError('The adapter must return launch arguments for the prepared executable')
+        return argv
+
+    argv = finalize(command)
+    retry = command.startup_retry
+    if retry is not None:
+        retry = replace(retry, argv=finalize(replace(command, argv=retry.argv)))
+    fallback = (_finalize_launch_argv(adapter, command.fallback, tmux_socket=tmux_socket)
+                if command.fallback is not None else None)
+    return replace(command, argv=argv, startup_retry=retry, fallback=fallback)
 
 
 def task_trust_problem(adapter, workspace, environment):
@@ -1109,7 +1234,7 @@ def _publish_record(root, agent_dir, properties, launch_id):
                         facts = runtime(agent_dir)
                         minimal = agents.preparing(facts) and facts.get('launch_id') == launch_id
                         unstarted = minimal and all(
-                            path.name == launch_id and all(item.name in ('bootstrap.md', 'task.md')
+                            path.name == launch_id and all(item.name in agents.PREPARATION_FILES
                                                           for item in path.iterdir())
                             for path in missing_runtime.launches(agent_dir))
                         if unstarted:
@@ -1200,7 +1325,7 @@ _write_launch_files = launch_files.write_files
 def _values(properties, bootstrap, agent_dir, harness, harness_dir, launch, workdir, model, service_dir):
     """The placeholders a harness definition's argv can use."""
     return {"name": properties["name"], "agent_id": properties["id"],
-            "session_id": properties.get("native_session_id", ""),
+            "session_id": properties.get("native_session_id") or "",
             "bootstrap": bootstrap, "bootstrap_json": json.dumps(bootstrap, ensure_ascii=False),
             "task": properties["task"], "agent_dir": str(agent_dir), "harness_dir": str(harness_dir),
             "launch_dir": str(launch),
@@ -1273,11 +1398,16 @@ def _storage_terminals(previous, directory, socket_path=None, keys=()):
     return backends
 
 
+def launch_storage_keys(adapter):
+    """The adapter's own and declared storage variables it can carry into a launch."""
+    return tuple(dict.fromkeys([*getattr(adapter, 'storage_env', ()),
+                               *(key for cls in harnesses.BUILTINS.values() for key in getattr(cls, 'storage_env', ()))]))
+
+
 def _storage_environment(adapter, properties, environment, ambient, resume, directory, previous, notices, *, socket_path=None):
     """Replay storage values and explicit absence before the adapter computes home."""
     own_keys = getattr(adapter, 'storage_env', ())
-    keys = tuple(dict.fromkeys([*own_keys, *(key for cls in harnesses.BUILTINS.values()
-                                           for key in getattr(cls, 'storage_env', ()))]))
+    keys = launch_storage_keys(adapter)
     saved = properties.get('native_storage_environment') if resume else None
     if saved is not None and (not isinstance(saved, dict) or any(
             value is not None and (not isinstance(value, str) or '\0' in value) for value in saved.values())):
@@ -1370,27 +1500,42 @@ def _storage_command(command, storage):
                    fallback=_storage_command(command.fallback, storage) if command.fallback else None)
 
 
-def _serialize_fallback(fallback):
+def _command_environment(command, common):
+    """One mode's own environment under core's identity and storage."""
+    service = command.shared_service.environment if command.shared_service else {}
+    return {**command.environment, **service, **common}
+
+
+def _serialize_fallback(fallback, common):
     """Serialize a fallback CommandSpec for request.json without raw launch_files payload bytes."""
     if fallback is None:
         return None
-    data = asdict(fallback)
+    data = asdict(replace(fallback, plugin_proof_problems=dict(fallback.plugin_proof_problems),
+                          fallback=None))
     data.pop('launch_files', None)
+    for key in ('proved_plugins', 'plugin_proof_problems', 'fallback_refusal'):
+        if not data[key]:
+            data.pop(key)
     data['launch_file_names'] = list((fallback.launch_files or {}).keys())
-    if data.get('fallback') is not None:
-        data['fallback'] = _serialize_fallback(fallback.fallback)
+    data['env'] = _command_environment(fallback, common)
+    if fallback.fallback is not None:
+        data['fallback'] = _serialize_fallback(fallback.fallback, common)
     return data
 
 
-def _request(argv, env, command, endpoint, resume_message_id):
+def _request(argv, env, command, endpoint, resume_message_id, *, family=None):
     """What the pane runner reads before it starts the native process."""
-    return {"argv": argv, "env": env, "unset_env": list(command.unset_env),
+    return {"argv": argv, "env": _command_environment(command, env), "unset_env": list(command.unset_env),
             "control_endpoint": endpoint,
             "shared_service": bool(command.shared_service),
             "attachment": asdict(command.attachment) if command.attachment else None,
             "mouse": bool(command.mouse or (command.attachment and command.attachment.mouse)),
             "native_mode": command.native_mode,
-            "fallback": _serialize_fallback(command.fallback),
+            **({'harness_family': family} if family is not None else {}),
+            "fallback": _serialize_fallback(command.fallback, env),
+            **({'proved_plugins': list(command.proved_plugins)} if command.proved_plugins else {}),
+            **({'plugin_proof_problems': dict(command.plugin_proof_problems)} if command.plugin_proof_problems else {}),
+            **({'fallback_refusal': command.fallback_refusal} if command.fallback_refusal else {}),
             "startup_retry": asdict(command.startup_retry) if command.startup_retry else None,
             "resume_message_id": resume_message_id,
             "cleanup_files": list(command.cleanup_files),
@@ -1401,7 +1546,9 @@ def _request(argv, env, command, endpoint, resume_message_id):
 
 def launch_result(root, agent_dir):
     properties, facts = retry_missing(lambda: read(agent_dir / 'properties.json')), runtime(agent_dir)
-    notices = display.notice_lines(facts.get('launch_notices'))
+    plugins = facts.get('plugins')
+    problems = plugins.get('problems') if isinstance(plugins, dict) else None
+    notices = display.notice_lines(facts.get('launch_notices'), problems)
     return {**properties, 'universe': str(root), 'runtime': facts,
             'session': asdict(SessionHandle.from_records(properties, facts, agent_dir)),
             **({'notices': notices} if notices else {})}

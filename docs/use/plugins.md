@@ -189,7 +189,34 @@ A repository can carry plugins in its `.multiverse/plugins/`, and cloning the re
 - mv2 runs a copy of exactly the files you trusted, kept in `~/.multiverse/plugin-cache/`. If that copy's files are edited, the plugin is listed as changed and doesn't run; the problem names the copy to remove, and mv2 then makes it again from the trusted plugin.
 - Only universe plugins need trust. The other sources hold code that you or mv2 installed.
 
-### Remove the records of plugins you no longer use
+### Require a plugin
+
+When agents must never run without a plugin, such as one that sets their sandbox, require it:
+
+```sh
+mv2 plugins require NAME
+```
+
+From then on, mv2 starts an agent in that universe, or in any universe below it, only when it can prove that the plugin is in that launch. Otherwise it refuses and says why. Turning the plugin off doesn't change that. Agents that are already running keep running. `mv2 plugins require NAME --off` takes it back.
+
+- **Where it works now:** mv2 can prove it for Claude agents with the live connection. Where a plugin is required, every other agent is refused: Codex, Pi, Antigravity CLI, and Claude without the connection.
+- **Universes below:** a subverse needs everything the universes above it require. It can add more, and can't remove any.
+- **Only you:** agents can't change the list through mv2, and `MV2_PLUGINS=off` doesn't skip it.
+- **Two lists:** mv2 keeps the list in the universe's `plugins.json` and in a file of its own in `~/.multiverse/required-plugins/`. If they differ, or one can't be read, no agent starts in that universe or below it, and mv2 names the file. Run the same command again to settle them. If the folder `~/.multiverse/required-plugins/` itself can't be read, no agent starts anywhere, because nothing shows which universes it covers.
+- **Another `HOME`:** mv2 also reads the copies in your account's own home, whatever `HOME` says, so starting mv2 with another `HOME` hides nothing. If the copies in your own home can't be read, no agent starts under another `HOME` either. The same holds when your own home, `~/.multiverse` or a folder of yours above them (or above where they link to) can't be searched, even if nothing is required: the refusal names the folder and the `chmod` command that opens it again. `mv2 plugins require` writes in `HOME` only, so a refusal names the `HOME` to use when it is another one.
+- **Moved, copied or replaced universes:** a moved or copied universe keeps its requirement. A new universe in a folder where a required one was is refused until you run `mv2 plugins require NAME --off` there. If you require a plugin there instead, it keeps what the earlier one required too. Changing one never changes the other.
+- **What it can't stop:**
+  - An agent that can write to both lists can get around it. So can one that can write to mv2's launch files in `state/`. A sandbox must deny those.
+  - Claude's own settings files can turn off a plugin or its hooks. For a required plugin, mv2 reads those files when it starts an agent, and refuses if they do. It doesn't read them again while the agent runs.
+  - A permission flag of yours can override a required plugin's, and a project's settings file can loosen a sandbox at the next start. What helps is in "What a required plugin doesn't prevent" under [Claude Code](harnesses.md#claude-code).
+  - mv2 doesn't prepare a conversation you resume by hand. Claude's `/restart` keeps what the launch passed, but mv2 doesn't check it again.
+  - A subverse that is a link to a folder somewhere else gets nothing from the universes above the link.
+  - If the copy is gone, and `plugins.json` is gone too or too damaged to show a list, nothing shows that anything was required.
+- **Which plugins:** only one that adds something to a Claude launch can be required. mv2 refuses to require any other, because it could never prove that plugin is there.
+
+`mv2 plugins` marks a required plugin, and `mv2 doctor` says why no agent can start.
+
+## Remove the records of plugins you no longer use
 
 ```sh
 mv2 plugins prune                       # the records of plugin folders that are gone
@@ -250,7 +277,9 @@ A broken plugin loses only its own part of mv2:
 - Its inspector line shows `unavailable`.
 - Its command fails with `mv2: plugin NAME: …`. An error the command gives on purpose (a `ValueError`, `OSError`, `KeyError` or `RuntimeError`) prints `mv2: MESSAGE`, as a built-in command's does.
 
-A launch goes on without the plugin and records why in the agent's `runtime.json`. `mv2 inspect` shows the reason on a `Note:` line, for a plain launch as well as a bridged one. No plugin can stop a launch, a send, `mv2 list` or the dashboard.
+If the agent can start without the plugin, mv2 records why the plugin was left out in the agent's `runtime.json`.
+Spawn, resume and a send that wakes the agent show the warning in their output, including in `notices` with `--json`.
+`mv2 inspect` still shows the reason on a `Note:` line. This applies to both plain and bridged launches.
 
 | Where | What you see |
 | --- | --- |

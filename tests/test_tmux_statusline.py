@@ -206,6 +206,22 @@ class StatusRendererTest(BaseTest):
         with self.assertRaisesRegex(ValueError, 'inbox history is missing'):
             inbox_tool.run(self.root, agent=self.agent, peek=True)
 
+    def test_the_unread_counter_loads_no_harness(self):
+        """The bar's counter has 1 s: loading every harness just to count only shows as 'inbox ?' on a busy machine."""
+        native = self.properties['native_session_id']
+        # A failed message makes the counter read the agent's conversation changes too.
+        (self.directory / 'sessions.jsonl').write_text(json.dumps({
+            'schema': 1, 'id': str(uuid4()), 'at': store_now(), 'harness': 'codex', 'home': str(self.work.resolve()),
+            'launch': self.launch, 'from': str(uuid4()), 'to': native, 'reason': 'clear'}) + '\n')
+        message = append_message(self.directory, 'lost', {'name': 'b', 'agent_id': str(uuid4())}, 'steer', target_session=native)
+        update_message(self.directory, message['id'], submission_state='failed', attempts=[
+            {'launch_id': self.launch, 'native_session_id': native, 'state': 'error'}])
+        code = ("import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__'); "
+                "print([name for name in sys.modules if name.startswith('multiverse.harnesses')])")
+        result = subprocess.run([sys.executable, '-B', '-S', '-c', code, statusline.__file__, '--inbox', str(self.directory)],
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual((result.stdout, result.stderr), ('1\n[]\n', ''))
+
     def test_unread_never_waits_for_a_lock_and_stops_a_slow_helper(self):
         """A held inbox lock or slow reader must not stall tmux or leave a reader process behind."""
         append_message(self.directory, 'pending', {})

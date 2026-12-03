@@ -510,19 +510,29 @@ def startup_output(text, prelude):
 
 
 def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_id, prelude=()):
-    """Select one argv-only retry while the exited child still owns this launch."""
+    """Select one proved retry while the exited child still owns this launch."""
     from multiverse.display import notice_lines
+    from multiverse.harnesses.launch_config import REQUIRED_ENV
+    from multiverse.harnesses.types import StartupReplacement
+    from multiverse.runtime import launch_files, required_plugins
     from multiverse.runtime.native import adapter_hook
     from multiverse.terminal.tmux import owned
     candidate = request.get('startup_retry')
-    hook = adapter_hook(adapter, 'startup_retryable')
     code = process.poll()
-    if (not isinstance(candidate, dict) or hook is None or type(code) is not int or code == 0
-            or elapsed < 0 or request.get('rpc_proxy')
-            or request.get('control_endpoint') or request.get('shared_service')):
+    if (not isinstance(candidate, dict) or type(code) is not int or code == 0
+            or elapsed < 0 or request.get('rpc_proxy') or request.get('shared_service')):
         return None
-    argv = candidate.get('argv')
-    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(arg, str) and arg for arg in argv):
+    data = candidate.get('data')
+    full = isinstance(data, dict)
+    hook = adapter_hook(adapter, 'startup_replacement' if full else 'startup_retryable')
+    endpoint = request.get('control_endpoint')
+    if hook is None or endpoint is not None and (
+            not full or not isinstance(endpoint, dict) or endpoint.get('transport') != 'unix-json'
+            or not isinstance(endpoint.get('address'), str) or not endpoint['address']):
+        return None
+    def valid_argv(argv):
+        return isinstance(argv, (list, tuple)) and bool(argv) and all(isinstance(arg, str) for arg in argv) and bool(argv[0])
+    if not full and (not valid_argv(candidate.get('argv')) or not all(candidate['argv'])):
         return None
     directory = launch.parent.parent
     def eligible(facts):
@@ -535,7 +545,10 @@ def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_i
                 and observed in (None, 'pending', 'unsupported')
                 and elapsed <= (STARTUP_WINDOW_SECONDS if pending else STARTUP_SECONDS)
                 and not facts.get('startup_retry') and not facts.get('native_refusal')
-                and facts.get('startup_delivery') not in ('waiting', 'ready')
+                and facts.get('startup_delivery') != 'ready'
+                and (full or facts.get('startup_delivery') != 'waiting')
+                and (not full or not facts.get('native_bridge'))
+                and (not endpoint or not os.path.lexists(endpoint['address']))
                 and (facts.get('native_relay') or {}).get('state') != 'ready')
     with lock(directory / '.launch.lock', create_parent=False):
         facts = runtime(directory)
@@ -547,33 +560,68 @@ def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_i
             if properties.get('native_session_id') != native_id:
                 return None  # A newly bound conversation is already native startup evidence.
             backend, pane = owned(properties, facts, states=('alive', 'stopped'))
-            text = startup_output(backend.run('capture-pane', '-p', '-S', f'-{OUTPUT_LINES}', '-t', pane), prelude)
-            if hook({'text': text, 'exit_code': code, 'argv': request['argv'], 'elapsed': elapsed,
-                     'agent_dir': str(directory)}) is not True:
+            if full:
+                raw = backend.run('capture-pane', '-p', '-J', '-S', f'-{OUTPUT_LINES}', '-t', pane)
+                if len(raw.rstrip().splitlines()) >= OUTPUT_LINES or len(raw.encode()) >= OUTPUT_BYTES:
+                    return None  # A truncated diagnostic cannot account for every failure.
+            else:
+                raw = backend.run('capture-pane', '-p', '-S', f'-{OUTPUT_LINES}', '-t', pane)
+            text = startup_output(raw, prelude)
+            evidence = {'text': text, 'exit_code': code, 'argv': request['argv'], 'elapsed': elapsed,
+                        'agent_dir': str(directory)}
+            replacement = None
+            if full:
+                replacement = hook({**evidence, 'plugins': facts.get('plugins')}, data)
+                if not isinstance(replacement, StartupReplacement) or REQUIRED_ENV.intersection(replacement.remove_environment):
+                    return None
+                launch_files.validate_paths(replacement.launch_files)
+                argv = replacement.argv
+            else:
+                argv = candidate.get('argv')
+                if hook(evidence) is not True:
+                    return None
+            if not valid_argv(argv):
                 return None
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
             return None  # Unknown output/ownership never authorizes another process.
-        notices = notice_lines(request.get('resume_notices'), candidate.get('notices'))
+        notices = notice_lines(request.get('resume_notices'),
+                               replacement.notices if replacement else candidate.get('notices'))
         selected = {**request, 'argv': list(argv), 'startup_retry': None, 'notices': notices}
+        required_plugins.check_retry(directory.parents[2])
+        selected.pop('proved_plugins', None)
+        selected.pop('plugin_proof_problems', None)
+        if replacement:
+            selected['env'] = {key: value for key, value in request['env'].items()
+                               if key not in replacement.remove_environment}
         # Serialize with the screen/caller deadline. Once claimed, readiness
         # cannot describe the old child during the gap before its replacement.
         def claim(current):
             if not eligible(current):
                 return None
-            return dict(startup_checked=False, pid=None, launch_notices=notices,
-                        startup_retry={'exit_code': code, 'at': now()})
+            retry = {'exit_code': code, 'at': now()}
+            changes = dict(startup_checked=False, pid=None, launch_notices=notices, startup_retry=retry)
+            if replacement:
+                retry['output'] = text
+                changes['plugins'] = replacement.plugins
+            return changes
         if mutate_runtime(directory, launch.name, claim) is None:
             return None
         # Durable selection precedes Popen. No binding or input has been accepted.
-        write(launch / 'request.json', selected)
+        if replacement:
+            from multiverse.plugins import agent_files
+
+            launch_files.write_files(launch, replacement.launch_files, agent_dir=directory)
+            agent_files.remove_stale_items(directory, replacement.plugins)
+        launch_files.write_request(directory, launch.name, selected)
         for notice in notices:
             print(notice, flush=True)
         child = spawn(selected)
         return selected, child
 
 
-def wait_startup_candidate(directory, launch_id, process, child_at, *, check_stop=lambda: None):
-    """Keep an unstarted screen eligible without delaying a recognized composer."""
+def wait_startup_candidate(directory, launch_id, process, child_at, *, check_stop=lambda: None,
+                           bridge_ready=False):
+    """Keep an unstarted candidate eligible. A registered local bridge ends the retry window."""
     from multiverse.runtime.refusal import STARTUP_WINDOW_SECONDS
     while True:
         check_stop()
@@ -581,6 +629,8 @@ def wait_startup_candidate(directory, launch_id, process, child_at, *, check_sto
         facts = runtime(directory)
         if facts.get('launch_id') != launch_id or facts.get('ending_at'):
             return False
+        if bridge_ready and facts.get('native_bridge'):
+            return process.poll() is None
         if elapsed >= STARTUP_SECONDS:
             pending = (facts.get('native_startup_observation') or {}).get('state') == 'pending'
             if not pending or facts.get('native_refusal') or elapsed >= STARTUP_WINDOW_SECONDS:
@@ -679,7 +729,7 @@ def main():
     diagnostic = {}
     roles = {}
     printed_prelude = ()
-    from multiverse.runtime import attachments, refusal, registration
+    from multiverse.runtime import attachments, refusal, registration, required_plugins
     runner_started = process_started(os.getpid())
     attachments.begin(launch, runner_started)
 
@@ -785,15 +835,19 @@ def main():
                 proxy.start()
             except Exception as error:
                 fallback = request.get('fallback')
-                if fallback is None or getattr(proxy.protocol, 'bound', False):
+                if getattr(proxy.protocol, 'bound', False):
+                    raise
+                if fallback is None:
+                    if request.get('fallback_refusal'):
+                        raise required_plugins.Refused(request['fallback_refusal']) from error
                     raise
                 proxy.close()
                 roles['relay'].close()
                 proxy = None
-                from multiverse.display import notice_lines
+                from multiverse.display import launch_fallback, notice_lines
+                selection = {**(fallback.get('native_mode') or {}), 'fallback_reason': f'Native launch relay unavailable: {error}'}
                 notices = notice_lines(request.get('resume_notices', request.get('notices')),
                                        fallback.get('notices'))
-                selection = {**(fallback.get('native_mode') or {}), 'fallback_reason': f'Native launch relay unavailable: {error}'}
                 old_cleanup = tuple(request.get('cleanup_files') or ())
                 fallback_cleanup = tuple(fallback.get('cleanup_files') or ())
                 fallback_retained = set(fallback.get('launch_file_names') or ())
@@ -801,11 +855,11 @@ def main():
                 removed_cleanup = [path for path in old_cleanup
                                    if path not in fallback_cleanup and path not in fallback_retained]
                 next_cleanup = list(dict.fromkeys((*fallback_cleanup, *kept_cleanup)))
-                next_env = {**fallback.get('environment', {}), **request['env']}
-                if fallback.get('shell_callback'):
-                    next_env['MV2_SHELL_CALLBACK'] = '1'
-                else:
-                    next_env.pop('MV2_SHELL_CALLBACK', None)
+                next_env = fallback.get('env')
+                if next_env is None:
+                    # A released request from older mv2 lacks a fully prepared
+                    # fallback environment. Keep its legacy interpretation.
+                    next_env = {**fallback.get('environment', {}), **request['env']}
                 initial_mouse = bool(request.get('mouse') or attachment.get('mouse'))
                 selected_mouse = bool(fallback.get('mouse') or (fallback.get('attachment') or {}).get('mouse'))
                 next_request = {**request, 'argv': fallback['argv'], 'unset_env': fallback['unset_env'],
@@ -817,6 +871,11 @@ def main():
                                 'shell_callback': bool(fallback.get('shell_callback')),
                                 'runner_listen': bool(fallback.get('runner_listen')),
                                 'notices': notices, 'startup_retry': fallback.get('startup_retry')}
+                next_request.pop('fallback_refusal', None)
+                for key in ('proved_plugins', 'plugin_proof_problems'):
+                    next_request.pop(key, None)
+                    if fallback.get(key):
+                        next_request[key] = fallback[key]
                 # A sender may have queued input while relay startup was still
                 # pending. Plain mode cannot deliver it; retain a retryable failure
                 # atomically with disabling the startup queue for future senders.
@@ -824,6 +883,7 @@ def main():
                     facts = runtime(agent_dir)
                     if facts.get('launch_id') != launch.name or facts.get('ending_at'):
                         raise ValueError('Launch changed or ended before terminal fallback')
+                    required_plugins.check_request(agent_dir.parents[2], next_request)
                     from multiverse.terminal.tmux import owned
                     backend, pane = owned(properties, facts)
                     if selected_mouse != initial_mouse:
@@ -871,9 +931,10 @@ def main():
                     shutil.rmtree(service_dir, ignore_errors=True)
                     service_dir = None
                 attachment = fallback.get('attachment') or {}
-                for notice in notices:
+                shown = notice_lines(notices, launch_fallback(selection))
+                for notice in shown:
                     print(notice, flush=True)
-                printed_prelude = tuple(notices)
+                printed_prelude = tuple(shown)
         # Load before publishing pending observation: a configuration error must
         # fail startup, not leave an observer that was never started pending.
         adapter = None
@@ -884,8 +945,9 @@ def main():
         if request.get('observe_refusal') and attachment.get('readiness') == 'process':
             update_runtime(agent_dir, launch.name, native_startup_observation={'state': 'pending'})
         def spawn(selected):
-            nonlocal process, child_started
+            nonlocal process, child_started, env
             check_stop()
+            env = launch_environment(selected)
             if selected.get('task_trust') is True:
                 from shlex import quote
                 from multiverse import harnesses
@@ -899,6 +961,8 @@ def main():
                              f' The task is saved in {quote(str(launch / "task.md"))}.')
                     raise RuntimeError(problem + retry)
                 check_stop()
+            required_plugins.check_request(agent_dir.parents[2], selected)
+            check_stop()
             process = subprocess.Popen(selected['argv'], env=env, stdin=None)
             child_started = process_started(process.pid)
             try:
@@ -908,6 +972,11 @@ def main():
             update_runtime(agent_dir, launch.name, pid=process.pid, pid_started=child_started)
             check_stop()
             return process
+        # The plan is settled: clear what it doesn't declare before the program can write its own.
+        facts = runtime(agent_dir)
+        if facts.get('launch_id') == launch.name:
+            from multiverse.plugins import agent_files
+            agent_files.remove_stale_items(agent_dir, facts.get('plugins'))
         child_at = time.monotonic()
         initial_native_id = _read_record(agent_dir / 'properties.json').get('native_session_id')
         spawn(request)
@@ -946,8 +1015,10 @@ def main():
             roles['refusal observer'] = attachments.Role(launch, 'refusal observer', started=runner_started)
             refusal_monitor.start()
         survived_startup = False
-        if request.get('startup_retry'):
-            survived_startup = wait_startup_candidate(agent_dir, launch.name, process, child_at, check_stop=check_stop)
+        if candidate := request.get('startup_retry'):
+            bridge_ready = bool(isinstance(candidate, dict) and candidate.get('data') and request.get('control_endpoint'))
+            survived_startup = wait_startup_candidate(agent_dir, launch.name, process, child_at,
+                                                      check_stop=check_stop, bridge_ready=bridge_ready)
             if not survived_startup:
                 selected = retry_startup(launch, request, adapter, process, time.monotonic() - child_at, spawn,
                                          native_id=initial_native_id, prelude=printed_prelude)

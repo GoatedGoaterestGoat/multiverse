@@ -291,6 +291,11 @@ def with_notices(summary, record):
     return "\n".join([summary, *notice_lines(record.get('notices'))])
 
 
+def launch_fallback(selection):
+    reason = (selection or {}).get('fallback_reason')
+    return [f'Starting without the live connection. {sentence(reason)}'] if reason else []
+
+
 def notice_lines(*groups):
     """Optional presentation strings: one line each, no duplicates or coercion."""
     result = []
@@ -305,6 +310,16 @@ def notice_lines(*groups):
                     seen.add(line)
                     result.append(line)
     return result
+
+
+def launch_refusal(row):
+    """{"at", "reason"} of a resume mv2 refused because a required plugin could not be proved (core keeps it on the
+    agent's last launch until one starts), or None, also for a damaged record."""
+    found = (row.get("runtime") or {}).get("required_plugin_refusal")
+    if isinstance(found, dict) and all(isinstance(found.get(key), str) and found[key].strip()
+                                       for key in ("at", "reason")):
+        return {key: found[key] for key in ("at", "reason")}
+    return None
 
 
 def agent_name(root, reference):

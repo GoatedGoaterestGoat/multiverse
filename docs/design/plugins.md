@@ -641,7 +641,7 @@ plugin (1.13).
 
 ### Versioning
 
-- `api.VERSION` is `(1, 22)` today. Adding something raises the minor version.
+- `api.VERSION` is `(1, 23)` today. Adding something raises the minor version.
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,
@@ -674,7 +674,29 @@ plugin (1.13).
   steer or follow-up reaches a focused agent, as the person's does, where
   before it was saved inbox-only with `state` `"held"`. A focus holds only
   agents' messages. A plugin that wants its message to wait sends it
-  inbox-only.
+  inbox-only. 1.23 makes one to messages: in `inbox()` and `history()`, a sender
+  that isn't an agent has no `universe` (before, a person's could name one), as
+  `agent.message(id)` has it. 1.23 makes five to launch contributions. Two
+  plugins that want different values are both left out of the launch (before, the first by name
+  stayed): the user's decision of 2026-12-01. A Claude settings list mv2 doesn't
+  know to be joinable must be equal (before, every list was joined), and more
+  variables are protected (what mv2 removes because it belongs to the session
+  that started it, mv2's own switches, and all of these inside
+  `claude_settings.env` too): both from the launch design the user approved on
+  2026-12-02. And what plugins add is limited: the user's decision of
+  2026-12-02. A plugin may add 32 KiB of settings and 32 KiB of variables, and
+  one that adds more is left out. If all of them together add more than 96 KiB
+  of either, mv2 refuses to start the agent, names them and says how to turn one
+  off. The total is what would really be in the launch beyond the base: a value
+  several plugins agree on counts once. The user approved 96 KB, 2026-12-02. If
+  all Claude settings together, the person's included, are still too long for
+  one argument, mv2 refuses with the sizes and the fix. Too much would keep the
+  program from starting (Linux takes 128 KiB for one argument, and all Claude
+  settings are one). A plugin that would loosen the limits another plugin sets
+  for the agent refuses the launch (the user's decision of 2026-12-02); before,
+  both took part. Settings that aren't plain
+  JSON and text that isn't valid are refused too, because a program can't be
+  started with them.
 - mv2 supports the current major and the one before it for at least one
   release. A plugin on the old major loads with a deprecation note in
   `mv2 plugins`.
@@ -958,44 +980,88 @@ merges what they return:
 ```python
 @dataclass(frozen=True)
 class LaunchInfo:            # what the plugin is told
-    universe: Path; agent: AgentInfo; mode: str     # spawn / resume / wake
+    universe: Path | None; agent_id: str; agent_name: str
+    mode: str                                       # spawn / resume (a wake is a resume with a prompt)
     family: str; harness: str; version: tuple | None; bridge: bool
 
 @dataclass(frozen=True)
 class Contribution:          # what it may return
     environment: Mapping[str, str] = {}            # never MV2_* core identity
-    claude_settings: Mapping = {}                  # deep-merged into --settings; hook lists concatenated
-    claude_plugin_dirs: tuple[str, ...] = ()       # usually from the manifest instead
-    pi_extensions: tuple[str, ...] = ()
-    codex: CodexContribution | None = None         # allowlisted config, instructions, MCP servers (see Codex)
+    claude_settings: Mapping = {}                  # deep-merged into --settings; known lists joined
     problem: str | None = None                     # "Launched without compaction: …"
     mode: str | None = None                        # e.g. "without compaction", shown as the plugin's
 ```
 
-- **Merging.** The adapter's own settings and environment never change: a
-  plugin that would change them, or set a variable another plugin already set,
-  is left out of that launch. A plugin may set `MV2_<ITS NAME>` and
+- **One plan per prepared mode**, in four steps (1.23, `plugins/harness.py`). A
+  plan changes no file, so an adapter may build one it doesn't use. The runner
+  clears old status items once, when it has settled on the connected or the
+  plain plan and before it starts the program
+  (`agent_files.remove_stale_items`). It deletes only in the agent's own folder,
+  never through a link, and a damaged record clears nothing.
+  1. **Ask.** Each plugin is asked at most once per mode in a launch and the
+     answer is kept (`LaunchContext.plugin_answers`), so preparing the launch
+     again makes no second token. An answer is checked and copied as it arrives,
+     so an odd one costs only its own plugin. Each becomes an `Offer`: all of it
+     or nothing.
+  2. **Against the base.** The base is what mv2, the adapter and the harness
+     definition set or remove. An offer that would change it is left out, and
+     equal values agree. `env` inside Claude settings obeys the same rules as
+     `environment`. Then the adapter's `LaunchChecks.check(offer)` may refuse it,
+     or return it without single items the base overrides (`overridden`).
+  3. **Against each other.** What is left is compared in one pass. Both plugins
+     of every pair that disagrees are left out, so a name never decides. A
+     plugin left out in step 2 can't take a good one with it.
+     `LaunchChecks.compare()` adds an adapter's own comparison. Before that, a
+     plugin that would loosen the limits another sets (`LaunchChecks.limits()`
+     and `loosens()`, a sandbox for Claude) refuses the launch, and so does one
+     where the adapter can't check that: leaving both out would start the agent
+     with no limits (the user's decisions of 2026-12-02). With no plugin that
+     sets limits, nothing is asked and nothing refused.
+  4. **Validation.** `LaunchChecks.validate(offers)` asks the native program
+     where the adapter can. It runs first with no offers, before any plugin is
+     considered: a base that fails refuses the launch.
+     A failing combination is tested one plugin at a time, so a bad one costs
+     only itself; plugins that are bad only together are all left out. Before
+     any is, `LaunchChecks.leaving_out()` may refuse the launch instead, as when
+     one of them sets limits. When a check can't finish, the adapter decides: it
+     keeps the plugins and says so in the launch's problems, or raises `Unproved`
+     to refuse the launch where limits could be lost. `OutOfTime` leaves out the
+     plugins it was about, and refuses for the base. Claude's rules are in
+     [harness adapters](harness-adapters.md).
+- **Names and values.** A plugin may set `MV2_<ITS NAME>` and
   `MV2_<ITS NAME>_*` (upper case, hyphens as underscores) and no other `MV2_`
-  variable, and no value may hold a NUL. Claude settings deep-merge, with
-  each plugin's hook entries after the adapter's own. Claude settings reach
-  only a bridged launch.
+  variable, and no value may hold a NUL. mv2's switches are reserved even when
+  a plugin's name matches. A reason names keys, never values: they can be secret.
+  Claude settings deep-merge; the lists in `LaunchChecks.additive` are joined,
+  the base's entries first, then by plugin name, and other lists must be equal.
+  Claude settings reach only a bridged launch.
 - **Fitting.** Each manifest entry fits a launch (harness version, bridge) on
   its own, and one that does not is recorded as `unfit`. A plugin none of
   whose entries for that harness fit is left out entirely, its contributions
   too, so a guard never comes without the hook it guards. An adapter asks its
   harness for its version only when a plugin there has something for it.
-- **Failure.** If plugin discovery itself fails, the launch goes on exactly as
-  the adapter made it, and the record says why (`error`). A plugin left out
+- **Failure.** If finding or planning the plugins fails, the launch goes on
+  exactly as the adapter made it, and the record says why (`error`). It is
+  refused instead when a plugin that had already answered set limits
+  (`LaunchChecks.protects()`), which would be lost. A plugin left out
   because it broke (its contribution raised, timed out, returned something
   unusable or conflicted) is also a problem of the launch, which the inspector's
   Plugins line and `mv2 inspect` show. A plugin that merely
-  does not fit (version, bridge, a plain launch) is recorded only. `mv2 doctor`
+  does not fit (version, bridge, a plain launch) is marked `informational`: both
+  show it, as no problem. The bootstrap lines of one left out because it broke
+  or conflicted go too (`LaunchPlan.omitted`, for an adapter that plans its
+  bootstrap). `mv2 doctor`
   says when a plugin's pre-plugin settings file is still waiting to be
   converted, or could not be.
 - **Recording.** What each plugin contributed, and why one was left out, goes in
   `runtime.json` under `plugins`:
   `{"compaction": {"version": "1.0.0", "state": "loaded"}, "typeahead": {"state": "skipped", "reason": "needs Claude Code 2.1.292; this is 2.1.290"}}`.
-  The inspector, `mv2 inspect` and `capabilities` read it there. Each plugin's
+  The inspector, `mv2 inspect` and `capabilities` read it there. `added` names
+  what is really in the launch, and `overridden` the single items the base kept.
+  `native_settings` is `{"applied": true, "sha256": …}` when the launch uses the
+  harness definition's `settings.native_settings`, plugins on or off: the hash of
+  that object as the person wrote it (`api.native_settings_hash`), never its
+  values. Each plugin's
   `problem` and `mode` are in its entry, and the launch's `problems` and `modes`
   lists. Since 1.13 they are shown only as the plugin's, never in
   `native_mode`, which is the harness's own: "Launched without compaction: …"
@@ -1018,7 +1084,8 @@ one, the adapter's `_with_bridge` checks the following and then adds
   skipped with the version.
 - `needs_bridge` (default true for Claude): only when the mod is loaded. A
   plain launch loads no Claude plugin directory at all (it has no mod and no
-  function hooks) and asks Claude for no version.
+  function hooks), whatever the entry says, and asks Claude for no version. The
+  reason given is the missing bridge, never the version.
 - The plugin is on for the agent's universe.
 
 Each directory is its own Claude plugin, with its own `$.ui.status` slot, its

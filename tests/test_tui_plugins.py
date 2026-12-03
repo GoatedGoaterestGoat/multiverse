@@ -24,7 +24,7 @@ from multiverse import plugins
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.plugins.settings import DELETE
 from multiverse.ui.app import MultiverseApp
-from multiverse.ui.plugins_screen import PluginSettingsScreen, PluginsScreen, schema_fields
+from multiverse.ui.plugins_screen import PluginSettingsScreen, PluginsScreen, describe, schema_fields
 from multiverse.ui.screens import ChoiceScreen, Details, Form
 from multiverse.ui.secrets_screen import SecretsScreen
 from tui_demo import DemoBackend
@@ -1506,6 +1506,60 @@ class FollowingTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.press("escape")
                 await select("watcher")
                 await d.until(lambda: "Access here: act" in details(), "the change made while the chooser was open")
+
+
+class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
+    async def test_the_plugins_screen_says_which_plugins_are_required(self):
+        """A required plugin says so in its row and details, on or off, in a universe below too, and an open screen
+        follows a change from outside; a break goes unnoticed because the row reads like any other plugin that is on,
+        until an agent doesn't start (BUG-DASHBOARD-029)."""
+        for name in ("guard", "other"):
+            self.write_plugin(name, {"extends": ["launch"], "permissions": ["harness.claude"], "module": "plugin"},
+                              {"plugin.py": "def register(mv): pass\n"})
+            self.enable(name)
+        notice = "Required: no agent here starts without it"
+        below = self.subverse("below")
+        self.write_plugin("guard", {"extends": ["launch"], "permissions": ["harness.claude"], "module": "plugin"},
+                          {"plugin.py": "def register(mv): pass\n"}, where=below / "plugins")
+
+        async def shows(d, shown, name, required):
+            def details():
+                return " ".join(str(shown.query_one("#plugin-details").render()).split())
+
+            def state():
+                return str(shown.query_one("#plugins-table", DataTable).get_row(name)[2])
+
+            await d.until(lambda: name in [item["name"] for item in shown.items], f"{name} in the list")
+            shown.query_one("#plugins-table", DataTable).move_cursor(
+                row=[item["name"] for item in shown.items].index(name), animate=False)
+            await d.until(lambda: details().startswith(name) and (notice in details()) is required
+                          and state().endswith(" · required") is required, f"{name}: required {required}")
+
+        async with self.dashboard() as d:
+            shown = await d.open_plugins()
+            await shows(d, shown, "guard", False)
+            with self.subTest("required from outside"):
+                plugins.set_required(self.root, "guard", True)
+                await shows(d, shown, "guard", True)
+                await shows(d, shown, "other", False)
+            with self.subTest("still said when it is off"):
+                plugins.set_enabled(self.root, "guard", False)
+                table = shown.query_one("#plugins-table", DataTable)
+                await d.until(lambda: str(table.get_row("guard")[1]) == "off", "guard is off")
+                await shows(d, shown, "guard", True)
+            with self.subTest("in a universe below"):
+                [item] = [item for item in plugins.listing(below) if item["name"] == "guard"]
+                self.assertIn(notice, describe(item))
+            with self.subTest("taken back from outside"):
+                plugins.set_required(self.root, "guard", False)
+                await shows(d, shown, "guard", False)
+        async with self.dashboard(root=below) as d:
+            shown = await d.open_plugins()
+            for required in (False, True, False):
+                with self.subTest("an open screen below follows the universe above", required=required):
+                    if required or plugins.required_here(below)["effective"]:
+                        plugins.set_required(self.root, "guard", required)
+                    await shows(d, shown, "guard", required)
 
 
 NOTED = """def register(mv):

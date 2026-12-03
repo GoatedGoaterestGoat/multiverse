@@ -1,13 +1,16 @@
 """Check local definitions and report uncertain agent state."""
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
-from ..runtime import lifecycle, model_choices
+from ..harnesses.launch_config import validation_environment
+from ..harnesses.types import LaunchCheck, SessionHandle
+from ..runtime import lifecycle, model_choices, native
 from ..runtime.run_environment import launch as launch_environment
 from .. import harnesses, universe
 from ..store import missing_records
 from ..universe import agents, catalog
+from ..universe import storage as storage_records
 from ..universe.mailbox import inbox_problem
 
 def configure(parser):
@@ -37,20 +40,33 @@ def check(root, notes=None):
         except OSError:
             pass  # The normal per-scope listing reports unreadable agent directories below.
     observed_missing = missing_records(lifecycle.observation_paths(directories), observed=True)
+    launch_checks = {}
     for scope in scopes:
         try:
-            if not universe.workspace(scope).is_dir():
+            workspace = universe.workspace(scope)
+            if not workspace.is_dir():
                 found.append((f"Missing workspace: {scope}", f"The workspace of {scope} does not exist."))
             entries = catalog.catalog(scope, on_error=lambda error: found.append((str(error), str(error))))
+            try:
+                listed = lifecycle.listing_records(scope, observed_missing=observed_missing)
+            except (OSError, ValueError, KeyError) as error:
+                found.append((f"{scope}: {error}", f"{scope}: {error}"))
+                listed = []  # Definitions can still be checked without a saved target.
+            by_harness = defaultdict(list)
+            for directory, item in listed:
+                if not item.get('damaged') and isinstance(item.get('harness'), str):
+                    by_harness[item['harness']].append((directory, item))
+            from ..plugins import required_here
+            required = required_here(scope)['effective']
+            if required and notes is not None:
+                note = 'Doctor reports known blockers for required plugins. Proof is checked at launch.'
+                if note not in notes:
+                    notes.append(note)
             for entry in entries:
                 if entry['kind'] == 'harnesses' and not entry.get('plugin'):
-                    try:
-                        adapter = harnesses.load(scope, entry['name'])
-                        model_choices.validate_settings(scope, adapter, environment=launch_environment(adapter))
-                    except (OSError, ValueError, TypeError) as error:
-                        problem = str(error)
-                        found.append((problem, problem))
-            listed = lifecycle.listing_records(scope, observed_missing=observed_missing)
+                    found.extend((problem, problem) for problem in
+                                 _harness_problems(scope, entry, workspace, by_harness[entry['name']], launch_checks,
+                                                   required=required))
             addresses = Counter(item.get('id', directory.name) for directory, item in listed)
             # Damaged rows use the physical folder as their ID. Unless properties are known missing,
             # they may hide another stored ID; avoid claiming an unambiguous removal address.
@@ -96,10 +112,93 @@ def check(root, notes=None):
             found.append((f"{scope}: {error}", f"{scope}: {error}"))
         from ..runtime.runs import leftovers
         found.extend((problem, problem) for problem in leftovers(scope))
-        found.extend((problem, problem) for problem in _plugins(scope))
+        # What holds for the whole tree, such as lists of required plugins that differ, is said once.
+        found.extend((problem, problem) for problem in _plugins(scope) if (problem, problem) not in found)
         if notes is not None:
             notes.extend(_plugin_notes(scope))
     found.extend((problem, problem) for problem in _plugin_host(root))
+    return found
+
+
+def _harness_problems(scope, entry, workspace, saved, cache, *, required=()):
+    name = entry['name']
+    definition = Path(entry['path']) / 'harness.json'
+    try:
+        adapter = harnesses.load(scope, name)
+        environment = launch_environment(adapter)
+        model_choices.validate_settings(scope, adapter, environment=environment)
+    except (OSError, ValueError, TypeError) as error:
+        return [str(error)]
+
+    cases = [('spawn', False, 'spawn'), ('spawn', True, 'spawn with task')]
+    if 'resume' in getattr(adapter, 'spec', {}):
+        cases.append(('resume', False, 'resume'))
+        if getattr(adapter, 'resume_prompt_args', None) is not None:
+            cases.append(('wake', True, 'wake'))
+        if (getattr(adapter, 'delivery_attempt_ids', False) is True
+                and getattr(adapter, 'bridge_policy', None) != 'plain'
+                and (getattr(adapter, 'settings', None) or {}).get('inbox_bridge') is not False):
+            cases.append(('queue-wake', True, 'queued wake'))
+
+    problems = defaultdict(dict)
+    plugin_check = native.adapter_hook(adapter, 'required_plugin_problem') if required else None
+
+    def inspect(check, label, *, explicit_model=None, explicit_effort=None):
+        try:
+            check = lifecycle.select_launch_options(adapter, check,
+                                                    explicit_model=explicit_model, explicit_effort=explicit_effort)
+            lifecycle.validate_launch_inputs(adapter, check)
+        except (OSError, ValueError, TypeError) as error:
+            problems[str(error)][label] = None
+            return
+        try:
+            if plugin_check and (reason := plugin_check(check)):
+                problems[f'{definition}: {reason.rstrip(".")}'][label] = None
+        except Exception as error:  # A diagnostic hook must not stop the rest of doctor.
+            problems[f'{definition}: Could not check required plugins ({type(error).__name__})'][label] = None
+
+    effective = validation_environment(adapter, environment)
+    default_model = getattr(adapter, 'default_model', None)
+    for operation, has_task, label in cases:
+        mode = 'spawn' if operation == 'spawn' else 'resume'
+        inspect(LaunchCheck(operation=operation, mode=mode, definition=definition, workspace=workspace,
+                            storage_keys=None if mode == 'spawn' else (),
+                            environment=effective, has_task=has_task, model=default_model,
+                            values={'workspace': str(workspace), 'model': default_model or ''}, cache=cache), label)
+    # Adapters with a read-only check may also need the recorded target to decide.
+    if plugin_check or any(native.adapter_hook(adapter, hook) is not None
+                           for hook in ('validate_launch', 'select_launch_options')):
+        declared = lifecycle.launch_storage_keys(adapter)
+        for directory, item in saved:
+            try:
+                session = SessionHandle.from_records(item, item['runtime'], directory)
+                mode = 'spawn' if agents.sessions.pending_fresh(directory, item) else 'resume'
+                saved_values = item.get('native_storage_environment')
+                request = ({} if isinstance(saved_values, dict) and all(key in saved_values for key in declared)
+                           else storage_records.launch_request(directory, item['runtime']))
+                recorded = storage_records.snapshot_environment(item, request, declared)
+                if recorded is None:
+                    recorded = storage_records.request_environment(request, declared)
+                storage_keys = tuple(key for key in recorded if key != 'HOME')
+                effective = validation_environment(adapter, environment, recorded)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue  # This agent's existing record diagnostics cover damaged authority.
+            explicit_model, explicit_effort = item.get('model'), item.get('effort')
+            model = explicit_model or default_model
+            values = {'name': item['name'], 'workspace': session.workspace, 'agent_id': session.agent_id,
+                      'session_id': session.native_id or '', 'session_file': session.session_file, 'model': model or ''}
+            for operation, has_task, label in cases:
+                if operation != 'spawn':
+                    inspect(LaunchCheck(operation=operation, mode=mode, definition=definition,
+                                        workspace=Path(session.workspace), environment=effective, has_task=has_task,
+                                        session=session if mode == 'resume' else None, storage_keys=storage_keys,
+                                        model=model, effort=explicit_effort, values=values, cache=cache),
+                            f"{label} {item['name']}", explicit_model=explicit_model, explicit_effort=explicit_effort)
+
+    found = [f'{reason} ({", ".join(modes)})' for reason, modes in problems.items()]
+    if required and plugin_check is None and getattr(adapter, 'family', None) != 'claude':
+        found.append(f'{definition}: This harness cannot verify required launch plugins {", ".join(required)}. '
+                     'Use connected Claude.')
     return found
 
 

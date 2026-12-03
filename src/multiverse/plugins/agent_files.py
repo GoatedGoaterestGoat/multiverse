@@ -18,6 +18,35 @@ import tempfile
 
 from .. import store
 
+ITEMS = "status-items"  # the folder of an agent's status-line items, one file each
+
+
+def remove_stale_items(agent_dir, record):
+    """Remove the item files of an agent's earlier launch that the launch it now runs does not declare, so the line
+    never shows what nobody updates. `record` is that launch's plugins record; a damaged one clears nothing. The
+    runner calls it once, when it has settled on a plan: preparing a launch changes no file. Only files in the
+    agent's own folder go, whatever a link there points to. Never fails a launch."""
+    items = record.get("status_items") if isinstance(record, dict) else None
+    if not isinstance(items, list):
+        return
+    declared = {item["name"] for item in items if isinstance(item, dict) and isinstance(item.get("name"), str)}
+    folders = []
+    try:
+        for name in (agent_dir, ITEMS):  # each opened inside the one before, never through a link
+            folders.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                   dir_fd=folders[-1] if folders else None))
+        for name in os.listdir(folders[-1]):
+            if name.endswith(".txt") and name[:-len(".txt")] not in declared:
+                try:
+                    os.unlink(name, dir_fd=folders[-1])
+                except OSError:
+                    pass  # one that can't go keeps no other
+    except OSError:
+        pass
+    finally:
+        for folder in folders:
+            os.close(folder)
+
 
 class Gone(FileNotFoundError):
     """The folder a write must find is no longer there."""

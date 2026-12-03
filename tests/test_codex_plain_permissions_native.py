@@ -30,6 +30,8 @@ class NativePlainPermissionsTest(TerminalBase):
             self.skipTest(f'native permission resolver evidence requires checked Codex {version_text(CHECKED_VERSION)}')
         self.enterContext(patch.object(lifecycle, '_cli_path', return_value=mv2_launcher(self.work)))
 
+        root_outputs = []
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -43,6 +45,10 @@ class NativePlainPermissionsTest(TerminalBase):
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 title = 'title' in body.get('text', {}).get('format', {}).get('schema', {}).get('properties', {})
                 inputs = body.get('input', [])
+                if not title and inputs and inputs[-1].get('type') == 'function_call_output':
+                    output = inputs[-1]
+                    if output.get('call_id') == 'root-proof':
+                        root_outputs.append(json.dumps(output.get('output')))
                 item = {'type': 'message', 'role': 'assistant', 'id': 'msg',
                         'content': [{'type': 'output_text', 'text': '{"title":"Private root probe"}' if title else 'Done.'}]}
                 if not title and (not inputs or inputs[-1].get('type') != 'function_call_output'):
@@ -148,20 +154,33 @@ class NativePlainPermissionsTest(TerminalBase):
                             self.assertEqual(read(directory / 'properties.json')['native_session_id'], native_id)
                             self.assertFalse(agents.runtime(directory).get('startup_retry'))
                     else:
-                        def readonly_exit():
-                            if agents.runtime(directory).get('startup_retry'):
-                                return True
-                            open_restricted()
-                            return False
-                        until(readonly_exit, seconds=20)
+                        explicit_readonly = 'read-only' in flags
+                        target = directory / 'native-write'
+
+                        def readonly_ready():
+                            if explicit_readonly:
+                                denied = ('Operation not permitted', 'Permission denied', 'Read-only file system')
+                                ready = any(str(target) in output and any(reason in output for reason in denied)
+                                            for output in root_outputs)
+                            else:
+                                ready = bool(agents.runtime(directory).get('startup_retry'))
+                            if not ready:
+                                open_restricted()
+                            return ready
+
+                        until(readonly_ready, seconds=20)
                         facts = agents.runtime(directory)
-                        self.assertEqual(facts['startup_retry']['exit_code'], 1)
+                        if explicit_readonly:
+                            self.assertIsNone(facts.get('startup_retry'))
+                            self.assertFalse(target.exists())
+                        else:
+                            self.assertEqual(facts['startup_retry']['exit_code'], 1)
                         until(lambda: agents.runtime(directory).get('startup_checked'), seconds=10)
                         backend, pane = owned(read(directory / 'properties.json'), agents.runtime(directory))
                         screen = backend.run('capture-pane', '-p', '-t', pane)
                         self.assertNotIn('Error adding directories', screen)
                         current = read(directory / 'launches' / facts['launch_id'] / 'request.json')
-                        self.assertIsNone(current['startup_retry'], 'The retry is consumed before starting again')
+                        self.assertIsNone(current['startup_retry'], 'No startup retry remains armed')
                         self.assertNotIn('--add-dir', current['argv'])
                         if '--no-alt-screen' in flags:
                             self.assertIn('--no-alt-screen', current['argv'])

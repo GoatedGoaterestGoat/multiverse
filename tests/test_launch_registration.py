@@ -9,9 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from multiverse.plugins import requirements
 from multiverse.runtime import runner, registration, lifecycle, listen_proof
 from multiverse.runtime.process import process_started, process_snapshot
 from multiverse.store import now, read, write
+from multiverse.universe import mailbox
 from test_multiverse import BaseTest, TerminalBase, until
 
 
@@ -96,6 +98,36 @@ class RegistrationTest(BaseTest):
         child.assert_not_called()
         self.assertIn('Cannot verify workspace trust', read(self.directory / 'runtime.json')['error'])
         self.assertEqual((self.launch / 'task.md').read_text(), 'The saved task.')
+
+    def test_a_runner_plugin_refusal_keeps_both_kinds_of_wake_retryable(self):
+        """A policy change after preparation must not start the child or leave an unsent wake uncertain."""
+        requirements.change(self.root, 'sandbox', True)
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                self.fresh()
+                message = mailbox.append_message(self.directory, 'saved wake', {'kind': 'person'},
+                                                 delivery='follow-up' if queued else 'steer')
+                identifier = message['id']
+                if queued:
+                    mailbox.update_message(self.directory, identifier, submission_state='pending',
+                                           deferred_launch_id=self.launch_id)
+                    request = {**self.request, 'shared_service': True, 'control_endpoint': {'address': '/fixture'}}
+                else:
+                    mailbox.update_message(self.directory, identifier, submission_state='submitting',
+                                           wake_launch_id=self.launch_id)
+                    request = {**self.request, 'resume_message_id': identifier}
+                write(self.launch / 'request.json', request)
+                with patch.object(registration, 'wait_for_release'), \
+                        patch.object(runner.sys, 'argv', ['runner', str(self.launch)]), \
+                        patch.object(runner, 'process_started', return_value=None), \
+                        patch.object(runner.subprocess, 'Popen') as child:
+                    self.assertEqual(runner.main(), 1)
+                child.assert_not_called()
+                refusal = read(self.directory / 'runtime.json')['error']
+                self.assertIn('required launch plugins sandbox', refusal)
+                saved, tracking = mailbox.message_record(self.directory, identifier)
+                self.assertEqual(saved['text'], 'saved wake')
+                self.assertEqual(tracking['submission_state'], 'failed')
 
     def test_wake_exposes_the_startup_input_marker_to_the_child(self):
         """Claude's first-prompt observer needs the same launch marker for a wake as a task."""

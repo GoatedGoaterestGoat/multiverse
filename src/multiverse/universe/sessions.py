@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import stat
 
-from ..harnesses.types import normalize_session_id
+from ..session_ids import normalize_session_id
 from ..store import retry_missing, lock, now, open_regular, read, uid, write
 from . import parent, tree, records
 

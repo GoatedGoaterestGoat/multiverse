@@ -133,6 +133,8 @@ class RetryHotPathsTest(BaseTest):
                 patch.object(loader, 'active', return_value=[loaded]) as active:
             self.assertEqual(plugins.bootstrap_lines(self.root), ['fixture line'])
             active.assert_called_once_with(self.root)
+            loaded.name = 'omitted'
+            self.assertEqual(plugins.bootstrap_lines(self.root, omit={'omitted'}), [])
 
     def test_retained_launch_requests_share_absence_rounds_without_following_links(self):
         """Failed launch folders must not each add an absence window, but a recovered request or a symlink must still change storage admission."""
