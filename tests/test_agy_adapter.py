@@ -4515,6 +4515,23 @@ class AgyTmuxLaunchTest(TerminalBase):
         spec['settings']['executable'] = str(fake_agy)
         write(self.root / 'harnesses' / 'agy' / 'harness.json', spec)
 
+        # Pre-start this test's isolated tmux server with global mouse explicitly off so the check below proves
+        # mv2 turns mouse on for the agy session only without changing the global option, regardless of tmux's
+        # own built-in default (off on <= 3.6, on on 3.8+).
+        subprocess.run(
+            ['tmux', '-S', str(self.socket), '-f', '/dev/null', 'new-session', '-d', '-s', 'mouse-baseline', 'cat'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            ['tmux', '-S', str(self.socket), 'set-option', '-g', 'mouse', 'off'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        )
+        global_mouse_before = subprocess.run(
+            ['tmux', '-S', str(self.socket), 'show-options', '-gv', 'mouse'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(global_mouse_before, 'off')
+
         with patch.dict(os.environ, {'ANTIGRAVITY_CSRF_TOKEN': 'parent-secret', 'ANTIGRAVITY_CONVERSATION_ID': str(uuid4())}):
             started = lifecycle.start(self.root, 'agy-agent', 'do work', 'agy', socket_path=self.socket)
         agent_dir = self.root / 'state' / 'agents' / started['id']
@@ -4529,14 +4546,20 @@ class AgyTmuxLaunchTest(TerminalBase):
         # Session-scoped tmux mouse mode is enabled for the agy pane without changing global tmux options.
         session_mouse = subprocess.run(
             ['tmux', '-S', str(self.socket), 'show-options', '-v', '-t', started['runtime']['tmux']['session'], 'mouse'],
-            capture_output=True, text=True, check=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
         ).stdout.strip()
         global_mouse = subprocess.run(
             ['tmux', '-S', str(self.socket), 'show-options', '-gv', 'mouse'],
-            capture_output=True, text=True, check=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        baseline_mouse = subprocess.run(
+            ['tmux', '-S', str(self.socket), 'show-options', '-v', '-t', 'mouse-baseline', 'mouse'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
         ).stdout.strip()
         self.assertEqual(session_mouse, 'on')
-        self.assertNotEqual(global_mouse, 'on')
+        self.assertEqual(global_mouse, 'off')
+        # The pre-existing sibling session keeps no session override (inherits global 'off').
+        self.assertEqual(baseline_mouse, '')
         seen = read(seen_log)
         self.assertEqual(seen['leaked'], [])
         self.assertEqual(stat.S_IMODE((launch_dir / 'AGENTS.md').stat().st_mode), 0o600)
