@@ -1736,6 +1736,8 @@ A plain launch that nobody chose sets `LaunchChecks.connection_lost`: Claude is 
 or a setting turns off the mod or mv2's inbox. The setting may be in the definition or in
 one of Claude's settings files, which an agent may be able to write. The planner then
 refuses for a plugin that a person turned on or requires and that needs the connection.
+`connection_fixes` lists what the person can do, each entry enough alone. Starting without
+the connection is left out where a plugin is required, since that start is refused too.
 A flag that the person wrote is their choice, as `inbox_bridge: false` is: the agent
 starts, with a note. A lost launch knows Claude's version, so a folder for another
 version isn't needed. A plain launch that the person chose starts nothing to learn it.
@@ -1788,9 +1790,11 @@ start about anything listed, so only what Claude's docs or a run shows to weaken
 | The same in a project's or local file | yes (docs) | no (docs) |
 | Any other `sandbox` key mv2 doesn't know to be strict | counted | as above |
 
-A bypass or `auto` mode "don't take effect from project or local settings", and Claude
+A bypass or `auto` mode "don't take effect from project or local settings"
+([settings reference](https://code.claude.com/docs/en/settings-reference)), and Claude
 ignores an `allowRead` there that reopens what `--settings` denies. An administrator's
-`allowUnsandboxedCommands` wins over the plugin's.
+`allowUnsandboxedCommands` wins over the plugin's, so the warning then leaves out its tip
+to set it.
 
 A `--permission-mode` looser than the plugin's counts too, and so does one mv2 doesn't
 know. A plugin's `deny` and `ask` rules aren't covered.
@@ -1832,10 +1836,11 @@ The last row leaves this open: a plugin's MCP server runs outside the sandbox an
 `Read` can read a file that the sandbox denies to commands. Such a rule only stops the
 question. A person's own `Edit` rule without a path, or `*`, brings no question.
 
-`plan` is refused: the docs say that "planning commands can run with neither the
-classifier nor a prompt" where bypass is available. So is every other rule, mode and
-permission key, and any other `sandbox` key that isn't proved to keep or tighten it. A
-newer Claude may add one that opens a sandbox.
+`plan` is refused: the docs say that "planning commands can run with neither the classifier
+nor a prompt" where bypass is available ([permission
+modes](https://code.claude.com/docs/en/permission-modes)). So is every other rule, mode and
+permission key, and any other `sandbox` key that isn't proved to keep or tighten it. A newer
+Claude may add one that opens a sandbox.
 
 Two more things refuse a launch: a rule or denial starting with `!`, which may undo
 another, and a change of the provider of the launch's model.

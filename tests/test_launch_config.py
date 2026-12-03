@@ -657,7 +657,7 @@ class LaunchConfigTest(BaseTest):
         diagnostics = [problem for problem in problems if 'settings.resume_args' in problem]
         self.assertEqual(len(diagnostics), 1, diagnostics)
         self.assertIn(str(self.definition), diagnostics[0])
-        self.assertIn('resume saved, wake saved, queued wake saved', diagnostics[0])
+        self.assertIn('resume saved, wake saved, delivering a queued message by waking saved', diagnostics[0])
 
     def test_wake_into_pending_fresh_conversation_checks_spawn_args(self):
         """A wake can launch a new conversation after retirement, so its resume args are irrelevant."""

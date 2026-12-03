@@ -1438,19 +1438,23 @@ def unavailable(bridge):
 # the session, and would win over the environment mv2 starts Claude with. Not PATH, which a project may well extend.
 IDENTITY = ('MV2_UNIVERSE', 'MV2_AGENT_ID', 'MV2_AGENT_DIR', 'MV2_LAUNCH_ID', 'MV2_CONTROL_SOCKET', 'MV2_RUN_DIR',
             'MV2_CLI', 'MV2_PYTHON', 'MV2_SOURCE')
-CONNECT, UPDATE = '. Remove it', '. Update Claude Code'
-PLAIN = ', or set settings.inbox_bridge to false to start without the live connection'
+CONNECT = '. Remove it'
+PLAIN = 'set settings.inbox_bridge to false to start without the live connection'
 
 
-def _plain_advice(values, environment, definition):
-    """That an agent may start without the connection, or nothing where a plugin is required: that start is refused too."""
+def _remove(blockers):
+    return 'remove those settings' if len(blockers) > 1 else 'remove that setting'
+
+
+def _may_be_plain(values, environment, definition):
+    """Whether an agent may start without the connection. Not where a plugin is required: that start is refused too."""
     root = plugins.universe_of(values.get('agent_dir')) or next(
         (folder for folder in (environment.get('MV2_UNIVERSE'), *list(Path(definition).parents)[2:3])
          if folder and (Path(folder) / 'universe.json').is_file()), None)
     try:
-        return '' if root and requirements.required_by(root) else PLAIN
+        return not (root and requirements.required_by(root))
     except (OSError, ValueError):  # which are required can't be told
-        return ''
+        return False
 
 
 STAND_IN = '/mv2-stand-in'  # for mv2's own values in the copy Claude checks, so agents share one proof
@@ -1552,11 +1556,16 @@ class ClaudeAdapter(ConfiguredAdapter):
         to load explicit settings only, in an empty folder, without its model."""
         found = self._inputs(check.mode, self._check_values(check), check.workspace, definition=check.definition,
                              model=check.model, effort=check.effort, environment=check.environment)
-        blockers = [*found.blockers, *native_settings.turned_off_by_files(
-            found.settings, claude_home(check.environment), check.workspace, found.arguments.sources)]
+        blockers = [*found.blockers, *(f'{check.definition}: {reason}' for reason in native_settings.turned_off_by_files(
+            found.settings, claude_home(check.environment), check.workspace, found.arguments.sources))]
         if blockers and (self.bridge_policy == 'required' or check.operation == 'queue-wake'
                                and self.bridge_policy != 'plain'):
-            raise LaunchRefused('; '.join(blockers) + CONNECT + _plain_advice(check.values, check.environment, check.definition))
+            plain = _may_be_plain(check.values, check.environment, check.definition)
+            if self.bridge_policy == 'required':
+                raise LaunchRefused('; '.join(blockers) + CONNECT + (f', or {PLAIN}' if plain else ''))
+            raise LaunchRefused('; '.join(blockers) + ", so mv2 can't wake a stopped agent to retry a message it sent over the live "
+                                f'connection. An agent can still start without the connection if its plugins allow that. {_remove(blockers).capitalize()}'
+                                + (", or set settings.inbox_bridge to false if you don't want the live connection" if plain else ''))
         if not found.settings:
             return
         bridge = self.bridge_policy != 'plain' and not blockers
@@ -1682,7 +1691,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         policy, executable = self.bridge_policy, self.launch_arguments(context.mode).recipe[0]
         executable = native_settings.program(executable, context.environment, workspace) or executable
         home, sources = claude_home(context.environment), found.arguments.sources
-        problem, blockers = None, []
+        problem, blockers, fixes = None, [], []
         if policy != 'plain':
             # auto connects unless this Claude or this definition cannot (and says why), required refuses instead of
             # falling back, plain never loads the mod.
@@ -1691,7 +1700,12 @@ class ClaudeAdapter(ConfiguredAdapter):
                 raise ValueError(problem)
             blockers = [*found.blockers, *native_settings.turned_off_by_files(found.settings, home, workspace, sources)]
             if blockers and policy == 'required':
-                raise LaunchRefused('; '.join(blockers) + CONNECT + _plain_advice(context.values, context.environment, definition))
+                raise LaunchRefused('; '.join(blockers) + CONNECT + (
+                    f', or {PLAIN}' if _may_be_plain(context.values, context.environment, definition) else ''))
+            steps = (['update Claude Code'] if problem else []) + (
+                [_remove(blockers)] if blockers else [])
+            if steps:  # what a person can do about it, each entry enough alone
+                fixes = [' and '.join(steps)] + ([PLAIN] if _may_be_plain(context.values, context.environment, definition) else [])
             problem = '; '.join((*((problem,) if problem else ()), *blockers)) or None
         bridge = policy != 'plain' and not problem
         socket = context.values.get('control_socket')
@@ -1704,7 +1718,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             policy=cache(lambda: native_settings.person_policy(found.settings, home, workspace, sources)),
             unreadable=lambda: native_settings.unreadable(home, workspace, sources),
             # A person's own flag is their choice. A settings file may be written by an agent.
-            connection_lost=problem + (CONNECT if blockers else UPDATE) + _plain_advice(context.values, context.environment, definition) if problem and not found.chosen else None,
+            connection_lost=problem if not found.chosen else None, connection_fixes=fixes,
             connection_off='; '.join(found.chosen) or None if policy != 'plain' else f'{definition}: settings.inbox_bridge is false',
             version=claude_version(executable) if policy != 'plain' else known_version(executable),
             candidate=self._merged(own_settings(context, bridge, stand_in=True), found, definition),

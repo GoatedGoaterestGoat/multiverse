@@ -64,9 +64,10 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
     user = Path(home) / 'settings.json'
     said = _leaving(effective)
     strict, stays = said is False, said is False or said is None and _leaving(_read(user)) is False
-    for said in map(_leaving, map(_read, managed)):  # the managed files win
-        if said is not None:
-            strict = stays = said is False
+    told = [said for said in map(_leaving, map(_read, managed)) if said is not None]
+    if told:  # the managed files win, so setting it elsewhere does nothing
+        strict = stays = told[-1] is False
+    tip = '' if told else f' {FORBID}'
 
     def add(offer, what, by, keep, value):
         facts = json.dumps([offer.name, what, by, value], sort_keys=True, default=str)
@@ -85,11 +86,11 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
                 f'Remove --add-dir from {place}.', value)
         if mode in OPENING_MODES and not stays:
             add(offer, f'With {mode_flag}, a command can leave its sandbox without asking.', f'{mode_flag} in {place}',
-                f'Remove {mode_flag} from {place}. {FORBID}', mode)
+                f'Remove {mode_flag} from {place}.{tip}', mode)
         allowed = [value for flag, value in given if flag == '--allowedTools']
         if shell(allowed) and not stays:
             add(offer, f'With {shell(allowed)} in --allowedTools, a command can leave its sandbox without asking.',
-                f'--allowedTools in {place}', f'Remove {shell(allowed)} from --allowedTools in {place}. {FORBID}', allowed)
+                f'--allowedTools in {place}', f'Remove {shell(allowed)} from --allowedTools in {place}.{tip}', allowed)
         sources = [(where, definition, own, 'trusted')]
         for path in files:
             # With leaving forbidden, Claude ignores what opens a sandbox in a project's files.
@@ -105,7 +106,7 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
                         'permissions.shell': shell(_value(content, 'permissions.allow'))}.get(key, key)
                 saved = key in ('permissions.allow', 'permissions.shell') and by.endswith('settings.local.json')
                 keep = (f'Remove {kind.removeprefix("an ")} from {by}.' + (' Claude saves "always allow" answers there.' if saved else '')
-                        + (f' {FORBID}' if forbid else ''))
+                        + (tip if forbid else ''))
                 add(offer, f'Its sandbox can be opened by {kind}.', by, keep,
                     _value(content, 'permissions.allow' if key == 'permissions.shell' else key))
     return tuple(found)

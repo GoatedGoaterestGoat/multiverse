@@ -150,7 +150,7 @@ def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required
         if (getattr(adapter, 'delivery_attempt_ids', False) is True
                 and getattr(adapter, 'bridge_policy', None) != 'plain'
                 and (getattr(adapter, 'settings', None) or {}).get('inbox_bridge') is not False):
-            cases.append(('queue-wake', True, 'queued wake'))
+            cases.append(('queue-wake', True, 'delivering a queued message by waking'))
 
     problems = defaultdict(dict)
     plugin_check = native.adapter_hook(adapter, 'required_plugin_problem') if required else None

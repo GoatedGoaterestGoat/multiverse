@@ -8,13 +8,20 @@ from ..types import LaunchRefused
 from . import models, native_settings
 
 
+def _few(found):
+    """The first three things that may open a sandbox, and how many more there are."""
+    names = list(dict.fromkeys(what for _, what in found))
+    return names[:3] + ([f'and {len(names) - 3} more'] if len(names) > 3 else [])
+
+
 class LaunchChecks(plugins.LaunchChecks):
     """What a plugin may add to a Claude launch. One per prepared mode."""
     additive = native_settings.PLUGIN_LISTS
 
     def __init__(self, *, reserved, policy, definition, where, candidate, prove, environment, model, unreadable=lambda: None,
-                 connection_lost=None, connection_off=None, version=None):
+                 connection_lost=None, connection_fixes=(), connection_off=None, version=None):
         self.unreadable, self.connection_lost, self.version = unreadable, connection_lost, version
+        self.connection_fixes = tuple(connection_fixes)
         self.connection_off = connection_off  # what the person turned it off with
         self.reserved, self.policy = frozenset(reserved), policy
         self.definition, self.person = definition, bool(definition)  # the person's own settings in this launch
@@ -48,7 +55,7 @@ class LaunchChecks(plugins.LaunchChecks):
                 raise plugins.Omit(f'it sets {key}, and the sandbox set here cannot be read from '
                                    + (path or "Claude's settings files"))
             if policy and policy['supplied'] and (found := native_settings.opening(settings, policy)):
-                raise plugins.Omit(f'it may open the sandbox set here ({found[0][1]}). mv2 accepts beside a sandbox only what is '
+                raise plugins.Omit(f'it may open the sandbox set here ({", ".join(_few(found))}). mv2 accepts beside a sandbox only what is '
                                    'known to keep it closed')
         return offer
 
@@ -64,8 +71,7 @@ class LaunchChecks(plugins.LaunchChecks):
         return bool(native_settings.limit(offer.claude_settings))
 
     def loosens(self, limiting, other):
-        found = list(dict.fromkeys(what for _, what in native_settings.opening(other.claude_settings, self._with(limiting))))
-        return found[:3] + ([f'and {len(found) - 3} more'] if len(found) > 3 else [])
+        return _few(native_settings.opening(other.claude_settings, self._with(limiting)))
 
     def validate(self, offers):
         if not offers and not self.person:

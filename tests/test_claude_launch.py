@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from multiverse import harnesses, plugins
+from multiverse import harnesses, plugins, universe
 from multiverse.harnesses.claude import FUNCTION_HOOKS, IDENTITY, MOD, launch, native_settings
 from multiverse.harnesses import claude as claude_module
 from multiverse.harnesses.claude import proof as claude_proof
@@ -24,6 +25,7 @@ from multiverse.runtime import lifecycle
 from multiverse.store import read, write
 from multiverse.tools import doctor
 from multiverse.tools import plugins as plugins_tool
+from multiverse.universe import templates
 from test_plugins import PluginTestCase
 
 FIXTURE = Path(__file__).parent / 'fixtures/claude/secondbrain-settings.json'
@@ -432,9 +434,15 @@ class ClaudeLaunchTest(PluginTestCase):
         home.mkdir()
         project.mkdir()
         hook = {'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': 'guard'}]}]}}
-        lost = {'an old Claude': ({}, '2.1.100', 'is older than 2.1.280, which the multiverse mod needs. Update Claude Code'),
-                'a variable': ({'env': {'CLAUDE_CODE_SAFE_MODE': '1'}}, '2.1.334', 'CLAUDE_CODE_SAFE_MODE turns off the multiverse mod. Remove it, or set settings.inbox_bridge to false'),
-                'a setting': ({'native_settings': {'disableAllHooks': True}}, '2.1.334', 'disableAllHooks turns off the multiverse mod. Remove it')}
+        off = {'native_settings': {'disableAllHooks': True}}
+        lost = {'an old Claude': ({}, '2.1.100', 'which the multiverse mod needs. {}update Claude Code; {}'),
+                'a variable': ({'env': {'CLAUDE_CODE_SAFE_MODE': '1'}}, '2.1.334', 'CLAUDE_CODE_SAFE_MODE turns off the multiverse mod. {}remove that setting; {}'),
+                'a setting': (off, '2.1.334', 'disableAllHooks turns off the multiverse mod. {}remove that setting; {}'),
+                'two settings': ({**off, 'env': {'CLAUDE_CODE_SAFE_MODE': '1'}}, '2.1.334', 'turns off the multiverse mod. {}remove those settings; {}'),
+                'both': (off, '2.1.200', 'turns off the multiverse mod. {}update Claude Code and remove that setting; {}')}
+        # One list, of what each works alone.
+        lost = {label: (settings, version, words.format('Do one of these before starting the agent: ', 'set settings.inbox_bridge to false to start '
+                f'without the live connection; run mv2 -u {self.root} plugins disable helper')) for label, (settings, version, words) in lost.items()}
         for label, (settings, version, words) in lost.items():
             self.stand_in(version=version)
             for mode, operation in (('spawn', None), ('resume', None), ('resume', 'wake')):
@@ -452,7 +460,7 @@ class ClaudeLaunchTest(PluginTestCase):
                 path.write_text(json.dumps(text))
                 self.helper('helper', settings=hook)
                 for mode, operation in (('spawn', None), ('resume', 'wake')):
-                    self.refused(self.configure(), ['helper'], f'{path}: {words} the multiverse mod. Remove it', mode=mode, operation=operation)
+                    self.refused(self.configure(), ['helper'], f'{path}: {words} the multiverse mod. Do one of these before starting the agent: remove that setting; ', mode=mode, operation=operation)
                 with self.assertRaisesRegex(LaunchRefused, f'{re.escape(str(path))}: {words}'):
                     self.configure(inbox_bridge=True).validate_launch(self.context().check)
                 self.helper('helper', environment={'HELPER': '1'})
@@ -671,6 +679,27 @@ class ClaudeLaunchTest(PluginTestCase):
             self.assertNotIn('always allow', one(rule, shared).keep)
             for path, hint in ((local, True), (shared, True), (user, False), (managed, False)):
                 self.assertEqual('allowUnsandboxedCommands to false' in one(writes, path).keep, hint, path)
+        with self.subTest('a tip that an administrator overrides is left out'):
+            for args, content in ((skip, {}), (bypass, {}), (['--allowedTools', 'Bash'], {}), ([], writes), ([], rule),
+                                  ([], {'permissions': {'allow': ['Bash']}})):
+                for value, hint in ((None, True), (True, False), ('yes', False)):
+                    managed.write_text(json.dumps({} if value is None else {'sandbox': {'allowUnsandboxedCommands': value}}))
+                    local.write_text(json.dumps(content))
+                    found = [item.keep for item in self.run_one(self.configure(args=args)).weakened_limits if item.by != str(managed)]
+                    self.assertTrue(found and all('Remove ' in keep for keep in found), (args, content, value))
+                    self.assertEqual({'allowUnsandboxedCommands to false' in keep for keep in found}, {hint}, (args, content, value))
+            local.unlink()
+            managed.unlink()
+        with self.subTest('two managed files: the last wins'):
+            later = self.work / 'managed-later.json'
+            for first, last, count in ((True, False, 0), (False, True, 1)):
+                for path, value in ((managed, first), (later, last)):
+                    path.write_text(json.dumps({'sandbox': {'allowUnsandboxedCommands': value}}))
+                with patch.object(native_settings, 'managed_settings_files', return_value=[managed, later]):
+                    found = self.run_one(self.configure(args=skip)).weakened_limits
+                self.assertEqual(sum('--dangerously-skip-permissions' in item.by for item in found), count, (first, last))
+            managed.unlink()
+            later.unlink()
         with self.subTest('resume and wake too; never in a plain launch'):
             local.write_text(json.dumps(writes))
             for mode, operation in (('resume', None), ('resume', 'wake')):
@@ -1289,7 +1318,11 @@ class ClaudeLaunchTest(PluginTestCase):
                     self.helper('helper', settings=loosening['writes'])
                     self.refused(self.configure(native_settings=native), ['helper'], 'it may open the sandbox set here (sandbox.filesystem.allowWrite)', 'known to keep it closed')
         with self.subTest('the rule or mode is named'):
-            for permissions, words in (({'allow': ['WebSearch', 'Grep', 'Bash']}, 'permissions.allow: Grep'), ({'defaultMode': 'plan'}, 'permissions.defaultMode: plan'),
+            for permissions, words in (({'allow': ['WebSearch', 'Grep', 'Bash']}, '(permissions.allow: Grep, permissions.allow: Bash)'),
+                                       ({'allow': [f'Newest{n}' for n in range(200)]}, '(permissions.allow: Newest0, permissions.allow: Newest1, permissions.allow: Newest2, and 197 more)'),
+                                       ({'allow': ['Grep', 'Agent', 'Task']}, '(permissions.allow: Grep, permissions.allow: Agent, permissions.allow: Task)'),
+                                       ({'additionalDirectories': [f'/{n}' for n in range(5)], 'allow': ['Grep']}, '(permissions.additionalDirectories, permissions.allow: Grep)'),
+                                       ({'defaultMode': 'plan'}, 'permissions.defaultMode: plan'),
                                        ({'allow': ['Edit(//x)', 'Agent']}, 'permissions.allow: Edit(//x)'), ({'allow': ['Newest(' + 'x' * 200 + ')']}, '(permissions.allow)'),
                                        ({'additionalDirectories': ['/']}, '(permissions.additionalDirectories)'), ({'newKey': True}, '(permissions.newKey)')):
                 self.helper('helper', settings={'permissions': permissions})
@@ -1869,7 +1902,27 @@ class ClaudeLaunchTest(PluginTestCase):
         with self.subTest('in auto mode, a definition that starts plain stops only a queued wake'):
             self.configure(args=['--safe-mode'])
             found = [text for _, text in doctor.check(self.root) if str(self.definition) in text]
-            self.assertTrue(found and all('queued wake' in text for text in found), found)
+            self.assertTrue(found and all(text.endswith(
+                "--safe-mode turns off the multiverse mod, so mv2 can't wake a stopped agent to retry a message it sent over the live connection. "
+                "An agent can still start without the connection if its plugins allow that. Remove that setting, or set settings.inbox_bridge to false if "
+                "you don't want the live connection (delivering a queued message by waking)") for text in found), found)
+            self.configure(args=['--safe-mode'], env={'CLAUDE_CODE_SAFE_MODE': '1'})
+            self.assertIn('. Remove those settings, or set', ' '.join(text for _, text in doctor.check(self.root)))
+        with self.subTest('a settings file that two universes share: each line says which harness it is about'):
+            workspace = universe.workspace(self.root)
+            below = templates.create(self.root / 'subverses' / 'below', 'below', workdir=workspace)
+            shared = Path(workspace) / '.claude' / 'settings.json'
+            shared.parent.mkdir(exist_ok=True)
+            shared.write_text('{"disableAllHooks": true}')
+            for settings in ({}, {'inbox_bridge': True}):
+                self.configure(**settings)
+                shutil.copy(self.definition, below / 'harnesses' / 'claude' / 'harness.json')
+                with patch.object(claude_module.requirements, 'required_by', side_effect=lambda root: {'helper': [root]} if Path(root) == below else {}):
+                    found = [text for _, text in doctor.check(self.root) if f'{shared}: disableAllHooks turns off' in text]
+                self.assertEqual({text.partition(': ')[0]: 'set settings.inbox_bridge to false' in text for text in found},
+                                 {str(self.definition): True, str(below / 'harnesses' / 'claude' / 'harness.json'): False}, found)
+            shared.unlink()
+            shutil.rmtree(below)
         with self.subTest('out of time once, not once per mode'):
             self.stand_in(sleep=30)
             self.configure(native_settings={'slow': 1})
