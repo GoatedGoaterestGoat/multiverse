@@ -177,11 +177,15 @@ class AgyAdapterUnitTest(BaseTest):
                         'read_file(~/.gemini/antigravity-browser-profile/Default/Cookies)',
                         'read_file(~/.gemini/jetski-standalone-oauth-token)',
                         'read_file(~/.gemini/antigravity-cli/antigravity-oauth-token)',
+                        'read_file(~/.gemini/antigravity-cli/jetski-oauth-token)',
                         'read_file(~/.gemini/antigravity-cli/jetski-cli-oauth-token)',
+                        'read_file(~/.gemini/antigravity/antigravity-oauth-token)',
                         'read_file(~/.gemini/antigravity-cli/mcp_oauth_tokens.json)',
                         'read_file(~/.gemini/antigravity-cli/cache/acp-auth-state.json)',
                         'read_file(~/Library/Application Support/antigravity/plugin-secrets.json)',
                         'read_file(~/.config/antigravity/plugin-secrets.json)',
+                        'read_file(~/Library/Application Support/antigravity/byok-secrets.json)',
+                        'read_file(~/.config/antigravity/byok-secrets.json)',
                         'read_file(~/.gemini/antigravity-cli)',
                         'read_file(~/Library/Keychains)',
                         'read_file(~/.multiverse/plugin-secrets)',
@@ -310,21 +314,29 @@ class AgyAdapterUnitTest(BaseTest):
                               'read_file(~/.gemini/antigravity-browser-profile/Default/Cookies)',
                               'read_file(~/.gemini/jetski-standalone-oauth-token)',
                               'read_file(~/.gemini/antigravity-cli/antigravity-oauth-token)',
+                              'read_file(~/.gemini/antigravity-cli/jetski-oauth-token)',
                               'read_file(~/.gemini/antigravity-cli/jetski-cli-oauth-token)',
+                              'read_file(~/.gemini/antigravity/antigravity-oauth-token)',
                               'read_file(~/.gemini/antigravity-cli/mcp_oauth_tokens.json)',
                               'read_file(~/.gemini/antigravity-cli/cache/acp-auth-state.json)',
                               'read_file(~/Library/Application Support/antigravity/plugin-secrets.json)',
                               'read_file(~/.config/antigravity/plugin-secrets.json)',
+                              'read_file(~/Library/Application Support/antigravity/byok-secrets.json)',
+                              'read_file(~/.config/antigravity/byok-secrets.json)',
                               'read_file(~/.gemini/antigravity-cli)',
                               'read_file(~/Library/Keychains)', 'read_file(~/.multiverse/plugin-secrets)',
                               'read_file(/)', 'read_file(*)'):
                 self.assertNotIn(forbidden, merged['permissions']['allow'])
+                if forbidden.startswith('read_file(~/'):
+                    expanded = f'read_file({spawn_home / forbidden[len("read_file(~/"):-1].lstrip("/")})'
+                    self.assertNotIn(expanded, merged['permissions']['allow'])
             self.assertTrue(any(
                 'read_file(~/.ssh)' in n
                 and 'antigravity-browser-profile' in n
                 and 'antigravity-oauth-token' in n
                 and 'mcp_oauth_tokens.json' in n
                 and 'plugin-secrets.json' in n
+                and 'byok-secrets.json' in n
                 for n in cmd.notices
             ))
             self.assertIn(f'read_file({self.root.resolve()})', merged['permissions']['allow'])
@@ -610,11 +622,16 @@ class AgyAdapterUnitTest(BaseTest):
                             'read_file(~/.gemini/antigravity-browser-profile)',
                             'read_file(~/.gemini/antigravity-browser-profile/Default/Login Data)',
                             'read_file(~/.gemini/antigravity-cli/antigravity-oauth-token)',
+                            'read_file(~/.gemini/antigravity-cli/jetski-oauth-token)',
+                            'read_file(~/.gemini/antigravity/antigravity-oauth-token)',
                             'read_file(~/.gemini/antigravity-cli/mcp_oauth_tokens.json)',
                             'read_file(~/.gemini/antigravity-cli/cache/acp-auth-state.json)',
                             'read_file(~/Library/Application Support/antigravity/plugin-secrets.json)',
                             'read_file(~/.config/antigravity/plugin-secrets.json)',
                             f'read_file({xdg_dir / "antigravity" / "plugin-secrets.json"})',
+                            'read_file(~/Library/Application Support/antigravity/byok-secrets.json)',
+                            'read_file(~/.config/antigravity/byok-secrets.json)',
+                            f'read_file({xdg_dir / "antigravity" / "byok-secrets.json"})',
                             'read_file(~/.gemini/antigravity-cli/antigravity-*)',
                             'read_file(~/foo/*/../../.ssh)',
                             'read_file(~/.multiverse/plugin-secrets)',
@@ -658,11 +675,16 @@ class AgyAdapterUnitTest(BaseTest):
                     'read_file(~/.gemini/antigravity-browser-profile)',
                     'read_file(~/.gemini/antigravity-browser-profile/Default/Login Data)',
                     'read_file(~/.gemini/antigravity-cli/antigravity-oauth-token)',
+                    'read_file(~/.gemini/antigravity-cli/jetski-oauth-token)',
+                    'read_file(~/.gemini/antigravity/antigravity-oauth-token)',
                     'read_file(~/.gemini/antigravity-cli/mcp_oauth_tokens.json)',
                     'read_file(~/.gemini/antigravity-cli/cache/acp-auth-state.json)',
                     'read_file(~/Library/Application Support/antigravity/plugin-secrets.json)',
                     'read_file(~/.config/antigravity/plugin-secrets.json)',
                     f'read_file({xdg_dir / "antigravity" / "plugin-secrets.json"})',
+                    'read_file(~/Library/Application Support/antigravity/byok-secrets.json)',
+                    'read_file(~/.config/antigravity/byok-secrets.json)',
+                    f'read_file({xdg_dir / "antigravity" / "byok-secrets.json"})',
                     'read_file(~/.gemini/antigravity-cli/antigravity-*)',
                     'read_file(~/foo/*/../../.ssh)',
                     'read_file(~/.multiverse/plugin-secrets)',
@@ -670,6 +692,9 @@ class AgyAdapterUnitTest(BaseTest):
                     'read_file(*)',
                 ):
                     self.assertNotIn(dropped_rule, ws_file_merged['permissions']['allow'])
+                    if dropped_rule.startswith('read_file(~/') and not any(ch in dropped_rule for ch in '*?['):
+                        expanded = f'read_file({uv_home / dropped_rule[len("read_file(~/"):-1].lstrip("/")})'
+                        self.assertNotIn(expanded, ws_file_merged['permissions']['allow'])
                 drop_notices = [n for n in ws_file_cmd.notices if 'Dropped excluded permissions.allow' in n]
                 self.assertEqual(len(drop_notices), 1)
                 self.assertIn(f'read_file({ssh_dir})', drop_notices[0])
@@ -2632,8 +2657,10 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.5.22 catalog version, the subscription models checked on 1.5.22, and the non-subscription models from 1.5.18.
-        self.assertEqual(catalog.version, '1.5.22')
+        # 1.5.23 checked version, the subscription models checked on 1.5.23, and the non-subscription models from 1.5.18.
+        defaults = read(AgyAdapter.package / 'defaults.json')
+        self.assertEqual(defaults['checked_cli_version'], '1.5.23')
+        self.assertEqual(catalog.version, defaults['checked_cli_version'])
         self.assertEqual((by_id['claude-sonnet-4-6'].efforts, by_id['claude-opus-4-6-thinking'].efforts), ((), ()))
         self.assertIn('gemini-4-carbon', by_id)
         self.assertIn('gemini-pro-orchestrator', by_id)

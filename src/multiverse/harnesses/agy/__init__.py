@@ -319,11 +319,11 @@ _DERIVED_SENSITIVE_HOME_REL = (
 )
 
 # Narrow hard exclusions for person-written rules (harness --settings and personal agy settings):
-# ~/.ssh, ~/.gnupg, ~/Library/Keychains, Antigravity 1.5.16 sign-in and file-backed secret stores
+# ~/.ssh, ~/.gnupg, ~/Library/Keychains, Antigravity (checked on 1.5.23) sign-in and file-backed secret stores
 # (~/.gemini/antigravity-browser-profile, ~/.gemini/jetski-standalone-oauth-token,
 # ~/.gemini/antigravity-cli/{antigravity,jetski,jetski-cli}-oauth-token,
 # ~/.gemini/antigravity/antigravity-oauth-token, ~/.gemini/antigravity-cli/mcp_oauth_tokens.json,
-# ~/.gemini/antigravity-cli/cache/acp-auth-state.json, and os.UserConfigDir()/antigravity/plugin-secrets.json
+# ~/.gemini/antigravity-cli/cache/acp-auth-state.json, and os.UserConfigDir()/antigravity/{plugin,byok}-secrets.json
 # on macOS/Linux), and ~/.multiverse/plugin-secrets.
 _PERSON_SENSITIVE_HOME_REL = (
     ('.ssh',),
@@ -339,6 +339,8 @@ _PERSON_SENSITIVE_HOME_REL = (
     ('.gemini', 'antigravity-cli', 'cache', 'acp-auth-state.json'),
     ('Library', 'Application Support', 'antigravity', 'plugin-secrets.json'),
     ('.config', 'antigravity', 'plugin-secrets.json'),
+    ('Library', 'Application Support', 'antigravity', 'byok-secrets.json'),
+    ('.config', 'antigravity', 'byok-secrets.json'),
     ('.multiverse', 'plugin-secrets'),
 )
 
@@ -475,11 +477,13 @@ def _extra_sensitive_paths(environment: Mapping[str, str] | None = None) -> tupl
         raw = source.get('XDG_CONFIG_HOME') if isinstance(source, Mapping) else None
         if isinstance(raw, str) and raw and os.path.isabs(raw):
             try:
-                candidate = Path(raw).resolve() / 'antigravity' / 'plugin-secrets.json'
+                base = Path(raw).resolve() / 'antigravity'
             except (OSError, RuntimeError):
                 continue
-            if candidate not in paths:
-                paths.append(candidate)
+            for filename in ('plugin-secrets.json', 'byok-secrets.json'):
+                candidate = base / filename
+                if candidate not in paths:
+                    paths.append(candidate)
     return tuple(paths)
 
 
