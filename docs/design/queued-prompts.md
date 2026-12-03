@@ -1,9 +1,10 @@
 # Queued prompts
 
 A harness can report which of mv2's messages it holds for an agent right now: messages mv2 handed over that are
-waiting for the agent's turn to end, not yet in its conversation. mv2 uses that report in two places: an agent
-reads the follow-ups another agent sent it before writing back, and
-`mv2 focus` says which queued follow-ups the focus won't stop ([focus an agent](../cli/messaging.md#focus-an-agent)).
+waiting for the agent's turn to end, not yet in its conversation. mv2 uses that report in three places: an agent
+reads the follow-ups another agent sent it before writing back,
+`mv2 focus` says which queued follow-ups the focus won't stop ([focus an agent](../cli/messaging.md#focus-an-agent)),
+and an agent reading its own messages is told when follow-ups are queued for it.
 
 ## Read the follow-ups first
 
@@ -47,6 +48,16 @@ Right after `mv2 focus` begins a focus (the CLI, not the dashboard), it reads th
 Follow-ups the harness already holds went in before the focus, so the focus can't hold them back: the output says so,
 and with `--turn` that their turn will likely end the focus. When the report can't tell, the output gives a
 "couldn't check" line like a send's, under the same rule. The read changes nothing.
+
+## A note with your own messages
+
+An agent that expects a follow-up reply can look for it in `mv2 inbox` or `mv2 held`, which never show it. So when an
+agent reads its own messages with either (the CLI, not the dashboard) and the report lists a follow-up, the output ends
+with a note to end its turn (the user, 2026-12-02). It counts follow-ups from agents, the person and plugins, and mv2's
+own focus-end note, never a steer or a typed prompt, and it shows whether or not there are messages to read. It says
+nothing when the report lists none or can't tell: unlike a send or a focus there is nothing to warn about, so there is no
+"couldn't check" line. The read is made with no lock held, changes nothing and marks nothing read; `--wait` makes it
+only as it times out, so a message it waited for is never shown later for it.
 
 ## The report
 

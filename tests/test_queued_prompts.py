@@ -517,3 +517,106 @@ class QueueTest(BaseTest):
             result = focus_command.cli_run(other, json=True)
         self.assertIsNotNone(focus.current(directory))
         self.assertEqual(result['queued_follow_ups'], 1, result)
+
+    def test_an_agents_own_inbox_and_held_say_when_follow_ups_are_queued(self):
+        """An agent waiting in mv2 inbox or held for a queued follow-up is told to end its turn, only when mv2 knows and
+        only about itself; a break is silent, or holds the inbox lock for the whole queue read."""
+        from multiverse.tools import held, inbox
+        from multiverse.universe import focus
+        directory, other = self.directories['a'], self.directories['b']
+        (directory / '.launch.lock').touch()
+        read, held_locks = self.adapter.queued_prompts, []
+        def unlocked(session, executor):
+            for name in ('.launch.lock', '.inbox.lock', '.focus.lock'):
+                try:
+                    with store.lock(directory / name, blocking=False):
+                        pass
+                except BlockingIOError:
+                    held_locks.append(name)
+            return read(session, executor)
+        self.adapter.queued_prompts = unlocked
+        store.write(directory / 'focus-last.json', {'id': 'f', 'since': store.now(), 'held': 0, 'report': None})
+        commands = {'inbox': lambda **options: inbox.cli_run(self.root, agent=directory.name, **options),
+                    'held': lambda **options: held.cli_run(self.root, **options)}
+
+        def output(command, *, person=False, **options):
+            text = io.StringIO()
+            with patch.dict(os.environ, {} if person else self.environment()), redirect_stdout(text):
+                commands[command](**options)
+            return text.getvalue()
+
+        def note(command):
+            return (f'You have follow-up messages queued for you. They are not shown in mv2 {command}. '
+                    'End your current turn to receive them.')
+        def add(sender, mode='follow-up'):
+            message = mailbox.append_message(directory, 'queued', sender, delivery=mode)
+            properties, facts = store.read(directory / 'properties.json'), store.read(directory / 'runtime.json')
+            mailbox.update_message(directory, message['id'], submission_state='accepted', attempts=[{
+                'launch_id': facts['launch_id'], 'native_session_id': properties['native_session_id'],
+                'state': 'native_queued', 'mode': mode}])
+            return {'message_id': message['id']}
+        agent = {'agent_id': other.name, 'name': 'b', 'universe': str(self.root)}
+        rows = [add(agent), add({'name': 'user', 'agent_id': None}), add({'name': 'plugin x', 'plugin': 'x', 'agent_id': None})]
+        steer, typed = add(agent, 'steer'), {'message_id': 'typed in the terminal'}
+        cases = [('agent', [rows[0]], 'complete', 'ok', True), ('person', [rows[1]], 'complete', 'ok', True),
+                 ('plugin', [rows[2]], 'complete', 'ok', True), ('part known', [rows[0]], 'unknown', 'ok', True),
+                 ('steer and typed', [steer, typed], 'complete', 'ok', False), ('none', [], 'complete', 'ok', False),
+                 ('unknown', [], 'unknown', 'ok', False), ('unavailable', [rows[0]], 'complete', 'unavailable', False)]
+        for label, entries, coverage, state, expected in cases:
+            self.entries[:], self.coverage, self.reason, self.reply_state = entries, coverage, 'fixture', state
+            for command in commands:
+                with self.subTest(label, command=command):
+                    self.assertEqual(output(command).endswith('\n\n' + note(command) + '\n'), expected)
+                    value = json.loads(output(command, json=True))
+                    self.assertEqual(value.get('queue_note'), note(command) if expected else None)
+                    self.assertEqual('queue_note' in value, expected)
+        self.entries[:], self.coverage, self.reply_state = [rows[0]], 'complete', 'ok'
+        for options in ({'peek': True}, {'all_messages': True}, {'all_messages': True, 'json': True}):
+            with self.subTest(options=options):
+                self.assertIn(note('inbox'), output('inbox', **options))
+        # A peek, and output that fails, leave the message unread; the note never marks it.
+        mailbox.append_message(directory, 'hello', agent, delivery='inbox-only')
+        self.assertIn('hello', output('inbox', peek=True))
+        # A message --wait gets is shown without the check, which would show it later; only a timeout makes it, once.
+        self.reads.clear()
+        text = output('inbox', wait=True, timeout='5s')
+        self.assertIn('hello', text)
+        self.assertNotIn('follow-up messages queued', text)
+        self.assertEqual(self.reads, [])
+        out = io.StringIO()
+        with patch.dict(os.environ, self.environment()), redirect_stdout(out), self.assertRaises(SystemExit):
+            commands['inbox'](wait=True, timeout='0.1s', json=True)
+        self.assertEqual(json.loads(out.getvalue())['queue_note'], note('inbox'))
+        self.assertEqual(len(self.reads), 1)
+        self.assertEqual(held_locks, [])
+        # Nobody else's reading, and no program that calls run itself, checks the queue.
+        self.reads.clear()
+        self.assertNotIn('follow-up messages queued', output('inbox', person=True))
+        with patch.dict(os.environ, self.environment()):
+            self.assertNotIn('queue_note', inbox.run(self.root, agent=directory.name))
+            self.assertNotIn('queue_note', inbox.run(self.root, agent=directory.name, wait=True, timeout='0.1s'))
+            self.assertNotIn('queue_note', held.run(self.root))
+            focus.start(directory)
+            with self.assertRaisesRegex(ValueError, 'You are focused'):
+                commands['held']()
+            focus.end(directory)
+        self.assertEqual(self.reads, [])
+        # A failed or slow check says nothing, and the messages are still read.
+        release, answered = threading.Event(), threading.Event()
+        def slow(session, executor):
+            release.wait(30)
+            answered.set()
+            return read(session, executor)
+        for failure in (patch.object(queued_prompts, 'for_send', side_effect=RuntimeError('broken')),
+                        patch.object(queued_prompts, 'BUDGET', .3)):
+            mailbox.append_message(directory, 'still read', agent, delivery='inbox-only')
+            self.adapter.queued_prompts = slow
+            with failure:
+                text = output('inbox')
+            self.assertIn('still read', text)
+            self.assertNotIn('follow-up messages queued', text)
+        release.set()
+        self.assertTrue(answered.wait(10))  # the slow read was really made, and ends before its folder goes
+        for worker in [thread for thread in threading.enumerate() if thread.name == 'mv2-queued-prompts']:
+            worker.join(10)
+            self.assertFalse(worker.is_alive())

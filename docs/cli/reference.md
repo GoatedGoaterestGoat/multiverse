@@ -38,8 +38,8 @@ Put global options before the command, as in `mv2 -u /path/to/project list`. Eve
 | [`attach`](#attach) | Attach to the owned live terminal pane. |
 | [`inspect`](#inspect) | Show an agent's key facts and the end of its live terminal. |
 | [`send`](#send) | Save and deliver a message to the exact native session. |
-| [`inbox`](#inbox) | Read messages as sender/content blocks; use --json for scripts. |
-| [`held`](#held) | Read the steer and follow-up messages held during your last focus, and mark only those read. |
+| [`inbox`](#inbox) | Read messages as sender/content blocks, with a note when follow-ups are queued for you; use --json for scripts. |
+| [`held`](#held) | Read only the steers and follow-ups your last focus held, and mark them read; says when follow-ups are queued for you. |
 | [`listen`](#listen) | Wait in a background shell for unread inbox messages without marking them read. |
 | [`focus`](#focus) | Focus an agent while it needs the user: steer and follow-up messages from agents wait in the agent's inbox. |
 | [`unfocus`](#unfocus) | End an agent's focus: messages reach it normally again. Says what waits in its inbox. |
@@ -303,7 +303,7 @@ Use at most one of `--text`, `--file`, `--stdin`.
 
 ## inbox
 
-Read messages as sender/content blocks; use --json for scripts.
+Read messages as sender/content blocks, with a note when follow-ups are queued for you; use --json for scripts.
 
 ```sh
 mv2 inbox [--agent AGENT] [--all] [--after AFTER] [--peek] [--json] [--last LAST] [--since SINCE] [--wait] [--timeout TIMEOUT]
@@ -323,7 +323,7 @@ mv2 inbox [--agent AGENT] [--all] [--after AFTER] [--peek] [--json] [--last LAST
 
 ## held
 
-Read the steer and follow-up messages held during your last focus, and mark only those read.
+Read only the steers and follow-ups your last focus held, and mark them read; says when follow-ups are queued for you.
 
 ```sh
 mv2 held [--json]

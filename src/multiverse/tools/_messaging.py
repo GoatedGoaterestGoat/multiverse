@@ -9,6 +9,24 @@ def inbox_reminder(name):
     return f'Reminder: you have unread inbox messages from {clean(name)}. Read them with mv2 inbox.'
 
 
+def queued_note(directory, command):
+    """What an agent's own `mv2 inbox` or `mv2 held` adds when mv2 knows its harness holds follow-ups for it, else None.
+
+    The read can take up to 2 s, so call it with no lock held. It marks nothing read and never fails the command.
+    """
+    from ..runtime import queued_prompts
+    from ..runtime.agent_identity import sender_actor
+    try:
+        caller = sender_actor(acting='check queued follow-ups')
+        if caller is None or caller.directory.resolve() != directory.resolve():
+            return None
+        count, _, _ = queued_prompts.follow_ups(directory.parents[2], directory.name)
+    except Exception:
+        return None
+    return (f'You have follow-up messages queued for you. They are not shown in mv2 {command}. '
+            'End your current turn to receive them.') if count else None
+
+
 def running_for_delivery_advice(directory):
     """Observe only for readable failure advice, without changing delivery evidence."""
     from ..runtime import native

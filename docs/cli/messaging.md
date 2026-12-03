@@ -303,6 +303,8 @@ Inside an agent session, `held` shows the unread `steer` and `follow-up` message
 
 A held message's header says what it was sent as, such as `Message from lead (steer, held while you were focused):`. A plugin's message names the plugin, and the agent that ran it, as in `Message from plugin notes, run by agent worker`. A plugin relaying what the person wrote can send it as the user's: the agent reads it bare, as if typed, and its inbox lists it as `Message from user`, while mv2's record still names the plugin. Inside an agent's session it never reads as the person's. Plain `mv2 inbox` shows held messages too, so after `mv2 inbox`, `held` has nothing left to show.
 
+When mv2 knows follow-ups are queued for the end of the agent's turn, `held` ends with the same note as [`mv2 inbox`](#read-an-inbox), saying they are not shown in `mv2 held`; `--json` has it as `queue_note`.
+
 When a focus ends with held messages unread, the agent is told in these cases:
 
 | The focus ends | The agent is told |
@@ -325,6 +327,8 @@ mv2 inbox --wait --timeout 5m          # wait for the next unread inbox message
 ```
 
 Plain `inbox` shows unread `inbox-only` messages, including [held](#read-held-messages) ones, and unread steers or follow-ups whose delivery failed or was cancelled. It marks them read once printed. The original input of an unconfirmed blocked-on upgrade can appear in both the conversation and inbox. `--all` shows the full history, and `--json` adds the delivery details. When nothing matches, the line names the filter, such as `No messages since 2026-10-17T00:00:00Z.` or `No messages in the last 2h.`
+
+When an agent reads its own messages and mv2 knows follow-ups from mv2 are queued for the end of its turn, the output ends with: `You have follow-up messages queued for you. They are not shown in mv2 inbox. End your current turn to receive them.` It appears with no unread messages too, with `--peek` and `--all`, and after a `--wait` that times out (not when a `--wait` gets a message); `--json` has it as `queue_note`, only then. It marks nothing read. A person reading an agent's inbox never sees it. mv2 checks the way [send does](../design/queued-prompts.md), for at most 2 s, and says nothing when it can't tell.
 
 An unreadable or damaged delivery ledger is reported with its full file path and
 a repair/reset hint, including for `inbox --all` and `--peek`. Back it up before
