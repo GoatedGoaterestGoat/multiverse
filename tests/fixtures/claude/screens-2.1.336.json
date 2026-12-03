@@ -1,0 +1,42 @@
+[
+ {
+  "name": "new session",
+  "note": "a new session with nothing sent yet. A real capture from claude-support's 2.1.336 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.336",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.336\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n\n\n                                                            ◐ medium · /effort\n─────────────────────────────────────────────────────────────────────────── s3 ─\n❯ Try \"fix typecheck errors\"\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | weekly 00% left\n  ⏵⏵ auto mode on (shift+tab to cycle)",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.336\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "draft",
+  "note": "a typed draft in the box. A real capture from claude-support's 2.1.336 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.336",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.336\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n\n\n                                                            ◐ medium · /effort\n─────────────────────────────────────────────────────────────────────────── s3 ─\n❯ a draft I am typing\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | weekly 00% left\n  ⏵⏵ auto mode on (shift+tab to cycle)",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.336\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "shell mode",
+  "note": "the box in shell mode. A real capture from claude-support's 2.1.336 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.336",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.336\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n\n\n                                                  ctrl+y to paste deleted text\n─────────────────────────────────────────────────────────────────────────── s3 ─\n! Try \"fix typecheck errors\"\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | weekly 00% left\n  ! for shell mode",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.336\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "after a question",
+  "note": "idle after a question answered through mv2. A real capture from claude-support's 2.1.336 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.336",
+  "width": 80,
+  "text": "\n  If you want it created, tell me and I'll run it again. Otherwise I'll leave it\n  alone.\n\n✻ Cogitated for 3s · done 2:56 PM\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ You chose Blue.\n\n✻ Crunched for 2s · done 2:56 PM\n\n─────────────────────────────────────────────────────────────────────────── s3 ─\n❯ run it again\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 41k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n  If you want it created, tell me and I'll run it again. Otherwise I'll leave it\n  alone.\n\n✻ Cogitated for 3s · done 2:56 PM\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ You chose Blue.\n\n✻ Crunched for 2s · done 2:56 PM"
+ },
+ {
+  "name": "permission dialog",
+  "note": "a permission dialog, which stays whole. A real capture from claude-support's 2.1.336 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.336",
+  "width": 80,
+  "text": "› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one\n\n  Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Tip: auto mode handles these prompts for you — choose \"switch to auto mode\"\n below\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt\n─────────────────────────────────────────────────────────────────────────── s3 ─",
+  "shown": "› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one\n\n  Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Tip: auto mode handles these prompts for you — choose \"switch to auto mode\"\n below\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt\n─────────────────────────────────────────────────────────────────────────── s3 ─"
+ }
+]

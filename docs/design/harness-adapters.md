@@ -1664,7 +1664,7 @@ nothing on the person's behalf. A harness with its own launch recipe (schema 1)
 passes exactly the flags its recipe names.
 
 `claude/launch.py` reads the definition's flags as Claude's own parser does, from
-the unexpanded `args` and mode arguments, with Claude 2.1.335's whole option table.
+the unexpanded `args` and mode arguments, with Claude 2.1.336's whole option table.
 mv2's command comes from its recipe alone, and the kept flags follow it, so order
 decides nothing. A flag the table lacks is passed on. If it is the last word, the
 name follows once more as `--name=NAME`, so a flag that takes a value can swallow
@@ -2377,7 +2377,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.335; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.336; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

@@ -465,7 +465,7 @@ REQUEST = '{"type":"control_request","request_id":"mv2","request":{"subtype":"in
 SKIPPED = re.compile(r'Invalid setting skipped[^\n]*?--settings \([^)]*\): ([A-Za-z0-9_.\-]+)')
 UNKNOWN, LATE, EMPTY_HOME = "Claude could not check them", 'it ran out of time', 'in an empty home folder'
 # Hook events that only watch, start or stop something. Any other, and one this mv2 doesn't know, may block or change
-# what the agent does, so a plugin's hook there counts as a limit (2.1.335's events). Stop, SubagentStop and PreCompact
+# what the agent does, so a plugin's hook there counts as a limit (2.1.336's events). Stop, SubagentStop and PreCompact
 # hooks can hold something up, too; counting them as no limit is a choice, so that a plugin like compaction still starts.
 WATCHING = frozenset((
     'SessionStart', 'SessionEnd', 'Setup', 'Notification', 'Stop', 'StopFailure', 'SubagentStart', 'SubagentStop',
