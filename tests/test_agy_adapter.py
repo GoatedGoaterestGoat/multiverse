@@ -4871,26 +4871,6 @@ class AgyAdapterUnitTest(BaseTest):
             self.assertEqual(agy_bridge.run_user_statusline('echo NO', b'{}', timeout=-0.1), '')
             mock_popen.assert_not_called()
 
-        # 7c. Hanging user command with background child is killed by process group when cut off; mv2's line survives.
-        pid_file = self.work / 'slow-child.pid'
-        slow_cmd = f'sleep 30 & echo $! > "{pid_file}"; wait'
-        launch_files.write_files(launch_dir, {
-            agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': slow_cmd}) + '\n',
-        }, agent_dir=agent_dir)
-        slow_out = agy_bridge.render_statusline(
-            json.dumps({'conversation_id': conv_id, 'agent_state': 'working'}).encode('utf-8'),
-            env=cb_env, cwd=str(self.work), user_timeout=0.25,
-            expected_user_sha256=agy_bridge.user_statusline_digest(slow_cmd),
-        )
-        self.assertTrue(slow_out.startswith('mv2:sl-worker'), slow_out)
-        self.assertNotIn('\n', slow_out)
-        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
-        if pid_file.exists() and pid_file.read_text().strip().isdigit():
-            child_pid = int(pid_file.read_text().strip())
-            # Child in the killed process group must no longer be alive.
-            until(lambda: not self._pid_alive(child_pid), 3)
-            self.assertFalse(self._pid_alive(child_pid))
-
         # 8. Unrecognized custom user statusLine row preserves the raw pane in agy/pane.py.
         rule = '─' * 40
         pane_custom = (
@@ -4901,6 +4881,356 @@ class AgyAdapterUnitTest(BaseTest):
             'branch:main · custom user status\n'
         )
         self.assertEqual(agy_pane.display(pane_custom), pane_custom)
+
+    def test_statusline_callback_deadline_fake_clock_and_sigterm_ignoring_child(self):
+        """Process startup age and top-of-file _SCRIPT_START must feed one 1.0 s budget that never interrupts mv2's
+        own update, skips the user script when late or out of time, kills the command's process group with SIGKILL
+        at the deadline (including slow Popen and children ignoring SIGTERM) or on failure, disarms cleanly after it,
+        and leaves a clean-exit detached helper intact."""
+        import ctypes
+        import io
+        import runpy
+        import selectors
+        import signal
+        import struct
+        from types import SimpleNamespace
+
+        # 1. _process_startup_age reads Linux /proc (tolerating spaces in comm), macOS proc_pidinfo wall age,
+        #    and falls back to os.times().
+        proc_stat = '42 (python 3) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 1200 0 0'
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(Path, 'read_text', side_effect=[proc_stat, '12.45 20.0\n']), \
+                patch.object(os, 'sysconf', return_value=100):
+            self.assertAlmostEqual(agy_bridge._process_startup_age(), 0.45, places=6)
+
+        def fake_proc_pidinfo(_pid, _flavor, _arg, buf, _size):
+            struct.pack_into('=QQ', buf, 120, 1000, 250_000)
+            return 136
+
+        fake_libc = SimpleNamespace(proc_pidinfo=SimpleNamespace(__call__=None))
+        fake_libc.proc_pidinfo = fake_proc_pidinfo
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch.object(ctypes, 'CDLL', return_value=fake_libc), \
+                patch.object(agy_bridge.time, 'time', return_value=1001.05):
+            self.assertAlmostEqual(agy_bridge._process_startup_age(), 0.80, places=6)
+
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch.dict(sys.modules, {'ctypes': None}), \
+                patch.object(os, 'times', return_value=SimpleNamespace(user=0.11, system=0.04)):
+            self.assertAlmostEqual(agy_bridge._process_startup_age(), 0.15, places=6)
+
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(Path, 'read_text', side_effect=FileNotFoundError), \
+                patch.object(os, 'times', return_value=SimpleNamespace(user=0.12, system=0.05)):
+            self.assertAlmostEqual(agy_bridge._process_startup_age(), 0.17, places=6)
+        with patch.object(agy_bridge, '_SCRIPT_START', 99.55):
+            self.assertAlmostEqual(agy_bridge._callback_started(), 99.55, places=6)
+
+        # Prepare a bound bridge agent/launch for end-to-end main(['statusline', ...]) checks.
+        agent_id = str(uuid4())
+        launch_id = str(uuid4())
+        conv_id = str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        launch_dir = agent_dir / 'launches' / launch_id
+        launch_dir.mkdir(parents=True)
+        write(agent_dir / 'properties.json', {
+            'schema': 1, 'id': agent_id, 'name': 'dl-worker', 'harness': 'agy', 'workspace': str(self.work),
+            'native_session_id': conv_id,
+        })
+        write(agent_dir / 'runtime.json', {
+            'schema': 1, 'state': 'running', 'status': 'idle', 'phase': 'working',
+            'launch_id': launch_id, 'native_bridge': BRIDGE,
+            'native_mode': {'policy': 'auto', 'mode': 'bridge', 'fallback_reason': None, 'bridge': BRIDGE},
+        })
+        cb_env = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch_id}
+        mv2_expected = 'mv2:dl-worker'
+
+        def set_user_cmd(cmd: str) -> str:
+            launch_files.write_files(launch_dir, {
+                agy_bridge.USER_STATUSLINE_FILE: json.dumps({'schema': 1, 'command': cmd}) + '\n',
+            }, agent_dir=agent_dir)
+            return agy_bridge.user_statusline_digest(cmd)
+
+        def run_main_statusline(sha: str, state: str = 'working') -> tuple[int, list[str]]:
+            raw_in = json.dumps({'conversation_id': conv_id, 'agent_state': state}).encode('utf-8')
+            fake_stdin = SimpleNamespace(buffer=io.BytesIO(raw_in))
+            fake_stdout = io.StringIO()
+            with patch.dict(os.environ, cb_env, clear=False), \
+                    patch.object(sys, 'stdin', fake_stdin), \
+                    patch.object(sys, 'stdout', fake_stdout):
+                rc = agy_bridge.main(['statusline', '--user-statusline-sha256', sha])
+            return rc, fake_stdout.getvalue().splitlines()
+
+        # Baseline tick: user command succeeds cleanly so later ticks prove stale lines never linger.
+        ok_sha = set_user_cmd('echo TICK1_USER_OK')
+        rc0, out0 = run_main_statusline(ok_sha, state='working')
+        self.assertEqual(rc0, 0)
+        self.assertEqual(len(out0), 2)
+        self.assertTrue(out0[0].startswith(mv2_expected), out0)
+        self.assertEqual(out0[1], 'TICK1_USER_OK')
+
+        # 1b. Running bridge.py as __main__ captures _SCRIPT_START at top of file for statusline (not hooks),
+        #     so slow startup/imports skip the user command while mv2's line still prints with exit 0.
+        script_clock = {'now': 100.0}
+
+        class _ArgvTrigger(list):
+            def __getitem__(self, item):
+                if item == slice(1, None):
+                    script_clock['now'] = 101.2
+                return super().__getitem__(item)
+
+        raw_script_in = json.dumps({'conversation_id': conv_id, 'agent_state': 'working'}).encode('utf-8')
+        script_stdout = io.StringIO()
+        script_exit: list[object] = []
+        with patch.dict(os.environ, cb_env, clear=False), \
+                patch.object(sys, 'argv', _ArgvTrigger([agy_bridge.__file__, 'statusline', '--user-statusline-sha256', ok_sha])), \
+                patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(raw_script_in))), \
+                patch.object(sys, 'stdout', script_stdout), \
+                patch.object(sys, 'exit', side_effect=script_exit.append), \
+                patch.object(time, 'monotonic', side_effect=lambda: script_clock['now']):
+            ns = runpy.run_path(agy_bridge.__file__, run_name='__main__')
+        self.assertIsNotNone(ns['_SCRIPT_START'])
+        self.assertLessEqual(ns['_SCRIPT_START'], 100.0)
+        self.assertEqual(script_exit, [0])
+        self.assertEqual(script_stdout.getvalue().splitlines(), [out0[0]])
+
+        # Non-statusline __main__ invocations (e.g. hooks) skip _process_startup_age / ctypes completely.
+        hook_stdout = io.StringIO()
+        hook_exit: list[object] = []
+        with patch.object(sys, 'argv', [agy_bridge.__file__, 'hook', 'Stop']), \
+                patch.object(sys, 'stdin', io.StringIO('{}')), \
+                patch.object(sys, 'stdout', hook_stdout), \
+                patch.object(sys, 'exit', side_effect=hook_exit.append):
+            ns_hook = runpy.run_path(agy_bridge.__file__, run_name='__main__')
+        self.assertIsNone(ns_hook['_SCRIPT_START'])
+        self.assertEqual(hook_exit, [0])
+
+        # 2. Late before the update: callback started > 1.0 s ago before handle_statusline even begins.
+        #    Timer must NOT be armed during handle_statusline; mv2 updates runtime, skips command, prints mv2 line alone.
+        seen_timer_in_update: list[tuple[float, float]] = []
+        real_handle = agy_bridge.handle_statusline
+
+        def check_no_timer_handle(payload, **kw):
+            seen_timer_in_update.append(signal.getitimer(signal.ITIMER_REAL))
+            return real_handle(payload, **kw)
+
+        with patch.object(agy_bridge, '_callback_started', return_value=100.0), \
+                patch.object(agy_bridge, '_monotonic', return_value=101.4), \
+                patch.object(agy_bridge, 'handle_statusline', side_effect=check_no_timer_handle), \
+                patch.object(agy_bridge.subprocess, 'Popen') as mock_popen, \
+                patch.object(agy_bridge.signal, 'setitimer') as mock_timer:
+            rc_late, out_late = run_main_statusline(ok_sha, state='idle')
+        self.assertEqual(rc_late, 0)
+        self.assertEqual(seen_timer_in_update, [(0.0, 0.0)])
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'idle')
+        self.assertEqual(out_late, [out0[0]])
+        mock_popen.assert_not_called()
+        mock_timer.assert_not_called()
+
+        # 3. No time left: budget was positive before handle_statusline, exact 0.0 left after handle_statusline.
+        clock_no_time = {'now': 200.3}
+
+        def advance_in_handle(payload, **kw):
+            self.assertLess(clock_no_time['now'], 201.0)
+            res = real_handle(payload, **kw)
+            clock_no_time['now'] = 201.0
+            return res
+
+        with patch.object(agy_bridge, '_callback_started', return_value=200.0), \
+                patch.object(agy_bridge, '_monotonic', side_effect=lambda: clock_no_time['now']), \
+                patch.object(agy_bridge, 'handle_statusline', side_effect=advance_in_handle), \
+                patch.object(agy_bridge.subprocess, 'Popen') as mock_popen, \
+                patch.object(agy_bridge.signal, 'setitimer') as mock_timer:
+            rc_none, out_none = run_main_statusline(ok_sha, state='working')
+        self.assertEqual(rc_none, 0)
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+        self.assertEqual(out_none, [out0[0]])
+        mock_popen.assert_not_called()
+        mock_timer.assert_not_called()
+
+        # 4a. During the command (fake clock expires after partial output is read): partial stdout and earlier tick's
+        #     line are never printed; SIGTERM-ignoring shell and grandchild are SIGKILLed with no child left behind.
+        pid_file = self.work / 'sigterm-ignore-child.pid'
+        ignore_cmd = (
+            f'trap "" TERM; sh -c \'trap "" TERM; echo $$ > "{pid_file}"; echo HALF_USER_OUTPUT; exec sleep 30\' & wait'
+        )
+        ignore_sha = set_user_cmd(ignore_cmd)
+        saw_partial = {'hit': False}
+        real_os_read = os.read
+
+        def read_spy(fd: int, n: int) -> bytes:
+            data = real_os_read(fd, n)
+            if b'HALF_USER_OUTPUT' in data:
+                saw_partial['hit'] = True
+            return data
+
+        def fake_clock_during() -> float:
+            return 301.2 if saw_partial['hit'] else 300.2
+
+        sentinel_handler = lambda _s, _f: None
+        prev_sigalrm = signal.signal(signal.SIGALRM, sentinel_handler)
+        try:
+            with patch.object(agy_bridge, '_callback_started', return_value=300.0), \
+                    patch.object(agy_bridge, '_monotonic', side_effect=fake_clock_during), \
+                    patch.object(agy_bridge.os, 'read', side_effect=read_spy):
+                rc_during, out_during = run_main_statusline(ignore_sha, state='idle')
+            self.assertEqual(rc_during, 0)
+            self.assertTrue(saw_partial['hit'])
+            self.assertEqual(out_during, [out0[0]])
+            self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'idle')
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+            self.assertIs(signal.getsignal(signal.SIGALRM), sentinel_handler)
+            child_pid = int(pid_file.read_text().strip())
+            until(lambda: not self._pid_alive(child_pid), 3)
+            self.assertFalse(self._pid_alive(child_pid))
+
+            # 4b. Slow Popen crossing the deadline must still kill the spawned child (never leak when proc starts late).
+            pid_slow_popen = self.work / 'slow-popen-child.pid'
+            slow_popen_cmd = f'trap "" TERM; echo $$ > "{pid_slow_popen}"; exec sleep 30'
+            slow_popen_sha = set_user_cmd(slow_popen_cmd)
+            real_popen = subprocess.Popen
+            slow_popen_clock = {'now': 350.2}
+
+            def delayed_popen(*a, **kw):
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+                p = real_popen(*a, **kw)
+                until(lambda: pid_slow_popen.exists() and pid_slow_popen.read_text().strip().isdigit(), 3)
+                slow_popen_clock['now'] = 351.2
+                return p
+
+            with patch.object(agy_bridge, '_callback_started', return_value=350.0), \
+                    patch.object(agy_bridge, '_monotonic', side_effect=lambda: slow_popen_clock['now']), \
+                    patch.object(agy_bridge.subprocess, 'Popen', side_effect=delayed_popen):
+                rc_sp, out_sp = run_main_statusline(slow_popen_sha, state='working')
+            self.assertEqual(rc_sp, 0)
+            self.assertEqual(out_sp, [out0[0]])
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+            slow_popen_pid = int(pid_slow_popen.read_text().strip())
+            until(lambda: not self._pid_alive(slow_popen_pid), 3)
+            self.assertFalse(self._pid_alive(slow_popen_pid))
+
+            # 4c. During the command via real kernel ITIMER_REAL armed + SIGALRM mid-select: kills process group,
+            #     restores handler, exits 0.
+            pid_file_alarm = self.work / 'sigalrm-child.pid'
+            alarm_cmd = (
+                f'trap "" TERM; sh -c \'trap "" TERM; echo $$ > "{pid_file_alarm}"; '
+                'echo HALF_ALARM_OUTPUT; exec sleep 30\' & wait'
+            )
+            alarm_sha = set_user_cmd(alarm_cmd)
+            alarm_state = {'ready': False, 'fired': False, 'armed_rem': 0.0, 'armed_itv': -1.0}
+            real_select = selectors.DefaultSelector.select
+
+            def read_alarm_spy(fd: int, n: int) -> bytes:
+                data = real_os_read(fd, n)
+                if b'HALF_ALARM_OUTPUT' in data:
+                    alarm_state['ready'] = True
+                return data
+
+            def select_fire_alarm(self_sel, timeout=None):
+                if alarm_state['ready'] and not alarm_state['fired']:
+                    alarm_state['armed_rem'], alarm_state['armed_itv'] = signal.getitimer(signal.ITIMER_REAL)
+                    alarm_state['fired'] = True
+                    os.kill(os.getpid(), signal.SIGALRM)
+                return real_select(self_sel, timeout=timeout)
+
+            with patch.object(agy_bridge, '_callback_started', return_value=400.0), \
+                    patch.object(agy_bridge, '_monotonic', return_value=400.2), \
+                    patch.object(agy_bridge.os, 'read', side_effect=read_alarm_spy), \
+                    patch.object(selectors.DefaultSelector, 'select', select_fire_alarm):
+                rc_alarm, out_alarm = run_main_statusline(alarm_sha, state='working')
+            self.assertEqual(rc_alarm, 0)
+            self.assertTrue(alarm_state['fired'])
+            self.assertGreater(alarm_state['armed_rem'], 0.0)
+            self.assertLessEqual(alarm_state['armed_rem'], 0.85)
+            self.assertEqual(alarm_state['armed_itv'], 0.0)
+            self.assertEqual(out_alarm, [out0[0]])
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+            self.assertIs(signal.getsignal(signal.SIGALRM), sentinel_handler)
+            alarm_pid = int(pid_file_alarm.read_text().strip())
+            until(lambda: not self._pid_alive(alarm_pid), 3)
+            self.assertFalse(self._pid_alive(alarm_pid))
+
+            # 5a. After stdout closes: command closes stdout early and hangs before exit past deadline -> killed, discarded.
+            pid_closed = self.work / 'closed-stdout-child.pid'
+            closed_cmd = f'trap "" TERM; echo $$ > "{pid_closed}"; echo CLOSED_EARLY; exec >&-; exec sleep 30'
+            closed_sha = set_user_cmd(closed_cmd)
+            closed_state = {'seen': False, 'eof': False}
+
+            def read_closed_spy(fd: int, n: int) -> bytes:
+                data = real_os_read(fd, n)
+                if b'CLOSED_EARLY' in data:
+                    closed_state['seen'] = True
+                elif closed_state['seen'] and not data:
+                    closed_state['eof'] = True
+                return data
+
+            with patch.object(agy_bridge, '_callback_started', return_value=500.0), \
+                    patch.object(agy_bridge, '_monotonic', side_effect=lambda: 501.2 if closed_state['eof'] else 500.2), \
+                    patch.object(agy_bridge.os, 'read', side_effect=read_closed_spy):
+                rc_closed, out_closed = run_main_statusline(closed_sha, state='idle')
+            self.assertEqual(rc_closed, 0)
+            self.assertTrue(closed_state['eof'])
+            self.assertEqual(out_closed, [out0[0]])
+            closed_pid = int(pid_closed.read_text().strip())
+            until(lambda: not self._pid_alive(closed_pid), 3)
+            self.assertFalse(self._pid_alive(closed_pid))
+
+            # 5b. Non-zero exit kills SIGTERM-ignoring background children and omits output.
+            pid_fail = self.work / 'fail-child.pid'
+            fail_child_cmd = (
+                f'sh -c \'trap "" TERM; echo $$ > "{pid_fail}"; exec sleep 30\' >/dev/null 2>&1 & '
+                f'while [ ! -s "{pid_fail}" ]; do :; done; echo FAIL_OUT; exit 1'
+            )
+            fail_child_sha = set_user_cmd(fail_child_cmd)
+            with patch.object(agy_bridge, '_callback_started', return_value=550.0), \
+                    patch.object(agy_bridge, '_monotonic', return_value=550.2):
+                rc_fc, out_fc = run_main_statusline(fail_child_sha, state='working')
+            self.assertEqual(rc_fc, 0)
+            self.assertEqual(out_fc, [out0[0]])
+            fail_pid = int(pid_fail.read_text().strip())
+            until(lambda: not self._pid_alive(fail_pid), 3)
+            self.assertFalse(self._pid_alive(fail_pid))
+
+            # 5c. After a clean exit 0 within budget: timer is disarmed and handler restored before print/flush,
+            #     full line prints cleanly, and a detached background helper is NOT killed on clean exit.
+            pid_helper = self.work / 'clean-helper.pid'
+            helper_cmd = (
+                f'sh -c \'echo $$ > "{pid_helper}"; exec sleep 30\' >/dev/null 2>&1 & '
+                f'while [ ! -s "{pid_helper}" ]; do :; done; echo AFTER_CLEAN_OK'
+            )
+            helper_sha = set_user_cmd(helper_cmd)
+            real_run_user = agy_bridge.run_user_statusline
+            after_done = {'hit': False}
+
+            def spy_run_after(*a, **kw):
+                res = real_run_user(*a, **kw)
+                after_done['hit'] = True
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+                self.assertIs(signal.getsignal(signal.SIGALRM), sentinel_handler)
+                return res
+
+            helper_pid: int | None = None
+            try:
+                with patch.object(agy_bridge, '_callback_started', return_value=600.0), \
+                        patch.object(agy_bridge, '_monotonic', side_effect=lambda: 601.5 if after_done['hit'] else 600.2), \
+                        patch.object(agy_bridge, 'run_user_statusline', side_effect=spy_run_after):
+                    rc_after, out_after = run_main_statusline(helper_sha, state='working')
+                self.assertEqual(rc_after, 0)
+                self.assertTrue(after_done['hit'])
+                self.assertEqual(out_after, [out0[0], 'AFTER_CLEAN_OK'])
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+                self.assertIs(signal.getsignal(signal.SIGALRM), sentinel_handler)
+                helper_pid = int(pid_helper.read_text().strip())
+                self.assertTrue(self._pid_alive(helper_pid))
+            finally:
+                if helper_pid is not None:
+                    try:
+                        os.kill(helper_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_sigalrm)
 
     @staticmethod
     def _pid_alive(pid: int) -> bool:

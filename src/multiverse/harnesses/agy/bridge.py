@@ -6,23 +6,57 @@ Antigravity's `statusLine` and `.agents/hooks.json` handlers:
     python bridge.py statusline
     python bridge.py hook SessionStart|PreInvocation|PostInvocation|Stop
 """
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+
+
+def _process_startup_age() -> float:
+    """Seconds since process start (wall time on Linux/macOS, CPU lower bound elsewhere)."""
+    try:
+        if sys.platform == 'darwin':
+            import ctypes, struct
+            buf = ctypes.create_string_buffer(136)
+            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+            if libc.proc_pidinfo(ctypes.c_int(os.getpid()), ctypes.c_int(3), ctypes.c_uint64(0), buf, ctypes.c_int(136)) >= 136:
+                sec, usec = struct.unpack_from('=QQ', buf.raw, 120)
+                if (age := time.time() - (sec + usec / 1e6)) >= 0:
+                    return age
+        else:
+            stat_text = Path('/proc/self/stat').read_text(encoding='utf-8')
+            uptime = float(Path('/proc/uptime').read_text(encoding='utf-8').split()[0])
+            return max(0.0, uptime - int(stat_text[stat_text.rfind(')') + 2:].split()[19]) / os.sysconf('SC_CLK_TCK'))
+    except (ImportError, OSError, ValueError, IndexError, AttributeError):
+        pass
+    try:
+        t = os.times()
+        return max(0.0, float(t.user) + float(t.system))
+    except (OSError, AttributeError):
+        return 0.0
+
+
+_SCRIPT_START = (
+    (time.monotonic() - _process_startup_age())
+    if __name__ == '__main__' and sys.argv[1:2] == ['statusline']
+    else None
+)
+
 from collections.abc import Mapping
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import errno
 import hashlib
 import hmac
 import ipaddress
 import json
-import os
-from pathlib import Path
 import re
 import selectors
-import signal
 import socket
 import stat
 import subprocess
-import sys
-import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -3154,16 +3188,48 @@ def read_user_statusline(agent_dir, launch_id: str, *, expected_sha256: str | No
     return command
 
 
+class _CallbackDeadline(Exception):
+    """Signal-driven deadline raised only while the person's statusLine command is running."""
+
+
+def _callback_started() -> float:
+    """Monotonic start of this statusLine callback, including startup age when run as a CLI script."""
+    return _monotonic() if _SCRIPT_START is None else _SCRIPT_START
+
+
+@contextmanager
+def _command_deadline_timer(budget: float):
+    """Arm one-shot SIGALRM around the user command only, disarming cleanly before cleanup or return."""
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: None
+        return
+    active = True
+    def _disarm() -> None:
+        nonlocal active
+        active = False
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+    def _on_alarm(_signum, _frame) -> None:
+        if active:
+            raise _CallbackDeadline()
+    prev = signal.signal(signal.SIGALRM, _on_alarm)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(budget, 1e-3))
+        yield _disarm
+    finally:
+        _disarm()
+        signal.signal(signal.SIGALRM, prev)
+
+
 def _kill_process_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
+    except OSError:
         try:
             proc.kill()
         except OSError:
             pass
     try:
-        proc.wait(timeout=0.2)
+        proc.wait(timeout=0.1)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -3180,123 +3246,103 @@ def run_user_statusline(
     """Run the person's statusLine command via `sh -c` with identical input/cwd/env, bounded to `timeout`.
 
     Returns stdout (without trailing line breaks) on exit 0 within budget, or '' on failure/timeout/oversize.
-    Kills the child's entire process group on timeout or oversize so no background child leaks or hangs stdout.
+    Kills the child's entire process group with SIGKILL at the deadline, on failure, or on oversize so no child leaks.
     """
     if not isinstance(command, str) or not command.strip() or '\0' in command:
         return ''
     budget = float(timeout)
     if budget <= 0:
         return ''
-    child_env = dict(os.environ if env is None else env)
+    deadline = _monotonic() + budget
     try:
         proc = subprocess.Popen(
             ['/bin/sh', '-c', command],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=cwd,
-            env=child_env,
-            start_new_session=True,
-            close_fds=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd=cwd, env=dict(os.environ if env is None else env),
+            start_new_session=True, close_fds=True,
         )
     except OSError:
         return ''
 
-    deadline = time.monotonic() + budget
     chunks = bytearray()
-    timed_out = False
-    exceeded = False
+    timed_out = exceeded = False
+    rc: int | None = None
     selector = selectors.DefaultSelector()
     try:
-        stdin_pipe = proc.stdin
-        stdout_pipe = proc.stdout
-        if stdin_pipe is not None:
-            if raw_stdin:
-                os.set_blocking(stdin_pipe.fileno(), False)
-                selector.register(stdin_pipe, selectors.EVENT_WRITE, 'stdin')
-            else:
-                try:
-                    stdin_pipe.close()
-                except OSError:
-                    pass
-                stdin_pipe = None
-        if stdout_pipe is not None:
-            os.set_blocking(stdout_pipe.fileno(), False)
-            selector.register(stdout_pipe, selectors.EVENT_READ, 'stdout')
-
-        sent = 0
-        total = len(raw_stdin)
-        while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            for key, _ in selector.select(timeout=min(remaining, 0.1)):
-                if key.data == 'stdin':
-                    try:
-                        written = os.write(key.fd, raw_stdin[sent:sent + 16384])
-                        sent += written
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        sent = total
-                    if sent >= total:
-                        selector.unregister(key.fileobj)
-                        try:
-                            key.fileobj.close()
-                        except OSError:
-                            pass
-                        stdin_pipe = None
-                elif key.data == 'stdout':
-                    try:
-                        data = os.read(key.fd, 8192)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        data = b''
-                    if not data:
-                        selector.unregister(key.fileobj)
-                        try:
-                            key.fileobj.close()
-                        except OSError:
-                            pass
-                        stdout_pipe = None
-                        continue
-                    chunks.extend(data)
-                    if len(chunks) > max_bytes:
-                        exceeded = True
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            timed_out = True
+        else:
+            with _command_deadline_timer(remaining) as disarm:
+                if proc.stdin is not None:
+                    if raw_stdin:
+                        os.set_blocking(proc.stdin.fileno(), False)
+                        selector.register(proc.stdin, selectors.EVENT_WRITE, 'stdin')
+                    else:
+                        with suppress(OSError):
+                            proc.stdin.close()
+                if proc.stdout is not None:
+                    os.set_blocking(proc.stdout.fileno(), False)
+                    selector.register(proc.stdout, selectors.EVENT_READ, 'stdout')
+                sent, total = 0, len(raw_stdin)
+                while selector.get_map():
+                    remaining = deadline - _monotonic()
+                    if remaining <= 0:
+                        timed_out = True
                         break
-            if exceeded:
-                break
+                    for key, _ in selector.select(timeout=min(remaining, 0.1)):
+                        if key.data == 'stdin':
+                            try:
+                                sent += os.write(key.fd, raw_stdin[sent:sent + 16384])
+                            except BlockingIOError:
+                                continue
+                            except OSError:
+                                sent = total
+                            if sent >= total:
+                                selector.unregister(key.fileobj)
+                                with suppress(OSError):
+                                    key.fileobj.close()
+                        elif key.data == 'stdout':
+                            try:
+                                data = os.read(key.fd, 8192)
+                            except BlockingIOError:
+                                continue
+                            except OSError:
+                                data = b''
+                            if not data:
+                                selector.unregister(key.fileobj)
+                                with suppress(OSError):
+                                    key.fileobj.close()
+                                continue
+                            chunks.extend(data)
+                            if len(chunks) > max_bytes:
+                                exceeded = True
+                                break
+                    if exceeded:
+                        break
+                if not timed_out and not exceeded:
+                    try:
+                        rc = proc.wait(timeout=max(0.0, deadline - _monotonic()))
+                    except subprocess.SubprocessError:
+                        timed_out = True
+                disarm()
+    except _CallbackDeadline:
+        timed_out = True
     finally:
         for key in list(selector.get_map().values()):
-            try:
+            with suppress(KeyError, ValueError):
                 selector.unregister(key.fileobj)
-            except (KeyError, ValueError):
-                pass
-            try:
+            with suppress(OSError):
                 key.fileobj.close()
-            except OSError:
-                pass
         selector.close()
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                try:
+                with suppress(OSError):
                     pipe.close()
-                except OSError:
-                    pass
-        if timed_out or exceeded:
+        if timed_out or exceeded or rc != 0:
             _kill_process_group(proc)
 
-    if timed_out or exceeded:
-        return ''
-    remaining = deadline - time.monotonic()
-    try:
-        rc = proc.wait(timeout=max(0.0, remaining))
-    except BaseException:
-        _kill_process_group(proc)
-        return ''
-    if rc != 0:
+    if timed_out or exceeded or rc != 0:
         return ''
     text = chunks.decode('utf-8', errors='replace').rstrip('\r\n')
     return text if text.strip() else ''
@@ -3330,7 +3376,7 @@ def render_statusline(
     started: float | None = None,
 ) -> str:
     """Process mv2's statusLine lifecycle update first, then run any verified user statusLine command."""
-    t0 = _monotonic() if started is None else float(started)
+    t0 = _callback_started() if started is None else float(started)
     source = os.environ if env is None else env
     try:
         text = raw_stdin.decode('utf-8', errors='replace')
@@ -3381,7 +3427,7 @@ def main(argv=None) -> int:
         return 0
 
     if mode == 'statusline':
-        started = _monotonic()
+        started = _callback_started()
         opts = _parse_flag_options(args, 1)
         try:
             raw_bytes = sys.stdin.buffer.read(1 << 20)
