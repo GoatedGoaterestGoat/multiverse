@@ -113,6 +113,7 @@ class LaunchPlan:
     broken: dict = field(default_factory=dict)
     clashes: list = field(default_factory=list)
     unread: dict = field(default_factory=dict)  # those of `broken` that only this harness's unreadable version keeps out
+    lost: dict = field(default_factory=dict)  # those of `broken` that only the lost connection keeps out -> what to do
     # name -> the Offer of each plugin in this plan, for an adapter that proves it against its command. Never recorded.
     offers: dict = field(default_factory=dict)
     # The person's own settings.native_settings this plan uses: {"applied": True, "sha256": ...}, never the values.
@@ -191,6 +192,10 @@ class Unread(Omit):
     """The harness's version could not be read, so nobody can tell whether the plugin fits."""
 
 
+class Lost(Omit):
+    """It needs the live connection, which this launch can't have."""
+
+
 class Misfit(Omit):
     """Nothing of the plugin is for this version of the harness, or mv2 can't read which version it is."""
 
@@ -230,6 +235,8 @@ class LaunchChecks:
     # Why this plain launch has no live connection, when nobody turned it off: a plugin that a person turned on, or
     # requires, and that needs it then refuses the launch. None in a connected launch, or when the person chose plain.
     connection_lost = None
+    # What a person can do about that, each as a command without a full stop ("update Claude Code").
+    connection_fixes = ()
     connection_off = None  # what of the person's turned it off, such as a flag, for the note about what it costs
     # Whether a launch of this harness usually has the live connection. Where it usually has none, what plugins would
     # add to a connected launch is no problem of a plain one, unless `connection_off` says that a person turned it off.
@@ -411,8 +418,8 @@ def refuse_broken(plan, root, *, also=None):
         return
     disable = f"mv2 {f'-u {shlex.quote(str(root))} ' if root is not None else ''}plugins disable"
 
-    def off(names, join):
-        return join.join(f"{disable} {name}" for name in names) + ", before starting the agent"
+    def off(names, join, when=", before starting the agent"):
+        return join.join(f"{disable} {name}" for name in names) + when
 
     def each_off(names):
         return "turn it off, before starting the agent: " + "; ".join(f"{disable} {name}" for name in names)
@@ -423,7 +430,14 @@ def refuse_broken(plan, root, *, also=None):
         said.append(f"mv2 could not read the version of the {plan.unread[unread[0]]} harness, so it can't tell whether "
                     f"{fits}, and the agent was not started. Check that its program answers --version and try again, or "
                     + ("run " + off(unread, "") if len(unread) == 1 else "for each, " + each_off(unread)))
-    names = sorted(set(plan.broken) - set(plan.unread))
+    if lost := sorted(plan.lost):
+        why = plan.broken[lost[0]].rstrip(".")
+        last = "run " + off(lost, "", "") if len(lost) == 1 else "turn them off with " + off(lost, " and ", "")
+        who = f"Plugin {lost[0]}" if len(lost) == 1 else f"Plugins {' and '.join(lost)}"
+        why = why if len(lost) == 1 else why.replace("it needs", "they need", 1)
+        said.append(f"{who} can't be in this launch, {refused}: {why}. Do one of these before starting the agent: "
+                    + "; ".join([*plan.lost[lost[0]], last]))
+    names = sorted(set(plan.broken) - set(plan.unread) - set(plan.lost))
     reasons = [plan.broken[name].rstrip(".") for name in names]
     if len(names) == 1:
         said.append(f"Plugin {names[0]} can't be in this launch, {refused}: {reasons[0]}. Fix it, or run "
@@ -568,7 +582,7 @@ def _misses_connection(loaded, info, checks, answers, additive):
         if set(offer.environment) <= plain:
             return False
     if checks.connection_lost:
-        raise Omit(f"it needs mv2's live connection, which this launch can't have: {checks.connection_lost}")
+        raise Lost(f"it needs mv2's live connection, which this launch can't have: {checks.connection_lost}")
     return True
 
 
@@ -612,6 +626,8 @@ def _launch_plan(info, plan, checks, answers):
                       omit.starts or not omit.failure)
             if isinstance(omit, Unread):
                 plan.unread[loaded.name] = info.harness
+            if isinstance(omit, Lost) and checks.connection_fixes:
+                plan.lost[loaded.name] = tuple(checks.connection_fixes)
             if isinstance(omit, Misfit) and not misses and (
                     info.version is None or _person_chose(info.universe, loaded.name)):
                 # In mv2 inspect's words, which then says it once.

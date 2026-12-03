@@ -160,6 +160,7 @@ class TrustForkTest(PluginTestCase):
                         self.assertIn(told.rstrip("."), said)  # doctor says the same as the refusal
                         self.assertEqual(plugins.entry(self.root, name).manifest.version, "1.0.0")
                         self.assertEqual(f"plugins trust {name}" in said, change in again, said)
+                        self.assertEqual("which also takes" in said, place is linked, said)
                         if place is not recorded or change not in again:  # whose own message says what to do
                             self.assertIn(f"plugins remove {name}" if place is installed else "plugins prune", said)
                         self.assertEqual(launch(family="codex").broken, {})  # as trusted, it is Claude's alone
@@ -219,6 +220,84 @@ class TrustForkTest(PluginTestCase):
                 launch()
                 shutil.rmtree(folder, ignore_errors=True)
             self.enable("first", False)
+        def removed(place):
+            place.unlink()
+
+        def leads_elsewhere(place):
+            place.unlink()
+            place.symlink_to(write("lent", self.work / "another", "untrusted"))
+
+        def a_folder_instead(place):
+            place.unlink()
+            write("lent", place.parent, "untrusted")
+
+        def folder_gone(place):
+            shutil.rmtree(place.resolve())
+
+        def plugins_replaced(place):
+            place.parent.unlink()
+            place.parent.mkdir()
+
+        for change in (removed, leads_elsewhere, a_folder_instead, folder_gone, plugins_replaced):
+            with self.subTest("a link to a folder that another universe trusted too", change=change.__name__):
+                lender = self.subverse(f"lender-{change.__name__}".replace("_", "-"))
+                lent = write("lent", lender / "plugins")
+                config.set_enabled(lender, "lent", True)
+                tool.run(lender, plugin_action="trust", name="lent")
+                ours, kept = self.root / "plugins", self.root / "plugins-kept"
+                if change is plugins_replaced:  # plugins/ itself is the link
+                    ours.rename(kept)
+                    ours.symlink_to(lender / "plugins")
+                else:
+                    (ours / "lent").symlink_to(lent)
+                self.enable("lent")
+                write("lent", checkout, "stand-in")
+                approve("lent")  # trusted from here too
+                self.assertEqual((label("lent"), launch().broken), ("own", {}))
+                change(ours / "lent")
+                try:
+                    with self.assertRaises(LaunchRefused) as refused:
+                        launch()
+                    said = str(refused.exception)
+                    self.assertEqual("Put the link back" in said, change is not folder_gone, said)
+                    for part in (f"mv2 plugins prune {lent.resolve()}", "plugins disable lent",
+                                 f"which also takes back the trust of universe {lender.name} ({lender.resolve()}), so it "
+                                 "has to be trusted there again"):
+                        self.assertIn(part, said)
+                    self.assertNotIn("remove the link", said)
+                    loader.reset()
+                    own = plugins.entry(lender, "lent")  # trusted from here, it is still the lender's own
+                    self.assertEqual((own.state, own.source), ("changed", "universe") if change is folder_gone else
+                                     (own.state if own.usable else "not usable", "universe"))
+                    leftovers.remove(leftovers.find([lent]))
+                    self.assertEqual(label("lent"), "stand-in")  # given up, for both
+                    launch()
+                finally:
+                    if change is plugins_replaced:
+                        ours.rmdir() if not ours.is_symlink() else ours.unlink()
+                        kept.rename(ours)
+                    elif (ours / "lent").is_symlink():
+                        (ours / "lent").unlink()
+                    else:
+                        shutil.rmtree(ours / "lent", ignore_errors=True)
+                    self.enable("lent", False)
+                    shutil.rmtree(checkout / "lent")
+        with self.subTest("trusted through a link here, the folder nobody's: prune, and whom that concerns"):
+            folder = linked("shared")
+            target_gone(folder)
+            also = "which also takes it from any other universe that uses that folder"
+            with self.assertRaisesRegex(LaunchRefused, f"plugins prune .* {also}"):
+                launch()
+            folder.unlink()
+            self.enable("shared", False)
+        with self.subTest("a trusted copy that a link here also leads to is named as itself"):
+            folder = in_the_universe("three")
+            (self.root / "plugins" / "alias").symlink_to(folder)
+            deleted(folder)
+            with self.assertRaisesRegex(LaunchRefused, f"three's trusted copy, {folder}, is gone"):
+                launch()
+            (self.root / "plugins" / "alias").unlink()
+            self.enable("three", False)
         with self.subTest("a link by another name to the same trusted files is that copy"):
             folder = linked("same")
             write("same", checkout, "stand-in")

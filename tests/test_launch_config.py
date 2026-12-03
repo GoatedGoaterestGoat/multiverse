@@ -2,6 +2,7 @@
 from contextlib import chdir
 from dataclasses import replace
 import os
+import shutil
 import sys
 from types import MappingProxyType
 from unittest.mock import Mock, patch
@@ -15,7 +16,7 @@ from multiverse.harnesses.types import (BridgeUnavailable, CommandSpec, LaunchRe
 from multiverse.plugins import requirements
 from multiverse.runtime import lifecycle, native, required_plugins
 from multiverse.store import read, write
-from multiverse.tools import doctor, inspect, resume, spawn
+from multiverse.tools import doctor, inspect, resume, spawn, subverse
 from multiverse.universe import agents, mailbox, templates
 from test_multiverse import BaseTest, TerminalBase, until
 
@@ -458,6 +459,35 @@ class LaunchConfigTest(BaseTest):
         problems = doctor.run(self.root)['problems']
         self.assertTrue(any(str(self.definition) in problem and 'cannot verify required launch plugins guard' in problem
                             for problem in problems))
+        with self.subTest('a harness no agent uses is said once, as a note'):
+            unused = self.root / 'harnesses' / 'unused'
+            shutil.copytree(self.definition.parent, unused)
+            with patch.dict(harnesses.BUILTINS, {'unused': PlanAdapter}):
+                report = doctor.run(self.root)
+            self.assertFalse([problem for problem in report['problems'] if str(unused) in problem], report['problems'])
+            [note] = [note for note in report['notes'] if 'cannot verify required launch plugins' in note]
+            self.assertIn('unused', note)
+            self.assertNotIn(self.name, note)  # one an agent uses stays a problem, as above
+            self.assertIn('Doctor found no agent using them', note)
+            subverse.run(self.root, name='beside')  # with the same definitions: said once for the whole tree
+            with patch.dict(harnesses.BUILTINS, {'unused': PlanAdapter}):
+                self.assertEqual([note], [each for each in doctor.run(self.root)['notes']
+                                          if 'cannot verify required launch plugins' in each])
+                saved_record = properties.read_bytes()
+                properties.write_text('{')  # whose harness can't be told
+                [unsure] = [each for each in doctor.run(self.root)['notes']
+                            if 'cannot verify required launch plugins' in each]
+                properties.write_bytes(saved_record)
+            self.assertNotIn('Doctor found no agent using them', unsure)
+            with patch.object(lifecycle, 'listing_records', side_effect=OSError('unreadable')), \
+                    patch.dict(harnesses.BUILTINS, {'unused': PlanAdapter}):
+                [unsure] = [each for each in doctor.run(self.root)['notes']
+                            if 'cannot verify required launch plugins' in each]
+            self.assertNotIn('Doctor found no agent using them', unsure)  # the agents couldn't be listed
+            shutil.rmtree(self.root / 'subverses' / 'beside')
+            (unused / 'harness.json').write_text('{')  # any other fault of its definition still counts
+            self.assertTrue([problem for problem in doctor.run(self.root)['problems'] if str(unused) in problem])
+            shutil.rmtree(unused)
         with patch.object(PlanAdapter, 'required_plugin_problem', side_effect=RuntimeError('Broken hook'), create=True):
             problems = doctor.run(self.root)['problems']
         self.assertTrue(any('Could not check required plugins (RuntimeError)' in problem for problem in problems))

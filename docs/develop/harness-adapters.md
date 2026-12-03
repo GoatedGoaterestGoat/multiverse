@@ -358,6 +358,7 @@ Call `plugins.harness.plan_for(context, family, harness, version, bridge, base_s
   - `additive`: the native settings paths whose lists may be joined, such as `("hooks", "*")`. Other lists must be equal.
   - `reserved`: the variables the definition's `unset_env` names, or this mode owns.
   - `connection_lost`: why this plain launch has no live connection, when nobody turned it off. A plugin that a person turned on, or requires, and that needs it then refuses the launch. Leave it `None` when the person chose plain.
+  - `connection_fixes`: what a person can do about that, each as a command without a full stop, such as `update Claude Code`. The refusal then says the reason once and one list, with turning the plugin off last. Empty by default, with the older wording.
   - `connection_off`: what of the person's turned the connection off, such as `--safe-mode in harness.json's args`. The note about a plugin that misses the connection names it.
   - `connection_usual`: `False` for a harness that runs plain unless the person turns its connection on. mv2 then doesn't report what plugins would add to a connected launch.
   - `connected_version()`: the harness's version for a plain launch, when you have it. mv2 asks plugins what they would add to a connected launch, and tells them this version. The default is `None`, which counts as fitting.

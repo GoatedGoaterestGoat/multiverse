@@ -1518,7 +1518,9 @@ is about consent and blast radius:
      and for a recorded folder where another copy would run; and while the trust list
      can't be read, for any copy that may have been trusted. A link's place is kept in
      its trust record (`place`, optional: without it, only a link that is gone or leads
-     elsewhere goes unnoticed).
+     elsewhere goes unnoticed). One record serves every universe
+     that uses the folder, so a refusal for a link says whose trust `prune` takes too.
+     An agent can remove a link, so removing it is no way out.
      `trust` refuses a folder whose `plugin.json` can't be read or names another
      plugin than was trusted there, since another copy would then run.
    - **What runs:** never the universe's directory itself, but a copy of

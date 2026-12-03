@@ -42,6 +42,7 @@ def check(root, notes=None):
             pass  # The normal per-scope listing reports unreadable agent directories below.
     observed_missing = missing_records(lifecycle.observation_paths(directories), observed=True)
     launch_checks = {}
+    idle, used, unsure = {}, set(), False
     for scope in scopes:
         try:
             workspace = universe.workspace(scope)
@@ -52,7 +53,7 @@ def check(root, notes=None):
                 listed = lifecycle.listing_records(scope, observed_missing=observed_missing)
             except (OSError, ValueError, KeyError) as error:
                 found.append((f"{scope}: {error}", f"{scope}: {error}"))
-                listed = []  # Definitions can still be checked without a saved target.
+                listed, unsure = [], True  # Definitions can still be checked without a saved target.
             by_harness = defaultdict(list)
             for directory, item in listed:
                 if not item.get('damaged') and isinstance(item.get('harness'), str):
@@ -63,12 +64,17 @@ def check(root, notes=None):
                 note = 'Doctor reports known blockers for required plugins. Proof is checked at launch.'
                 if note not in notes:
                     notes.append(note)
+            unused = []  # harnesses no agent uses here that cannot verify a required plugin
             for entry in entries:
                 if entry['kind'] == 'harnesses' and not entry.get('plugin'):
                     for problem in _harness_problems(scope, entry, workspace, by_harness[entry['name']], launch_checks,
-                                                     required=required):
+                                                     required=required, unused=unused):
                         if (problem, problem) not in found:
                             found.append((problem, problem))
+            if unused:
+                idle.setdefault(tuple(required), set()).update(unused)
+            used.update(name for name, agents_here in by_harness.items() if agents_here)
+            unsure = unsure or any(item.get('damaged') for _, item in listed)  # its harness may not be known
             addresses = Counter(item.get('id', directory.name) for directory, item in listed)
             # Damaged rows use the physical folder as their ID. Unless properties are known missing,
             # they may hide another stored ID; avoid claiming an unambiguous removal address.
@@ -118,11 +124,15 @@ def check(root, notes=None):
         found.extend((problem, problem) for problem in _plugins(scope) if (problem, problem) not in found)
         if notes is not None:
             notes.extend(_plugin_notes(scope))
+    for required, names in idle.items():  # information, said once for the whole tree
+        if notes is not None and (names := sorted(names - used)):
+            notes.append(f'Harnesses that cannot verify required launch plugins {", ".join(required)}: '
+                         f'{", ".join(names)}. ' + ('' if unsure else 'Doctor found no agent using them. ') + 'Use connected Claude.')
     found.extend((problem, problem) for problem in _plugin_host(root))
     return found + delivery_advice
 
 
-def _harness_problems(scope, entry, workspace, saved, cache, *, required=()):
+def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required=()):
     name = entry['name']
     definition = Path(entry['path']) / 'harness.json'
     try:
@@ -198,7 +208,9 @@ def _harness_problems(scope, entry, workspace, saved, cache, *, required=()):
                             f"{label} {item['name']}", explicit_model=explicit_model, explicit_effort=explicit_effort)
 
     found = [f'{reason} ({", ".join(modes)})' for reason, modes in problems.items()]
-    if required and plugin_check is None and getattr(adapter, 'family', None) != 'claude':
+    if required and plugin_check is None and getattr(adapter, 'family', None) != 'claude' and not saved:
+        unused.append(name)
+    elif required and plugin_check is None and getattr(adapter, 'family', None) != 'claude':
         found.append(f'{definition}: This harness cannot verify required launch plugins {", ".join(required)}. '
                      'Use connected Claude.')
     return found

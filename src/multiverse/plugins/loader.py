@@ -733,7 +733,9 @@ def _lost(root):
     found = {}
     for path, record in pins.items():
         kept = record.get("place") if isinstance(record, dict) else None
-        place = Path(kept if isinstance(kept, str) else links.get(path, path))
+        # Where this universe has it: the folder itself, the link it was trusted through, or one that leads to it.
+        places = [Path(each) for each in (path, kept, links.get(path)) if isinstance(each, (str, Path))]
+        place = next((each for each in places if str(each.parent) in bases), Path(path))
         source = "recorded" if path in recorded else bases.get(str(place.parent))
         was = trust.when_trusted(path)
         name = recorded.get(path) or (was.name if was is not None else place.name)
@@ -741,14 +743,30 @@ def _lost(root):
         if what is None:
             continue
         again = f" (or review it and run mv2 plugins trust {name})" if what == EDITED else ""
-        way = (leftovers._installed(path) or "").rpartition("remove it with ")[2] or (
-            f"mv2 plugins prune {shlex.quote(path)}")
+        installed = (leftovers._installed(path) or "").rpartition("remove it with ")[2]
+        back, also = "Put it back as it was", ""
+        if str(place) != path and source == "universe" and not installed:  # a link here, to a folder others may use
+            back = "Put the link back" if what in (GONE, RELINKED, RENAMED) else back
+            also = f", which also takes {_also_taken(path)},"
         found[name] = (source, place, was, f"{name}'s trusted copy, {place}, {what}. No other copy is used in its place. "
-                       f"Put it back as it was{again}, or give it up with {way} to use another copy")
+                       f"{back}{again}, or give it up with {installed or f'mv2 plugins prune {shlex.quote(path)}'}{also} "
+                       "to use another copy")
     return found
 
 
-EDITED = "changed since it was trusted"
+EDITED, GONE, RELINKED, RENAMED = ("changed since it was trusted", "is gone", "now leads to another folder",
+                                   "has another name now")
+
+
+def _also_taken(path):
+    """What giving up the trust of the folder at `path` takes besides this universe's."""
+    root = Path(path).parent.parent
+    try:
+        name = trust.read_regular(root / "universe.json")["name"] if Path(path).parent.name == "plugins" else None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        name = None
+    return (f"back the trust of universe {name} ({root}), so it has to be trusted there again" if isinstance(name, str)
+            else "it from any other universe that uses that folder")
 
 
 def _what_happened(place, path, name):
@@ -757,16 +775,16 @@ def _what_happened(place, path, name):
     try:
         os.lstat(place)
         if place.name not in os.listdir(place.parent):  # only its case differs, where the file system takes either
-            return "has another name now"
+            return RENAMED
         if str(place.resolve()) != path:
-            return "now leads to another folder"
+            return RELINKED
         if not os.path.lexists(path):
             return "leads to a folder that is gone"
         if not os.path.lexists(place / manifests.FILE):
             return "has no plugin.json any more"
         now = manifests.load(place).name
     except (FileNotFoundError, NotADirectoryError):
-        return "is gone"
+        return GONE
     except (OSError, RuntimeError):
         return "can't be read"
     except manifests.ManifestError:

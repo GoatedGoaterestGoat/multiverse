@@ -187,7 +187,7 @@ A repository can carry plugins in its `.multiverse/plugins/`, and cloning the re
 - `trust NAME` trusts the universe's own copy, even when a bundled, checkout or personal plugin has the same name. It says which copy it trusted and what that copy now overrides. Use this to run your own fork of a plugin such as compaction.
 - Python bytecode and test-tool caches are left out of the hash and never run, so running a plugin's own tests keeps it trusted.
 - Any change to the files makes the plugin `changed`, and you must trust it again.
-- If a copy you trusted is changed, broken, deleted, moved, or a link that now leads elsewhere, no other copy of that plugin is used in its place. While it is on, agents that should have it don't start. The message names the copy and what happened. Put it back, trust it again if its files are there, or turn the plugin off. To use another copy instead, give the trusted one up with `mv2 plugins prune FOLDER`, or with `mv2 plugins remove NAME` if you installed it. Deleting it isn't enough.
+- If a copy you trusted is changed, broken, deleted, moved, or a link that now leads elsewhere, no other copy of that plugin is used in its place. While it is on, agents that should have it don't start. The message names the copy and what happened. Put it back, trust it again if its files are there, or turn the plugin off. To use another copy instead, give the trusted one up with `mv2 plugins prune FOLDER`, or with `mv2 plugins remove NAME` if you installed it. If the copy is another universe's folder that a link here leads to, `prune` takes back that universe's trust too, so it has to be trusted there again. Removing the link isn't enough. Deleting it isn't enough.
   - This holds for copies in this universe's `plugins/`, in the personal folder, and in a folder you turned the plugin on from. What you trusted in another universe doesn't count here.
   - mv2 can't notice that a link in `plugins/` is gone or leads elsewhere if you trusted it before this rule came. Trust it again to have it noticed.
   - mv2 tells which plugin a copy was from its own copy of the files. If that copy is gone too, it goes by the folder's name.
@@ -221,7 +221,7 @@ From then on, mv2 starts an agent in that universe, or in any universe below it,
   - If the copy is gone, and `plugins.json` is gone too or too damaged to show a list, nothing shows that anything was required.
 - **Which plugins:** only one that adds something to a Claude launch can be required, because mv2 could never prove that another one is there. There is one exception: a plugin written for a plugin API older than 1.23 whose code adds to launches. Its manifest can't say which harnesses the code adds to, so mv2 lets you require it. If it adds nothing to Claude, no agent starts until you take the requirement back with `mv2 plugins require NAME --off`.
 
-`mv2 plugins` marks a required plugin, and `mv2 doctor` says why no agent can start.
+`mv2 plugins` marks a required plugin, and `mv2 doctor` says why no agent can start. A harness that can't prove it is a problem there only where an agent uses that harness. The rest are one note for the whole tree.
 
 ## Remove the records of plugins you no longer use
 

@@ -1003,6 +1003,39 @@ class ResolveTest(PluginTestCase):
                     self.assertIn("connection" if "always" not in label and extra == {} else "", said)
                 elif found is None and version is None:
                     self.assertEqual(plan(harness.LaunchChecks()).problems, [])
+        with self.subTest("what a person can do is one list"):
+            class Fixes(Checks):
+                connection_fixes = ("update Claude Code", "set settings.inbox_bridge to false to start without it")
+
+            needs = "return api.Contribution(claude_settings={'x': 1}) if info.bridge else None"
+            self.answers("guard", needs)
+            loader.reset()
+            start = "so the agent was not started: "
+            one = ("Do one of these before starting the agent: update Claude Code; set settings.inbox_bridge to false to "
+                   "start without it; ")
+            at = f"mv2 -u {shlex.quote(str(self.root))} plugins disable"
+
+            def refusal(checks):
+                with self.assertRaises(LaunchRefused) as caught:
+                    self.plan(checks, bridge=False)
+                return str(caught.exception)
+            self.assertEqual(refusal(Fixes()), f"Plugin guard can't be in this launch, {start}{why}. {one}run {at} guard")
+            self.assertTrue(refusal(Checks()).endswith(f"{why}. Fix it, or run {at} guard, before starting the agent"))
+            self.answers("second", needs)
+            loader.reset()
+            both = refusal(Fixes())
+            self.assertEqual(both.count(lost), 1, both)
+            they = why.replace("it needs", "they need")
+            self.assertEqual(both, f"Plugins guard and second can't be in this launch, {start}{they}. "
+                                   f"{one}turn them off with {at} guard and {at} second")
+            self.answers("third", "raise ValueError('secret')")
+            loader.reset()
+            mixed = refusal(Fixes())
+            self.assertIn(one, mixed)
+            self.assertIn("Plugin third can't be in this launch", mixed)
+            for name in ("second", "third"):
+                self.enable(name, False)
+            loader.reset()
         with self.subTest("a person turned it off with a flag: the note names the flag and the plugin"):
             class Off(harness.LaunchChecks):
                 connection_off = "--safe-mode in harness.json's args"
