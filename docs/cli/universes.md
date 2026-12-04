@@ -75,6 +75,7 @@ If a recovered agent's folder name differs from its stored ID, `doctor` checks t
 It answers in sentences: `No problems.`, or a list of what's wrong. It exits non-zero when something is wrong. It checks every `harness.json` too, in each kind of launch, and names the file, the setting and the fix. Identical harness diagnostics appear once, even when several universes share them. For Claude settings it may ask Claude to load a copy, which starts no session. See [troubleshooting](../use/troubleshooting.md).
 
 Doctor lists launch blockers before its advice about undelivered messages.
+A queued-wake blocker that applies to the whole harness is listed once.
 Plugins' launch contributions are checked at launch, so a plugin can still
 fail after a clean doctor report.
 

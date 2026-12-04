@@ -2058,7 +2058,26 @@ class ClaudeLaunchTest(PluginTestCase):
                 self.assertLessEqual(len(self.asked()) - before, 1)
         with self.subTest('in auto mode, a definition that starts plain stops only a queued wake'):
             self.configure(args=['--safe-mode'])
-            found = [text for _, text in doctor.check(self.root) if str(self.definition) in text]
+            agents = []
+            for name in ('first', 'second'):
+                agent = self.root / 'state' / 'agents' / str(uuid4())
+                write(agent / 'properties.json', {'id': agent.name, 'name': name, 'harness': 'claude',
+                                                  'workspace': str(universe.workspace(self.root)),
+                                                  'universe_id': read(self.root / 'universe.json')['id']})
+                agents.append(agent)
+            try:
+                found = [text for _, text in doctor.check(self.root) if str(self.definition) in text]
+                with self.subTest('an independent queued-wake blocker still names its agent'):
+                    self.configure(args=['--safe-mode', '--name', 'first'])
+                    problems = doctor.run(self.root)['problems']
+                    self.assertTrue(any('--safe-mode turns off' in problem
+                                        and problem.endswith('(delivering a queued message by waking)')
+                                        for problem in problems), problems)
+                    [specific] = [problem for problem in problems if 'remove --name: mv2 names the agent' in problem]
+                    self.assertIn('delivering a queued message by waking second', specific)
+            finally:
+                for agent in agents:
+                    shutil.rmtree(agent)
             self.assertTrue(found and all(text.endswith(
                 "--safe-mode turns off the multiverse mod, so mv2 can't wake a stopped agent to retry a message it sent over the live connection. "
                 "An agent can still start without the connection if its plugins allow that. Remove that setting, or set settings.inbox_bridge to false if "

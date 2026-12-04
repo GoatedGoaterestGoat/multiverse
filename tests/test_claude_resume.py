@@ -16,6 +16,7 @@ from multiverse import harnesses
 from multiverse.harnesses.claude import CONVERSATION_MISSING, FRESH_NOTES, NEVER_USED, native_settings
 from multiverse.harnesses.types import LaunchContext, SessionHandle
 from multiverse.store import read, write
+from multiverse.tools import deliver
 from test_multiverse import BaseTest, TerminalBase, until
 
 
@@ -238,9 +239,15 @@ class ClaudeResumeLaunchTest(TerminalBase):
                     pass
             facts = until(lambda: (found := read(directory / 'runtime.json')).get('state') == 'failed' and found)
             self.assertIn('was changed after mv2 wrote it, so the agent was not started', facts['error'])
+            with self.subTest('the terminal copy does not repeat the refusal'):
+                self.assertEqual(facts['reason'].count("This launch's private file"), 1)
             self.assertFalse((directory / 'seen.json').exists())
             waiting = until(lambda: (found := mailbox.message_record(directory, message['id'])[1]).get('submission_state') == 'failed' and found)
             self.assertIn('was changed after mv2 wrote it', waiting['attempts'][-1]['reason'])  # kept, and safe to send again
+            lines = []
+            deliver.run(self.root, agent=agent['id'], check=True, _present=lines.append)
+            with self.subTest('delivery checks name the exact launch file'):
+                self.assertIn(str(home / f"{facts['launch_id']}.json"), '\n'.join(lines))
             until(lambda: not (home / f"{facts['launch_id']}.json").exists())
         with self.subTest('a later --settings on the command line'):
             def later(*args):

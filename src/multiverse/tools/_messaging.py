@@ -74,8 +74,8 @@ def failure_reason(reason, text='', *, preserve_details=False, launch_only=False
         return 'this running session does not support messaging'
     if 'binding' in lower or 'bound' in lower:
         return 'this launch does not support messaging' if launch_only else 'the session is still starting'
-    # Identifiers in transport exceptions belong in --json, never the summary.
-    reason = re.sub(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', 'the session', reason, flags=re.I)
+    # Keep UUID path components intact while summarizing opaque transport identifiers.
+    reason = re.sub(r'(?<!/)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b(?!/|\.\w)', 'the session', reason, flags=re.I)
     reason = re.sub(r'\b(?:thread|turn|msg|message|launch)[_-][a-zA-Z0-9_-]{6,}\b', 'the session', reason)
     reason = reason.splitlines()[0].split(';')[0].strip().rstrip('.')
     reason = ' '.join(reason.split())

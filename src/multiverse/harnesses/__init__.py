@@ -25,7 +25,9 @@ def load(root: Path, name: str) -> HarnessAdapter:
     except FileNotFoundError as error:
         raise ValueError(f'Unknown harness {name!r}; configuration not found: {path}') from None
     except (OSError, ValueError, RecursionError) as error:
-        raise ValueError(f'{path}: {error}') from None
+        reason = ('cannot be read: not a regular file. Replace it with a regular file'
+                  if getattr(error, 'strerror', None) == 'not a regular file' else str(error))
+        raise ValueError(f'{path}: {reason}') from None
     try:
         return _configured(name, config)
     except LaunchRefused as error:

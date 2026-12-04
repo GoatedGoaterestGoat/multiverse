@@ -21,6 +21,8 @@ def _own(root, on_error=None):
                     harnesses._configured(path.parent.name, meta)
             except (ValueError, TypeError) as error:
                 detail = error.reason if isinstance(error, records.RecordError) else str(error)
+                if kind == 'harnesses' and detail == 'cannot be read: not a regular file':
+                    detail += '. Replace it with a regular file'
                 problem = ValueError(f'{path}: {detail}')
                 if on_error is None:
                     raise problem from error

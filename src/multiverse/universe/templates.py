@@ -189,7 +189,12 @@ def definition_files(directory):
 
 
 def fingerprint(path):
-    return "sha256:" + hashlib.sha256(_definition_bytes(path)).hexdigest()
+    try:
+        return "sha256:" + hashlib.sha256(_definition_bytes(path)).hexdigest()
+    except OSError as error:
+        if error.strerror == 'not a regular file':
+            raise OSError(f'{path}: cannot be read: not a regular file. Replace it with a regular file') from None
+        raise
 
 
 def _current(path):

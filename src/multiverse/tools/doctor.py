@@ -145,6 +145,7 @@ def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required
     except (OSError, ValueError, TypeError) as error:
         return [str(error)]
 
+    queue_wake_label = 'delivering a queued message by waking'
     cases = [('spawn', False, 'spawn'), ('spawn', True, 'spawn with task')]
     if 'resume' in getattr(adapter, 'spec', {}):
         cases.append(('resume', False, 'resume'))
@@ -153,7 +154,7 @@ def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required
         if (getattr(adapter, 'delivery_attempt_ids', False) is True
                 and getattr(adapter, 'bridge_policy', None) != 'plain'
                 and (getattr(adapter, 'settings', None) or {}).get('inbox_bridge') is not False):
-            cases.append(('queue-wake', True, 'delivering a queued message by waking'))
+            cases.append(('queue-wake', True, queue_wake_label))
 
     problems = defaultdict(dict)
     plugin_check = native.adapter_hook(adapter, 'required_plugin_problem') if required else None
@@ -210,7 +211,11 @@ def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required
                                         model=model, effort=explicit_effort, values=values, cache=cache),
                             f"{label} {item['name']}", explicit_model=explicit_model, explicit_effort=explicit_effort)
 
-    found = [f'{reason} ({", ".join(modes)})' for reason, modes in problems.items()]
+    found = []
+    for reason, modes in problems.items():
+        if queue_wake_label in modes:
+            modes = [label for label in modes if not label.startswith(queue_wake_label + ' ')]
+        found.append(f'{reason} ({", ".join(modes)})')
     if required and plugin_check is None and getattr(adapter, 'family', None) != 'claude' and not saved:
         unused.append(name)
     elif required and plugin_check is None and getattr(adapter, 'family', None) != 'claude':

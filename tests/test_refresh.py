@@ -52,26 +52,30 @@ class RefreshTest(unittest.TestCase):
 import sys
 from pathlib import Path
 from multiverse import harnesses
-from multiverse.tools import refresh
+from multiverse.tools import doctor, refresh
 
 root = Path(sys.argv[1])
 if sys.argv[2] == "load":
     harnesses.load(root, "codex")
-else:
+elif sys.argv[2] == "refresh":
     refresh.run(root)
+else:
+    doctor.cli_run(root)
 """
         for kind, make in (("pipe", lambda: os.mkfifo(path)),
                            ("link to pipe", lambda: path.symlink_to(pipe)),
                            ("directory", path.mkdir)):
             make()
             try:
-                for reader in ("load", "refresh"):
+                for reader in ("load", "refresh", "doctor"):
                     with self.subTest(kind=kind, reader=reader):
                         result = subprocess.run([sys.executable, "-c", probe, str(self.root), reader],
                                                 capture_output=True, text=True, timeout=5)
+                        output = result.stdout + result.stderr
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertIn(str(path), result.stderr)
-                        self.assertIn("not a regular file", result.stderr)
+                        self.assertIn(str(path), output)
+                        self.assertIn("cannot be read: not a regular file. Replace it with a regular file", output)
+                        self.assertNotIn("[Errno 22]", output)
             finally:
                 if kind == "directory":
                     path.rmdir()

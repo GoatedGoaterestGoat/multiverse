@@ -1090,8 +1090,11 @@ def main():
         return code
     except Exception as error:
         startup_input_refused = isinstance(error, StartupInputRefused)
-        print(f"Multiverse launch failed: {error}", file=sys.stderr)
-        diagnostic = launch_diagnostic(agent_dir, launch.name, f'Multiverse launch failed: {error}')
+        reason = f'Multiverse launch failed: {error}'
+        try:
+            diagnostic = launch_diagnostic(agent_dir, launch.name, reason)
+        finally:
+            print(reason, file=sys.stderr)
         _finish_relay_events(agent_dir, launch.name, proxy, stopping=lambda: stop_signal is not None)
         update_runtime(agent_dir, launch.name, state="failed", status="unknown", error=str(error), **diagnostic)
         if not exited:  # failed before the process ended, or before it could start: still its one exit
