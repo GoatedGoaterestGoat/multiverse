@@ -11,7 +11,7 @@ uv sync --locked
 ./bin/mv2 --help
 ```
 
-`uv sync --locked` creates `.venv` with the locked dependencies and installs mv2 into it in editable mode. `./bin/mv2` runs the checkout's source and switches to `.venv/bin/python` by itself, so you don't need to activate anything.
+`uv sync --locked` creates `.venv` with the locked dependencies and installs mv2 into it in editable mode. `./bin/mv2` runs the checkout's source: when `MV2_PYTHON` is an absolute path to an executable interpreter it starts with that interpreter directly (otherwise `python3` on `PATH`), and switches to `.venv/bin/python` if the checkout has one, so you don't need to activate anything. Starting with `MV2_PYTHON` keeps sandboxed Antigravity agents inside `MV2_PYTHON`'s allowed folders instead of running a `python3` from `PATH`.
 
 Plugins kept in their own repositories are optional submodules, and mv2 works without them. To fetch the ones you have access to, run `mv2 plugins install compaction` or `mv2 plugins install remote`.
 
