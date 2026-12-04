@@ -1687,8 +1687,10 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                         lines()
                         await d.settle()
                         self.assertIn("on on · required", row())
-            for width, name in ((36, "guard-with…"), (35, "guard-wit…"), (30, "guard…")):
-                for state, said in (("on", f"{name} on on"), ("failed", "guard… on failed")):
+            # then a long state breaks between its words, and the whole state is read down the cell
+            for width, name, failed in ((36, "guard-with…", "guard-wit…"), (35, "guard-wit…", "guard-wi…"),
+                                        (30, "guar…", "guar…"), (28, "gua…", "gua…")):
+                for state, said in (("on", f"{name} on on"), ("failed", f"{failed} on failed to load required")):
                     with self.subTest("a narrower window has the label on its own line", width=width, state=state):
                         with mock.patch.object(shown.service, "listing", return_value=[
                                 {**item, "state": state} for item in shown.items]):
@@ -1696,6 +1698,7 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                             shown.load()
                             await d.until(lambda: "required" in drawn() and said in drawn(), "the whole label")
             await d.pilot.resize_terminal(120, 30)
+            shown.load()  # the real list again, after the made-up states (a resize only refits the rows)
             await d.until(lambda: f"{long} on on · required" in row(), "one line again")
             with self.subTest("a resize while a question is open"):
                 shown.busy = True
@@ -1707,21 +1710,33 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(shown.reads, reads)  # none while it's busy
                 shown.busy = False  # as when the question closes
                 await d.until(lambda: "on on · required" in row(), "the whole label")
-            with self.subTest("a read after a resize that fails keeps a row held"):
+            with self.subTest("an open screen refits its rows to a new width at once, from the list it has"):
+                with mock.patch.object(shown.service, "listing", wraps=shown.service.listing) as read:
+                    shown.busy = True  # keeps the follow tick out: the resize itself refits
+                    for width, whole in ((100, True), (40, False)):
+                        await d.pilot.resize_terminal(width, 30)
+                        await d.until(lambda: "on on · required" in row() and (long in row()) is whole, "refitted")
+                    shown.busy, shown.width = False, 0  # as if a resize came before the table had its new width
+                    shown.follow()
+                    self.assertEqual(shown.width, shown.row_width())
+                self.assertEqual(read.call_count, 0)  # not a second later, on the follow tick's read
+            with self.subTest("neither a resize nor a read that fails lets a held row go"):
                 shown.stale.add(long)
                 with mock.patch.object(shown.service, "listing", side_effect=OSError("denied")) as read:
                     await d.pilot.resize_terminal(100, 30)
-                    await d.until(lambda: read.called and "denied" in str(shown.query_one(".cerror", Static).render()),
-                                  "the failed read")
+                    await d.until(lambda: long in row(), "refitted")
+                    self.assertEqual((read.called, shown.stale), (False, {long}))  # a refit isn't a read
+                    shown.load()
+                    await d.until(lambda: "denied" in str(shown.query_one(".cerror", Static).render()), "a failed read")
                 self.assertEqual(shown.stale, {long})
                 shown.load()
                 await d.until(lambda: not shown.stale, "a read that works")
-            with self.subTest("a slow read after a resize isn't started again"):
+            with self.subTest("a slow read isn't started again by the next tick"):
                 gate, real = threading.Event(), shown.service.listing
                 with mock.patch.object(shown.service, "listing",
                                        side_effect=lambda root: gate.wait(20) and real(root)) as read:
                     try:
-                        await d.pilot.resize_terminal(60, 30)
+                        shown.generation = None  # as when a plugin finished loading
                         shown.follow()
                         for _ in range(3):  # not d.until or d.settle: they wait for the held read
                             await asyncio.sleep(0.1)
@@ -1733,7 +1748,7 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     await d.until(lambda: "on on · required" in row(), "the whole label")
             await d.pilot.resize_terminal(100, 30)
             await d.until(lambda: shown.width == shown.row_width() and long in row(), "the wide list")
-            with self.subTest("no read without a new width"):
+            with self.subTest("no read for a new height either"):
                 with mock.patch.object(shown.service, "listing", wraps=shown.service.listing) as read:
                     await d.pilot.resize_terminal(100, 34)
                     for _ in range(3):
@@ -1749,6 +1764,9 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: len(shown.items) > 30 and table.show_vertical_scrollbar, "the scroll bar")
                 table.move_cursor(row=[item["name"] for item in shown.items].index(long), animate=False)
                 await d.until(lambda: "on on · required" in row(), "the whole label")
+            with self.subTest("30 columns beside a scroll bar"):
+                await d.pilot.resize_terminal(30, 24)
+                await d.until(lambda: table.show_vertical_scrollbar and "required" in drawn(), "the whole label")
         async with self.dashboard(size=(40, 90)) as d:
             shown = await d.open_plugins()
             table = shown.query_one("#plugins-table", DataTable)

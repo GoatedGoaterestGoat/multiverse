@@ -9,6 +9,7 @@ manifest ships. All plugin work goes through the app's PluginService, off the
 event loop, and a failure shows on the screen's error line.
 """
 import asyncio
+import textwrap
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -210,27 +211,35 @@ class PluginsScreen(ModalScreen):
 
     def on_mount(self):
         self.service = self.service or self.app.plugin_service
-        self.query_one("#plugins-table", DataTable).add_columns("Plugin", "Here", "State", "Version", "Errors")
+        self.query_one("#plugins-table", DataTable).add_columns("Name", "Here", "State", "Version", "Errors")
         self.generation, self.stamp = loader.generation(), self.read_stamp()
         self.secrets_stamp = self.read_secrets_stamp()
         self.load()
         self.set_interval(follow_seconds(), self.follow)
 
+    def on_resize(self):
+        self.call_after_refresh(self.refit)  # after the layout, when the table has its new width
+
+    def refit(self):
+        """Cut the rows to a new width from the list already read: a row's cut depends only on the list and the width,
+        so a resize needs no read, and the rows never keep the old width's cut until the next follow tick."""
+        if self.items and self.row_width() != self.width:
+            self.fill(read=False)
+
     def follow(self):
         """Read the list again when a plugin finished loading (or failed to), plugins.json changed from outside
-        (a grant, an access_ceiling, a plugin turned on or off), a secret was set or cleared anywhere (another
-        terminal's mv2 plugins secret), or a row's width changed (names are cut to it), since it was read. Never
-        while a chooser or a screen of its own is open on top, or a change it started is under way: the next tick
-        catches up."""
+        (a grant, an access_ceiling, a plugin turned on or off), or a secret was set or cleared anywhere (another
+        terminal's mv2 plugins secret), since it was read; otherwise refit the rows, should a resize have come before
+        the table had its new width. Never while a chooser or a screen of its own is open on top, or a change it
+        started is under way: the next tick catches up."""
         if self.busy or self.opening or self.app.screen is not self:
             return
         stamp, secrets_stamp = self.read_stamp(), self.read_secrets_stamp()
-        width = self.row_width()
-        if (loader.generation() != self.generation or stamp != self.stamp or secrets_stamp != self.secrets_stamp
-                or (self.items and width != self.width)):
+        if loader.generation() != self.generation or stamp != self.stamp or secrets_stamp != self.secrets_stamp:
             self.generation, self.stamp, self.secrets_stamp = loader.generation(), stamp, secrets_stamp
-            self.width = width  # before the read, so a slow one isn't started again by the next tick
-            self.load()
+            self.load()  # the stamps first, so a slow read isn't started again by the next tick
+        else:
+            self.refit()
 
     def row_width(self):
         """The cells a row has: the table's, less the scroll bar where the rows reach the table's half of the dialog
@@ -371,29 +380,37 @@ class PluginsScreen(ModalScreen):
         self.installing, self.changed = False, True
         then()
 
-    def fill(self, keep=None):
+    def fill(self, keep=None, read=True):
+        """Draw the rows of the list last read; `read`: just read, so a hold waiting for a read can go."""
         table = self.query_one("#plugins-table", DataTable)
-        if self.wanted and any(item["name"] == self.wanted[0] and (item.get("install") or {}).get("placement")
-                               == self.wanted[1] for item in self.items):
+        if read and self.wanted and any(item["name"] == self.wanted[0]
+                                        and (item.get("install") or {}).get("placement") == self.wanted[1]
+                                        for item in self.items):
             # whichever read draws it first (a newer one can supersede the install's own), and only that install:
             # a same-name plugin from elsewhere isn't the one just installed
             keep, self.wanted = self.wanted[0], None
             self.release(f"{keep} is listed now, and selected: Space turns it on or off here.")
-        if self.stale:  # this read has every row's current record
+        if read and self.stale:  # this read has every row's current record
             self.stale.clear()
             self.release_note("stale")
         keep = keep or (self.selected() or {}).get("name")
         table.clear()
         # A narrow terminal cuts a long name, not a state: the details have the whole name. Where that leaves the names
-        # too little, "required" goes on a line of its own. 10: Here and the padding.
-        for mark in (" · required", "\nrequired"):
+        # too little, "required" goes on a line of its own, and then a long state breaks between its words. 10: Here and
+        # the padding; 7: the least room a name keeps before its state breaks.
+        for mark, wrap in ((" · required", False), ("\nrequired", False), ("\nrequired", True)):
             states = [state_text(item) + (mark if item.get("required") else "") for item in self.items]
+            if wrap:  # with the width the line before reckoned
+                fit = max(4, self.width - 10 - 7)
+                states = ["\n".join(part for line in state.split("\n")
+                                    for part in textwrap.wrap(line, fit, break_long_words=False) or [line])
+                          for state in states]
             self.lines = sum(state.count("\n") + 1 for state in states)
             self.width = self.row_width()
             room = self.width - 10 - max((len(line) for state in states for line in state.split("\n")), default=5)
             if room >= 7:
                 break
-        room = max(6, room)  # the header's own width
+        room = max(4, room)  # the header's own width
         names = [clean(item["name"]) for item in self.items]
         rows = [(name if len(name) <= room else name[:room - 1] + "…", "on" if item["on"] else "off", state,
                  clean(item.get("version") or "—"), str(len(item["errors"])) if item.get("errors") else "")
