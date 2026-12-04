@@ -26,8 +26,9 @@ def keep(run_root, launch_id, family, command):
     at = command.argv.index(command.private_flag) + 1
     path, text = home / f'{launch_id}.json', command.argv[at]
     launch_files.write_files(home, {path.name: text})
+    facts = os.stat(path, follow_symlinks=False)
     return ((*command.argv[:at], str(path), *command.argv[at + 1:]),
-            {'family': family, 'flag': command.private_flag, 'sha256': sha256(text.encode()).hexdigest()})
+            {'family': family, 'flag': command.private_flag, 'sha256': sha256(text.encode()).hexdigest(), 'file': [facts.st_dev, facts.st_ino]})
 
 
 def check(held, run_root, launch_id, argv):
@@ -40,7 +41,9 @@ def check(held, run_root, launch_id, argv):
         handle = open_regular(path.name, follow=False, dir_fd=directory)
         fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)  # before it is read
         digest = sha256(handle.read()).hexdigest()
-        same = all(map(os.path.samestat, (os.fstat(directory), os.fstat(handle.fileno())), map(os.lstat, (path.parent, path))))
+        facts = os.fstat(handle.fileno())  # the file mv2 wrote, which only this user may read
+        same = all(map(os.path.samestat, (os.fstat(directory), facts), map(os.lstat, (path.parent, path))))
+        same = same and [facts.st_dev, facts.st_ino] == held.get('file') and not facts.st_mode & 0o077
         why = None if same and digest == held['sha256'] else 'was changed after mv2 wrote it'
     except OSError as error:
         why = f'cannot be read and locked ({error.strerror})'
@@ -52,7 +55,7 @@ def check(held, run_root, launch_id, argv):
         return handle
     if handle:
         handle.close()
-    raise LaunchRefused(f"This launch's private file {path} {why}, so the agent was not started. Start it again")
+    raise LaunchRefused(f"This launch's private file {path} {why}, so the agent was not started. Start it again.")
 
 
 def remove(run_root, family, launch_id):

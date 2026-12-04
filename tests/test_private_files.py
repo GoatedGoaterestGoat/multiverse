@@ -43,6 +43,8 @@ class PrivateFilesTest(BaseTest):
                 ('another file on the command line', nothing, {'argv': another}), ('no file on the command line', nothing, {'argv': ('claude',)}),
                 ('a later --settings', nothing, {'more': ('--settings', '/different.json')}), ('a later --settings=', nothing, {'more': ('--settings=/different.json',)}),
                 ('its folder is a link', lambda path: (self.home.rename(self.work / 'real-home'), self.home.symlink_to(self.work / 'real-home')), {}),
+                ('replaced with the same text', lambda path: (shutil.copy(path, path.with_suffix('.copy')), path.with_suffix('.copy').replace(path)), {}),
+                ('others may read it', lambda path: path.chmod(0o644), {}), ('its group may read it', lambda path: path.chmod(0o640), {}),
                 ('it is another flag', nothing, {'flag': '--other'}), ("the record is another launch's", nothing, {'sha256': '0' * 64}),
                 ("another launch's file", nothing, {'launch': None})]
         for label, change, wrong in rows:
@@ -52,7 +54,7 @@ class PrivateFilesTest(BaseTest):
                 self.keep(SECRET + '  ', neighbor)
                 change(self.home / f'{launch}.json')
                 held = {**held, **{key: value for key, value in wrong.items() if key in held}}
-                with self.assertRaisesRegex(LaunchRefused, 'so the agent was not started') as found:
+                with self.assertRaisesRegex(LaunchRefused, r'so the agent was not started\. Start it again\.$') as found:
                     self.check(wrong.get('argv', (*argv, *wrong.get('more', ()))), held, neighbor if 'launch' in wrong else launch)
                 self.assertNotIn('sk-secret', str(found.exception))
                 if self.home.is_symlink():

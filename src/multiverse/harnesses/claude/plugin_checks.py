@@ -2,10 +2,11 @@
 
 Loaded when a launch is prepared: the plugin planner imports the adapters, so it isn't complete while they load.
 """
+from pathlib import Path
 from ...plugins import harness as plugins
 from ..launch_config import merge_native_settings
 from ..types import LaunchRefused
-from . import models, native_settings
+from . import models, native_settings, proof
 
 
 def _few(found):
@@ -38,6 +39,9 @@ class LaunchChecks(plugins.LaunchChecks):
             native_settings.shape(where, settings)
         except LaunchRefused as error:
             raise plugins.Omit(str(error)) from None
+        for directory in map(Path, offer.claude_plugin_dirs):  # Claude would get a folder it can't load
+            if directory.is_dir() and proof._plugin_name(directory) is None:
+                raise plugins.Omit(f'{directory / ".claude-plugin/plugin.json"} cannot be read, or names no plugin')
         for reason in native_settings.no_connection(settings, where):
             raise plugins.Omit(reason)
         for key in native_settings.SWITCHES:

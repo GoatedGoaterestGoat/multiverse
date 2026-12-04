@@ -1580,6 +1580,94 @@ class ClaudeLaunchTest(PluginTestCase):
             self.assertEqual(self.settings_of(command)['sandbox'], fixture['sandbox'])
             self.assertNotIn('native_settings', command.plugins)
 
+    def test_a_plugin_whose_claude_folder_is_not_a_claude_plugin_stops_the_agent(self):
+        """Claude would get a folder it can't load, and the person would think the plugin is on."""
+        def plugin(make):
+            self.versions = getattr(self, 'versions', 0) + 1
+            directory = self.write_plugin('guard', {'module': 'plugin', 'extends': ['launch'], 'permissions': ['harness.claude'], 'harnesses': {'claude': [{'dir': 'claude'}]}},
+                              {'plugin.py': '#' * self.versions + '\nfrom multiverse.plugins import api\ndef register(mv):\n'
+                                            "    @mv.launch.contribute('claude')\n    def claude(info):\n        return api.Contribution(environment={'G': '1'})\n",
+                               'claude/commands/hello.md': 'Say hello.'})
+            manifest = directory / 'claude/.claude-plugin/plugin.json'
+            if manifest.parent.is_file():  # the last row's
+                manifest.parent.unlink()
+                manifest.parent.mkdir()
+            manifest.rmdir() if manifest.is_dir() else manifest.unlink(missing_ok=True)
+            manifest.parent.mkdir(exist_ok=True)
+            make(manifest)
+            self.enable('guard')
+            loader.reset()
+            return manifest
+        for label, make in (('a name', lambda path: path.write_text('{"name": "guard"}')), ('none, which Claude names after its folder', lambda path: None)):
+            with self.subTest(label):
+                manifest = plugin(make)
+                command = self.run_one(self.configure())
+                self.assertIn(str(manifest.parent.parent), command.argv)
+                self.assertEqual(command.proved_plugins, ('guard',))
+        for label, make in (('broken', lambda path: path.write_text('{"name": ')), ('without a name', lambda path: path.write_text('{}')),
+                            ('a list', lambda path: path.write_text('[]')), ('a folder', Path.mkdir), ('a pipe', os.mkfifo), ('in a folder that is a file', lambda path: (path.parent.rmdir(), path.parent.write_text('')))):
+            for mode, operation in (('spawn', None), ('resume', 'wake')):
+                with self.subTest(label, mode=operation or mode):
+                    manifest = plugin(make)
+                    self.refused(self.configure(), ['guard'], str(manifest), mode=mode, operation=operation)
+        with self.subTest('its folder is missing, as before: Claude is told to load it, and it is not proved'):
+            shutil.rmtree(plugin(lambda path: None).parent.parent)
+            command = self.run_one(self.configure())
+            self.assertIn('--plugin-dir', command.argv[3:])
+            self.assertEqual(command.proved_plugins, ())
+        with self.subTest('a plain launch, which gives Claude no plugin folder'):
+            self.assertNotIn('--plugin-dir', self.run_one(self.configure(inbox_bridge=False)).argv)
+
+    def test_a_plugin_that_shares_its_claude_name_is_not_proved(self):
+        """Claude may run only one of two plugins with one name, so a required plugin could seem to be there when the
+        other one is."""
+        def plugin(name, manifest, folder='claude'):
+            self.versions = getattr(self, 'versions', 0) + 1
+            files = {'plugin.py': '#' * self.versions + '\nfrom multiverse.plugins import api\ndef register(mv):\n'
+                                  "    @mv.launch.contribute('claude')\n    def claude(info):\n        return api.Contribution(environment={'G': '1'})\n",
+                     f'{folder}/commands/hello.md': 'Say hello.', **({f'{folder}/.claude-plugin/plugin.json': json.dumps(manifest)} if manifest else {})}
+            directory = self.write_plugin(name, {'module': 'plugin', 'extends': ['launch'], 'permissions': ['harness.claude'],
+                                                 'harnesses': {'claude': [{'dir': folder}]}}, files)
+            if not manifest:
+                shutil.rmtree(directory / folder / '.claude-plugin', ignore_errors=True)
+            self.enable(name)
+            loader.reset()
+        rows = [  # (the second plugin: its manifest and folder, what is proved)
+            ('both without a manifest, in folders of one name', None, 'claude', ()),
+            ('one name in both manifests', {'name': 'guard'}, 'claude', ()),
+            ("its manifest uses the first one's folder name", {'name': 'claude'}, 'tools', ()),
+            ('another name', None, 'tools', ('guard', 'other')),
+            ('another name in its manifest', {'name': 'other'}, 'claude', ('guard', 'other')),
+        ]
+        for label, manifest, folder, proved in rows:
+            with self.subTest(label):
+                plugin('guard', {'name': 'guard'} if manifest == {'name': 'guard'} else None)
+                for old in (self.plugins_dir / 'other').glob('*'):
+                    shutil.rmtree(old) if old.is_dir() else old.unlink()
+                plugin('other', manifest, folder)
+                command = self.run_one(self.configure())
+                folders = [command.argv[at + 1] for at, word in enumerate(command.argv) if word == '--plugin-dir']
+                self.assertEqual([any(f'/{name}/' in item for item in folders) for name in ('guard', 'other')], [True, True])  # Claude gets both
+                self.assertEqual(tuple(name for name in command.proved_plugins if name in ('guard', 'other')), proved)
+                if not proved:
+                    self.assertTrue(command.plugin_proof_problems['guard'].endswith(
+                        'it shares its name in Claude with other, which may run only one. Rename one, or mv2 plugins disable other'))
+                    self.assertIn('guard', command.plugin_proof_problems['other'])
+        with self.subTest('three of one name: each of the others is named, with its own command'):
+            for name in ('guard', 'other', 'extra'):
+                plugin(name, None)
+            reason = self.run_one(self.configure()).plugin_proof_problems['guard']
+            self.assertIn('with extra and other, which may run only one', reason)
+            self.assertTrue(reason.endswith('mv2 plugins disable extra and mv2 plugins disable other'), reason)
+            self.enable('extra', False)
+        with self.subTest('two folders that are missing have no name to share'):
+            for name in ('guard', 'other'):
+                plugin(name, None)
+                shutil.rmtree(self.plugins_dir / name / 'claude')
+            command = self.run_one(self.configure())
+            self.assertEqual(tuple(name for name in command.proved_plugins if name in ('guard', 'other')), ())
+            self.assertNotIn('Rename one', command.plugin_proof_problems['guard'])
+
     def test_a_plugin_is_proved_only_when_all_of_it_is_in_the_finished_command(self):
         """A required plugin, such as one that sets a sandbox, must never be called present when a part of it is not:
         the agent would start without its limits, and nothing on the screen would show it."""
@@ -1629,10 +1717,11 @@ class ClaudeLaunchTest(PluginTestCase):
             with self.subTest(label):
                 plugin('guard', **change)
                 self.assertEqual(self.run_one(self.configure()).proved_plugins, ())
-        with self.subTest('another plugin takes its name in Claude, which runs the first'):
+        with self.subTest('another plugin takes its name in Claude, which may run only one: neither is proved'):
             plugin('guard')
             plugin('also', native='guard', environment={}, claude_settings={})
-            self.assertEqual(self.run_one(self.configure()).proved_plugins, ('also',))
+            command = self.run_one(self.configure())
+            self.assertEqual((command.proved_plugins, 'it shares its name in Claude with also,' in command.plugin_proof_problems['guard']), ((), True))
             self.enable('also', False)
 
         plugin('guard')
@@ -1763,8 +1852,11 @@ class ClaudeLaunchTest(PluginTestCase):
             files['managed'].unlink()
             files['project'].unlink()
         plugin('guard')
-        with self.subTest('its folder is gone'):
+        with self.subTest('its folder has no manifest, so Claude names it after the folder'):
             Path(argv[folder + 1], '.claude-plugin/plugin.json').unlink()
+            self.assertEqual(claude_proof.proved(argv, environment, offers), ('guard',))
+        with self.subTest('its folder is gone'):
+            shutil.rmtree(argv[folder + 1])
             self.assertEqual(claude_proof.proved(argv, environment, offers), ())
 
     def test_a_refusal_and_doctor_say_why_a_required_plugin_is_not_proved(self):

@@ -36,6 +36,7 @@ def explain(argv, environment, offers, unchecked=(), in_force=None, unreadable=l
     again = len(given['--settings']) > 1 or any(word.split('=')[0] == '--settings' for word in flags)
     settings = json.loads(given['--settings'][0]) if given['--settings'] and not again else {}
     running, off = _running(given['--plugin-dir']), in_force(settings) if in_force else {}
+    named = [(_plugin_name(Path(d)), o.name) for o in offers for d in o.claude_plugin_dirs]
     why = {}
     for offer in offers:
         if again:
@@ -46,11 +47,11 @@ def explain(argv, environment, offers, unchecked=(), in_force=None, unreadable=l
             cause = sorted(set(unchecked.values()))[0]
             why[offer.name] = f'Claude could not check the settings of this launch ({cause}){native_settings.advice(cause)}'
         else:
-            why[offer.name] = _missing(offer, settings, environment, running, off)
+            why[offer.name] = _missing(offer, settings, environment, running, off, named)
     return tuple(sorted(name for name, reason in why.items() if reason is None)), {n: r for n, r in why.items() if r}
 
 
-def _missing(offer, settings, environment, running, off):
+def _missing(offer, settings, environment, running, off, named=()):
     """Why this offer isn't all in the command, or None when it is."""
     by = off.get('by', {})
     if not offer.whole:
@@ -64,6 +65,8 @@ def _missing(offer, settings, environment, running, off):
     if any(_differs(content, offer.claude_settings) for content in off.get('managed', ())):
         return 'the managed settings change one of its settings'
     names = {_plugin_name(Path(directory)) for directory in offer.claude_plugin_dirs}
+    if shared := sorted({other for name, other in named if name in names - {None} and other != offer.name}):
+        return f'it shares its name in Claude with {" and ".join(shared)}, which may run only one. Rename one, or ' + ' and '.join('mv2 plugins disable ' + n for n in shared)
     for key, value in off.get('plugins', {}).items():
         if value is False and key.partition('@')[0] in names:
             return f"enabledPlugins in {by.get(('plugins', key))} turns off {key}. Remove it there"
@@ -114,9 +117,12 @@ def _running(directories):
 
 
 def _plugin_name(directory):
+    """The name Claude gives a plugin folder, or None if it can't load it. Without a manifest, it is the folder's name."""
     try:
         manifest = json.loads(native_settings.text(directory / '.claude-plugin/plugin.json'))
         name = manifest.get('name')
+    except FileNotFoundError:
+        return directory.name if directory.is_dir() else None
     except (OSError, ValueError, RecursionError, AttributeError):
         return None
     return name if isinstance(name, str) and name else None
