@@ -159,10 +159,11 @@ class Silicon23CompactionTest(unittest.TestCase):
     def test_without_the_plugin_its_settings_are_no_problem(self):
         """The template ships settings for an optional plugin: with it off, or not installed (a plain clone), a new
         universe must not start with a doctor problem or a conversion notice."""
-        for case, found in (("off", loader.CHECKOUT), ("not installed", None)):
-            with self.subTest(case), mock.patch.object(loader, "CHECKOUT", found):
+        for case, found, template in [(case, found, template) for case, found in (("off", loader.CHECKOUT),
+                                      ("not installed", None)) for template in ("base", "Silicon23")]:
+            with self.subTest(case, template=template), mock.patch.object(loader, "CHECKOUT", found):
                 loader.reset()
-                root = self.made(case.replace(" ", "-"), "Silicon23")
+                root = self.made(f'{case.replace(" ", "-")}-{template}', template)
                 before = (root / SETTINGS).read_bytes()
                 self.assertEqual(plugins.migrate_on_first_use(root), [])
                 self.assertEqual(plugins.problems(root), [])
@@ -173,20 +174,23 @@ class Silicon23CompactionTest(unittest.TestCase):
         """The plugin ignores a key it doesn't know and a fallback model the harness won't run, so a misspelled key or a
         model missing from the template's subset takes effect as nothing, with only a settings note to say why."""
         support = plugin_module(COMPACTION, "support")
+        bare = self.work / "bare"  # the plugin's own defaults: base without its plugin settings
+        shutil.copytree(templates.TEMPLATES / "base", bare)
+        shutil.rmtree(bare / "plugin-settings")
         used = {}
-        for template in ("base", "Silicon23"):
-            root = self.made(template, template)
+        for template, source in (("defaults", bare), ("base", "base"), ("Silicon23", "Silicon23")):
+            root = self.made(template, source)
             plugins.set_enabled(root, "compaction", True, grant="act")
             _, problem, _, notes = plugins.settings_of(root, "compaction")
             self.assertEqual((problem, notes), (None, ()), template)
             claude, problem = support.state(root, "claude", "claude")
             self.assertIsNone(problem)
             used[template] = claude, [support.config.load(root).for_harness(name) for name in ("codex", "pi", "agy")]
-        (plain, others), (claude, same) = used["base"], used["Silicon23"]
-        self.assertEqual(plain.default.budget, 0)
-        self.assertEqual(claude, replace(plain, default=replace(plain.default, budget=150000),
-                                         builder=replace(plain.builder, fallback_model="claude-sonnet-4-6")))
-        self.assertEqual(same, others)
+        (defaults, others), (plain, base_others), (claude, same) = used["defaults"], used["base"], used["Silicon23"]
+        self.assertEqual(defaults.default.budget, 0)
+        self.assertEqual(plain, replace(defaults, builder=replace(defaults.builder, fallback_model="claude-sonnet-4-6")))
+        self.assertEqual(claude, replace(plain, default=replace(plain.default, budget=150000)))
+        self.assertEqual((base_others, same), (others, others))
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
     def test_refresh_gives_the_budget_only_to_a_universe_with_no_settings_of_its_own(self):

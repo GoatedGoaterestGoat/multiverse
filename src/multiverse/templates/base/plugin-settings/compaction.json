@@ -1,0 +1,10 @@
+{
+  "schema": 2,
+  "harnesses": {
+    "claude": {
+      "builder": {
+        "fallback_model": "claude-sonnet-4-6"
+      }
+    }
+  }
+}
