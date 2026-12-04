@@ -1672,7 +1672,7 @@ nothing on the person's behalf. A harness with its own launch recipe (schema 1)
 passes exactly the flags its recipe names.
 
 `claude/launch.py` reads the definition's flags as Claude's own parser does, from
-the unexpanded `args` and mode arguments, with Claude 2.1.336's whole option table.
+the unexpanded `args` and mode arguments, with Claude 2.1.337's whole option table.
 mv2's command comes from its recipe alone, and the kept flags follow it, so order
 decides nothing. A flag the table lacks is passed on. If it is the last word, the
 name follows once more as `--name=NAME`, so a flag that takes a value can swallow
@@ -1731,7 +1731,13 @@ Measured on 2.1.334, and why the code does what it does:
 The check takes 0.2 to 4 s and no model call. Proofs are kept under a hash of the
 executable's path, time and size, its version, the settings with stand-ins for
 mv2's own values, and the managed settings files. On Linux a sandbox is checked at
-every launch, since its programs may be removed later. One launch has 30 s for all its
+every launch, since its programs may be removed later. From 2.1.337, behind a switch on
+Anthropic's side that is off by default, Claude saves where it first found 66 programs. On
+Linux it turns the sandbox off when `PATH` finds `bwrap` or `socat` somewhere else, until a
+person runs `claude accept-program` (read in 2.1.337, not run). The check has its own home
+with no saved paths, so it can't see that. Only `sandbox.failIfUnavailable: true` makes such
+a start refuse; the user page says so. On macOS and Windows that check leaves the sandbox
+alone. One launch has 30 s for all its
 checks, the person's settings first.
 
 mv2 checks the program the agent's pane will start: found on the launch's `PATH`,
@@ -2408,7 +2414,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.336; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.337; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

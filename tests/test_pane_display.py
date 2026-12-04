@@ -22,6 +22,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXTURES / "claude/screens-2.1.317.json"),
            ("claude", FIXTURES / "claude/screens-2.1.318.json"), ("claude", FIXTURES / "claude/screens-2.1.334.json"),
            ("claude", FIXTURES / "claude/screens-2.1.335.json"), ("claude", FIXTURES / "claude/screens-2.1.336.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.337.json"),
            ("codex", FIXTURES / "codex/screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.166.0.json"),
