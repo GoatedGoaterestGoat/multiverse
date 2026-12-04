@@ -959,7 +959,9 @@ the full 10 s for a plugin that may be in it, since a command that ends sooner w
 and clear the record. It is refused only if the plugin still hasn't loaded then.
 A launch loads its plugins before it takes the agent's launch lock, so a slow one
 never holds the lock. One turned on after that is waited for at most 0.5 s; if it
-isn't loaded by then, that launch is refused. The record is
+isn't loaded by then, that launch is refused. A message that wakes a stopped agent
+does hold that agent's `.send.lock` while its plugins load, so other messages to it
+can wait up to 10 s: that lock also covers focus and recording the wake. The record is
 forgotten once the plugin loads, its files change or the 10 minutes pass. A late
 result is kept only while it is still the plugin's latest attempt with the
 files it started with: after an edit, the new code loads (under a package of
