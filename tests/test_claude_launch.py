@@ -543,6 +543,16 @@ class ClaudeLaunchTest(PluginTestCase):
             *((f'sandbox: {key}', native(sandbox={'enabled': True, key: value}), True) for key, value in (
                 ('excludedCommands', ['x']), ('newKey', True), ('network', {'newKey': 1}), ('filesystem', {'newKey': []}))),
             ('an object where none belongs', native(model={'apiKey': 'x'}), True),
+            *((f'sites: {site}', native(sandbox={'network': {key: [site]}}), private) for key in ('allowedDomains', 'deniedDomains') for site, private in (
+                ('example.com', False), ('*.example.com', False), ('a-b.example.co.uk', False), ('http://user:pass@example.com', True), ('user:pass@example.com', True),
+                ('user@example.com', True), ('https://example.com', True), ('example.com?token=x', True), ('example.com/path', True), ('', True))),
+            ('sites that are not a list', native(sandbox={'network': {'allowedDomains': 'user:pass@example.com'}}), True),
+            *((f'a rule: {text}', rule(text), private) for text, private in (('WebFetch(domain:*.example.com)', False), ('WebFetch(domain:user:pass)', True), ('WebFetch(domain:u@example.com)', True))),
+            *((f'a list with {label}', native(**{key: value}), True) for key, label, value in (
+                ('availableModels', 'objects', [{'model': 'x', 'apiKey': 'y'}]), ('availableModels', 'a list', [['x']]),
+                ('sandbox', 'an object', {'filesystem': {'allowWrite': [{'path': 'x'}]}}),
+                ('sandbox', 'nothing', {'network': {'allowUnixSockets': [None]}}))),
+            ('a list of models', native(availableModels=['haiku', 'sonnet']), False),
             ('a file with a token', {'args': ['--settings', str(file)]}, True),
             ('text with a token', {'args': ['--settings={{"env": {{"A": "b"}}}}']}, True), ('text without one', {'args': ['--settings={{"model": "haiku"}}']}, False),
         ]
@@ -564,6 +574,8 @@ class ClaudeLaunchTest(PluginTestCase):
                             self.assertEqual([a for a, b in zip(argv, words) if a != b], [argv[argv.index('--settings') + 1]])
                             self.assertNotIn(token, ' '.join(words))
                             self.assertEqual(Path(words[words.index('--settings') + 1]).read_text(), argv[argv.index('--settings') + 1])
+        with self.subTest('a list that mv2 refuses anyway'), self.assertRaises(LaunchRefused):
+            self.run_one(self.configure(**native(permissions={'additionalDirectories': [5]})))
         with self.subTest("the settings check's own command line"):
             self.calls.unlink(missing_ok=True)
             self.run_one(self.configure(**native(hooks={'Stop': [{'hooks': [{'type': 'command', 'command': f'echo {token}'}]}]})))
