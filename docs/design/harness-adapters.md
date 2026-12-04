@@ -1687,9 +1687,31 @@ Core learns `MV2_TMUX_SOCKET` only when the terminal exists, after the command i
 built, so `finalize_launch_argv` adds it then. Its longest form is counted in the
 size of the settings.
 
-The payload is on the command line, where other users can see it, by the user's
-decision of 2026-12-02; the user page warns about secrets. A private file was the
-other choice.
+Other users can read a command line. So when the person's own settings could hold a
+secret, the launch sets `CommandSpec.private_flag`, by the user's decision of
+2026-12-03. `native_settings.PUBLIC` lists the keys known to hold none, so an unknown
+key means a file. Proof and checks use the inline payload. Core then moves it to
+`run/claude-settings/LAUNCH.json`, the runner compares its hash just before Claude
+starts, and the launch records keep the path. Everyone else's command is unchanged.
+
+The launch folder wouldn't do: the agent's folder is a working directory, so a
+sandboxed command may write there. `weaker.limits` asks when one may write in the run
+folder too: through the workspace, a granted folder, `--add-dir`, `allowWrite`, or an
+`Edit` or `Write` allow rule, which Claude's sandbox also takes. Run on 2.1.336, macOS, in a terminal, without mv2 and without a sandbox;
+older versions and Linux weren't run:
+
+| The settings file | Claude |
+| --- | --- |
+| Edited while Claude runs | Keeps the settings it started with |
+| Edited, then `/restart` | Takes the new text |
+| Missing, a link to nothing, a pipe or a folder, then `/restart` | Refuses: "Nothing was changed" |
+| A link to another file, then `/restart` | Takes that file |
+| Unreadable, then `/restart` | Exits with an error |
+| Broken JSON, then `/restart` | Asks the person, who may go on without the settings |
+| Empty, then `/restart` | Starts without the settings, and says nothing |
+
+Claude names a file in its skip lines, not `--settings`, so the check's own copy has a
+name of its own (`mv2-checked.json`).
 
 Measured on 2.1.334, and why the code does what it does:
 

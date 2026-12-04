@@ -40,6 +40,7 @@ from uuid import uuid4
 from ...plugins import harness as plugins
 from ...plugins import requirements
 from ..base import ConfiguredAdapter
+from ...runtime import private_files
 from ...runtime.process import process_snapshot, start_matches
 from ..launch_config import merge_native_settings
 from ..types import Capability, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, ObservedBinding, normalize_session_id
@@ -1784,6 +1785,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             # The note itself is the resume's notice (`resume_notice`), which core shows and keeps with the launch.
             command = self._reserve_session(command, session.native_id) or command
         argv = self._with_definition(command.argv, context, found.arguments, bridge, found.model)
+        private = native_settings.may_hold_secret(found.settings)
         own = [argv[0]]
         if bridge:
             own += ['--plugin-dir', str(MOD), '--messaging-socket-path', socket]
@@ -1808,8 +1810,9 @@ class ClaudeAdapter(ConfiguredAdapter):
             [plan.offers[name] for name in proved], effective=plan.claude_settings, definition=found.settings,
             where=' and '.join(found.wheres), words=[item.format_map({**context.values, 'model': context.model or ''}) for item in found.arguments.extra],
             place=definition, home=home, files=native_settings.settings_files(home, workspace, sources),
-            managed=native_settings.managed_settings_files()) if proved else ()
-        return replace(command, argv=argv, environment=environment,
+            managed=native_settings.managed_settings_files(), workspace=workspace,
+            private=private_files.folder(context.environment.get('MV2_RUN_DIR', ''), self.family) if private else None) if proved else ()
+        return replace(command, argv=argv, environment=environment, private_flag='--settings' if private else None,
                        unset_env=tuple(dict.fromkeys(removed)), plugins=plan.record(),
                        proved_plugins=proved, plugin_proof_problems=problems, weakened_limits=weakened,
                        control_endpoint=NativeEndpoint('unix-lines', socket) if bridge else None,

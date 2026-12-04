@@ -39,9 +39,11 @@ words = sys.argv[1:]
 if '--version' in words:
     print('{version} (Claude Code)'); sys.exit()
 def value(flag): return words[words.index(flag) + 1]
-settings = json.loads(value('--settings'))
+given = value('--settings')
+settings = json.load(open(given))
 with open({calls!r}, 'a') as calls:
-    calls.write(json.dumps({{'words': words, 'settings': settings, 'env': dict(os.environ), 'cwd': os.getcwd()}}) + '\\n')
+    calls.write(json.dumps({{'words': words, 'settings': settings, 'env': dict(os.environ), 'cwd': os.getcwd(),
+                            'modes': [oct(os.stat(path).st_mode & 0o777) for path in (given, os.path.dirname(given))]}}) + '\\n')
 time.sleep({sleep})
 if {unknown}: print('error: unknown option --safe-mode', file=sys.stderr); sys.exit(1)
 if {broken} or settings.get('statusLine', {{}}).get('crash') or "'crash'" in str(settings.get('hooks')): sys.exit(126)
@@ -49,7 +51,7 @@ if settings.get('hooks') and settings.get('statusLine', {{}}).get('crash beside 
 once = settings.get('statusLine', {{}}).get('crash once')
 if once and not os.path.exists(once): open(once, 'w').close(); sys.exit(126)
 style, log = settings['outputStyle'], ''
-skipped = 'now [ERROR] Invalid setting skipped without dialog (automated session): --settings (inline JSON): '
+skipped = 'now [ERROR] Invalid setting skipped without dialog (automated session): ' + given + ': '
 if settings.get('permissions', {{}}).get('defaultMode', 'plan') not in ('default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'):
     style, log = 'default', skipped + 'permissions.defaultMode: Invalid value "zzz"'
 if settings.get('quiet drop'): style = 'default'
@@ -519,6 +521,91 @@ class ClaudeLaunchTest(PluginTestCase):
             self.write_plugin('helper', manifest, {'plugin.py': 'def register(mv):\n    pass\n', 'claude/.claude-plugin/plugin.json': '{"name": "x"}'})
             loader.reset()
             self.assertEqual(self.run_one(self.configure()).native_mode['mode'], 'plain')
+
+    def test_settings_that_could_hold_a_secret_are_kept_off_every_command_line(self):
+        """Other users of the computer can read a command line, so a token in it is no longer a secret."""
+        token = f'sk-{uuid4().hex}'
+        file = self.work / 'theirs.json'
+        file.write_text(json.dumps({'env': {'ANTHROPIC_AUTH_TOKEN': token}, 'apiKeyHelper': f'echo {token}'}))
+        native = lambda **settings: {'native_settings': settings}
+        rule = lambda text, key='allow': native(permissions={key: [text]})
+        rows = [
+            ('nothing', {}, False), ("SecondBrain's", {'args': ['--settings', str(FIXTURE)]}, False), ('a model', native(model='haiku'), False),
+            ('a mode', native(permissions={'defaultMode': 'plan', 'additionalDirectories': ['/x']}), False),
+            ('a sandbox', native(sandbox={'enabled': True, 'filesystem': {'allowWrite': ['/x']}, 'network': {'allowedDomains': ['a.example']}}), False),
+            *((f'a rule: {text}', rule(text), False) for text in ('Bash', 'Read(//x/**)', 'Edit(~/x)', 'WebFetch(domain:a.example)', 'mcp__x__*', '*')),
+            *((f'a rule: {text}', rule(text, key), True) for text, key in (
+                ('Bash(curl -H "Authorization: t")', 'allow'), ('Bash(x)', 'deny'), ('PowerShell(x)', 'ask'), ('WebFetch(https://u:t@a.example)', 'deny'), ('Newest(x)', 'allow'))),
+            ('a variable', native(env={'A': 'b'}), True), ('a sign-in helper', native(apiKeyHelper='x'), True),
+            *((key, native(**{key: 'x'}), True) for key in ('otelHeadersHelper', 'awsAuthRefresh', 'newKey')),
+            ('a hook', native(hooks={'Stop': [{'hooks': [{'type': 'command', 'command': 'x'}]}]}), True),
+            ('a status line', native(statusLine={'type': 'command', 'command': 'x'}), True),
+            *((f'sandbox: {key}', native(sandbox={'enabled': True, key: value}), True) for key, value in (
+                ('excludedCommands', ['x']), ('newKey', True), ('network', {'newKey': 1}), ('filesystem', {'newKey': []}))),
+            ('an object where none belongs', native(model={'apiKey': 'x'}), True),
+            ('a file with a token', {'args': ['--settings', str(file)]}, True),
+            ('text with a token', {'args': ['--settings={{"env": {{"A": "b"}}}}']}, True), ('text without one', {'args': ['--settings={{"model": "haiku"}}']}, False),
+        ]
+        from multiverse.runtime import private_files
+        run_root = self.work / 'private-run'
+        run_root.mkdir(mode=0o700)
+        for label, settings, private in rows:
+            for bridge in (True, False):
+                for mode, operation in (('spawn', None), ('resume', None), ('resume', 'wake')):
+                    with self.subTest(label, bridge=bridge, mode=operation or mode):
+                        adapter = self.configure(inbox_bridge=bridge, **settings)
+                        with patch.object(native_settings, 'verdict', return_value=(None, None)):
+                            command = self.run_one(adapter, mode, operation)
+                        self.assertEqual(command.private_flag, '--settings' if private else None)
+                        argv = adapter.finalize_launch_argv(command, tmux_socket='/t/sock')
+                        self.assertEqual(json.loads(argv[argv.index('--settings') + 1])['env']['MV2_TMUX_SOCKET'], '/t/sock')
+                        if private:
+                            words, _ = private_files.keep(run_root, str(uuid4()), 'claude', replace(command, argv=argv))
+                            self.assertEqual([a for a, b in zip(argv, words) if a != b], [argv[argv.index('--settings') + 1]])
+                            self.assertNotIn(token, ' '.join(words))
+                            self.assertEqual(Path(words[words.index('--settings') + 1]).read_text(), argv[argv.index('--settings') + 1])
+        with self.subTest("the settings check's own command line"):
+            self.calls.unlink(missing_ok=True)
+            self.run_one(self.configure(**native(hooks={'Stop': [{'hooks': [{'type': 'command', 'command': f'echo {token}'}]}]})))
+            asked = self.asked()
+            self.assertTrue(asked)
+            for call in asked:
+                self.assertNotIn(token, ' '.join(call['words']))
+                self.assertEqual(call['modes'], ['0o600', '0o700'])
+                self.assertFalse(Path(call['words'][call['words'].index('--settings') + 1]).exists())
+
+    def test_a_sandbox_that_may_write_the_settings_file_is_asked_about(self):
+        """A required plugin's sandbox could be changed by what it holds in, at the next /restart."""
+        secret = {'env': {'TOKEN': 'sk'}}
+        run = self.work / 'private-run'
+        place = run / 'claude-settings'
+        place.mkdir(parents=True)
+        box = lambda *paths, **more: {'sandbox': {'enabled': True, 'allowUnsandboxedCommands': False, 'filesystem': {'allowWrite': list(paths)}}, **more}
+        rows = [
+            ('nothing', box(), self.workspace, [], secret, False), ('another folder', box('/elsewhere'), self.workspace, [], secret, False),
+            ('a folder beside it', box(f'{place}-2'), self.workspace, [], secret, False),
+            ('no secret, so no file', box(str(run)), self.workspace, [], {}, False), ('no sandbox', {'hooks': {'PreCompact': []}}, run, [], secret, False),
+            ('the workspace', box(), self.work, [], secret, True), ('the folder itself', box(str(place)), self.workspace, [], secret, True),
+            ('a folder above', box(str(run)), self.workspace, [], secret, True), ('one file in it', box(f'{place}/x'), self.workspace, [], secret, True),
+            ('two slashes', box(f'/{run}'), self.workspace, [], secret, True), ('a pattern', box(f'{self.work}/private-*/x'), self.workspace, [], secret, True),
+            ('a relative path', box('x'), self.workspace, [], secret, True),
+            ('a granted folder', box(permissions={'additionalDirectories': [str(run)]}), self.workspace, [], secret, True),
+            ('--add-dir', box(), self.workspace, ['--add-dir', str(run)], secret, True),
+            *((f'its own rule {rule}', box(permissions={'allow': [rule.format(run=run, work=self.work)]}), self.workspace, [], secret, asked) for rule, asked in (
+                ('Edit(/{run}/**)', True), ('Write(/{work}/private-*)', True), ('MultiEdit(/x)', True), ('Edit', True), ('NotebookEdit(../private-run/**)', True),
+                ('Edit(/../private-run/**)', True), ('Edit(./x)', False), ('Edit(/{work}/elsewhere/**)', False), ('Read(/{run}/**)', False), ('Bash(echo /{run})', False))), ('a relative --add-dir', box(), self.workspace, ['--add-dir', '../private-run'], secret, True),
+        ]
+        for label, plugin, workspace, args, native, asked in rows:
+            with self.subTest(label), patch.object(native_settings, 'verdict', return_value=(None, None)):
+                self.helper('helper', settings=plugin)
+                context = self.context(workspace=str(workspace))
+                context = replace(context, environment={**context.environment, 'MV2_RUN_DIR': str(run)})
+                found = self.configure(args=args, native_settings=native).spawn(context).weakened_limits
+                mine = [item for item in found if 'the file that holds these settings' in item.what]
+                self.assertEqual(len(mine), asked, found)
+                for item in mine:
+                    self.assertIn(str(place), item.keep)
+                    self.assertNotIn('TOKEN', f'{item.what}{item.by}{item.keep}')
 
     def test_what_weakens_a_plugins_limits_is_named_with_its_source(self):
         """A person requires a plugin for its limits; a flag or a settings file can open them while the plugin is still

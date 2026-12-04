@@ -1,5 +1,6 @@
 """One terminal child per launch; no central supervisor or model loop."""
 import asyncio
+from contextlib import suppress
 import os
 from pathlib import Path
 import shutil
@@ -714,11 +715,12 @@ def main():
     exited = False  # agent.exited recorded: once per launch, whichever way the runner ends
     remove_wrapper = False
     request = {}
+    held = None  # the launch's private file, locked until this runner ends
     env = {}
     diagnostic = {}
     roles = {}
     printed_prelude = ()
-    from multiverse.runtime import attachments, refusal, registration, required_plugins
+    from multiverse.runtime import attachments, private_files, refusal, registration, required_plugins
     runner_started = process_started(os.getpid())
     attachments.begin(launch, runner_started)
 
@@ -937,7 +939,7 @@ def main():
         if request.get('observe_refusal') and attachment.get('readiness') == 'process':
             update_runtime(agent_dir, launch.name, native_startup_observation={'state': 'pending'})
         def spawn(selected):
-            nonlocal process, child_started, env
+            nonlocal process, child_started, env, held
             check_stop()
             env = launch_environment(selected)
             if selected.get('task_trust') is True:
@@ -957,6 +959,8 @@ def main():
             if selected.get('weakened_limits') and weaker_limits != (runtime(agent_dir).get('weakened_limits') or []):
                 update_runtime(agent_dir, launch.name, weakened_limits=weaker_limits or None)
             check_stop()
+            if selected.get('private_file'):
+                held = private_files.check(selected['private_file'], env['MV2_RUN_DIR'], launch.name, selected['argv'])
             process = subprocess.Popen(selected['argv'], env=env, stdin=None)
             child_started = process_started(process.pid)
             try:
@@ -1152,6 +1156,10 @@ def main():
                     cleanup_errors.extend(f'launch file cleanup: {item}' for item in errors)
             except Exception as error:
                 cleanup_errors.append(f'launch file cleanup: {error}')
+        if held:
+            held.close()  # its lock, so that removing the file can take its own
+        with suppress(KeyError, TypeError):  # a launch without a private file
+            private_files.remove(request['env']['MV2_RUN_DIR'], request['private_file']['family'], launch.name)
         # Shared services deliberately outlive terminal clients and monitors.
         if service_dir:
             shutil.rmtree(service_dir, ignore_errors=True)

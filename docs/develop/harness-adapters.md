@@ -80,7 +80,7 @@ Unreadable or malformed metadata, unavailable Zstandard support, damaged compres
 | `LaunchContext` | `mode`, `values` (the [placeholders](../reference/files.md#schema-1)), `model`, `effort`, `environment`, `endpoint`, `executor`, `resume_prompt`, `storage_keys`, `check`, `plain_environment`, `bootstrap_parts`, `plugin_answers` |
 | `LaunchCheck` | `operation` (`spawn`, `resume`, `wake`, `queue-wake`), `mode` (the actual spawn or resume recipe), `definition` (the harness.json path), `workspace`, `environment`, `storage_keys`, `has_task`, `session`, `model`, `effort`, `values` (known placeholders), `cache`. |
 | `SessionHandle` | `agent_id`, `harness`, `workspace`, `launch_id`, `native_id`, `session_file`, `state`, `endpoint`, `bridge`, `native_mode` |
-| `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `fallback_refusal`, `attachment`, `launch_files`, `cleanup_files`, `startup_retry`, `startup_failure`, `shell_callback`, `mouse`, `runner_listen` |
+| `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `fallback_refusal`, `attachment`, `launch_files`, `cleanup_files`, `private_flag`, `startup_retry`, `startup_failure`, `shell_callback`, `mouse`, `runner_listen` |
 | `ShellCallbackResult` | `native_id`, `bridge`, `launch_files` (subset of `CommandSpec.cleanup_files`) |
 | `NativeResult` | `state` (`ok`, `native_queued`, `pending`, `unavailable`, `error`, `unknown`), `reason`, `value`, and for `ask` a refusal's `code` |
 | `Capability` | `state` (`supported`, `unavailable`, `error`), `reason`, `mechanism`, `required` |
@@ -135,6 +135,12 @@ calls it before releasing the runner, including for prepared fallback and
 retry arguments.
 Keep the executable and launch plan. Perform no native checks, plugin planning
 or file writes in this hook.
+
+`CommandSpec.private_flag` names a flag whose value must not be on the command line.
+After the last check, core writes that value to
+`run/FAMILY-settings/LAUNCH.json` (`0600`) and passes the path. The runner refuses to
+start if the file was changed, and removes it when the launch ends. Use it only for a
+program that accepts a file there, in a command without a `startup_retry` or `fallback`.
 
 An optional `select_launch_options(check, *, explicit_model, explicit_effort)`
 hook returns the `(model, effort)` pair to validate, render and record.

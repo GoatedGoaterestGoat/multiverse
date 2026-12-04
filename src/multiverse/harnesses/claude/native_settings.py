@@ -117,6 +117,30 @@ def shape(where, settings):
         refuse('crossSessionInbound', 'must be accept, hold or refuse')
 
 
+# A person's keys whose values can't hold a secret. Any other key puts a launch's settings in a private file.
+PUBLIC = frozenset("""model effortLevel outputStyle language theme verbose tui viewMode alwaysThinkingEnabled fastMode
+    includeCoAuthoredBy includeGitInstructions respectGitignore cleanupPeriodDays autoCompactEnabled autoMemoryEnabled
+    prefersReducedMotion spinnerTipsEnabled crossSessionInbound disableAllHooks availableModels fallbackModel
+    permissions.defaultMode permissions.additionalDirectories permissions.disableBypassPermissionsMode
+    permissions.disableAutoMode sandbox.enabled sandbox.failIfUnavailable sandbox.autoAllowBashIfSandboxed
+    sandbox.allowUnsandboxedCommands sandbox.enableWeakerNestedSandbox sandbox.enableWeakerNetworkIsolation
+    sandbox.filesystem.allowRead sandbox.filesystem.allowWrite sandbox.filesystem.denyRead sandbox.filesystem.denyWrite
+    sandbox.network.allowedDomains sandbox.network.deniedDomains sandbox.network.allowUnixSockets
+    sandbox.network.allowAllUnixSockets sandbox.network.allowLocalBinding sandbox.network.strictAllowlist""".split())
+PUBLIC_RULE = re.compile(r'[\w*-]+|(Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep)\(.*\)|WebFetch\(domain:[\w.:*-]+\)')
+
+
+def may_hold_secret(settings, inside=''):
+    """Whether a person's settings could hold a secret, going by the keys known not to."""
+    def secret(name, value):
+        if name in ('permissions', 'sandbox', 'sandbox.filesystem', 'sandbox.network') and isinstance(value, dict):
+            return may_hold_secret(value, f'{name}.')
+        if name in ('permissions.allow', 'permissions.ask', 'permissions.deny'):
+            return not all(isinstance(rule, str) and PUBLIC_RULE.fullmatch(rule) for rule in value)
+        return name not in PUBLIC or isinstance(value, dict)
+    return any(secret(inside + key, value) for key, value in settings.items())
+
+
 def rooted(where, settings, folder):
     """The settings with paths that Claude reads from a settings file's own folder written in full.
 
@@ -462,7 +486,7 @@ KEPT_PROOFS = 256
 SINCE = (2, 1, 169)  # --safe-mode
 OLD = f'it is too old: update it to {".".join(map(str, SINCE))} or newer'
 REQUEST = '{"type":"control_request","request_id":"mv2","request":{"subtype":"initialize"}}\n'
-SKIPPED = re.compile(r'Invalid setting skipped[^\n]*?--settings \([^)]*\): ([A-Za-z0-9_.\-]+)')
+SKIPPED = re.compile(r'Invalid setting skipped[^\n]*?(?:--settings \([^)]*\)|/mv2-checked\.json): ([A-Za-z0-9_.\-]+)')
 UNKNOWN, LATE, EMPTY_HOME = "Claude could not check them", 'it ran out of time', 'in an empty home folder'
 # Hook events that only watch, start or stop something. Any other, and one this mv2 doesn't know, may block or change
 # what the agent does, so a plugin's hook there counts as a limit (2.1.336's events). Stop, SubagentStop and PreCompact
@@ -636,7 +660,9 @@ def _ask(path, settings, seconds):
     one and the environment nearly empty, so nothing of theirs is run, read or written. No model is asked."""
     copy = {name: value for name, value in settings.items() if name not in (*SIGN_IN, 'env')}
     with tempfile.TemporaryDirectory(prefix='mv2-claude-') as scratch:
-        home, log = Path(scratch) / 'home', Path(scratch) / 'debug.log'
+        home, log, given = Path(scratch) / 'home', Path(scratch) / 'debug.log', Path(scratch) / 'mv2-checked.json'
+        with os.fdopen(os.open(given, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+            stream.write(json.dumps(copy))
         (home / 'work').mkdir(parents=True)
         environment = {key: os.environ[key] for key in ('PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME') if key in os.environ}
         environment.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / '.claude'), DISABLE_AUTOUPDATER='1',
@@ -644,7 +670,7 @@ def _ask(path, settings, seconds):
         process = subprocess.Popen(
             [path, '-p', '--no-session-persistence', '--strict-mcp-config', '--input-format', 'stream-json',
              '--output-format', 'stream-json', '--verbose', '--debug-file', str(log), '--setting-sources', '',
-             '--safe-mode', '--settings', json.dumps(copy)],
+             '--safe-mode', '--settings', str(given)],
             cwd=home / 'work', env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, errors='replace', start_new_session=True)
         try:

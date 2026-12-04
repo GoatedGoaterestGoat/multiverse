@@ -25,14 +25,14 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
-def open_regular(path, mode='rb'):
+def open_regular(path, mode='rb', *, follow=True, dir_fd=None):
     """Open a data or lock file without waiting on a special file; verify the descriptor, not its pathname."""
     flags = {
         'rb': os.O_RDONLY,
         'a': os.O_WRONLY | os.O_CREAT | os.O_APPEND,
         'ab+': os.O_RDWR | os.O_CREAT | os.O_APPEND,
     }[mode]
-    descriptor = os.open(path, flags | os.O_NONBLOCK, 0o666)
+    descriptor = os.open(path, flags | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW), 0o666, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError(errno.EINVAL, 'not a regular file', str(path))

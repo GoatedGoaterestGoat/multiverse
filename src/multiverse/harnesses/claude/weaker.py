@@ -51,7 +51,7 @@ def flags(words):
     return found
 
 
-def limits(offers, *, effective, definition, where, words, place, home, files, managed):
+def limits(offers, *, effective, definition, where, words, place, home, files, managed, workspace='', private=None):
     """The WeakenedLimits of these offers. `effective` is all of this launch's `--settings`, `definition` the person's
     part of it and `where` its place, `words` their flags and `place` the file those are in, `files` and `managed`
     Claude's own settings files."""
@@ -60,6 +60,8 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
     mode_flag, mode = next(((flag, 'bypassPermissions') for flag, _ in given if flag == SKIP), None) or next(
         ((flag, value) for flag, value in given if flag == '--permission-mode'), (None, None))
     granted = (effective.get('permissions') or {}).get('additionalDirectories', ())
+    written = private and _written([workspace, *granted, *(value for flag, value in given if flag == '--add-dir')],
+                                   effective, workspace, private)
     # Strict: Claude also ignores what opens a sandbox in a project's files. A user's own file only forbids leaving it.
     user = Path(home) / 'settings.json'
     said = _leaving(effective)
@@ -81,6 +83,9 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
                 f'Remove {mode_flag} from {place}.', [wanted, mode])
         if (own.get('sandbox') or {}).get('enabled') is not True:
             continue
+        if written:
+            add(offer, 'Commands in its sandbox can change the file that holds these settings, for the next /restart.', where,
+                f'Give the agent no folder that {private} is in.', str(private))
         for value in [value for flag, value in given if flag == '--add-dir' and not within(value, granted)]:
             add(offer, 'Commands in its sandbox can write to a folder given with --add-dir.', f'--add-dir in {place}',
                 f'Remove --add-dir from {place}.', value)
@@ -110,6 +115,20 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
                 add(offer, f'Its sandbox can be opened by {kind}.', by, keep,
                     _value(content, 'permissions.allow' if key == 'permissions.shell' else key))
     return tuple(found)
+
+
+def _written(folders, effective, workspace, private):
+    """Whether a sandboxed command may write in the private file's folder, which a relative sandbox path starts in."""
+    paths = [os.path.join(workspace, os.path.expanduser(folder)) for folder in folders]
+    paths += [os.path.join(private, os.path.expanduser(path)) for path in _value(effective, 'sandbox.filesystem.allowWrite') or ()]
+    for rule in _value(effective, 'permissions.allow') or ():  # Claude gives its sandbox these too
+        if found := re.fullmatch(r'(?:Edit|Write|MultiEdit|NotebookEdit)(?:\((.*)\))?', str(rule), re.DOTALL):
+            path = found[1] or '//'  # a bare rule: anywhere
+            # // is the whole path; / starts in the settings file's folder or the working one, whichever Claude means
+            paths += [path[1:]] if path.startswith('//') else [os.path.join(place, os.path.expanduser(path.lstrip('/'))) for place in (
+                (private, workspace) if path.startswith('/') else (workspace,))]
+    real, tops = os.path.realpath(private), (re.sub(r'(^|/)[^/]*[*?[].*', '', path, flags=re.DOTALL) or '/' for path in paths)  # above a pattern
+    return any(os.path.commonpath((real, path)) in (real, path) for path in map(os.path.realpath, tops))
 
 
 def within(path, granted):

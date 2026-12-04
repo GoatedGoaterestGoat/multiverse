@@ -26,7 +26,7 @@ from ..universe import agents, blocked, catalog, focus, mailbox, records, storag
 from ..universe.agents import check_available_name, directory, runtime, update_runtime
 from ..universe.mailbox import message_record, update_message
 from . import effects, launch_files, native, paths, attachments, agent_identity, registration, missing_runtime, storage_adoption
-from . import required_plugins
+from . import private_files, required_plugins
 from . import model_choices as model_policy
 
 TEARDOWN_TIMEOUT = 10
@@ -1004,6 +1004,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             if mouse:
                 # Apply the final resolved policy before releasing the runner.
                 backend.run('set-option', '-t', terminal['session'], 'mouse', 'on')
+            private_files.remove(run_root, family, previous.get('launch_id') if previous else None)  # core saw it end
+            argv, private = private_files.keep(run_root, launch_id, family, command) if command.private_flag else (command.argv, None)
+            command = replace(command, argv=argv)
             argv = list(command.argv)
             selected_notices = display.notice_lines(notices, command.notices)
             endpoint = asdict(shared_endpoint or command.control_endpoint) if shared_endpoint or command.control_endpoint else None
@@ -1024,6 +1027,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                                            argv, env, command, endpoint, None if _queue_wake else resume_message_id,
                                            family=family),
                                            **({'weaker_limits_policy': limits_policy} if limits_policy else {}),
+                                           **({'private_file': private} if private else {}),
                                            'task_launch': not resume and bool(values['task'].strip()),
                                            **({'task_trust': True} if task_trust else {}),
                                            'expected_native_id': properties.get('native_session_id') if resume and not fresh else None,
@@ -1054,6 +1058,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
         except Exception as error:
             if progress is not None:
                 progress.fail()
+            private_files.remove(run_root, family, launch_id)  # nothing if there's no file
             to_clean = tuple(dict.fromkeys((*staged_cleanup, *command.cleanup_files)))
             if to_clean:
                 launch_files.unlink_files(launch, to_clean, agent_dir=agent_dir)

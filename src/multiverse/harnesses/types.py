@@ -222,6 +222,9 @@ class CommandSpec:
     # Reasons an adapter could not prove a plugin in this exact candidate.
     plugin_proof_problems: Mapping[str, str] = field(default_factory=dict)
     weakened_limits: tuple[WeakenedLimit, ...] = ()
+    # A flag whose value core moves to a private file (runtime/private_files.py) once the launch is settled; the
+    # program gets the file's path. Only for a command without a startup_retry or fallback.
+    private_flag: str | None = None
     # Why an unavailable fallback cannot start, for use only if fallback is needed.
     fallback_refusal: str | None = None
 
