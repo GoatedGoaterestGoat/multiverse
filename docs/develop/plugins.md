@@ -158,6 +158,7 @@ A plugin adds; it never alters mv2. It adds commands, columns, status items, cap
 | Call | Gives | Needs |
 | --- | --- | --- |
 | `mv.universe(path=None)` | A `Universe`: `.path`, `.id`, `.name`, `.parent`, `.subverses()`. With no path, the one this process works in | |
+| `universe.subverse(name, template=None, workspace=None)` | Create a nested subverse and return its `Universe` (1.24). `template=None` inherits the parent's definitions; a template name or path installs cleanly; `workspace` overrides the inherited workspace | `universe.write` |
 | `universe.agents(recursive=False)`, `universe.agent(name_or_id)` | `Agent`s, as the listing shows them | `agents.read` |
 | `universe.agent_by_id(id)` | An `Agent` from its saved records (1.22). Pass the full ID in this universe | `agents.read` |
 | `universe.spawn(name, harness="codex", task=None, model=None, effort=None, wait=False)` | The new `Agent`; `model` and `effort` (1.16) are its own, used at each launch | `agents.control`, `agents.read` |
@@ -207,7 +208,7 @@ Every call above has an effect class, and a plugin works under the access level 
 | --- | --- | --- |
 | `observe` | Reads, and changes nothing | `agents`, `agent`, `agent_by_id`, `reload`, `terminal`, `usage`, `capabilities`, `doctor`, `catalog`, `command`, `refresh()`, `inbox`, `history`, the transcript reads, a harness's `models()`, `check()` and `run_options()`, `harness_info(..., agent=)`, `slash_commands()`, `slash_result()`, `waiting_prompts()`, `prompt_result()`, `session`, `agent_at`, `current_agent` |
 | `spend` | Uses model tokens, money or time, still changing nothing | `ask`, a harness's `run_once()` |
-| `act` | Changes a session, a launch, an inbox or a universe's files | `spawn`, `resume`, `kill`, `send`, `slash`, `answer_prompt`, `refresh(apply=True)`, `mv.settings.edit`, launch contributions and harness extensions |
+| `act` | Changes a session, a launch, an inbox or a universe's files | `spawn`, `resume`, `kill`, `send`, `slash`, `answer_prompt`, `subverse`, `refresh(apply=True)`, `mv.settings.edit`, launch contributions and harness extensions |
 
 A plugin writing its own state is outside the classes: `mv.state_dir`, `mv.agent_state_dir`, `api.files`, `mv.log`, `mv.statusline.write`, `mv.events.emit` and `mv.settings.read` never raise for access, so they stay safe in `finally` blocks. So are a universe's own facts that a plugin needs to configure itself before it is turned on there: `universe.id`, `.name`, `.parent`, `.subverses()` and `mv.harness_info(universe, name)` without `agent=`. With `agent=`, `harness_info` reads that agent's records and is `observe`.
 
@@ -368,7 +369,7 @@ if result.state == "submitted":                 # the wait ended first: it may s
 | `prompts.answer` | By the API (1.17) | `answer_prompt`: approving an agent's commands and answering its questions, with your authority. It needs `act`, but no level carries it, so a manifest relying on `access` alone can't answer: list it in `permissions` (with every other permission the plugin uses, since a manifest with a list gets only what it lists), and `mv2 plugins enable` shows it |
 | `messages.send`, `messages.ask`, `messages.read` | By the API | `send`; `ask`; `inbox` and `history` |
 | `transcripts.read` | By the API | The transcript reads (1.13) |
-| `universe.write` | By the API | `refresh(apply=True)` |
+| `universe.write` | By the API | `refresh(apply=True)`, `subverse(...)` (1.24) |
 | `harness.claude`, `harness.codex`, `harness.pi`, `harness.agy` | By the manifest | A `harnesses` entry for that family (`dir` for `claude` and `agy`, `extension` for `pi`); `mv.launch.contribute(family, ...)`, when the manifest names any harness and says `"api": "1.23"` or newer |
 | `process.spawn` | By the manifest | A Codex entry's local MCP server; otherwise declared only |
 | `models.HARNESS` | By the API (1.14) | A harness's `run_once()`: spending that harness's model tokens (`models.claude`) |

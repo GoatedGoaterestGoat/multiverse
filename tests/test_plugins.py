@@ -2185,6 +2185,76 @@ class ApiTest(PluginTestCase):
             outcomes[:] = [types.NativeResult("ok", value={"answer": "fine"})]
             self.assertEqual(worker.ask("what now?"), "fine")
 
+    def test_universe_subverse_creates_nested_subverse_and_checks_access(self):
+        """universe.subverse(name, template=..., workspace=...) creates a nested subverse (1.24), stays strictly
+        scoped to its own universe, validates arguments, and enforces both universe.write and act access."""
+        from multiverse import universe as universes
+        from multiverse.universe import templates
+
+        # A plugin with act access but without universe.write is refused and creates nothing.
+        self.write_plugin(
+            "no-write",
+            {"module": "plugin", "access": {"request": "act", "minimum": "act", "why": "act without universe.write"},
+             "permissions": ["agents.read"]},
+            {"plugin.py": "def register(mv): pass\n"},
+        )
+        self.enable("no-write")
+        no_write = api.Plugin(loader.load(self.entry("no-write")))
+        with self.assertRaises(api.Error):
+            no_write.universe(self.root).subverse("blocked")
+        self.assertFalse((self.root / "subverses" / "blocked").exists())
+
+        self.write_plugin(
+            "maker",
+            {"module": "plugin", "access": {"request": "act", "minimum": "observe", "why": "create subverses"},
+             "permissions": ["universe.write"]},
+            {"plugin.py": "def register(mv): pass\n"},
+        )
+        self.enable("maker")
+        mv = api.Plugin(loader.load(self.entry("maker")))
+
+        with self.subTest("non-string name raises api.Error instead of TypeError"):
+            for bad in (123, None, ""):
+                with self.assertRaises(api.Error):
+                    mv.universe(self.root).subverse(bad)
+
+        with self.subTest("template=None inherits parent definitions"):
+            sentinel = self.root / "bootstrap.md"
+            sentinel.write_text(sentinel.read_text() + "\nPARENT_INHERITED_SENTINEL\n")
+            inherited = mv.universe(self.root).subverse("inherited")
+            self.assertTrue((inherited.path / "universe.json").is_file())
+            self.assertEqual(inherited.name, "inherited")
+            self.assertEqual(inherited.parent, mv.universe(self.root))
+            self.assertIn("PARENT_INHERITED_SENTINEL", (inherited.path / "bootstrap.md").read_text())
+
+        with self.subTest("explicit template Path and workspace override"):
+            custom_ws = self.work / "custom-ws"
+            custom_ws.mkdir()
+            explicit = mv.universe(self.root).subverse(
+                "clean",
+                template=templates.TEMPLATES / "base",
+                workspace=custom_ws,
+            )
+            self.assertEqual(explicit.name, "clean")
+            self.assertEqual(universes.workspace(explicit.path), custom_ws.resolve())
+            self.assertNotIn("PARENT_INHERITED_SENTINEL", (explicit.path / "bootstrap.md").read_text())
+
+        with self.subTest("removed subverse Universe never walks up into parent"):
+            doomed = mv.universe(self.root).subverse("doomed", template="base")
+            plugins.set_enabled(doomed.path, "maker", True, grant="act")
+            # Remove only universe.json while leaving plugins.json intact, so _acting still passes
+            # and only exact-universe selection prevents walking up to the parent.
+            (doomed.path / "universe.json").unlink()
+            with self.assertRaises(api.Error):
+                doomed.subverse("leaked")
+            self.assertFalse((self.root / "subverses" / "leaked").exists())
+
+        with self.subTest("observe grant raises AccessDenied and creates nothing"):
+            plugins.set_enabled(self.root, "maker", True, grant="observe")
+            with self.assertRaises(api.AccessDenied):
+                mv.universe(self.root).subverse("second", template="base")
+            self.assertFalse((self.root / "subverses" / "second").exists())
+
     def test_an_agents_harness_home_is_its_recorded_storage(self):
         """mv.harness_info(..., agent=) gives the home the agent's launches use, from its records (session home,
         storage, or the legacy evidence resume adopts; an unset default only under a recorded launch HOME), unknown

@@ -323,6 +323,7 @@ A broken plugin loses only its own part of mv2:
 | `typeahead` | Suggests `/multiverse` subcommands, catalog entries and agent names in Claude Code's prompt. It is on by default | Bundled | The Claude Code it needs is in [compatibility](../reference/compatibility.md#bridge-feature-minimums) |
 | `compaction` | Tree compaction for Claude Code agents | Submodule `plugins/compaction`, repository `GoatedGoaterestGoat/GOAT` | [README](../../plugins/compaction/README.md) |
 | `remote` | Remote control: list agents and send them messages from outside mv2, over a local, token-checked endpoint | Submodule `plugins/remote`, repository `GoatedGoaterestGoat/mv2-remote-control` | [README](../../plugins/remote/README.md) |
+| `redteam` | Red-team and audit workflows: track which agent each auditor reviews, inspect target traces and surface findings in the dashboard | Submodule `plugins/redteam`, repository `GoatedGoaterestGoat/redteam` | [README](../../plugins/redteam/README.md) |
 | `hello-column`, `notifier`, `cost-item` | Examples: a column and an inspector line, desktop notifications, a cost status-line item | `examples/plugins/` | Each `plugin.py`; [making plugins](../develop/plugins.md) |
 
 To try the examples from a checkout:

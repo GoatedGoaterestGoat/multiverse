@@ -1045,6 +1045,32 @@ class Universe:
         from .. import universe as universes
         return [Universe(child, self._plugin) for child in universes.children(self.path)]
 
+    def subverse(self, name, *, template=None, workspace=None):
+        """Create a nested subverse here (1.24, needs universe.write); returns the new Universe.
+
+        `template=None` copies this universe's definitions (as `mv2 subverse` does without `--template`);
+        a template name or path installs that template cleanly. `workspace` overrides the inherited workspace.
+        """
+        self._plugin._need("universe.write")
+        if not isinstance(name, str) or not name:
+            raise Error("Subverse name must be a non-empty string")
+        if template is not None:
+            if isinstance(template, Path):
+                template = str(template)
+            elif not isinstance(template, str):
+                raise Error("template must be a template name, path, or None")
+        if workspace is not None:
+            if isinstance(workspace, Path):
+                workspace = str(workspace)
+            elif not isinstance(workspace, str):
+                raise Error("workspace must be a path or None")
+        from .. import universe as universes
+        from ..tools import subverse as subverse_tool
+        with _acting(self._plugin._loaded, "act", self, "creating a subverse"):
+            with universes.selection(self.path):
+                record = _call(subverse_tool.run, self.path, name=name, template=template, workspace=workspace)
+        return Universe(Path(record["universe"]), self._plugin)
+
     def secret(self, key):
         """This plugin's secret `key` here, or the nearest parent universe's (1.20): the value, for this plugin only.
 
