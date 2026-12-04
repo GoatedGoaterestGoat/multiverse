@@ -2657,9 +2657,9 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.5.23 checked version, the subscription models checked on 1.5.23, and the non-subscription models from 1.5.18.
+        # 1.5.24 checked version, the subscription models checked on 1.5.24, and the non-subscription models from 1.5.18.
         defaults = read(AgyAdapter.package / 'defaults.json')
-        self.assertEqual(defaults['checked_cli_version'], '1.5.23')
+        self.assertEqual(defaults['checked_cli_version'], '1.5.24')
         self.assertEqual(catalog.version, defaults['checked_cli_version'])
         self.assertEqual((by_id['claude-sonnet-4-6'].efforts, by_id['claude-opus-4-6-thinking'].efforts), ((), ()))
         self.assertIn('gemini-4-carbon', by_id)

@@ -40,7 +40,8 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("codex", FIXTURES / "codex/screens-0.166.0.json"),
            ("agy", FIXTURES / "agy/screens-1.5.14.json"),
            ("agy", FIXTURES / "agy/screens-1.5.16.json"),
-           ("agy", FIXTURES / "agy/screens-1.5.23.json"))
+           ("agy", FIXTURES / "agy/screens-1.5.23.json"),
+           ("agy", FIXTURES / "agy/screens-1.5.24.json"))
 # Screens that stay exactly as they are: dialogs, which the person answers in the pane, and screens whose end the
 # harness can't be sure is its input.
 UNCHANGED = {"model dialog", "trust dialog", "permission dialog", "question dialog", "command approval",
