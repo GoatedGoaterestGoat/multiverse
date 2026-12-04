@@ -1610,11 +1610,17 @@ class ClaudeLaunchTest(PluginTestCase):
                 with self.subTest(label, mode=operation or mode):
                     manifest = plugin(make)
                     self.refused(self.configure(), ['guard'], str(manifest), mode=mode, operation=operation)
-        with self.subTest('its folder is missing, as before: Claude is told to load it, and it is not proved'):
-            shutil.rmtree(plugin(lambda path: None).parent.parent)
-            command = self.run_one(self.configure())
-            self.assertIn('--plugin-dir', command.argv[3:])
-            self.assertEqual(command.proved_plugins, ())
+        for label, make in (('its folder is missing', lambda folder: None), ('its folder is a file', lambda folder: folder.write_text(''))):
+            for required in (False, True):
+                with self.subTest(label, required=required):
+                    folder = plugin(lambda path: None).parent.parent
+                    shutil.rmtree(folder)
+                    make(folder)
+                    plugins_tool.run(self.root, plugin_action='require', name='guard', off=not required)
+                    self.refused(self.configure(), ['guard'], f'its Claude folder {folder} is missing, or is not a folder')
+                    if folder.is_file():
+                        folder.unlink()
+                    folder.mkdir()
         with self.subTest('a plain launch, which gives Claude no plugin folder'):
             self.assertNotIn('--plugin-dir', self.run_one(self.configure(inbox_bridge=False)).argv)
 
@@ -1660,13 +1666,11 @@ class ClaudeLaunchTest(PluginTestCase):
             self.assertIn('with extra and other, which may run only one', reason)
             self.assertTrue(reason.endswith('mv2 plugins disable extra and mv2 plugins disable other'), reason)
             self.enable('extra', False)
-        with self.subTest('two folders that are missing have no name to share'):
+        with self.subTest('two folders that are missing stop the agent, which names both, before any name is compared'):
             for name in ('guard', 'other'):
                 plugin(name, None)
                 shutil.rmtree(self.plugins_dir / name / 'claude')
-            command = self.run_one(self.configure())
-            self.assertEqual(tuple(name for name in command.proved_plugins if name in ('guard', 'other')), ())
-            self.assertNotIn('Rename one', command.plugin_proof_problems['guard'])
+            self.refused(self.configure(), ['guard', 'other'], 'is missing, or is not a folder')
 
     def test_a_plugin_is_proved_only_when_all_of_it_is_in_the_finished_command(self):
         """A required plugin, such as one that sets a sandbox, must never be called present when a part of it is not:

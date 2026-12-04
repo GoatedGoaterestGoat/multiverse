@@ -38,7 +38,7 @@ class PluginLaunchTest(PluginTestCase):
             {"extension": "pi/tools.ts"}, {"extension": "pi/bridged.ts", "needs_bridge": True}]}})
         self.write_plugin("guard", {"module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"],
                                     "harnesses": {"claude": [{"dir": "claude", "min_version": "2.1.290"}]}},
-                          {"plugin.py": GUARD})
+                          {"plugin.py": GUARD, "claude/commands/hello.md": "Say hello."})  # a Claude folder that exists
         # The base template's compaction.json turns the bundled compaction plugin on; these tests are about
         # typeahead, guard and pi-tools.
         self.enable("compaction", on=False)

@@ -40,7 +40,9 @@ class LaunchChecks(plugins.LaunchChecks):
         except LaunchRefused as error:
             raise plugins.Omit(str(error)) from None
         for directory in map(Path, offer.claude_plugin_dirs):  # Claude would get a folder it can't load
-            if directory.is_dir() and proof._plugin_name(directory) is None:
+            if not directory.is_dir():
+                raise plugins.Omit(f'its Claude folder {directory} is missing, or is not a folder')
+            if proof._plugin_name(directory) is None:
                 raise plugins.Omit(f'{directory / ".claude-plugin/plugin.json"} cannot be read, or names no plugin')
         for reason in native_settings.no_connection(settings, where):
             raise plugins.Omit(reason)
