@@ -981,6 +981,49 @@ Codex enables MCP connection sharing by default and can enforce refreshed
 Guardian requirements on running threads. Live MCP sharing, external
 approval services and daemon recovery remain outside this check.
 
+### Codex 0.174.0 compatibility audit
+
+The [official release](https://github.com/openai/codex/releases/tag/rust-v0.174.0)
+pins source `2d42293d1d32`. The downloaded arm64 macOS CLI's experimental
+export contains 487 schemas, three added and 37 changed. The new schemas
+describe account voice settings. Turn start and steer requests, settings
+notifications and queue list, add and start requests keep their fields.
+Thread, queue-start, turn and item replies gain optional image metadata
+and moderation details. mv2's user-item and grant readers use the same fields.
+Host dynamic tool results and realtime voice settings changed outside the
+requests mv2 makes.
+
+The CLI adds `--cloud` and `--env`. mv2 keeps its local launch boundary and
+refuses both in a harness definition. App-server help adds `--startup-oauth`,
+which mv2's local daemon recipe does not use. The launch, sandbox, tool
+environment and update-check options mv2 passes still have the same shapes.
+The MCP schema adds an HTTP header helper environment allowlist outside mv2's
+plugin fields. The TUI can choose reasoning summaries in `/config`. A
+sampling record can now carry a model name, while mv2's observed model and
+effort still come from the primary `turn_context` row. The bundled model
+catalog is byte-identical upstream, and the public catalog changes only its
+release stamp.
+
+The seven retained upstream snapshots are byte-identical. The new
+`/status` modal stays visible in the dashboard. The live renderer can add
+two solid rules around the composer. The dashboard trims them when the
+matching pair and footer identify a composer. Plain startup also requires
+the visible cursor on the initialized composer. The completed-turn marker
+can appear above the final reply in the new turn-details view.
+
+Native `/archive` works within a temporary side conversation by returning
+to the parent and using the existing interrupt and unsubscribe requests.
+Saved side chats, Cloud sessions and reconnect behavior are outside this
+check. The remote TUI still sends an explicit cwd with null runtime roots
+on ordinary turn start. The isolated macOS checks covered matching CLI and
+daemon launches, plain and connected wakes, and `/new`, `/clear` and
+`/resume` with the existing verified local selection and grants. The FIFO
+fixture uses terminal bracketed paste so Codex's 120 ms suppression of
+Enter after a burst of keystrokes cannot keep its input in the draft.
+The private model catalog changes only its release stamp. The isolated
+one-shot fixture used a local provider and synthetic file login to verify
+empty tool inventories for fresh and copied-history requests.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other

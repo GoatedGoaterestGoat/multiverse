@@ -80,9 +80,9 @@ class CodexLaunchTest(unittest.TestCase):
             for version, relation in (((0, 154, 0), 'older'), ((0, 162, 1), 'older'), ((0, 163, 0), None),
                                       ((0, 164, 0), None), ((0, 165, 0), 'older'), ((0, 166, 0), None),
                                       ((0, 167, 0), None), ((0, 167, 1), None), ((0, 167, 2), None), ((0, 169, 0), None), ((0, 170, 0), None),
-                                      ((0, 171, 0), None), ((0, 172, 0), None), ((0, 173, 0), None),
+                                      ((0, 171, 0), None), ((0, 172, 0), None), ((0, 173, 0), None), ((0, 174, 0), None),
                                       ((0, 169, 1), 'older'), ((0, 170, 1), 'older'),
-                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'newer'), (None, None)):
+                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'newer'), (None, None)):
                 with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
                     for mode in ('spawn', 'resume'):
                         adapter = CodexAdapter.configured('codex', {})
@@ -194,7 +194,7 @@ class CodexLaunchTest(unittest.TestCase):
             with self.assertRaisesRegex(LaunchRefused, r'Remove --last'):
                 selector.resume(session, context)
             for raw in (['--', '--search'], ['exec'], ['--cd=/elsewhere'],
-                        ['-mother'], ['--remote=unix:///unowned.sock']):
+                        ['-mother'], ['--remote=unix:///unowned.sock'], ['--cloud'], ['--env', 'cloud-id']):
                 with self.subTest(args=raw):
                     adapter = CodexAdapter.configured('codex', {'args': raw})
                     with self.assertRaises(LaunchRefused):
@@ -464,7 +464,7 @@ class CodexLaunchTest(unittest.TestCase):
         adapter = CodexAdapter.configured('codex', {'inbox_bridge': False})
         check = LaunchCheck('resume', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {}, session=session)
         context = replace(self.context, check=check)
-        for version in ((0, 171, 0), (0, 174, 0), None):
+        for version in ((0, 171, 0), (0, 175, 0), None):
             with self.subTest(version=version), patch(
                     'multiverse.harnesses.codex.plugins.codex_version', return_value=version):
                 command = adapter.resume(session, context)

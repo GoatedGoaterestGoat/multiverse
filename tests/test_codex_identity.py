@@ -88,10 +88,11 @@ class PlainRefusalTest(unittest.TestCase):
         newest = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.171.0.json').read_text())
         current_release = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.172.0.json').read_text())
         offline_release = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.173.0.json').read_text())
+        latest_release = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.174.0.json').read_text())
         # Each release admits its own captured footer, including every public version representation.
         for release, frames in (('0.163.0', captures), ('0.164.0', captures),
                                 ('0.166.0', captures), ('0.167.0', previous), ('0.167.1', current), ('0.167.2', patch), ('0.169.0', retained), ('0.170.0', latest), ('0.171.0', newest), ('0.172.0', current_release),
-                                ('0.173.0', offline_release)):
+                                ('0.173.0', offline_release), ('0.174.0', latest_release)):
             parts = tuple(map(int, release.split('.')))
             for version in (release, 'codex-cli ' + release, parts, list(parts)):
                 for capture in frames:
@@ -132,7 +133,7 @@ class PlainRefusalTest(unittest.TestCase):
             with self.subTest(invalid_transcript_hint=hint):
                 self.assertIsNone(adapter.launch_refusal({**current[0],
                     'text': current[0]['text'].replace('⌃t transcript', hint + ' transcript')}))
-        for version in ('0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0'):
+        for version in ('0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0'):
             self.assertIsNone(adapter.launch_refusal({**captures[0], 'cli_version': version}))
         self.assertFalse(adapter.supports_launch_refusal('0.169.1'))
         self.assertIsNone(adapter.launch_refusal({**current[0], 'cli_version': '0.169.1'}))
@@ -171,6 +172,25 @@ class PlainStartupTest(unittest.TestCase):
     def capture(self, name):
         return [{**frame, 'cli_version': version_text(CHECKED_VERSION)}
                 for frame in json.loads((self.fixtures / name).read_text())]
+
+    def test_only_checked_active_bordered_composer_settles_startup(self):
+        """A 0.174 plain wake leaves its receipt pending if the lower composer rule looks like footer text."""
+        frame, = self.capture('screens-0.174.0.json')
+        self.assertTrue(self.adapter.launch_started(frame))
+        rule = '─' * frame['width']
+        for name, changes in (
+            ('prior version', {'cli_version': '0.173.0'}),
+            ('wrong pane width', {'width': frame['width'] + 1}),
+            ('hidden cursor', {'cursor_visible': False}),
+            ('cursor on rule', {'cursor_y': frame['cursor_y'] + 1}),
+            ('missing upper rule', {'text': frame['text'].replace(rule, ' ' * len(rule), 1)}),
+            ('short upper rule', {'text': frame['text'].replace(rule, rule[1:], 1)}),
+            ('resume still loading', {'text': frame['text'].replace('• Done.', 'Resuming session…')}),
+            ('provisional footer', {'text': frame['text'].split('  GPT-6-Sol')[0]
+                                                   + '  Waiting for startup  esc cancel\n'}),
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(self.adapter.launch_started({**frame, **changes}))
 
     def test_startup_detector_on_real_0163_frames(self):
         """Captured 0.163.0 composers, footers and cursors confirm plain startup only when the composer is really

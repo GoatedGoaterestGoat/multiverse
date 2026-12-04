@@ -112,14 +112,22 @@ class NavigationCommitTest(DeliveryFixture):
 def terminal_turn_completed(pane, tag):
     reply = f'• NAV_DONE_{tag}'
     seen_reply = False
+    seen_prompt = False
+    seen_completion_header = False
     for line in pane.splitlines():
         text = line.strip()
-        if text == reply:
+        if text.startswith('› '):
+            seen_prompt = True
+            seen_reply = seen_completion_header = False
+        elif text == reply:
+            if seen_completion_header:
+                return True
             seen_reply = True
-        elif text.startswith('› '):
-            seen_reply = False
         elif seen_reply and text.startswith('Worked for '):
             return True
+        elif seen_prompt and text.startswith('▸ Worked for '):
+            # The 0.174 turn-details view puts the completed duration above the answer.
+            seen_completion_header = True
     return False
 
 
@@ -129,12 +137,19 @@ class NavigationReadyTest(unittest.TestCase):
         older = '  • NAV_DONE_NAV_OLD\n  Worked for <1s • 04:00\n'
         reply = '  • NAV_DONE_NAV_NEW_AFTER_REATTACH  \n'
         separator = '  Worked for 1s • 04:01\n'
+        prompt = '› NAV_NEW_AFTER_REATTACH\n'
+        completion_header = '▸ Worked for <1s • 04:01\n'
         for name, pane, expected in (
             ('prior turn', older, False),
             ('streamed answer', older + reply, False),
             ('different reply tag', reply.replace('REATTACH ', 'REATTACHED ') + separator, False),
             ('later turn', reply + '  › NEXT\n' + separator, False),
             ('completed turn', older + reply + '\n' + separator + '  › Ask Codex to do anything\n', True),
+            ('completed turn details', older + prompt + completion_header + reply, True),
+            ('old turn details, new reply still streaming', prompt + completion_header + '  • NAV_DONE_NAV_OLD\n'
+             + prompt + reply, False),
+            ('turn details without reply', prompt + completion_header, False),
+            ('completion header without its prompt', completion_header + reply, False),
         ):
             with self.subTest(name=name):
                 self.assertIs(terminal_turn_completed(pane, 'NAV_NEW_AFTER_REATTACH'), expected)
@@ -756,7 +771,7 @@ class NativeNavigationTest(TerminalBase):
             self.assertFalse(directory.is_relative_to(work))
             for row in primary_replies:
                 self.assertEqual(grant_set(row), effective_grants, row)
-                if CHECKED_VERSION in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0)):
+                if CHECKED_VERSION in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0)):
                     for relation in ('parentThreadId', 'attachedToThreadId', 'forkedFromId'):
                         self.assertIn(relation, row['thread'], row)
                         self.assertIsNone(row['thread'][relation], row)
@@ -774,7 +789,7 @@ class NativeNavigationTest(TerminalBase):
             if CHECKED_VERSION >= (0, 171, 0):
                 initial_input = next(row for row in wire.records if row.get('direction') == 'request'
                     and row.get('method') == 'turn/start' and row.get('params', {}).get('threadId') == original)
-                if CHECKED_VERSION in ((0, 172, 0), (0, 173, 0)):
+                if CHECKED_VERSION in ((0, 172, 0), (0, 173, 0), (0, 174, 0)):
                     self.assertIsNone(initial_input['params']['runtimeWorkspaceRoots'], initial_input)
                 self.assertEqual(initial_input['params'].get('environments'), [{
                     'environmentId': 'local', 'cwd': str(work),

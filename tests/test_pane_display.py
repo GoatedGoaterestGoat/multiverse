@@ -34,6 +34,9 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("codex", FIXTURES / "codex/upstream-screens-0.172.0.json"),
            ("codex", FIXTURES / "codex/refusal-0.173.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.173.0.json"),
+           ("codex", FIXTURES / "codex/refusal-0.174.0.json"),
+           ("codex", FIXTURES / "codex/upstream-screens-0.174.0.json"),
+           ("codex", FIXTURES / "codex/screens-0.174.0.json"),
            ("codex", FIXTURES / "codex/screens-0.166.0.json"),
            ("agy", FIXTURES / "agy/screens-1.5.14.json"),
            ("agy", FIXTURES / "agy/screens-1.5.16.json"),
@@ -43,7 +46,7 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
 UNCHANGED = {"model dialog", "trust dialog", "permission dialog", "question dialog", "command approval",
              "permissions selection", "config dialog", "warning dialog", "reconnecting with draft", "history search",
              "expanded patch approval stays visible", "ownership refusal command center", "ownership refusal remapped keymap",
-             "slash argument completion"}
+             "slash argument completion", "session status dialog"}
 # Built from Codex 0.164.0's source and its reviewers' probes, not captured: the end of the screen under a reply, and
 # what is left of the screen, None when it stays unchanged.
 CONVERSATION = "• Previous conversation\n\n"
@@ -87,6 +90,16 @@ class InspectOnly:
 
 
 class PaneDisplayTest(BaseTest):
+    def test_codex_discards_only_a_bordered_composer_with_its_footer(self):
+        """A transcript rule or an open dialog can resemble one edge of the native composer."""
+        adapter = harnesses.load(self.root, 'codex')
+        frame, = json.loads((FIXTURES / 'codex/screens-0.174.0.json').read_text())
+        rule = '─' * frame['width']
+        for text in (frame['text'].replace(rule, '', 1), frame['text'].replace(rule, rule[1:], 1),
+                     frame['text'].split('  GPT-6-Sol')[0] + '  dialog instruction\n'):
+            with self.subTest(text=text):
+                self.assertEqual(adapter.display_pane(text), text)
+
     def test_screens_lose_only_the_input_and_what_is_under_it(self):
         """Each screen loses exactly the harness's input box and the rows under it, a dialog or a screen the harness
         can't be sure of stays as it is, and a line of dashes in the conversation stays; a harness release that changes

@@ -2,7 +2,7 @@
 draw them.
 
 Codex ends its screen with the composer (`› ` and the draft, or a fixed placeholder when it is empty), a blank row
-and the footer. The composer, any draft in it and everything under it go when the footer proves the composer: the
+and the footer. The 0.174 renderer can draw horizontal rules around the composer. The composer, any draft in it and everything under it go when the footer proves the composer: the
 rows after the last blank row are one or two footer rows Codex draws there. One is the status line, known by its
 folder second, its model and effort first or a context reading among its items; the other has shortcut, queue and
 context hints and the warning count. Anything else comes back unchanged: an approval, selection or warnings dialog,
@@ -21,10 +21,19 @@ def display(text):
     end = len(lines)
     while end and not lines[end - 1].strip():
         end -= 1
-    composer = end - 1
-    while composer >= 0 and (lines[composer].startswith('  ') or not lines[composer].strip()):
-        composer -= 1
-    if composer < 0 or not lines[composer].startswith('› '):
+    composer = _input_above(lines, end - 1)
+    if composer < 0:
+        return text
+    if lines[composer].startswith('─'):
+        lower = composer
+        composer = _input_above(lines, lower - 1)
+        if (composer > 0 and lines[composer].startswith('› ')
+                and composer_rules(lines[composer - 1], lines[lower])
+                and 0 < end - lower - 1 <= FOOTER_ROWS
+                and all(footer(row.strip()) for row in lines[lower + 1:end])):
+            return '\n'.join(lines[:composer - 1])
+        return text
+    if not lines[composer].startswith('› '):
         return text
     start = end  # the footer: the rows after the last blank row under the composer
     while start > composer + 1 and lines[start - 1].strip():
@@ -32,6 +41,18 @@ def display(text):
     if start == composer + 1 or end - start > FOOTER_ROWS or not all(footer(row.strip()) for row in lines[start:end]):
         return text
     return '\n'.join(lines[:composer])
+
+
+def _input_above(lines, index):
+    while index >= 0 and (lines[index].startswith('  ') or not lines[index].strip()):
+        index -= 1
+    return index
+
+
+def composer_rules(upper, lower, *, width=None):
+    """A bordered composer has equal, solid rules spanning the native pane."""
+    return (24 <= len(upper) <= 4096 and (width is None or len(upper) == width)
+            and upper == lower == '─' * len(upper))
 
 
 def footer(row):
