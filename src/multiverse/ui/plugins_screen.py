@@ -303,12 +303,15 @@ class PluginsScreen(ModalScreen):
                 self.error(str(error))
 
     def read_packages(self, items):
-        """Each plugin's Python packages and whether they're installed (cheap: a file read and a stat each)."""
+        """Each plugin's Python packages and whether they're installed, for all of them in one call: one call per
+        plugin listed every plugin again for each, which was most of a read's time."""
+        try:
+            found = self.service.packages_states(self.root, [item["name"] for item in items])
+        except Exception as error:
+            found = {item["name"]: {"packages": [], "installed": False, "folder": None, "problem": str(error)}
+                     for item in items}
         for item in items:
-            try:
-                item["packages"] = self.service.packages_state(self.root, item["name"])
-            except Exception as error:
-                item["packages"] = {"packages": [], "installed": False, "folder": None, "problem": str(error)}
+            item["packages"] = found.get(item["name"])
 
     def missing_packages(self, item):
         """The packages state when the plugin declares packages that aren't installed here, else None."""

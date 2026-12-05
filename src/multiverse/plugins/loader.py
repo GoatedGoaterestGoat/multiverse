@@ -566,6 +566,7 @@ def _signature(root, pins=None, sources=None):
         parts.append(_stat(secret_store.directory() / secret_store.INDEX))
     # What the installer placed (personal, and this universe's): pinned at its content, as trusted plugins are.
     from . import installer
+    base = installer.personal_base()  # found once for every folder below
     parts.append(_stat(trust.user_directory() / installer.RECORD))
     if root is not None:
         parts.append(_stat(Path(root) / "state" / installer.RECORD))
@@ -582,7 +583,7 @@ def _signature(root, pins=None, sources=None):
         parts.append((source, str(directory), _stat(directory / manifests.FILE)))
         if directory.resolve() in failed:  # a plugin that failed to load is tried again once its files change
             parts.append(_still_failed(failed[directory.resolve()], _files(directory.resolve())))
-        if (source in ("universe", "recorded") or _managed(directory, pins) or _recorded(root, directory)
+        if (source in ("universe", "recorded") or _managed(directory, pins, base) or _recorded(root, directory)
                 or not registry.shared(source, directory)):  # one another process may not find: verified if pinned
             # trust covers every file but .git
             try:
@@ -706,13 +707,13 @@ def _pinned(root, sources=None):
     return installer.managed_personal([directory for _, directory in sources])
 
 
-def _managed(directory, pins):
+def _managed(directory, pins, base=None):
     """Whether a plugin directory the loader just found, by whichever source (personal, or MV2_PLUGIN_PATH naming
     the same folder), is one the installer placed: in what was read of its records and pins, or a folder in the
     personal plugins carrying the marker that arrives with it. Decided by the folder itself, never its label."""
     from . import installer
     return (str(installer.entry_path(directory)) in pins or str(Path(directory).resolve()) in pins
-            or (installer.in_personal(directory) and installer.marked(directory)))
+            or (installer.in_personal(directory, base) and installer.marked(directory)))
 
 
 def _lost(root):
@@ -830,6 +831,8 @@ def _entries_uncached(root, checks=True, pins=None, sources=None):
     chosen, shadowed, invalid, untrusted, trusted = {}, {}, {}, {}, {}
     edited = {}  # name -> (source, directory) of a copy a person trusted and that changed: no other copy stands in
     pins = (pins if pins is not None else _pinned(root))[0]
+    from . import installer
+    base = installer.personal_base()  # found once for every folder below
     pinned = _pinned_paths()
     for source, directory in (_source_directories(root) if sources is None else sources):
         try:
@@ -838,7 +841,7 @@ def _entries_uncached(root, checks=True, pins=None, sources=None):
             found = None
             invalid.setdefault(directory.name, (source, directory, str(error)))
         name = found.name if found is not None else directory.name
-        if (source in ("universe", "recorded") or _managed(directory, pins)
+        if (source in ("universe", "recorded") or _managed(directory, pins, base)
                 or _recorded(root, directory, found and name, source, pinned)) and name not in chosen:
             state, value = trust.verify(directory)
             # While the trust list can't be read, nobody can tell whether a person trusted this copy.
@@ -889,7 +892,7 @@ def _entries_uncached(root, checks=True, pins=None, sources=None):
         on = settings.is_on(name, default)
         try:
             result[name] = _entry(root, name, on, source, directory, found, shadowed.get(name, []), trusted.get(name),
-                                  checks=checks, pinned=source != "universe" and _managed(directory, pins),
+                                  checks=checks, pinned=source != "universe" and _managed(directory, pins, base),
                                   recorded=_recorded(root, directory, name, source, pinned))
         except Exception as error:  # whatever happens with one plugin, every other one is still listed
             text = str(error).strip().splitlines()
@@ -899,9 +902,8 @@ def _entries_uncached(root, checks=True, pins=None, sources=None):
     for name, (source, place, was, problem, now) in lost.items():
         result[name] = Entry(name, "changed", settings.is_on(name), source, place, now or was, problem,
                              shadowed=shadowed.get(name, []), as_trusted=(was,))
-    from . import installer
     for name, found in result.items():
-        if found.source == "personal" and found.directory is not None and _managed(found.directory, pins):
+        if found.source == "personal" and found.directory is not None and _managed(found.directory, pins, base):
             marked = installer.least()
             found.least = marked is None or name in marked
     for name in set(edited) & set(result) - set(lost):
