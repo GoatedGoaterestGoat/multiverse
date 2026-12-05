@@ -19,6 +19,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Label, Static
 
+from .. import store
 from ..display import clean, sentence
 from ..plugins import access as plugin_access, loader, packages as plugin_packages, requirements
 from ..plugins.settings import DELETE
@@ -59,6 +60,14 @@ def provided(provides):
         elif isinstance(value, int) and not isinstance(value, bool) and value:
             shown.append(f"{value} {label}")  # a count, e.g. services
     return " · ".join(shown)
+
+
+FOLLOW = 1.0  # seconds between the open screen's checks for changes made elsewhere (follow)
+
+
+def follow_seconds():
+    """FOLLOW, or 0.1 under the test suite's shorter waits (store.fast_test_timings)."""
+    return 0.1 if store.fast_test_timings() else FOLLOW
 
 
 def file_stamp(path):
@@ -205,7 +214,7 @@ class PluginsScreen(ModalScreen):
         self.generation, self.stamp = loader.generation(), self.read_stamp()
         self.secrets_stamp = self.read_secrets_stamp()
         self.load()
-        self.set_interval(1.0, self.follow)
+        self.set_interval(follow_seconds(), self.follow)
 
     def follow(self):
         """Read the list again when a plugin finished loading (or failed to), plugins.json changed from outside
