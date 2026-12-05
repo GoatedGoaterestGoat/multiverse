@@ -58,17 +58,20 @@ def check(held, run_root, launch_id, argv):
     raise LaunchRefused(f"This launch's private file {path} {why}, so the agent was not started. Start it again.")
 
 
-def remove(run_root, family, launch_id):
+def remove(run_root, family, launch_id, *, file_identity=None):
     """Remove this launch's file unless another process holds it: through its folder, never a link, and only the file
-    it locked. The launch ID may come from the agent's folder, so one that could name another place does nothing."""
+    it locked. If given, the recorded file identity must also agree. A launch ID that could name another place does
+    nothing."""
     name = f'{launch_id}.json'
     with suppress(OSError):
         directory = os.open(folder(run_root, family), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             with open_regular(name, follow=False, dir_fd=directory) as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if re.fullmatch(r'[0-9a-f-]{36}\.json', name) and os.path.samestat(
-                        os.fstat(handle.fileno()), os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                facts = os.fstat(handle.fileno())
+                if (re.fullmatch(r'[0-9a-f-]{36}\.json', name)
+                        and file_identity in (None, [facts.st_dev, facts.st_ino])
+                        and os.path.samestat(facts, os.stat(name, dir_fd=directory, follow_symlinks=False))):
                     os.unlink(name, dir_fd=directory)
         finally:
             os.close(directory)

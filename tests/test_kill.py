@@ -1,5 +1,6 @@
 """Real, isolated tmux shutdown stages and exact-launch process ownership."""
 from contextlib import nullcontext
+from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 from multiverse.harnesses.types import NativeResult
 from multiverse.universe import agents, mailbox, records, relocate, templates
-from multiverse.runtime import attachments, lifecycle
+from multiverse.runtime import attachments, lifecycle, private_files
 from multiverse.runtime import native
 from multiverse.store import lock, read, write
 from multiverse.terminal.tmux import ChildInspectionTimeout, Tmux
@@ -32,7 +33,13 @@ class StopRegistrationTest(BaseTest):
         """A runtime with neither a PID nor the launch handoff cannot prove a pre-child stop."""
         self.check_stop_registration(False, 'timeout', claimed=False)
 
-    def check_stop_registration(self, attachment_only, outcome, *, claimed=True):
+    def test_stop_waits_for_registration_when_the_runner_clears_its_pid(self):
+        """Startup retry writes a null PID. Stop must still wait before touching the launch or its input."""
+        for outcome in ('registered', 'timeout'):
+            with self.subTest(outcome=outcome):
+                self.check_stop_registration(True, outcome, null_pid=True)
+
+    def check_stop_registration(self, attachment_only, outcome, *, claimed=True, null_pid=False):
         directory = self.root / 'state/agents' / str(uuid4())
         launch_id = str(uuid4())
         properties = {'id': directory.name, 'name': directory.name, 'harness': 'fake',
@@ -43,6 +50,8 @@ class StopRegistrationTest(BaseTest):
                  'tmux': {'socket': str(self.work / 'tmux.sock'), 'session': '$1', 'pane': '%1'}}
         if claimed:
             facts['child_start_claimed'] = True
+        if null_pid:
+            facts['pid'] = None
         write(path, facts)
         original = path.read_bytes()
         message = mailbox.append_message(directory, 'Wait for startup', {}, delivery='steer')
@@ -152,6 +161,8 @@ class Child(subprocess.Popen):
             hold()
 subprocess.Popen = Child
 
+if stage == 'import':
+    hold()
 sys.argv = [runner, directory]
 runpy.run_path(runner, run_name='__main__')
 ''')
@@ -178,17 +189,18 @@ runpy.run_path(runner, run_name='__main__')
             with self.subTest(attachment_only=attachment_only):
                 launched, directory, launch = self.start_at_child_gate(f'stuck-{attachment_only}'.lower(), 'settings')
                 launch_id = launch.name
+                if attachment_only:
+                    agents.update_runtime(directory, launch_id, pid=None)
                 facts = agents.runtime(directory)
                 self.assertIs(facts.get('child_start_claimed'), False)
-                self.assertNotIn('pid', facts)
+                self.assertIsNone(facts.get('pid'))
                 wake = mailbox.append_message(directory, 'wake prompt', {}, delivery='steer')
                 mailbox.update_message(directory, wake['id'], submission_state='submitting', wake_launch_id=launch_id)
                 request = launch / 'request.json'
                 write(request, {**read(request), 'resume_message_id': wake['id']})
                 held = mailbox.append_message(directory, 'queued follow-up', {}, delivery='follow-up')
                 mailbox.update_message(directory, held['id'], submission_state='pending', deferred_launch_id=launch_id)
-                with patch.object(lifecycle, 'STOP_GRACE', .1), \
-                        patch.object(native, 'stop', side_effect=RuntimeError('native cancellation unavailable')) as cancel:
+                with patch.object(native, 'stop', side_effect=RuntimeError('native cancellation unavailable')) as cancel:
                     stopped = lifecycle.kill(self.root, launched['id'], attachment_only=attachment_only)
                 self.assertEqual(stopped['state'], 'dormant')
                 self.assertEqual(cancel.call_count, int(not attachment_only))
@@ -198,6 +210,80 @@ runpy.run_path(runner, run_name='__main__')
                 for message in (wake, held):
                     _, tracking = mailbox.message_record(directory, message['id'])
                     self.assertEqual(tracking['submission_state'], 'failed')
+
+    def test_pre_child_stop_timeout_keeps_the_startup_fence(self):
+        """Once stop settles the saved input, even a failed ownership lookup must keep Popen fenced."""
+        for stage, exit_during_lookup in (('settings', False), ('settings', True), ('import', False)):
+            with self.subTest(stage=stage, exit_during_lookup=exit_during_lookup):
+                name = f'timeout-{stage}-{int(exit_during_lookup)}'
+                started, directory, launch = self.start_at_child_gate(name, stage)
+                pane = started['runtime']['tmux']['pane']
+                release, popen = launch / 'release-gate', launch / 'native-popen'
+                message = mailbox.append_message(directory, 'queued before startup', {}, delivery='steer')
+                mailbox.update_message(directory, message['id'], submission_state='pending', deferred_launch_id=launch.name)
+                signals = []
+
+                def ended():
+                    return self.backend.snapshot()[0].get(pane, {}).get('pane_dead') == '1'
+
+                def timeout(backend, properties, facts, signum, *, runner=False):
+                    self.assertTrue(runner)
+                    self.assertTrue(facts['ending_at'])
+                    signals.append(signum)
+                    if exit_during_lookup and len(signals) == 2:
+                        release.touch()
+                        until(ended)
+                    raise ChildInspectionTimeout('Process lookup timed out')
+
+                with patch.object(Tmux, 'signal_child', timeout), self.assertRaisesRegex(RuntimeError, 'finish stopping'):
+                    lifecycle.kill(self.root, started['id'], attachment_only=True)
+                self.assertEqual(signals, [signal.SIGTERM, signal.SIGTERM])
+                release.touch()
+                until(lambda: ended() or popen.exists())
+                self.assertFalse(popen.exists())
+                facts = agents.runtime(directory)
+                self.assertEqual(facts['state'], 'ending')
+                self.assertTrue(facts['ending_at'])
+                self.assertIn('Kill incomplete', facts['error'])
+                self.assertEqual(mailbox.message_record(directory, message['id'])[1]['submission_state'], 'failed')
+
+    def test_force_stopping_a_pre_child_runner_uses_short_grace_and_removes_private_settings(self):
+        """A runner forced to exit before Popen cannot clean its own private file."""
+        original_prepare = lifecycle._prepare_command
+
+        def prepare(*args):
+            command = original_prepare(*args)
+            return replace(command, argv=(*command.argv, '--settings', 'synthetic settings fixture'),
+                           private_flag='--settings')
+
+        with patch.object(lifecycle, '_prepare_command', prepare):
+            started, directory, launch = self.start_at_child_gate('private-settings', 'settings')
+        request = read(launch / 'request.json')
+        folder = private_files.folder(request['env']['MV2_RUN_DIR'], request['private_file']['family'])
+        path = folder / f'{launch.name}.json'
+        self.assertTrue(path.is_file())
+        elapsed, signals = 0, []
+        original_signal = Tmux.signal_child
+
+        def sleep(seconds):
+            nonlocal elapsed
+            if signals and signals[-1][0] == signal.SIGKILL:
+                time.sleep(seconds)
+            elapsed += seconds
+
+        def signal_child(backend, properties, facts, signum, **options):
+            self.assertTrue(options.get('runner'))
+            self.assertTrue(path.is_file(), 'The file belongs to the runner until its exit is proved')
+            signals.append((signum, elapsed))
+            return original_signal(backend, properties, facts, signum, **options)
+
+        with patch.object(lifecycle, 'time', SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)), \
+                patch.object(Tmux, 'signal_child', signal_child):
+            self.assertEqual(lifecycle.kill(self.root, started['id'], attachment_only=True)['state'], 'dormant')
+        self.assertFalse((launch / 'native-popen').exists())
+        self.assertFalse(path.exists())
+        self.assertEqual([number for number, _ in signals], [signal.SIGTERM, signal.SIGKILL])
+        self.assertAlmostEqual(signals[1][1] - signals[0][1], 1)
 
     def test_stop_racing_popen_waits_for_and_signals_the_native_child(self):
         """Popen can create the child before the runner can record its PID. Stop must signal that child, not its runner."""

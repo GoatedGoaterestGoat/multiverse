@@ -388,7 +388,7 @@ class Tmux:
         child_pid = runtime.get('pid')
         expected_parent = runner_pid
         if runner:
-            if (not self.identity or not runtime.get('ending_at') or 'pid' in runtime
+            if (not self.identity or not runtime.get('ending_at') or child_pid is not None
                     or runtime.get('child_start_claimed') is not False):
                 raise ValueError('Cannot prove the owned runner was stopped before native startup')
             child_pid, expected_parent = runner_pid, self.identity['pid']

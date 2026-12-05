@@ -766,11 +766,15 @@ def main():
             from dataclasses import asdict
             from multiverse.runtime.native import legacy_attachment
             attachment = asdict(legacy_attachment(request.get('shared_service')))
-        update_runtime(agent_dir, launch.name, state="starting" if attachment.get('readiness') in ('binding', 'legacy-binding') else "running", status="unknown",
-                       runner_pid=os.getpid(), runner_started=runner_started,
-                       startup_checked=False, attachment=attachment or None,
-                       runner_listen=request.get('runner_listen') is True,
-                       runner_pid_namespace=pid_namespace() if request.get('runner_listen') is True else None)
+        runner_record = dict(state='starting' if attachment.get('readiness') in ('binding', 'legacy-binding') else 'running',
+                             status='unknown', runner_pid=os.getpid(), runner_started=runner_started,
+                             startup_checked=False, attachment=attachment or None,
+                             runner_listen=request.get('runner_listen') is True,
+                             runner_pid_namespace=pid_namespace() if request.get('runner_listen') is True else None)
+        # Read the stop fence under the same runtime lock that publishes runner state.
+        if mutate_runtime(agent_dir, launch.name, lambda facts: None if facts.get('ending_at') else runner_record,
+                          create_parent=True) is None:
+            raise SystemExit(0)
         if request.get('rpc_proxy'):
             from multiverse import harnesses
             from multiverse.runtime import rpc

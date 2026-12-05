@@ -139,9 +139,11 @@ or file writes in this hook.
 `CommandSpec.private_flag` names a flag whose value must not be on the command line.
 After the last check, core writes that value to
 `run/FAMILY-settings/LAUNCH.json` (`0600`) and passes the path. The runner refuses to
-start if the file was changed, and removes it when the launch ends. Use it only for a
-program that accepts a file there. Core refuses `private_flag` on a fallback or on a
-command with a `startup_retry` or `fallback` before writing the launch request.
+start if the file was changed and removes it during its exit cleanup. If stop
+forces the runner to exit, core removes the exact file once it verifies the
+launch is gone. Use it only for a program that accepts a file there. Core refuses
+`private_flag` on a fallback or on a command with a `startup_retry` or `fallback`
+before writing the launch request.
 
 An optional `select_launch_options(check, *, explicit_model, explicit_effort)`
 hook returns the `(model, effort)` pair to validate, render and record.

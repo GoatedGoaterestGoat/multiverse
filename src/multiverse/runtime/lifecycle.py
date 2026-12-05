@@ -1,7 +1,7 @@
 """An agent's process lifecycle: launch (spawn, resume, wake), readiness, listing and kill."""
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cache
 import inspect
 import json
@@ -35,6 +35,7 @@ STOP_REGISTRATION_TIMEOUT = 2
 # on a loaded machine, and SIGKILL mid-shutdown can cut off its last transcript write. The wait polls, so a process
 # that exits sooner is not kept waiting.
 STOP_GRACE = 10
+PRE_CHILD_STOP_GRACE = 1
 KILL_GRACE = 5  # and after SIGKILL
 
 
@@ -1924,7 +1925,7 @@ def _stop_target(agent_dir, reference, initial, initial_observation):
             live = observation['live']
             backend, pane = (None, None) if live == 'dormant' else owned(
                 properties, facts, states=('alive', 'ending', 'stopped'))
-            if live not in ('alive', 'ending') or 'pid' in facts or facts.get('child_start_claimed') is False:
+            if live not in ('alive', 'ending') or facts.get('pid') is not None or facts.get('child_start_claimed') is False:
                 yield facts, properties, live, backend, pane
                 return
             if deadline is None:
@@ -1934,7 +1935,7 @@ def _stop_target(agent_dir, reference, initial, initial_observation):
                 raise ValueError('Native process has not registered yet. Retry the stop after startup.')
         while (remaining := deadline - time.monotonic()) > 0:
             latest = runtime(agent_dir)
-            if latest.get('launch_id') != waiting_for or 'pid' in latest or 'exit_code' in latest:
+            if latest.get('launch_id') != waiting_for or latest.get('pid') is not None or 'exit_code' in latest:
                 break
             time.sleep(min(.05, remaining))
 
@@ -1959,7 +1960,7 @@ def kill(root, reference, *, attachment_only=False):
         initial_observation = None  # Recovery found it healthy; the earlier pane snapshot is stale.
     with _stop_target(agent_dir, reference, initial, initial_observation) as (facts, properties, live, backend, pane):
         launch_id = facts['launch_id']
-        before_child = 'pid' not in facts and facts.get('child_start_claimed') is False
+        before_child = facts.get('pid') is None and facts.get('child_start_claimed') is False
         if (facts.get('auto_recovery') or {}).get('state') in ('checking', 'restarting', 'resuming'):
             update_runtime(agent_dir, launch_id, auto_recovery={**facts['auto_recovery'],
                            'state': 'cancelled', 'reason': 'Automatic reconnect cancelled by explicit stop'})
@@ -2053,7 +2054,7 @@ def kill(root, reference, *, attachment_only=False):
         if observe(properties, current())['live'] in ('alive', 'ending'):
             signal_child(signal.SIGTERM)
             try:
-                wait_for_exit(STOP_GRACE)
+                wait_for_exit(PRE_CHILD_STOP_GRACE if before_child else STOP_GRACE)
             except TimeoutError:
                 signal_child(signal.SIGKILL)
                 wait_for_exit(KILL_GRACE)
@@ -2070,8 +2071,17 @@ def kill(root, reference, *, attachment_only=False):
             elif live != 'dormant':
                 raise RuntimeError(unknown_exit if live == 'unknown' else
                                    f'Native exit not confirmed ({live}); terminal retained')
+            request = storage_records.launch_request(agent_dir, latest)
+            held, environment = request.get('private_file'), request.get('env')
+            if (isinstance(held, dict) and isinstance(held.get('family'), str) and held.get('file') is not None
+                    and isinstance(environment, dict) and environment.get('MV2_AGENT_ID') == agent_dir.name
+                    and environment.get('MV2_LAUNCH_ID') == launch_id):
+                with suppress(ValueError):
+                    run_root = paths.recorded_directory(latest.get('run_directory'))
+                    if environment.get('MV2_RUN_DIR') == str(run_root):
+                        private_files.remove(run_root, held['family'], launch_id, file_identity=held['file'])
             if before_child:
-                wake_id = storage_records.launch_request(agent_dir, latest).get('resume_message_id')
+                wake_id = request.get('resume_message_id')
                 if isinstance(wake_id, str):
                     mailbox.finish_wake(agent_dir, launch_id, wake_id, False, 'Agent stopped before native startup')
             update_runtime(agent_dir, launch_id, state='dormant', status='unknown', dormant_at=now(),
@@ -2090,14 +2100,17 @@ def kill(root, reference, *, attachment_only=False):
         retry = f'mv2 stop {name}' + (' --attachment-only' if attachment_only else '')
         problem = f'{error}. Run {retry} again to finish stopping the agent'
 
-        def leave_running(latest):
+        def record_incomplete_stop(latest):
             if latest.get('state') != 'ending' or latest.get('ending_at') != stop_at or 'exit_code' in latest:
                 return None  # The runner finished or a newer stop took over.
+            changes = {'error': f'Kill incomplete: {problem}'}
+            if before_child:
+                return changes  # Startup input was settled. Keep the Popen fence.
             state = facts.get('state', 'running')
             if state == 'ending':
                 # A retry may start from an earlier incomplete stop.
-                state = 'starting' if latest.get('startup_checked') is False else 'running'
-            changes = {'state': state, 'ending_at': None, 'error': f'Kill incomplete: {problem}'}
+                state = 'starting' if latest.get('pid') is None or latest.get('startup_checked') is False else 'running'
+            changes.update(state=state, ending_at=None)
             if latest.get('deferred_stop_status') in ('idle', 'working'):
                 changes['status'] = latest['deferred_stop_status']
             elif latest.get('status') == 'unknown' and previous_status is not None:
@@ -2106,7 +2119,7 @@ def kill(root, reference, *, attachment_only=False):
 
         with lock(agent_dir / '.launch.lock'):
             current()
-            agents.mutate_runtime(agent_dir, launch_id, leave_running)
+            agents.mutate_runtime(agent_dir, launch_id, record_incomplete_stop)
         raise RuntimeError(problem) from None
     except Exception as error:
         latest = runtime(agent_dir)
