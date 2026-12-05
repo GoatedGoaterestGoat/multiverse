@@ -190,6 +190,12 @@ class ClaudeResumeLaunchTest(TerminalBase):
             self.assertNotIn(token, json.dumps(lifecycle.launch_result(self.root, directory), default=str))
             return path
 
+        def ended():
+            """Its runner is gone. A refused launch is recorded failed while its runner still cleans up, and until
+            the runner exits a new start is refused as a duplicate."""
+            live = lambda: lifecycle.observe(read(directory / 'properties.json'), read(directory / 'runtime.json'))['live']
+            until(lambda: live() in ('stopped', 'dormant'))
+
         with self.subTest('spawn, and two launches at once'):
             agent, directory = self.launch('first', 'do the work')
             other, beside = self.launch('second', '')
@@ -217,7 +223,7 @@ class ClaudeResumeLaunchTest(TerminalBase):
                 os.kill(facts[key], 9)
             self.assertTrue(path.exists())
             until(lambda: subprocess.run(['ps', '-o', 'stat=', '-p', str(facts['pid'])], capture_output=True, text=True).stdout.strip()[:1] in ('', 'Z'))
-            until(lambda: lifecycle.observe(read(directory / 'properties.json'), read(directory / 'runtime.json'))['live'] in ('stopped', 'dormant'))
+            ended()
             (directory / 'seen.json').unlink()
             lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
             until(lambda: (directory / 'seen.json').exists())
@@ -249,6 +255,7 @@ class ClaudeResumeLaunchTest(TerminalBase):
             with self.subTest('delivery checks name the exact launch file'):
                 self.assertIn(str(home / f"{facts['launch_id']}.json"), '\n'.join(lines))
             until(lambda: not (home / f"{facts['launch_id']}.json").exists())
+            ended()
         with self.subTest('a later --settings on the command line'):
             def later(*args):
                 argv, held = keep(*args)
@@ -261,6 +268,7 @@ class ClaudeResumeLaunchTest(TerminalBase):
             facts = until(lambda: (found := read(directory / 'runtime.json')).get('state') == 'failed' and found)
             self.assertIn('is not the one on its command line', facts['error'])
             self.assertTrue(second.exists())
+            ended()
         with self.subTest("another launch's file on the command line"):
             def swapped(*args):
                 argv, held = keep(*args)
@@ -275,6 +283,7 @@ class ClaudeResumeLaunchTest(TerminalBase):
             until(lambda: not (home / f"{facts['launch_id']}.json").exists())
             self.assertTrue(second.exists())
             self.assertFalse((directory / 'seen.json').exists())
+            ended()
         with self.subTest('a launch that fails after the file is written'):
             before = files()
             with patch.object(lifecycle.launch_files, 'write_request', side_effect=OSError('full')), self.assertRaises(RuntimeError):
