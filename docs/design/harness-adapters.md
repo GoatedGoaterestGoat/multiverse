@@ -1730,9 +1730,10 @@ Core learns `MV2_TMUX_SOCKET` only when the terminal exists, after the command i
 built, so `finalize_launch_argv` adds it then. Its longest form is counted in the
 size of the settings.
 
-Other users can read a command line. So when the person's own settings could hold a
-secret, the launch sets `CommandSpec.private_flag`, by the user's decision of
-2026-12-03. `native_settings.PUBLIC` lists the keys known to hold none, so an unknown
+Other users can read a command line. So when the settings could hold a secret, the
+launch sets `CommandSpec.private_flag`, by the user's decisions of 2026-12-03 and
+2026-12-05. That counts the definition's settings and each plugin's, never mv2's own, which
+hold no secret. `native_settings.PUBLIC` lists the keys known to hold none, so an unknown
 key means a file. So does a list item that isn't text, or a site that is more than
 `DOMAIN`, a name or `*.name`, since a user, an `@` or a query can hold a password. Proof and checks use the inline payload. Core then moves it to
 `run/claude-settings/LAUNCH.json`, the runner compares its hash just before Claude

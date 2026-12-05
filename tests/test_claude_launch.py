@@ -574,6 +574,20 @@ class ClaudeLaunchTest(PluginTestCase):
                             self.assertEqual([a for a, b in zip(argv, words) if a != b], [argv[argv.index('--settings') + 1]])
                             self.assertNotIn(token, ' '.join(words))
                             self.assertEqual(Path(words[words.index('--settings') + 1]).read_text(), argv[argv.index('--settings') + 1])
+        for label, settings, private in (
+                ("a plugin's variable", {'env': {'DEMO_TOKEN': token}}, True),
+                ("a plugin's hook, as compaction's", {'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': f'x {token}'}]}]}}, True),
+                ("a plugin's sandbox", {'sandbox': {'enabled': True, 'filesystem': {'denyRead': ['/key']}}}, False)):
+            self.helper('helper', settings=settings)
+            for bridge in (True, False):  # a plain launch takes no plugin's Claude settings
+                with self.subTest(label, bridge=bridge), patch.object(native_settings, 'verdict', return_value=(None, None)):
+                    command = self.run_one(self.configure(inbox_bridge=bridge))
+                    self.assertEqual(command.private_flag, '--settings' if private and bridge else None)
+                    if bridge:  # the proof and the checks read the whole payload before core moves it to the file
+                        payload = json.loads(command.argv[command.argv.index('--settings') + 1])
+                        self.assertTrue(claude_proof._holds(payload, settings))
+                        self.assertIn('helper', command.proved_plugins)
+        self.enable('helper', on=False)
         with self.subTest('a list that mv2 refuses anyway'), self.assertRaises(LaunchRefused):
             self.run_one(self.configure(**native(permissions={'additionalDirectories': [5]})))
         with self.subTest("the settings check's own command line"):
@@ -597,6 +611,7 @@ class ClaudeLaunchTest(PluginTestCase):
             ('nothing', box(), self.workspace, [], secret, False), ('another folder', box('/elsewhere'), self.workspace, [], secret, False),
             ('a folder beside it', box(f'{place}-2'), self.workspace, [], secret, False),
             ('no secret, so no file', box(str(run)), self.workspace, [], {}, False), ('no sandbox', {'hooks': {'PreCompact': []}}, run, [], secret, False),
+            ("the plugin's own secret", box(str(run), env={'TOKEN': 'sk'}), self.workspace, [], {}, True),
             ('the workspace', box(), self.work, [], secret, True), ('the folder itself', box(str(place)), self.workspace, [], secret, True),
             ('a folder above', box(str(run)), self.workspace, [], secret, True), ('one file in it', box(f'{place}/x'), self.workspace, [], secret, True),
             ('two slashes', box(f'/{run}'), self.workspace, [], secret, True), ('a pattern', box(f'{self.work}/private-*/x'), self.workspace, [], secret, True),

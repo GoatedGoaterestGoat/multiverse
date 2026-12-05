@@ -1785,7 +1785,9 @@ class ClaudeAdapter(ConfiguredAdapter):
             # The note itself is the resume's notice (`resume_notice`), which core shows and keeps with the launch.
             command = self._reserve_session(command, session.native_id) or command
         argv = self._with_definition(command.argv, context, found.arguments, bridge, found.model)
-        private = native_settings.may_hold_secret(found.settings)
+        # Whoever set them: the definition's settings and each plugin's. mv2's own hold no secret.
+        private = any(native_settings.may_hold_secret(settings) for settings in (
+            found.settings, *(offer.claude_settings for offer in plan.offers.values())))
         own = [argv[0]]
         if bridge:
             own += ['--plugin-dir', str(MOD), '--messaging-socket-path', socket]
