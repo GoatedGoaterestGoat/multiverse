@@ -961,6 +961,16 @@ def main():
             check_stop()
             if selected.get('private_file'):
                 held = private_files.check(selected['private_file'], env['MV2_RUN_DIR'], launch.name, selected['argv'])
+            if process is None:
+                # A retry already holds the launch lock and has claimed its first child.
+                with lock(agent_dir / '.launch.lock', create_parent=False):
+                    current = runtime(agent_dir)
+                    if (current.get('launch_id') != launch.name or current.get('ending_at')
+                            or current.get('child_start_claimed') is True):
+                        raise SystemExit(0)
+                    if current.get('child_start_claimed') is False:
+                        update_runtime(agent_dir, launch.name, child_start_claimed=True)
+            check_stop()
             process = subprocess.Popen(selected['argv'], env=env, stdin=None)
             child_started = process_started(process.pid)
             try:

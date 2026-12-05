@@ -100,6 +100,8 @@ drops mv2's messaging socket on that restart.
 
 The runner waits for its child in bounded intervals so it can handle a terminal hangup even when a helper thread receives the signal. A hangup or termination signal records a stop request; registration, startup and child-wait checkpoints act on it outside subprocess's locks. Repeated signals cannot interrupt cleanup. The shutdown path closes the runner's helpers and terminates its own child; shared native services stay running.
 
+Before starting the first native child, the runner claims that step under the launch lock. A stop that gets the lock first can close the owned runner and prevent the child from starting. After the runner claims the step, stop waits for a child PID and verifies its ownership before signaling it.
+
 Adapters only describe a launch. They return a `CommandSpec` and never touch tmux or runtime files. Core validates socket lengths before asking the adapter, but creates the run directory and performs terminal recovery only after the adapter accepts the launch. Core owns processes, tmux, records and locks. The tmux creation reply binds pane operations to its server PID and start time, separately from the OS proof needed to signal that server. Each bound command checks that identity in the same tmux command group before acting; a replacement server cannot inherit the pane merely by reusing its number. A new spawn refused before native preparation releases its name. Once native preparation begins, a failed launch keeps its record with the error, so `mv2 resume` can retry.
 
 A selected command may describe one startup retry. The runner considers it
