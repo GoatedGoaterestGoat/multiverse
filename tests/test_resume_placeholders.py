@@ -6,11 +6,11 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from unittest.mock import patch
-from multiverse import harnesses
+from multiverse import display, harnesses
 from multiverse.harnesses.types import Capability, NativeResult
-from multiverse.runtime import lifecycle
+from multiverse.runtime import attachments, lifecycle
 from multiverse.terminal import recovery
-from multiverse.store import read, uid, write
+from multiverse.store import lock, read, uid, write
 from multiverse.tools import deliver, send
 from multiverse.universe import mailbox
 from test_multiverse import TerminalBase, until
@@ -58,6 +58,101 @@ class ResumePlaceholderTest(TerminalBase):
                 self.assertEqual(resumed['task'], 'ORIGINAL')
                 self.assertEqual(read(self.root / 'state' / 'agents' / first['id'] / 'properties.json')['task'],
                                  'ORIGINAL')
+
+    def test_explicit_resume_settles_only_unsubmitted_input_for_the_ended_launch(self):
+        """A dead runner can leave startup messages waiting forever, including across an upgrade."""
+        _, launched = self.recorder()
+        for writer in ('current', 'main'):
+            with self.subTest(writer=writer):
+                first, _, _ = launched(name='retired-' + writer, harness='recorder')
+                directory = self.root / 'state' / 'agents' / first['id']
+                old = first['runtime']['launch_id']
+                target = first['native_session_id']
+                upgrade = mailbox.append_message(directory, 'framed text', {}, delivery='follow-up',
+                                                 target_session=target, inbox_only_text='original text')
+                pending = [upgrade]
+                ordinary = None
+                if writer == 'current':
+                    ordinary = mailbox.append_message(directory, 'unsent', {}, delivery='steer', target_session=target)
+                    pending.append(ordinary)
+                for msg in pending:
+                    # The deferral fields are the same as main's native delivery writer.
+                    mailbox.update_message(directory, msg['id'], submission_state='pending', deferred_launch_id=old,
+                                           delivery_method='native', target_session=target, restart_on_delivery=True)
+                untouched = {}
+                for state, launch in (('accepted', old), ('submitting', old), ('unknown', old), ('pending', uid())):
+                    msg = mailbox.append_message(directory, state, {}, delivery='steer', target_session=target)
+                    mailbox.update_message(directory, msg['id'], submission_state=state, deferred_launch_id=launch,
+                                           attempts=[{'state': state, 'launch_id': launch}])
+                    untouched[msg['id']] = mailbox.message_record(directory, msg['id'])
+                ledger = directory / 'inbox-state.json'
+                before = ledger.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'liveness is unknown'):
+                    launched(resume=first['id'])
+                self.assertEqual(ledger.read_bytes(), before)
+                # An outside close of the pane does not go through mv2 stop.
+                self.backend.run('kill-pane', '-t', first['runtime']['tmux']['pane'])
+                attachments.wait(directory, old, lifecycle.TEARDOWN_TIMEOUT)
+                if writer == 'main':
+                    facts = read(directory / 'runtime.json')
+                    facts.pop('child_start_claimed', None)
+                    write(directory / 'runtime.json', facts)
+
+                def publish(path, value):
+                    if path == directory / 'runtime.json':
+                        self.assertEqual(mailbox.message_record(directory, upgrade['id'])[1]['submission_state'], 'failed')
+                        with self.assertRaises(BlockingIOError), lock(directory / '.launch.lock', blocking=False):
+                            pass
+                    write(path, value)
+
+                with patch.object(lifecycle, 'write', side_effect=publish):
+                    resumed, _, _ = launched(resume=first['id'])
+                self.assertNotEqual(resumed['runtime']['launch_id'], old)
+                self.assertEqual({msg: mailbox.message_record(directory, msg) for msg in untouched}, untouched)
+                _, fallback = mailbox.message_record(directory, upgrade['id'])
+                self.assertEqual(fallback['submission_state'], 'failed')
+                self.assertTrue(fallback.get('inbox_fallback_at'))
+                self.assertIn('Previous launch ended', fallback['last_receipt']['reason'])
+                notices = '\n'.join(resumed['notices'])
+                self.assertIn(notices, display.outcome(resumed, 'Resumed', 'did not resume'))
+                expected = {upgrade['id']: 'original text'}
+                if ordinary:
+                    _, failed = mailbox.message_record(directory, ordinary['id'])
+                    self.assertEqual(failed['submission_state'], 'failed')
+                    self.assertNotIn('dismissed_at', failed)
+                    self.assertIn('2 saved messages were not submitted', notices)
+                    self.assertIn("2 were left unread in retired-current's inbox", notices)
+                    self.assertIn('1 is eligible for retry', notices)
+                    self.assertIn('mv2 deliver retired-current --retry', notices)
+                    expected[ordinary['id']] = 'unsent'
+                else:
+                    self.assertIn('1 saved message was not submitted', notices)
+                    self.assertIn("1 was left unread in retired-main's inbox", notices)
+                    self.assertNotIn('--retry', notices)
+                unread = {message['id']: message['text'] for message in mailbox.inbox(directory, peek=True)['messages']}
+                self.assertEqual(unread, expected)
+
+    def test_start_fresh_does_not_suggest_retrying_input_for_the_retired_conversation(self):
+        """Input stranded by an outside pane kill must never be suggested for retry into a fresh conversation."""
+        adapter, launched = self.recorder()
+        first, _, _ = launched(name='fresh', harness='recorder')
+        directory = self.root / 'state' / 'agents' / first['id']
+        old = first['runtime']['launch_id']
+        target = first['native_session_id']
+        message = mailbox.append_message(directory, 'waiting on startup', {}, delivery='steer', target_session=target)
+        mailbox.update_message(directory, message['id'], submission_state='pending', deferred_launch_id=old)
+        self.backend.run('kill-pane', '-t', first['runtime']['tmux']['pane'])
+        attachments.wait(directory, old, lifecycle.TEARDOWN_TIMEOUT)
+
+        absent = NativeResult('ok', value={'present': False, 'store_read': True})
+        with patch.object(adapter, 'session_home', side_effect=lambda env: env.get('HOME')), \
+                patch.object(adapter, 'session_storage_evidence', return_value=absent):
+            resumed, _, _ = launched(resume=first['id'], start_fresh=True)
+        self.assertNotEqual(resumed['native_session_id'], target)
+        self.assertEqual(mailbox.message_record(directory, message['id'])[1]['submission_state'], 'failed')
+        outcome = display.outcome(resumed, 'Resumed', 'did not resume')
+        self.assertIn('1 saved message was not submitted', outcome)
+        self.assertNotIn('--retry', outcome)
 
     def wake_socket_case(self, case):
         """One case of SOCKET_CASES: a wake must survive a swept legacy default without silently moving a

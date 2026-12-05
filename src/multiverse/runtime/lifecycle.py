@@ -856,14 +856,28 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                     write(agent_dir / "properties.json", properties)
                 _event(agent_dir, "agent.created", None, {"harness": harness, "model": model}, properties)
             if resume and not _recovery and resume_message_id is None:
-                # Settle before replacing the old runtime, so an interrupted resume
-                # cannot lose the switch fence while leaving its input unaccounted for.
+                # Settle unsent input before replacing the old runtime, so an
+                # interrupted resume cannot lose the fence that accounts for it.
                 from .navigation import end_waiting
                 reason = ('Conversation switch ended before delivery; run mv2 deliver '
                           + properties['name'] + ' --retry')
                 waiting = end_waiting(agent_dir, reason)
                 if waiting:
                     notices.append(f'{waiting} saved {"message was" if waiting == 1 else "messages were"} not submitted. {reason}.')
+                if resume_prompt is None:
+                    settled = mailbox.end_startup_messages(agent_dir, previous.get('launch_id'),
+                                                          'Previous launch ended before startup delivery')
+                    if failed := settled['failed_startup_messages']:
+                        name = properties['name']
+                        notice = (f'{failed} saved {"message was" if failed == 1 else "messages were"} '
+                                  'not submitted before the previous launch ended.')
+                        if waiting := settled.get('startup_messages_in_inbox'):
+                            notice += f" {waiting} {'was' if waiting == 1 else 'were'} left unread in {name}'s inbox."
+                        if not start_fresh and (retryable := settled['retryable_startup_messages']):
+                            notice += (f' {retryable} {"is" if retryable == 1 else "are"} eligible for retry. '
+                                       f'When messaging is available, run mv2 deliver {quote(name)} --retry '
+                                       'while the messages are unread.')
+                        notices.append(notice)
             with lock(agent_dir / '.runtime.lock', create_parent=False):
                 latest = agents.runtime(agent_dir)
                 initial = {**previous, **{key: latest.get(key) for key in _ORDERED_RUNTIME_FIELDS}}

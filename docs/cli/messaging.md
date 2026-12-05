@@ -167,6 +167,11 @@ copies in the inbox.
 `mv2 deliver NAME --check` gives the same inbox or dismiss advice for a
 recorded failure when the stopped agent's harness cannot wake it.
 
+An explicit resume settles messages that were still waiting for an ended launch
+to start. Its notice says how many went undelivered and how many are waiting in
+the inbox or eligible for retry. A message already submitted or with uncertain
+delivery keeps its recorded state.
+
 Older definite refusals receive the same classification when list, inspect and
 doctor count failures; reading does not rewrite the ledger. If `deliver --retry`
 finalizes earlier refusals, it says how many and does not resend them. After an
