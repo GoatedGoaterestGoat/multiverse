@@ -280,7 +280,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         read as single-letter bindings (s stop, q quit, m message, n new agent), and a draft survives a refresh;
         fragile because a terminal delivers a burst in one read before focus moves, and a dropped / silently corrupts a
         message."""
-        self.backend.scopes[self.review]["name"] = "Testing queue"
+        # Every query below that ends with Enter matches it: one that matched nothing would hide the list it focuses.
+        self.backend.scopes[self.review]["name"] = "Testing queue names"
         async with self.app.run_test(size=(120, 32)) as pilot:
             await self.settle(pilot)
             search = self.app.query_one("#filter", Input)
@@ -304,7 +305,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                             self.buffered(read)
                             await self.settle(pilot)
                         self.assertEqual(search.value, query)
-                        self.assertIs(self.app.focused, self.app.query_one(focused))
+                        await self.until(pilot, lambda: self.app.focused is self.app.query_one(focused),
+                                         f"focus on {focused}")  # Enter moves it back a step after the keys
                         self.assertEqual(len(self.app.screen_stack), 1)
                         self.assertIsNone(self.app.draft)
                 with self.subTest("paced keys reopening the search"):
