@@ -325,11 +325,12 @@ class RunnerTest(unittest.TestCase):
         self.assertIn(f"{guarded / 'cache.json'} in test_writes.Writes.test_swallowed", result.stdout)
         self.assertFalse((guarded / "cache.json").exists())
 
-    def test_no_credential_or_other_checkouts_mv2_reaches_a_module_test_or_child_process(self):
+    def test_a_test_and_its_children_get_no_credential_nor_another_mv2_and_run_at_low_priority(self):
         """Before it imports or starts anything, the runner drops every variable that may hold a credential (tokens,
         secrets, keys, passwords, auth sockets, askpass helpers) and points MV2_CLI and MV2_PYTHON at the mv2 under
-        test, not the running agent's; otherwise a failing assertion that prints an environment leaks a token, and a
-        worktree's tests run the live checkout's mv2, and nothing shows either."""
+        test, not the running agent's, and runs every test and child at low priority; otherwise a failing assertion
+        that prints an environment leaks a token, a worktree's tests run the live checkout's mv2, and a full run
+        slows the person's own work, and nothing shows any of them."""
         planted = {"FAKE_SERVICE_TOKEN": "planted-token-value", "GITHUB_PERSONAL_ACCESS_TOKEN": "planted-gh-value",
                    "DEPLOY_KEY": "planted-key", "NPM_AUTH": "planted-auth", "MYSQL_PWD": "planted-pwd",
                    "GIT_ASKPASS": "/planted/askpass", "VSCODE_GIT_ASKPASS_MAIN": "/planted/vscode-askpass",
@@ -365,6 +366,10 @@ class RunnerTest(unittest.TestCase):
                     # As written: the same interpreter may be named through "..", as plain unittest from tests/ does.
                     self.assertEqual([os.path.normpath(path) for path in json.loads(mv2.stdout)],
                                      {[own["MV2_CLI"], own["MV2_PYTHON"]]!r})
+                    nice = subprocess.run([sys.executable, "-c",
+                                           "import os; print(os.getpriority(os.PRIO_PROCESS, 0))"],
+                                          capture_output=True, text=True, check=True)
+                    self.assertGreaterEqual(min(os.getpriority(os.PRIO_PROCESS, 0), int(nice.stdout)), 10)
             """)
         result = subprocess.run(self.command("-v", "test_secrets"), env={**os.environ, **planted, **kept, **elsewhere},
                                 text=True,
