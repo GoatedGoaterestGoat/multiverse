@@ -20,7 +20,7 @@ from .. import display, harnesses, source, universe
 from ..errors import WakeNeedsInbox
 from ..harnesses import launch_config
 from ..harnesses.types import LaunchBootstrap, LaunchCheck, LaunchContext, SessionHandle, NativeResult, BridgeUnavailable, LaunchRefused, ModelCheck, RestartRequired
-from ..store import exists_replaced, retry_missing, existing_lock, lock, missing_records, now, read, uid, write
+from ..store import exists_replaced, retry_missing, existing_lock, fast_test_timings, lock, missing_records, now, read, uid, write
 from ..terminal.tmux import ChildInspectionTimeout, Tmux, observe, observation_key, owned, status_setup
 from ..universe import agents, blocked, catalog, focus, mailbox, records, storage as storage_records
 from ..universe.agents import check_available_name, directory, runtime, update_runtime
@@ -910,13 +910,15 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                     command = plain_fallback(command, BridgeUnavailable(f'Native relay directory unavailable: {error}'))
                     shared_endpoint = None
             runner = Path(__file__).with_name("runner.py")
+            runner_argv = [sys.executable, str(runner), str(launch)]
+            if fast_test_timings():
+                runner_argv.append('--fast-test-timings')
             progress.mark('creating terminal')
             if _recovery:
                 backend = Tmux(_recovery['terminal']['socket'])
-                terminal = backend.respawn(properties, previous, workdir, [sys.executable, str(runner), str(launch)])
+                terminal = backend.respawn(properties, previous, workdir, runner_argv)
             else:
-                terminal = backend.create(f'mv2-{properties["id"][:8]}-{launch_id[:8]}', workdir,
-                                          [sys.executable, str(runner), str(launch)])
+                terminal = backend.create(f'mv2-{properties["id"][:8]}-{launch_id[:8]}', workdir, runner_argv)
             backend = Tmux(terminal["socket"], identity=terminal.get("server_identity"))
             progress.mark('tagging terminal')
             backend.tag(terminal["pane"], properties, launch_id)

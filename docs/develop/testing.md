@@ -22,6 +22,8 @@ This page explains how to run mv2's tests, what each kind needs, and which fixtu
 
 The live tests start a real Codex, Claude or Pi session. They are slow and check nothing new unless that program or its adapter changed, so they run only with `--live` (`MV2_LIVE_TESTS=1` for plain `unittest`): run `tests/run.py --live` with their modules on each version check of the program, and when a change touches its adapter, the launch code or delivery. They depend on the installed versions and on timing, and can fail on a machine for reasons unrelated to your change. Before blaming a change, run the same module on `main` in another worktree and compare. One test runs the real `claude` in every run where it is installed: `test_claude_bridge`'s check that the bundled Claude plugins pass `claude plugin validate` and `claude plugin test`. It starts no session, and it is the only check before live agents fail to register.
 
+Tests run with short waits: `tests/run.py` and `isolate()` set `MV2_TEST_TIMINGS=fast`, which test subprocesses normally inherit. Core passes the launching caller's choice to the pane runner. Missing records still get the same bounded retry attempts, with no sleeps between them, and pane runners use a 0.2-second startup check instead of 2 seconds. The longer wait for a pending startup observation still applies. A test that checks either window can set `MV2_TEST_TIMINGS=real` in `setUp` before `isolate()`, or just around the operation it checks. A whole run can set it in the environment, as the nightly module-alone job does.
+
 ### On a shared machine
 
 Many agents share one machine with the person, so every run takes from everyone's work.
@@ -109,7 +111,7 @@ Live native tests use local scripted providers and isolated homes. They need no 
 `.github/workflows/tests.yml` runs on Ubuntu 24.04 with tmux 3.4 and Node 22. Codex, Claude and Pi aren't installed there, so their live tests skip.
 
 - **suite** runs `tests/run.py -j "$(nproc)"`, on every core, on Python 3.11, the oldest version mv2 supports, on 3.13 and on 3.14, for pull requests, for pushes to `main` and `ci/*` branches, and on demand from the Actions tab. Each takes about five minutes. The nightly run doesn't repeat it: the push to `main` already ran it for the same commit.
-- **each module alone** runs nightly when `main` has changed since the last nightly run, and on demand from the Actions tab: every module `tests/run.py --list` prints, by itself with plain `unittest`, each in its own process with its own tmux and run folders, as many at once as the runner has cores. A module can pass beside the others and fail alone, when nothing else imports or sets up what it relies on. It takes about six minutes.
+- **each module alone** runs nightly when `main` has changed since the last nightly run, and on demand from the Actions tab: every module `tests/run.py --list` prints, by itself with plain `unittest`, each in its own process with its own tmux and run folders, as many at once as the runner has cores. A module can pass beside the others and fail alone, when nothing else imports or sets up what it relies on. It runs with the real retry and startup waits (`MV2_TEST_TIMINGS=real`), so a test that only passes with the short ones shows here. It takes about six minutes.
 
 The plugin submodules are private and aren't fetched, so CI runs mv2's own tests only: not the GOAT and remote-control plugins' own tests, and not a submodule pin bump. Run `tests/run.py test_plugin_checkouts` locally, with the submodules checked out, before bumping a pin.
 

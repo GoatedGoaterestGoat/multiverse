@@ -357,12 +357,13 @@ class RunnerTest(unittest.TestCase):
         self.assertIn(f"{guarded / 'cache.json'} in test_writes.Writes.test_swallowed", result.stdout)
         self.assertFalse((guarded / "cache.json").exists())
 
-    def test_a_test_and_its_children_get_no_credential_nor_another_mv2_and_run_at_low_priority(self):
+    def test_a_test_and_its_children_get_no_credential_nor_another_mv2_but_short_waits_and_low_priority(self):
         """Before it imports or starts anything, the runner drops every variable that may hold a credential (tokens,
         secrets, keys, passwords, auth sockets, askpass helpers) and points MV2_CLI and MV2_PYTHON at the mv2 under
-        test, not the running agent's, and runs every test and child at low priority; otherwise a failing assertion
-        that prints an environment leaks a token, a worktree's tests run the live checkout's mv2, and a full run
-        slows the person's own work, and nothing shows any of them."""
+        test, not the running agent's, and runs every test and child at low priority with short waits; otherwise a
+        failing assertion that prints an environment leaks a token, a worktree's tests run the live checkout's mv2,
+        and a full run slows the person's own work or waits out the real retry and startup windows, and nothing
+        shows any of them."""
         planted = {"FAKE_SERVICE_TOKEN": "planted-token-value", "GITHUB_PERSONAL_ACCESS_TOKEN": "planted-gh-value",
                    "DEPLOY_KEY": "planted-key", "NPM_AUTH": "planted-auth", "MYSQL_PWD": "planted-pwd",
                    "GIT_ASKPASS": "/planted/askpass", "VSCODE_GIT_ASKPASS_MAIN": "/planted/vscode-askpass",
@@ -402,12 +403,21 @@ class RunnerTest(unittest.TestCase):
                                            "import os; print(os.getpriority(os.PRIO_PROCESS, 0))"],
                                           capture_output=True, text=True, check=True)
                     self.assertGreaterEqual(min(os.getpriority(os.PRIO_PROCESS, 0), int(nice.stdout)), 10)
+                    timings = subprocess.run([sys.executable, "-c", "import os; print(os.environ['MV2_TEST_TIMINGS'])"],
+                                             capture_output=True, text=True, check=True)
+                    self.assertEqual([os.environ.get("MV2_TEST_TIMINGS"), timings.stdout.strip()], ["fast", "fast"])
+            class Isolated(unittest.TestCase):
+                def test_short_waits_after_isolate(self):
+                    from isolation import isolate
+                    isolate(self)
+                    self.assertEqual(os.environ.get("MV2_TEST_TIMINGS"), "fast")
             """)
-        result = subprocess.run(self.command("-v", "test_secrets"), env={**os.environ, **planted, **kept, **elsewhere},
-                                text=True,
-                                capture_output=True, timeout=120)
+        environment = {**os.environ, **planted, **kept, **elsewhere}
+        environment.pop("MV2_TEST_TIMINGS", None)  # as an agent's shell has it: the runner chooses
+        result = subprocess.run(self.command("-v", "test_secrets"), env=environment, text=True, capture_output=True,
+                                timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Ran 1 tests", result.stdout)
+        self.assertIn("Ran 2 tests", result.stdout)
         for value in planted.values():
             self.assertNotIn(value, result.stdout + result.stderr)
 
