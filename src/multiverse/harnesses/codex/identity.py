@@ -68,31 +68,67 @@ def _session_storage_keys(selected):
     return tuple(dict.fromkeys([*POLICY.storage_env, *selected]))
 
 
+def _foreign_storage(environment, selected):
+    return {key: environment[key] for key in _session_storage_keys(selected)
+            if key not in POLICY.storage_env and environment.get(key) is not None}
+
+
+def bridge_tool_keys(environment, selected=None):
+    """Required keys for read-only checks given core's effective storage values."""
+    own = {'CODEX_HOME', 'CODEX_SQLITE_HOME'} if environment.get('CODEX_SQLITE_HOME') else {'CODEX_HOME'}
+    return STABLE | own | _foreign_storage(environment, selected).keys()
+
+
 def tool_environment(context):
     # Core resolves these paths once for the agent; never derive them from a
     # parent's ambient identity or duplicate core's CLI/interpreter discovery.
     env = {key: value for key, value in context.agent_environment.items() if key in STABLE}
     # Even an incomplete caller-supplied context must not look like an operator.
     env['MV2_IDENTITY_MODE'] = POLICY.mode
-    env.update({key: context.environment[key] for key in _session_storage_keys(context.storage_keys)
-                if key not in POLICY.storage_env and key in context.environment})
+    env.update(_foreign_storage(context.environment, context.storage_keys))
     env.update(storage_environment(context))
     return env
 
 
+def exclude_tool_environment(policy, extra):
+    """Keep the person's filter representation while scrubbing inherited markers."""
+    from ..types import LaunchRefused
+    from .launch_flags import policy_lists
+    policy_lists(policy)
+    if 'filters' not in policy:
+        return {**policy, 'exclude': list(dict.fromkeys([*policy.get('exclude', []), *extra]))}
+    filters = dict(policy['filters'])
+    folded = {key.lower(): value for key, value in filters.items()}
+    for key in extra:
+        if folded.get(key.lower()) == 'include':
+            if key in policy.get('set', {}):
+                continue  # The exact generated set replaces this inherited value.
+            if not key.endswith('*'):
+                raise LaunchRefused(f'Codex shell_environment_policy.filters includes reserved inherited variable {key}.')
+            # Consecutive stars match the same names and leave the user's
+            # independent post-set include pattern intact.
+            while key.lower() in folded and folded[key.lower()] == 'include':
+                key += '*'
+        if key.lower() not in folded:
+            filters[key] = 'exclude'
+            folded[key.lower()] = 'exclude'
+    return {**policy, 'filters': filters}
+
+
 def session_environment(config, stable, storage_keys=None):
-    """Native/user defaults cannot put launch identity back into shared tools."""
-    policy = config.setdefault('shell_environment_policy', {})
-    if not isinstance(policy, dict) or not isinstance(policy.get('set', {}), dict):
-        raise ValueError('Native shell_environment_policy and set must be objects')
-    excludes = policy.get('exclude') or []
-    if not isinstance(excludes, list) or any(not isinstance(key, str) for key in excludes):
-        raise ValueError('Native shell environment exclusions must be an array of strings')
-    values = dict(policy.get('set') or {})
+    """Native defaults cannot put launch identity back into shared tools."""
+    from ..types import LaunchRefused
+    from .launch_flags import prove_tool_identity
+    policy = config.get('shell_environment_policy', {})
+    try:
+        prove_tool_identity(policy, stable, restored=True)
+    except LaunchRefused as error:
+        raise ValueError(str(error)) from None
+    values = dict(policy.get('set', {}))
     storage = _session_storage_keys(storage_keys)
     for key in (*VOLATILE, *STABLE, *storage, 'CODEX_THREAD_ID'):
         values.pop(key, None)
     values.update(stable)
-    policy['set'] = values
-    policy['exclude'] = list(dict.fromkeys([*excludes, 'MV2_*', *storage]))
+    config['shell_environment_policy'] = exclude_tool_environment({**policy, 'set': values},
+                                                                  ('MV2_*', *storage))
     return config

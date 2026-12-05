@@ -2,14 +2,15 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 from unittest.mock import patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multiverse import harnesses
-from multiverse.harnesses.types import LaunchContext, SessionHandle
-from multiverse.plugins import loader
+from multiverse.harnesses.types import LaunchContext, LaunchRefused, SessionHandle
+from multiverse.plugins import loader, trust
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.store import read, write
 
@@ -37,7 +38,7 @@ class PluginLaunchTest(PluginTestCase):
             {"extension": "pi/tools.ts"}, {"extension": "pi/bridged.ts", "needs_bridge": True}]}})
         self.write_plugin("guard", {"module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"],
                                     "harnesses": {"claude": [{"dir": "claude", "min_version": "2.1.290"}]}},
-                          {"plugin.py": GUARD})
+                          {"plugin.py": GUARD, "claude/commands/hello.md": "Say hello."})  # a Claude folder that exists
         # The base template's compaction.json turns the bundled compaction plugin on; these tests are about
         # typeahead, guard and pi-tools.
         self.enable("compaction", on=False)
@@ -85,10 +86,10 @@ class PluginLaunchTest(PluginTestCase):
             command = harnesses.load(self.root, "claude").spawn(LaunchContext("spawn", values))
         return command, probe
 
-    def test_discovery_failure_and_bad_environment_never_stop_a_launch(self):
-        """Claude and Pi launches, bridge on or off, still start when plugin discovery raises, and a plugin's
-        unusable environment leaves only it out; a break goes unnoticed because suites run with healthy plugins, and
-        when it breaks no agent can start."""
+    def test_a_discovery_failure_never_stops_a_launch_and_a_bad_environment_does(self):
+        """Claude and Pi launches, bridge on or off, still start, and say so, when plugin discovery raises, and a
+        plugin's unusable environment refuses the launch; a break goes unnoticed because suites run with healthy
+        plugins, and when it breaks no agent can start, or one starts without its plugins and nothing says so."""
         self.enable("guard")
         self.enable("pi-tools")
         with patch.object(loader, "active", side_effect=RuntimeError("discovery failed")):
@@ -97,6 +98,7 @@ class PluginLaunchTest(PluginTestCase):
                     command, _ = self.launch(bridge=bridge)
                     self.assertEqual(command.plugins["error"],
                                      "plugins were left out of this launch: RuntimeError: discovery failed")
+                    self.assertEqual(command.plugins["problems"], [command.plugins["error"]])
                     self.assertEqual(command.argv.count("--plugin-dir"), 1 if bridge else 0)
                 with self.subTest("pi", bridge=bridge):
                     self.bridge(bridge)
@@ -109,9 +111,26 @@ class PluginLaunchTest(PluginTestCase):
                              "def register(mv): mv.launch.contribute('pi', lambda info: api.Contribution("
                              "environment={'NUL_VALUE': 'a\\x00b'}))\n"})
             self.enable("nul")
-            command = self.spawn()
-            self.assertNotIn("NUL_VALUE", command.environment)
-            self.assertEqual(command.plugins["plugins"]["nul"]["state"], "skipped")
+            with self.assertRaisesRegex(LaunchRefused, "Plugin nul .*environment variable 'NUL_VALUE'"):
+                self.spawn()
+
+    def test_a_trusted_copy_that_is_gone_refuses_spawn_resume_and_wake(self):
+        """Every launch asks the planner, a wake too, while another copy of the plugin is there to be used instead; a
+        break starts agents without what the person trusted, and only in one kind of launch."""
+        name, entry = "wall", {"permissions": ["harness.pi"], "harnesses": {"pi": [{"extension": "pi/wall.ts"}]}}
+        folder = self.write_plugin(name, entry, {"pi/wall.ts": "// own"}, where=self.root / "plugins")
+        self.write_plugin(name, entry, {"pi/wall.ts": "// stand-in"}, where=self.home / ".multiverse" / "plugins")
+        trust.trust(folder)
+        self.enable(name)
+        launches = {"spawn": self.spawn, "resume": self.resume, "wake": lambda: self.resume("wake up")}
+        for label, launch in launches.items():
+            with self.subTest(label, copy="there"):
+                self.assertIn("wall.ts", " ".join(launch().argv))
+        shutil.rmtree(folder)
+        for label, launch in launches.items():
+            with self.subTest(label, copy="gone"), self.assertRaisesRegex(LaunchRefused, f"wall.*{folder}, is gone"):
+                loader.reset()
+                launch()
 
     def test_pi_plugin_extensions_go_before_the_prompt(self):
         """Pi plugin --extension flags go before -- on spawn, resume and wake, and no plugin leaves argv unchanged;
@@ -128,6 +147,14 @@ class PluginLaunchTest(PluginTestCase):
                 self.enable("pi-tools", on=False)
                 self.assertEqual(self.spawn().argv, command.argv)
                 self.assertEqual(command.plugins, {"plugins": {}, "status_items": []})
+                # Claude's typeahead is on only by default; one a person turned on is noted.
+                self.enable("guard")
+                loader.reset()
+                self.assertEqual(self.spawn().plugins["plugins"], {"guard": {
+                    "version": "0.1.0", "state": "skipped", "informational": True,
+                    "reason": "it adds only to claude launches"}})
+                self.enable("guard", False)
+                loader.reset()
                 self.assertNotEqual(with_plugin.argv, command.argv)
         self.enable("pi-tools")
         with self.subTest("plain and bridged spawns"):
@@ -159,10 +186,10 @@ class PluginLaunchTest(PluginTestCase):
                         self.assertEqual(command.argv[command.argv.index("--") + 1:], (prompt,))
 
     def test_plain_claude_launches_load_no_plugin_directory_and_probe_no_version(self):
-        """Bridged Claude launches get plugin dirs and settings merged beside mv2's own, and the plugin's problem and
-        mode recorded as the plugin's, never in the harness's own mode, while plain launches get none of theirs (only
-        mv2's own grant of the agent's folder) and never probe the version; fragile because plain is the fallback for
-        Claudes that cannot take these flags and is rarely exercised."""
+        """Bridged Claude launches get plugin dirs and settings merged beside mv2's own, and a plugin's own problem
+        refuses them, while plain launches get none of theirs (only mv2's own grant of the agent's folder) and never
+        probe the version; fragile because plain is the fallback for Claudes that cannot take these flags and is
+        rarely exercised."""
         self.enable("guard")
         with self.subTest("bridged"):
             command, _ = self.launch()
@@ -177,12 +204,10 @@ class PluginLaunchTest(PluginTestCase):
             self.assertEqual(command.environment["MV2_GUARD"], "1")
             self.assertEqual(command.environment["CLAUDE_CODE_ENABLE_FUNCTION_HOOKS"], "1")
             self.assertEqual(command.native_mode["mode"], "bridge")
-        with self.subTest("a plugin's problem and mode are the plugin's, never the harness's"):
-            command, _ = self.launch(version=(2, 1, 292))
-            self.assertEqual((command.native_mode["mode"], command.native_mode["fallback_reason"]), ("bridge", None))
-            entry = command.plugins["plugins"]["guard"]
-            self.assertEqual((entry["problem"], entry["mode"]), ("Launched without guard: Claude too old", "without guard"))
-            self.assertEqual(command.plugins["modes"], [{"plugin": "guard", "mode": "without guard"}])
+        with self.subTest("a plugin that can't do its job refuses the launch, in its words"):
+            with self.assertRaisesRegex(LaunchRefused,
+                                        "Plugin guard .*: Launched without guard: Claude too old. Fix it"):
+                self.launch(version=(2, 1, 292))
         with self.subTest("plain"):
             command, probe = self.launch(bridge=False)
             probe.assert_not_called()
@@ -225,7 +250,6 @@ class PluginLaunchTest(PluginTestCase):
             ),
         })
         self.enable("agy-pack")
-        self.enable("agy-spoof")
         common = str((self.plugins_dir / "agy-pack" / "agy" / "common").resolve())
         bridged = str((self.plugins_dir / "agy-pack" / "agy" / "bridged").resolve())
         launch_dir = self.agent_dir / "launches" / "l1"
@@ -259,8 +283,10 @@ class PluginLaunchTest(PluginTestCase):
         self.assertLess(plain.argv.index(common), len(plain.argv) - 1)
         self.assertEqual(plain.environment["MV2_AGY_PACK"], "1")
         self.assertEqual(plain.environment["MV2_AGY_PACK_BRIDGE"], "0")
-        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", plain.environment)
-        self.assertEqual(plain.plugins["plugins"]["agy-spoof"]["state"], "skipped")
+        self.enable("agy-spoof")
+        with self.assertRaisesRegex(LaunchRefused, "Plugin agy-spoof .*'ANTIGRAVITY_CSRF_TOKEN'"):
+            spawn_agy(False)
+        self.enable("agy-spoof", False)
         self.assertEqual(plain.plugins["plugins"]["agy-pack"]["unfit"],
                          ["needs mv2's bridge, which this launch does not use"])
 
@@ -276,21 +302,40 @@ class PluginLaunchTest(PluginTestCase):
         self.assertNotIn(common, older_bridged.argv)
         self.assertIn(bridged, older_bridged.argv)
 
-        auto_fallback = spawn_agy(None, version=(1, 4, 0))
-        self.assertEqual(auto_fallback.native_mode["mode"], "plain")
-        self.assertNotIn(bridged, auto_fallback.argv)
-        self.assertNotIn("MV2_AGY_PACK_BRIDGE", auto_fallback.environment)
-
-        # Corrupt personal settings auto-fallback turns the launch plain before plugin planning so
-        # needs_bridge entries stay out and contributions see bridge=False.
+        # Auto fallback to plain (older agy or corrupt personal settings) refuses when a person-enabled
+        # plugin has a needs_bridge entry, and succeeds plain (with bridge=False) once that plugin is off.
+        with self.assertRaisesRegex(LaunchRefused, "Plugin agy-pack .*live connection.*1\\.4\\.0"):
+            spawn_agy(None, version=(1, 4, 0))
         bad_home = self.work / "bad-agy-home"
         bad_settings = bad_home / ".gemini" / "antigravity-cli" / "settings.json"
         bad_settings.parent.mkdir(parents=True)
         bad_settings.write_text("{not valid json")
+        with self.assertRaisesRegex(LaunchRefused, "Plugin agy-pack .*live connection.*settings\\.json"):
+            spawn_agy(None, environment={"HOME": str(bad_home), "PATH": os.environ["PATH"]})
+
+        self.enable("agy-pack", False)
+        self.write_plugin("agy-plain", {
+            "module": "plugin", "extends": ["launch"], "permissions": ["harness.agy"],
+            "harnesses": {"agy": [{"dir": "agy/common", "min_version": "1.5.20"}]},
+        }, {
+            "plugin.py": (
+                "from multiverse.plugins import api\n"
+                "def register(mv):\n"
+                "    @mv.launch.contribute('agy')\n"
+                "    def agy(info):\n"
+                "        return api.Contribution(environment={'MV2_AGY_PLAIN_BRIDGE': '1' if info.bridge else '0'})\n"
+            ),
+        })
+        self.enable("agy-plain")
+        plain_common = str((self.plugins_dir / "agy-plain" / "agy" / "common").resolve())
+        auto_fallback = spawn_agy(None, version=(1, 4, 0))
+        self.assertEqual(auto_fallback.native_mode["mode"], "plain")
+        self.assertNotIn(bridged, auto_fallback.argv)
+        self.assertNotIn(plain_common, auto_fallback.argv)
+        self.assertNotIn("MV2_AGY_PLAIN_BRIDGE", auto_fallback.environment)
+
         corrupt_fallback = spawn_agy(None, environment={"HOME": str(bad_home), "PATH": os.environ["PATH"]})
         self.assertEqual(corrupt_fallback.native_mode["mode"], "plain")
-        self.assertIn(common, corrupt_fallback.argv)
+        self.assertIn(plain_common, corrupt_fallback.argv)
         self.assertNotIn(bridged, corrupt_fallback.argv)
-        self.assertEqual(corrupt_fallback.environment["MV2_AGY_PACK_BRIDGE"], "0")
-        self.assertEqual(corrupt_fallback.plugins["plugins"]["agy-pack"]["unfit"],
-                         ["needs mv2's bridge, which this launch does not use"])
+        self.assertEqual(corrupt_fallback.environment["MV2_AGY_PLAIN_BRIDGE"], "0")

@@ -20,7 +20,10 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # One capture set per checked release, with the lines the live pane shows; a release whose screen differs fails here,
 # not as an untidy pane. Codex's upstream screens are its own renderer's snapshots, not tmux captures.
 SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXTURES / "claude/screens-2.1.317.json"),
-           ("claude", FIXTURES / "claude/screens-2.1.318.json"), ("codex", FIXTURES / "codex/screens-0.164.0.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.318.json"), ("claude", FIXTURES / "claude/screens-2.1.334.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.335.json"), ("claude", FIXTURES / "claude/screens-2.1.336.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.337.json"),
+           ("codex", FIXTURES / "codex/screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.166.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.167.0.json"),
@@ -29,15 +32,22 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("codex", FIXTURES / "codex/refusal-0.167.2.json"),
            ("codex", FIXTURES / "codex/refusal-0.172.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.172.0.json"),
+           ("codex", FIXTURES / "codex/refusal-0.173.0.json"),
+           ("codex", FIXTURES / "codex/upstream-screens-0.173.0.json"),
+           ("codex", FIXTURES / "codex/refusal-0.174.0.json"),
+           ("codex", FIXTURES / "codex/upstream-screens-0.174.0.json"),
+           ("codex", FIXTURES / "codex/screens-0.174.0.json"),
            ("codex", FIXTURES / "codex/screens-0.166.0.json"),
            ("agy", FIXTURES / "agy/screens-1.5.14.json"),
-           ("agy", FIXTURES / "agy/screens-1.5.16.json"))
+           ("agy", FIXTURES / "agy/screens-1.5.16.json"),
+           ("agy", FIXTURES / "agy/screens-1.5.23.json"),
+           ("agy", FIXTURES / "agy/screens-1.5.24.json"))
 # Screens that stay exactly as they are: dialogs, which the person answers in the pane, and screens whose end the
 # harness can't be sure is its input.
 UNCHANGED = {"model dialog", "trust dialog", "permission dialog", "question dialog", "command approval",
              "permissions selection", "config dialog", "warning dialog", "reconnecting with draft", "history search",
              "expanded patch approval stays visible", "ownership refusal command center", "ownership refusal remapped keymap",
-             "slash argument completion"}
+             "slash argument completion", "session status dialog"}
 # Built from Codex 0.164.0's source and its reviewers' probes, not captured: the end of the screen under a reply, and
 # what is left of the screen, None when it stays unchanged.
 CONVERSATION = "• Previous conversation\n\n"
@@ -81,6 +91,16 @@ class InspectOnly:
 
 
 class PaneDisplayTest(BaseTest):
+    def test_codex_discards_only_a_bordered_composer_with_its_footer(self):
+        """A transcript rule or an open dialog can resemble one edge of the native composer."""
+        adapter = harnesses.load(self.root, 'codex')
+        frame, = json.loads((FIXTURES / 'codex/screens-0.174.0.json').read_text())
+        rule = '─' * frame['width']
+        for text in (frame['text'].replace(rule, '', 1), frame['text'].replace(rule, rule[1:], 1),
+                     frame['text'].split('  GPT-6-Sol')[0] + '  dialog instruction\n'):
+            with self.subTest(text=text):
+                self.assertEqual(adapter.display_pane(text), text)
+
     def test_screens_lose_only_the_input_and_what_is_under_it(self):
         """Each screen loses exactly the harness's input box and the rows under it, a dialog or a screen the harness
         can't be sure of stays as it is, and a line of dashes in the conversation stays; a harness release that changes
@@ -117,6 +137,9 @@ class PaneDisplayTest(BaseTest):
             ("dialog bar under rules", f"{rule40}\n> 1. Allow\n{rule40}\n  ↑/↓ Navigate · enter Confirm\n", True),
             ("mismatched rule widths", f"{'─' * 30}\n> hello\n{rule40}\nmv2:worker · phase working\n", True),
             ("empty prompt with esc footer", f"{rule40}\n>\n{rule40}\nesc to cancel · auto · Gemini 4 Neon · medium\n", False),
+            ("stacked default and mv2 footer",
+             f"{rule40}\n> Auto mode\n{rule40}\n? for shortcuts   auto · Gemini 4 Hydrogen · medium\nmv2:worker · phase working · bridge\n",
+             False),
         ):
             with self.subTest(harness="agy", screen=name):
                 full = CONVERSATION + end

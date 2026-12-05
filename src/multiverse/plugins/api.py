@@ -32,7 +32,7 @@ from pathlib import Path
 import time
 
 from . import access as levels, agent_files, harness, loader, manifest, run_records, settings as settings_files
-from .harness import Contribution, LaunchInfo, SessionInfo
+from .harness import Contribution, LaunchInfo, SessionInfo, native_settings_hash
 from ..store import exists_replaced, retry_missing, is_file_replaced
 
 VERSION = loader.API_VERSION
@@ -42,7 +42,10 @@ BOOTSTRAP_CHARACTERS = 300
 
 
 class Error(ValueError):
-    """An operation a plugin asked for could not be done; the message says why."""
+    """An operation a plugin asked for could not be done; the message says why. `message_id` (1.23) is the mv2 ID of
+    the message when agent.send() raises after saving it, else None."""
+
+    message_id = None
 
 
 class Gone(Error, OSError):
@@ -344,13 +347,17 @@ class Capability:
 class Launch(_Points):
     def contribute(self, family, function=None):
         """function(LaunchInfo) -> Contribution or None, for every launch of a `family` harness
-        (claude, codex, pi or agy) in universes where the plugin is on. It runs in the process that
+        (claude, codex, pi or agy) in universes where the plugin is on. From 1.23 the manifest must name that
+        harness when it names any (the permission "harness.FAMILY"). It runs in the process that
         launches, within 2 s; it may not set MV2_* variables. Usable as a decorator factory."""
         if function is None:
             return lambda decorated: self.contribute(family, decorated)
         registrations = self._allow("launch")
         if family not in manifest.FAMILIES or not callable(function):
             raise Error(f"contribute(family, function): family is {', '.join(manifest.FAMILIES)}")
+        if not self._loaded.manifest.launches(family):
+            raise Error(f"contribute({family!r}, ...): the manifest doesn't name {family}; add the permission "
+                        f"\"harness.{family}\"")
         registrations.launch.setdefault(family, []).append(function)
         return function
 
@@ -1356,6 +1363,21 @@ def _sender_kind(sender):
     return "person" if _person(sender) else "unknown"
 
 
+def _sender(message):
+    """A message's sender as mv2 recorded it, with its `kind`, and `universe` only for an agent's where recorded. One
+    mv2 can't read is unknown."""
+    sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+    kind = _sender_kind(sender)
+    universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
+    return {**sender, "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}
+
+
+def _listed(message):
+    """One message as inbox() and history() list it."""
+    return {**{key: message[key] for key in ("at", "from", "text", "delivery") if key in message},
+            "from": _sender(message)}
+
+
 @dataclass(frozen=True)
 class Message:
     """One message a one-shot run builds (1.14): role "user" or "assistant", its blocks in order."""
@@ -1720,12 +1742,13 @@ class CommandList:
 class CommandResult:
     """One run of a harness command (1.16). `state`: ran; queued (the wait ended first: it stays queued and may still
     run, so read it later with agent.slash_result(id), never run it again); refused, failed or lost (the agent stopped
-    before it ran), each with `reason`. Treat a state a later minor adds like failed."""
+    before it ran), each with `reason`. A run that worked can have a `reason` too: why its output isn't available.
+    Treat a state a later minor adds like failed."""
     id: str
     command: str
     args: str = ""
     state: str
-    output: str | None = None   # what it printed, at most 64 KiB; None when it printed nothing
+    output: str | None = None   # what it printed, at most 64 KiB; None when it printed nothing or it isn't available
     prompted: bool = False      # it expanded into a prompt: the agent's reply is a turn, not this output
     changed: tuple = ()         # what mv2 recorded because of it: "session", "model", "effort"
     reason: str | None = None
@@ -1855,6 +1878,8 @@ class SendResult:
     state: str
     reason: str = ""
     record: dict = field(default_factory=dict)
+    # The message's mv2 ID (1.23), for agent.message(id) later, in any process; None when nothing was saved.
+    id: str | None = None
 
 
 class Agent:
@@ -2052,18 +2077,27 @@ class Agent:
 
         steer and follow-up wake a stopped or dormant agent; inbox-only never does. They reach a focused agent too,
         as the person's do (1.20): a focus holds only agents' messages, so one sent inside an agent's session (a
-        command of this plugin's that an agent runs) is held as that agent's, and as_user does nothing there."""
+        command of this plugin's that an agent runs) is held as that agent's, and as_user does nothing there.
+
+        `SendResult.id` (1.23) is the message's mv2 ID, for agent.message(id). When this raises after mv2 saved the
+        message, the error's `message_id` is it."""
         self._plugin._need("messages.send")
         if type(as_user) is not bool:
             raise Error("send(..., as_user=True or False)")
         from ..tools import send
         sender = {"name": f"plugin {self._plugin.name}", "plugin": self._plugin.name, "agent_id": None}
+        saved = []
         with _acting(self._plugin._loaded, "act", self.universe, "send"):
-            record = _call(send.run, self.universe.path, agent=self.id, text=text, sender=sender, delivery=delivery,
-                           as_user=as_user)
+            try:
+                record = _call(send.run, self.universe.path, agent=self.id, text=text, sender=sender,
+                               delivery=delivery, as_user=as_user, _saved=saved.append)
+            except Error as error:
+                error.message_id = saved[0] if saved else None
+                raise
         native = record.get("native_delivery") or {}
         return SendResult(bool(record.get("ok", True)), record.get("delivery", delivery), str(record.get("state", "")),
-                          str(record.get("reason") or native.get("reason") or ""), record)
+                          str(record.get("reason") or native.get("reason") or ""), record,
+                          saved[0] if saved else None)
 
     def ask(self, question):
         """A side question answered from the agent's conversation, never added to it (needs messages.ask). One it
@@ -2078,8 +2112,18 @@ class Agent:
 
     def message(self, id):
         """One message this agent received, by its mv2 ID, as a turn event's `message` names it (1.21; needs
-        messages.read): {at, from, delivery, as_user, text}. `text` (1.22) is the message as its sender wrote it,
-        whole, without the sender line mv2 adds when it delivers it (as agent.history() gives it). `from` is the
+        messages.read): {at, from, delivery, as_user, text, outcome}.
+
+        `outcome` (1.23) is {state, at}: what mv2's saved records say became of it, the same for every harness and
+        whoever sent it. `state` is confirmed (seen in the agent's conversation, at `at` when known); waiting (not
+        seen there, but an unread copy is in the agent's inbox); read (not seen there, but the agent read its copy
+        in the inbox); inbox (sent to the inbox only); dismissed (someone closed it without proof: it may have
+        arrived); failed (definitely not delivered, and no copy is waiting); or unknown (mv2 can't tell: never take
+        it as not delivered). Only a failed message may be sent again. Treat a state a later minor adds as unknown.
+        It reads only what is saved: `mv2 deliver AGENT --check` looks for new proof.
+
+        `text` (1.22) is the message as its sender wrote it, whole, without the sender line mv2 adds when it
+        delivers it (as agent.history() gives it). `from` is the
         sender as mv2 records it ({name, agent_id, plugin}), so a message a plugin sent as the person's names that
         plugin. `from` also has
         `kind` (1.22): person, mv2, agent or plugin, or unknown for a sender mv2 can't tell (treat a kind a later
@@ -2093,28 +2137,26 @@ class Agent:
             if not self.directory.is_dir():
                 raise AgentGone(f"{self.name} is gone")
             try:
-                found, _ = _call(mailbox.message_record, self.directory, id)
+                found, tracking = _call(mailbox.message_record, self.directory, id)
             except Error:
                 if not self.directory.is_dir():  # removed meanwhile: gone, and never made again by this read
                     raise AgentGone(f"{self.name} is gone") from None
                 raise
-        sender = found.get("from") if isinstance(found.get("from"), dict) else {}
-        kind = _sender_kind(sender)
-        universe = sender.get("universe") if kind == "agent" and sender.get("agent_id") else None
-        text = found.get("text")
+        sender, text = _sender(found), found.get("text")
         return {"at": found.get("at"), "delivery": found.get("delivery"), "as_user": found.get("as_user") is True,
                 "text": text if isinstance(text, str) else None,
-                "from": {**{key: sender.get(key) for key in ("name", "agent_id", "plugin") if key in sender},
-                         "kind": kind, "universe": universe if isinstance(universe, str) and universe else None}}
+                "outcome": mailbox.outcome(found, tracking, self.directory),
+                "from": {key: sender[key] for key in ("name", "agent_id", "plugin", "kind", "universe")
+                         if key in sender}}
 
     def inbox(self):
-        """Unread inbox-only messages, left unread (needs messages.read): [{at, from, text, delivery}]."""
+        """Unread inbox-only messages, left unread (needs messages.read): [{at, from, text, delivery}]. `from` has the
+        sender's `kind` and `universe` (1.23), as agent.message() gives them."""
         self._plugin._need("messages.read")
         from ..universe import mailbox
         with _acting(self._plugin._loaded, "observe", self.universe, "reading the inbox"):
             found = _call(mailbox.inbox, self.directory, limit=None, peek=True)
-        return [{key: message[key] for key in ("at", "from", "text", "delivery") if key in message}
-                for message in found["messages"]]
+        return [_listed(message) for message in found["messages"]]
 
     def _transcript(self, call, what, **arguments):
         """A transcript read (observe, transcripts.read) through core, for this agent's own universe."""
@@ -2190,12 +2232,12 @@ class Agent:
 
     def history(self, last=20):
         """The last `last` messages, read or not, oldest first (needs messages.read): [{at, from, text, delivery,
-        unread}]. `unread` (1.20) says whether the agent's inbox would still show it; reading marks nothing read."""
+        unread}]. `unread` (1.20) says whether the agent's inbox would still show it; reading marks nothing read.
+        `from` has the sender's `kind` and `universe` (1.23), as agent.message() gives them."""
         self._plugin._need("messages.read")
         if type(last) is not int or last <= 0:
             raise Error("history takes a positive number of messages: last=20")
         from ..universe import mailbox
         with _acting(self._plugin._loaded, "observe", self.universe, "reading message history"):
             found = _call(mailbox.inbox, self.directory, limit=None, all_messages=True, last=last, unread=True)
-        return [{**{key: message[key] for key in ("at", "from", "text", "delivery") if key in message},
-                 "unread": message["unread"]} for message in found["messages"]]
+        return [{**_listed(message), "unread": message["unread"]} for message in found["messages"]]

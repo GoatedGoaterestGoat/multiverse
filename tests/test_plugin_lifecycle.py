@@ -1,4 +1,5 @@
 """Plugins at launch: the identity a launch's first preparation sees, and the exit the runner records for them."""
+from dataclasses import replace
 import contextlib
 import json
 import os
@@ -86,12 +87,18 @@ class PluginLaunchTest(NativeBackendTest):
         """The new agent's MV2_AGENT_ID, MV2_LAUNCH_ID, MV2_UNIVERSE and MV2_AGENT_DIR reach the adapter's first
         preparation on spawn, resume and a plain command, not the parent agent's; fragile because that preparation
         runs in the parent's process, which carries the parent's identity."""
+        original = self.adapter.command
+
+        def bridge(context):
+            return replace(original(context), environment={'MV2_AGENT_ID': 'spoofed-agent', 'PATH': '/wrong'})
+
         for start in ({"name": "target-spawn", "harness": "service-test"}, {"resume": self.result["id"]}):
             with self.subTest(start=start):
                 if "resume" in start:
                     write(self.directory / "runtime.json", {**agents.runtime(self.directory), "state": "stopped"})
                 with patch.object(self.adapter, 'supports_launch_effort', True, create=True), \
-                        patch.object(self.adapter, 'check_model', return_value=ModelCheck(ok=True), create=True):
+                        patch.object(self.adapter, 'check_model', return_value=ModelCheck(ok=True), create=True), \
+                        patch.object(self.adapter, 'command', side_effect=bridge):
                     result, contexts = self.contexts(**start, model='fixture-model', effort='high')
                 first, final = contexts[0], contexts[-1]
                 self.assertEqual(len(contexts), 2)  # a service launch is prepared twice, as before
@@ -104,6 +111,7 @@ class PluginLaunchTest(NativeBackendTest):
                 # The first preparation also sees the ambient environment; the final one, as before, the child's.
                 self.assertEqual(first.environment["AMBIENT_SETTING"], "kept")
                 self.assertEqual(final.environment["TEST_NATIVE_HOME"], str(self.work / "storage"))
+                self.assertNotIn("TEST_NATIVE_HOME", final.plain_environment)
                 self.assertNotIn("MV2_TMUX_SOCKET", first.environment)
                 self.assertEqual(final.environment["MV2_TMUX_SOCKET"], self.terminal["socket"])
                 request = read(agents.directory(self.root, result["id"]) / "launches" / result["runtime"]["launch_id"]
@@ -111,6 +119,8 @@ class PluginLaunchTest(NativeBackendTest):
                 for key, value in self.expected(result).items():
                     self.assertEqual(request["env"][key], value, key)
                 self.assertEqual(request["env"]["MV2_TMUX_SOCKET"], self.terminal["socket"])
+                self.assertEqual(request["env"]["TEST_NATIVE_HOME"], str(self.work / "storage"))
+                self.assertTrue(request["env"]["PATH"].startswith("/opt/mv2/bin" + os.pathsep))
         with self.subTest("a plain command is prepared once"):
             def plain(context):
                 return CommandSpec((sys.executable, "-c", "pass"))
@@ -133,7 +143,6 @@ class PluginLaunchTest(NativeBackendTest):
     def test_inspect_says_why_a_plugin_was_left_out_of_the_launch(self):
         """Plugin problems and modes must remain visible without changing harness mode or repeating legacy fallback
         text; fragile because older records lack modes and damaged optional entries must not break inspection."""
-        from dataclasses import replace
         from multiverse.tools import inspect
         why = "plugin picky was left out: its settings cannot be used: level must be 1 or 2"
         original = self.adapter.command
@@ -172,6 +181,125 @@ class PluginLaunchTest(NativeBackendTest):
                     self.assertLess(text.index(why), text.index(line))
                 self.assertEqual(found["fallback"], fallback)
                 self.assertNotIn("without optional guard", found["mode"])
+        with self.subTest("one that only doesn't fit, and a value kept from the harness"):
+            def command(context):
+                return replace(original(context), plugins={"status_items": [], "plugins": {
+                    "walls": {"state": "skipped", "reason": "needs a connection", "informational": True},
+                    "tidy": {"state": "loaded", "overridden": [{"key": "effort", "by": "the harness"}, "bad", {}, {"key": 3, "by": "x"},
+                                                           {"key": "x"}, {"key": "x", "by": " "}]},
+                    "old": {"state": "skipped", "reason": "unmarked"}, "damaged": 3}})
+            with patch.object(self.adapter, "command", side_effect=command):
+                result = lifecycle.start(self.root, name="picky-misfit", harness="service-test")
+            self.addCleanup(shutil.rmtree, Path("/tmp") / ("mv2-native-" + result["runtime"]["launch_id"]), True)
+            self.assertEqual(inspect.cli_run(self.root, agent=result["id"], json=True).get("notices"), [
+                "plugin tidy: effort kept from the harness",
+                "plugin walls is not part of this launch: needs a connection"])
+
+    def test_old_status_items_go_with_the_launch_that_runs(self):
+        """A launch clears the status-line items it doesn't declare, once the runner has settled on the connected or
+        the plain plan, and never outside the agent's own folder; a break loses a plugin's line, shows an old one as
+        if it were current, or deletes somebody else's files, and nothing says so."""
+        from dataclasses import replace
+        from multiverse.plugins import agent_files
+        items = self.directory / agent_files.ITEMS
+
+        def fill():
+            items.mkdir(exist_ok=True)
+            for name in ("main", "plain", "old"):
+                (items / f"{name}.txt").write_text("from an earlier launch\n")
+
+        def left():
+            return sorted(path.stem for path in items.glob("*.txt"))
+
+        def record(name):
+            return {"plugins": {}, "status_items": [{"name": name, "plugin": "watcher"}, "bad", {"name": 3}]}
+
+        with self.subTest("preparing a launch clears nothing: the runner may still choose the plain plan"):
+            fill()
+            write(self.directory / "runtime.json", {**agents.runtime(self.directory), "state": "stopped"})
+            original = self.adapter.command
+            with patch.object(self.adapter, "command", side_effect=lambda context: replace(
+                    original(context), plugins=record("main"),
+                    fallback=CommandSpec((sys.executable,), plugins=record("plain")))):
+                self.contexts(resume=self.result["id"])
+            self.assertEqual(left(), ["main", "old", "plain"])
+        self.request = read(self.directory / "launches" / self.launch / "request.json")
+        self.facts = {**self.facts, "plugins": record("main")}
+        fixture = self.fallback_fixture
+        for label, connects, kept in (("the connected plan runs", True, ["main"]),
+                                      ("the plain plan runs", False, ["plain"]),
+                                      ("a newer launch took over", "replaced", ["main", "old", "plain"])):
+            with self.subTest(label):
+                fill()
+                process = Mock(pid=123)
+                process.poll.return_value = process.wait.return_value = 0
+
+                def prepared(*arguments):
+                    launch, proxy = fixture(*arguments)
+                    request = read(launch / "request.json")
+                    request["fallback"]["plugins"] = record("plain")
+                    write(launch / "request.json", request)
+                    if connects:
+                        proxy.start.side_effect = None
+                    if connects == "replaced":
+                        proxy.start.side_effect = lambda: write(self.directory / "runtime.json", {
+                            **self.facts, "launch_id": "replacement"})
+                    return launch, proxy
+
+                started = []
+
+                def popen(*arguments, **keywords):
+                    started.append(left())  # cleared before the program can write its own
+                    return process
+
+                with patch.object(self, "fallback_fixture", side_effect=prepared), \
+                        (self.assertRaisesRegex(ValueError, "Outdated launch") if connects == "replaced"
+                         else contextlib.nullcontext()):
+                    self.run_once({"side_effect": popen})
+                self.assertEqual(started, [kept])
+        with self.subTest("damaged records clear nothing"):
+            for damaged in (None, {}, [], {"status_items": 3}, {"status_items": None}, {"status_items": "damaged"},
+                            {"status_items": {"name": "main"}}):
+                with self.subTest(record=damaged):
+                    fill()
+                    agent_files.remove_stale_items(self.directory, damaged)
+                    self.assertEqual(left(), ["main", "old", "plain"])
+        with self.subTest("one that can't be removed doesn't keep the rest, and only item files go"):
+            fill()
+            (items / "folder.txt").mkdir()
+            (items / "note.md").write_text("x")
+            agent_files.remove_stale_items(self.directory, record("main"))
+            self.assertEqual(sorted(path.name for path in items.iterdir()), ["folder.txt", "main.txt", "note.md"])
+        shutil.rmtree(items)
+        elsewhere = self.work / "elsewhere"
+        elsewhere.mkdir()
+        with self.subTest("a linked file: the link goes, the file it points to stays"):
+            fill()
+            (elsewhere / "theirs.txt").write_text("theirs\n")
+            (items / "linked.txt").symlink_to(elsewhere / "theirs.txt")
+            (items / "dangling.txt").symlink_to(elsewhere / "nothing.txt")
+            agent_files.remove_stale_items(self.directory, record("main"))
+            self.assertEqual(sorted(path.name for path in items.iterdir()), ["main.txt"])
+            self.assertEqual((elsewhere / "theirs.txt").read_text(), "theirs\n")
+        with self.subTest("a declared linked file: both stay, and neither changes"):
+            (items / "linked.txt").symlink_to(elsewhere / "theirs.txt")
+            agent_files.remove_stale_items(self.directory, record("linked"))
+            self.assertTrue((items / "linked.txt").is_symlink())
+            self.assertEqual((elsewhere / "theirs.txt").read_text(), "theirs\n")
+        shutil.rmtree(items)
+        for label, link in (("a linked items folder", items), ("a linked agent folder", self.work / "linked-agent")):
+            with self.subTest(label):
+                target = elsewhere / label.replace(" ", "-")
+                inside = target if link == items else target / agent_files.ITEMS
+                inside.mkdir(parents=True)
+                (inside / "theirs.txt").write_text("theirs\n")
+                link.symlink_to(target, target_is_directory=True)
+                agent_files.remove_stale_items(self.directory if link == items else link, record("main"))
+                self.assertTrue((inside / "theirs.txt").exists())
+                link.unlink()
+        with self.subTest("nothing there, and nothing made"):
+            agent_files.remove_stale_items(self.directory / "gone", record("main"))
+            self.assertFalse((self.directory / "gone").exists())
 
     def test_each_launch_records_one_exit(self):
         """Each launch records exactly one agent.exited with the right state however the runner ends; a break goes

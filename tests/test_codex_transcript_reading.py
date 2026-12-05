@@ -9,7 +9,7 @@ from uuid import uuid4
 from multiverse import harnesses
 from multiverse.harnesses.codex import transcripts as t
 from multiverse.harnesses.types import (SessionHandle, TranscriptRowsChanged, TurnEnded,
-                                        TurnProjection, TurnStarted)
+                                        TurnJoined, TurnProjection, TurnStarted)
 from multiverse.runtime import transcripts as core
 from multiverse.store import write
 from test_multiverse import BaseTest
@@ -135,8 +135,10 @@ class CodexTranscriptReadingTest(BaseTest):
                       item={'type': 'UserMessage', 'id': 'wire-input', 'content': [{'type': 'text', 'text': 'input'}]})]
         self.write(rows)
         own = self.path.read_text()
-        deadline = core.time.monotonic() + .5
-        expected, = core.turn_references(self.root, agent, launch, self.native, 0, (edge,), deadline=deadline)
+        with patch.object(core, 'time') as clock:
+            clock.monotonic.return_value = 0.0
+            clock.sleep.side_effect = AssertionError('A complete matching input must resolve on the first read')
+            expected, = core.turn_references(self.root, agent, launch, self.native, 0, (edge,), deadline=.5)
         self.assertIsNotNone(expected.ref)
         foreign = own.replace(self.native, str(uuid4()))
         for initial, retries in (('', 1), ('{"type":"session_meta"', 1), (foreign, 0)):
@@ -169,8 +171,8 @@ class CodexTranscriptReadingTest(BaseTest):
                 self.assertEqual(view.source.state, 'error')
                 self.assertFalse(view.source.retry)
 
-    def test_turn_projection_uses_the_validated_echo_and_the_exact_recovered_end(self):
-        """Wire item IDs do not address model rows and a recovered turn can have two distinct durable ends."""
+    def test_turn_projection_uses_the_input_row_and_the_exact_recovered_end(self):
+        """An echo must address its paired model row, and each recovered end needs its own proof."""
         def echo(identity, thread=None):
             return event('item_completed', thread_id=thread or self.native, turn_id='native-turn',
                          item={'type': 'UserMessage', 'id': identity, 'client_id': 'private-client',
@@ -184,7 +186,7 @@ class CodexTranscriptReadingTest(BaseTest):
         view = self.adapter.transcript_view(self.session)
         anchor = view.rows[2].position
         actual = self.adapter.project_turn_event(self.session, view, start)
-        self.assertEqual(actual, TurnProjection(turn_position=anchor, row_position=view.rows[3].position))
+        self.assertEqual(actual, TurnProjection(turn_position=anchor, row_position=anchor))
         self.assertEqual(view.rows[2].ref, 'model-input')
         self.assertIsNone(view.rows[3].ref)
         for ref, state, index in [('end_100_25', 'interrupted', 5), ('end_105_30', 'finished', 7),
@@ -218,6 +220,101 @@ class CodexTranscriptReadingTest(BaseTest):
                 view = self.adapter.transcript_view(self.session)
                 self.assertEqual(self.adapter.project_turn_event(self.session, view, start),
                                  TurnProjection(turn_position=view.rows[2].position))
+
+    def test_turn_input_refs_require_one_unclaimed_row_before_the_echo(self):
+        """Missing, mismatched or ambiguous input evidence cannot publish an echo or borrow a prior row."""
+        turn = 'native-turn'
+        opened = event('task_started', turn_id=turn)
+        provenance = {'content_item_metadata': [{'provenance': {'type': 'user'}}]}
+        prompt = message('same', id='first', internal_chat_message_metadata_passthrough=provenance)
+        steer = message('same', id='second', internal_chat_message_metadata_passthrough=provenance)
+        different_steer = message('other', id='second', internal_chat_message_metadata_passthrough=provenance)
+
+        def echo(item, *, thread=None, text='same', content=None):
+            return event('item_completed', thread_id=thread or self.native, turn_id=turn, item={
+                'type': 'UserMessage', 'id': item,
+                'content': content if content is not None else [{'type': 'text', 'text': text}]})
+
+        def position(item, *, joined=False):
+            edge = (TurnJoined(turn=turn, ref=item, source='person') if joined
+                    else TurnStarted(turn=turn, ref=item, source='person', kind='prompt'))
+            return self.adapter.project_turn_event(self.session, view, edge).row_position
+
+        self.write([opened, prompt, event('other'), echo('one'), steer, echo('two')])
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual(position('one'), view.rows[2].position)
+        self.assertEqual(position('two', joined=True), view.rows[5].position)
+
+        media = message('ignored', id='media', content=[{'type': 'input_image', 'image_url': 'fixture'}],
+                        internal_chat_message_metadata_passthrough=provenance)
+        self.write([opened, media, echo('image', content=[{'type': 'image', 'url': 'fixture'}])])
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual(position('image'), view.rows[2].position)
+
+        child = str(uuid4())
+        self.write([opened, prompt, echo('review-or-fork', thread=child), echo('one')])
+        view = self.adapter.transcript_view(self.session)
+        self.assertIsNone(position('review-or-fork'))
+        self.assertEqual(position('one'), view.rows[2].position)
+
+        for label, rows in (
+                ('unwritten echo', [opened, prompt]),
+                ('no input', [opened, echo('one')]),
+                ('echo first', [opened, echo('one'), prompt]),
+                ('mismatched text', [opened, prompt, echo('one', text='other')]),
+                ('two pending', [opened, prompt, different_steer, echo('one')]),
+                ('last of two pending matches', [opened, prompt, different_steer, echo('one', text='other')]),
+                ('already claimed', [opened, prompt, echo('previous'), echo('one')]),
+                ('new stretch', [opened, prompt, opened, echo('one')]),
+                ('rolled back', [opened, prompt, echo('one'), event('thread_rolled_back', num_turns=1)])):
+            with self.subTest(label=label):
+                self.write(rows)
+                view = self.adapter.transcript_view(self.session)
+                self.assertEqual(view.source.state, 'supported')
+                self.assertIsNone(position('one'))
+
+    def test_checked_turn_refs_use_the_input_in_cold_warm_and_indexed_reads(self):
+        """Real rollout inputs keep their prompt or steer cursors when restored from the saved index."""
+        directory = Path(self.session.session_file).parent
+        directory.mkdir()
+        for version in ('0.164.0', '0.166.0', '0.167.0'):
+            with self.subTest(version=version):
+                raw = (Path(__file__).parent / f'fixtures/codex/rollout-{version}.jsonl').read_bytes()
+                header = json.loads(raw.splitlines()[0])
+                self.native = header['payload']['id']
+                self.session = replace(self.session, native_id=self.native)
+                self.path = self.path.with_name(f'rollout-2026-10-25T10-00-00-{self.native}.jsonl')
+                self.path.write_bytes(raw)
+                saved = directory / 'codex-transcript-index.jsonl'
+                saved.unlink(missing_ok=True)
+                t._indexes.clear()
+
+                def project(view):
+                    result = []
+                    for index, row in enumerate(view.rows):
+                        if row.user_item_thread != self.native or not row.user_item_id:
+                            continue
+                        expected = view.rows[index - 1]
+                        self.assertIn(expected.label, ('prompt', 'mid_turn'))
+                        self.assertEqual(view.text_hashes[index], view.text_hashes[index - 1])
+                        edge_type = TurnStarted if expected.label == 'prompt' else TurnJoined
+                        edge = edge_type(turn=row.native_turn, ref=row.user_item_id, source='person',
+                                         **({'kind': 'prompt'} if edge_type is TurnStarted else {}))
+                        actual = self.adapter.project_turn_event(self.session, view, edge)
+                        self.assertEqual(actual.row_position, expected.position)
+                        self.assertIsNotNone(actual.turn_position)
+                        result.append(actual)
+                    self.assertEqual(len(result), 10)
+                    return result
+
+                cold = project(self.adapter.transcript_view(self.session))
+                self.assertTrue(saved.is_file())
+                self.assertEqual(project(self.adapter.transcript_view(self.session)), cold)
+                t._indexes.clear()
+                with patch.object(t, 'entry', wraps=t.entry) as parsed:
+                    indexed = self.adapter.transcript_view(self.session)
+                    self.assertEqual(parsed.call_count, 0)
+                self.assertEqual(project(indexed), cold)
 
     def test_checked_native_rollout_labels_steering_followups_and_interruptions(self):
         """The checked release uses provenance and item_completed echoes, so legacy-only parsing silently loses every prompt."""

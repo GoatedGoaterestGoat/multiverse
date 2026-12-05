@@ -180,6 +180,345 @@ class DiscoveryTest(PluginTestCase):
 
 
 class RegistryTest(PluginTestCase):
+    def test_an_agent_turns_a_plugin_back_on_only_from_the_persons_folder(self):
+        """When an agent turns off a plugin the person turned on from their own path, mv2 remembers the folder: an
+        agent turns it on again only from there, unedited, and only the person's own off and on moves it (the user's
+        decision of 2026-12-02). A break runs another folder's code, which nobody reviewed, in every process."""
+        from dataclasses import replace
+        from multiverse.plugins import events, registry
+        home, other = self.work / "dev", self.work / "elsewhere"
+
+        def write(where, text):
+            folder = self.write_plugin("relay", {"module": "plugin", "extends": ["events"], "events": ["agent.status"],
+                                                 "access": {"request": "act", "minimum": "observe"}},
+                                       {"plugin.py": f"def register(mv): pass  # {text}\n"}, where=where)
+            loader.reset()
+            return folder
+
+        def act(on, agent):
+            loader.reset()
+            with mock.patch.object(plugins, "from_agent", return_value=agent):
+                return plugins.set_enabled(self.root, "relay", on)
+
+        def state(agent=False):
+            loader.reset()
+            with mock.patch.object(plugins, "from_agent", return_value=agent):
+                found = [entry for entry in plugins.entries(self.root) if entry.name == "relay"]
+                plugins.listing(self.root)
+            return found[0].state if found else None
+
+        def swap():  # the person's folder is gone, and the path names another of that name
+            (home / "relay").rename(self.work / "gone")
+            write(other, "other")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+
+        def refused(agent, *said):
+            with self.assertRaises(loader.PluginError) as caught:
+                act(True, agent)
+            for text in said:
+                self.assertIn(text, str(caught.exception))
+            self.assertIsNot(config.load(self.root).enabled.get("relay"), True)
+
+        def start():
+            folder = write(home, "mine")
+            act(True, False)
+            return str(folder.resolve())
+
+        def remembered():
+            return registry.read(self.root).get("relay", {}).get("directory")
+
+        def same_folder():
+            folder = start()
+            act(False, True)
+            self.assertEqual((state(), state(True), remembered()), ("off", "off", folder))
+            self.assertEqual(events.subscribers(self.root, "agent.status"), [])  # off: remembered, never followed
+            act(True, True)
+            self.assertIn(state(), ("on", "loaded", "loading"))
+            self.assertEqual((remembered(), registry.read(self.root)["relay"].get("held")), (folder, None))
+
+        def another_folder():
+            folder = start()
+            act(False, True)
+            swap()
+            for agent in (True, False):  # by listing either way, the memory stays
+                self.assertEqual((state(agent), remembered()), ("untrusted", folder))
+                refused(agent, "was turned on here from", "a person reviews it")
+            act(False, False)  # the person's own off and on is what moves it
+            self.assertIsNone(remembered())
+            act(True, False)
+            self.assertIn(state(), ("on", "loaded", "loading"))
+            self.assertEqual(remembered(), str((other / "relay").resolve()))
+
+        def off_after_it_went():
+            folder = start()
+            swap()
+            act(False, True)
+            self.assertEqual(remembered(), folder)
+            refused(True, "a person reviews it")
+
+        def off_while_missing():
+            folder = start()
+            (home / "relay").rename(self.work / "gone")
+            act(False, True)
+            self.assertEqual(remembered(), folder)
+            write(other, "other")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+            refused(True, "a person reviews it")
+            act(False, False)
+            self.assertIsNone(remembered())
+
+        def edited():
+            start()
+            act(False, True)
+            (home / "relay" / "plugin.py").write_text("def register(mv): pass  # edited\n")
+            self.assertEqual(state(True), "changed")
+            refused(True, "changed since it was trusted")
+
+        def by_the_person():
+            start()
+            act(False, False)
+            self.assertIsNone(remembered())
+            swap()
+            act(True, True)  # nothing remembered: an agent turns a plugin on as before, at its least access
+            loader.reset()
+            self.assertEqual(loader.access_level(self.root, plugins.entry(self.root, "relay")), "observe")
+
+        def forgotten_while_missing():
+            start()
+            (home / "relay").rename(self.work / "gone")
+            act(False, False)
+            self.assertIsNone(remembered())
+
+        def another_source():  # a copy a shared source has, such as the personal plugins: an agent's on doesn't move it
+            folder = start()
+            act(False, True)
+            (home / "relay").rename(self.work / "gone")
+            write(trust.user_directory() / "plugins", "personal")
+            refused(True, "was turned on here from", "a person reviews it")
+            self.assertEqual(remembered(), folder)
+            act(True, False)  # the person's own choice of it
+            self.assertIsNone(remembered())
+
+        def both_there():  # the person's folder is still there, and their path now names another
+            folder = start()
+            act(False, True)
+            write(other, "other")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+            refused(False, "was turned on here from", "turn it off first")
+            act(True, True)
+            loader.reset()
+            self.assertEqual((str(plugins.entry(self.root, "relay").directory), remembered()), (folder, folder))
+
+        def off_by_hand():  # plugins.json edited, then listed
+            folder = start()
+            config.set_enabled(self.root, "relay", False)
+            self.assertEqual((state(), state(True), remembered()), ("off", "off", folder))
+
+        def on_again_meanwhile():  # the person's off, finishing after another process turned it on again
+            folder = start()
+            for seen in (plugins.entries(self.root), []):  # found by this process, or not
+                registry.record(self.root, seen, person=True, forget="relay")
+                self.assertEqual(remembered(), folder)
+
+        def another_plugin_changes():  # the record is written again for another plugin
+            folder = start()
+            act(False, True)
+            with mock.patch.object(registry, "lock") as held:  # nothing new: a listing never waits for a writer
+                registry.record(self.root, plugins.entries(self.root), person=True)
+            held.assert_not_called()
+            found = replace(plugins.entry(self.root, "relay"), name="second", source="bundled", on=True)
+            self.assertTrue(registry.record(self.root, [found], person=True))
+            self.assertEqual((remembered(), "second" in registry.read(self.root)), (folder, True))
+
+        def forgotten_before_an_older_listing_ends():  # the folder is back by then
+            start()
+            loader.reset()
+            before = plugins.entries(self.root)
+            (home / "relay").rename(self.work / "gone")
+            act(False, False)
+            (self.work / "gone").rename(home / "relay")
+            registry.record(self.root, before, person=True)
+            self.assertIsNone(remembered())
+
+        def on_by_default():  # a listing keeps the record of a plugin on by default, as before
+            registry.path(self.root).parent.mkdir(parents=True, exist_ok=True)
+            write(home, "mine")
+            found = replace(plugins.entry(self.root, "relay"), source="bundled", on=True)
+            for _ in range(2):
+                registry.record(self.root, [found], person=True)
+                self.assertEqual(registry.read(self.root)["relay"]["source"], "bundled")
+
+        def by_an_older_listing():  # one that read the record before the agent's off finishes after it
+            folder = start()
+            loader.reset()
+            before = plugins.entries(self.root)
+            act(False, True)
+            for person in (True, False):
+                registry.record(self.root, before, person=person)
+                self.assertEqual(remembered(), folder)
+            swap()
+            refused(True, "a person reviews it")
+
+        for case in (same_folder, another_folder, off_after_it_went, off_while_missing, edited, by_the_person,
+                     forgotten_while_missing, another_source, both_there, off_by_hand, on_again_meanwhile,
+                     on_by_default, by_an_older_listing, another_plugin_changes,
+                     forgotten_before_an_older_listing_ends):
+            with self.subTest(case.__name__), mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                try:
+                    case()
+                finally:
+                    config.set_enabled(self.root, "relay", False)
+                    for file in (registry.path(self.root), trust.user_directory() / trust.FILE,
+                                 self.root / "plugins.json"):
+                        file.unlink(missing_ok=True)
+                    for folder in (home / "relay", other / "relay", self.work / "gone",
+                                   trust.user_directory() / "plugins" / "relay"):
+                        shutil.rmtree(folder, ignore_errors=True)
+                    loader.reset()
+
+    def test_the_command_a_held_back_plugin_names_works(self):
+        """Whatever keeps a plugin found by path from running, the commands its message names make it run, for the
+        person only, and nothing else does: mv2 told people to run a trust command that refused, or that approved a
+        folder no longer there and said it worked, and both looked like a fault of the plugin."""
+        import re
+        from multiverse.plugins import registry
+        home, other = self.work / "dev", self.work / "elsewhere"
+        second = self.subverse("second")
+
+        def edit(folder, text):
+            (folder / "plugin.py").write_text(f"def register(mv): pass  # {text}\n")
+            loader.reset()
+
+        def state(root):
+            loader.reset()
+            return next(found for found in plugins.entries(root) if found.name == "relay")
+
+        def on_here(root):
+            plugins.set_enabled(root, "relay", True)
+
+        def edited_elsewhere():  # on in the other universe, and edited: this one only finds it by its path
+            on_here(second)
+            edit(home / "relay", "edited")
+
+        def edited_here():
+            on_here(self.root)
+            edit(home / "relay", "edited")
+
+        def gone():  # turned on from a folder that's gone; the path now names another plugin of that name
+            on_here(self.root)
+            self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass  # other\n"},
+                              where=other)
+            (home / "relay").rename(self.work / "gone")
+            os.environ["MV2_PLUGIN_PATH"] = str(other)
+
+        def relinked():  # the recorded folder is now a link to another
+            on_here(self.root)
+            self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass  # other\n"},
+                              where=other)
+            (home / "relay").rename(self.work / "gone")
+            (home / "relay").symlink_to(other / "relay", target_is_directory=True)
+
+        rows = {"edited after another universe turned it on": (edited_elsewhere, ["trust"]),
+                "edited after this universe turned it on": (edited_here, ["trust"]),
+                "turned on from a folder that's gone": (gone, ["disable", "enable"]),
+                "its folder replaced by a link": (relinked, ["trust"])}
+        for label, (prepare, commands) in rows.items():
+            for agent in (True, False):
+                with self.subTest(label, agent=agent), mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                    self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"},
+                                      where=home)
+                    loader.reset()
+                    prepare()
+                    held = state(self.root)
+                    self.assertIn(held.state, ("changed", "untrusted"), held.problem)
+                    named = re.findall(r"mv2 plugins (\w+) relay", held.problem)
+                    self.assertEqual(named, commands, held.problem)
+                    if agent and named == ["trust"]:
+                        before = (trust.user_directory() / trust.FILE).read_text()
+                        with mock.patch.object(plugins, "from_agent", return_value=True), \
+                                self.assertRaisesRegex(ValueError, "Only the person trusts a plugin"):
+                            tool.run(self.root, plugin_action="trust", name="relay")
+                        self.assertEqual((trust.user_directory() / trust.FILE).read_text(), before)
+                        self.assertEqual(state(self.root).state, held.state)
+                    elif agent:  # an agent may turn a plugin on, at its least access: the message asks for a person
+                        self.assertIn("a person reviews it", held.problem)
+                        with self.assertRaisesRegex(ValueError, "isn't there.*a person reviews it"):
+                            tool.run(self.root, plugin_action="trust", name="relay")
+                    else:
+                        for command in named:
+                            said = tool.text(command, tool.run(self.root, plugin_action=command, name="relay")) \
+                                if command == "trust" else tool.run(self.root, plugin_action=command, name="relay")
+                        if named == ["trust"]:  # the one approval counts wherever that folder is used
+                            self.assertIn("This counts in every universe that uses this folder.", said)
+                        if not plugins.entry(self.root, "relay").on:
+                            on_here(self.root)
+                        found = state(self.root)
+                        self.assertIn(found.state, ("on", "loaded", "loading"), found.problem)
+                        self.assertEqual(Path(found.directory).resolve(), Path(held.directory).resolve())
+                        edit(Path(held.directory), "edited again")  # approved once: another edit waits again
+                        self.assertEqual(state(self.root).state, "changed")
+                for root in (self.root, second):
+                    config.set_enabled(root, "relay", False)
+                    registry.path(root).unlink(missing_ok=True)
+                (trust.user_directory() / trust.FILE).unlink(missing_ok=True)
+                for path in (home / "relay", other / "relay", self.work / "gone"):
+                    path.unlink() if path.is_symlink() else shutil.rmtree(path, ignore_errors=True)
+                loader.reset()
+        with self.subTest("trust never approves a folder that isn't there, or one nothing holds back"):
+            with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"}, where=home)
+                loader.reset()
+                with self.assertRaisesRegex(ValueError, "isn't there"):
+                    trust.trust(self.work / "nothing")
+                with self.assertRaisesRegex(ValueError, "only plugins in a universe's plugins/ need trust"):
+                    tool.run(self.root, plugin_action="trust", name="relay")
+                self.assertFalse((trust.user_directory() / trust.FILE).exists())
+        with self.subTest("a personal plugin with a saved approval: every process finds it alike, so trust refuses"):
+            personal = self.write_plugin("mine", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"},
+                                         where=trust.user_directory() / "plugins")
+            trust.trust(personal)
+            before = (trust.user_directory() / trust.FILE).read_text()
+            (personal / "plugin.py").write_text("def register(mv): pass  # edited\n")
+            loader.reset()
+            with self.assertRaisesRegex(ValueError, "only plugins in a universe's plugins/ need trust"):
+                tool.run(self.root, plugin_action="trust", name="mine")
+            self.assertEqual((trust.user_directory() / trust.FILE).read_text(), before)
+            (trust.user_directory() / trust.FILE).unlink()
+        with self.subTest("the folder approved is the one that was checked"):
+            with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                on_here(second)
+                edit(home / "relay", "edited")
+                moved = self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "x = 1\n"}, where=other)
+                real, swapped = tool.plugins.from_agent, []
+
+                def swap(root):  # between the check and the approval, the entry is put in place of another folder
+                    (home / "relay").rename(self.work / "gone")
+                    (home / "relay").symlink_to(moved, target_is_directory=True)
+                    swapped.append(True)
+                    return real(root)
+                with mock.patch.object(tool.plugins, "from_agent", side_effect=swap):
+                    with self.assertRaisesRegex(ValueError, "isn't there|another folder"):
+                        tool.run(self.root, plugin_action="trust", name="relay")
+                self.assertEqual(swapped, [True])
+                self.assertNotIn(str(moved.resolve()), trust.pins_now())
+                config.set_enabled(second, "relay", False)
+                registry.path(second).unlink(missing_ok=True)
+                (trust.user_directory() / trust.FILE).unlink(missing_ok=True)
+                (home / "relay").unlink()
+                for folder in (moved, self.work / "gone"):
+                    shutil.rmtree(folder)
+                self.write_plugin("relay", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"}, where=home)
+                loader.reset()
+        with self.subTest("with approvals that can't be read, no command is named that can't help"):
+            with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(home)}):
+                (trust.user_directory() / trust.FILE).write_text("{")
+                held = state(self.root)
+                self.assertNotIn("mv2 plugins trust relay", held.problem)
+                with self.assertRaisesRegex((ValueError, OSError), trust.FILE):
+                    tool.run(self.root, plugin_action="trust", name="relay")
+                self.assertEqual((trust.user_directory() / trust.FILE).read_text(), "{")
+                (trust.user_directory() / trust.FILE).unlink()
+
     def test_a_trust_map_that_isnt_there_pins_nothing(self):
         """A missing trusted-plugins.json is no pins, though its lock stays (untrust leaves one): read as unsure, every
         path plugin was stuck untrusted with a remedy that refuses, and the plugin host held back every event."""
@@ -1004,7 +1343,8 @@ class RegistryTest(PluginTestCase):
                                      {"plugin.py": "def register(mv):\n    pass\n"},
                                      where=trust.user_directory() / "plugins")
             directory.rename(directory.with_name("relay-away"))  # the person's folder, gone for a moment
-            plugins.set_enabled(self.root, "relay", True)  # an agent's enable, finding the personal one
+            with self.assertRaisesRegex(plugins.PluginError, "is gone"):
+                plugins.set_enabled(self.root, "relay", True)  # an agent's enable, finding the personal one
             self.assertEqual(registry.read(self.root)["relay"]["directory"], str(directory.resolve()))
             directory.with_name("relay-away").rename(directory)
             shutil.rmtree(mine)
@@ -1070,7 +1410,7 @@ class ConfigTest(PluginTestCase):
                 for name in ("deft", "tool"):
                     found = plugins.entry(self.root, name)
                     self.assertEqual((found.on, loader.access_level(self.root, found)), (False, None), name)
-                self.assertIn("every plugin is off here until it is repaired", plugins.problems(self.root)[0])
+                self.assertIn("every plugin is off there until it is repaired", plugins.problems(self.root)[0])
                 path.unlink()  # missing, not damaged: the defaults
                 loader.reset()
                 self.assertTrue(plugins.entry(self.root, "deft").on)
@@ -1091,7 +1431,7 @@ class ConfigTest(PluginTestCase):
                 with self.assertRaisesRegex(ValueError, "enabled.a"):
                     config.set_enabled(self.root, "b", True)
                 self.assertEqual(path.read_text(), text)
-                self.assertIn("plugins.json cannot be used", plugins.problems(self.root)[0])
+                self.assertIn("plugins.json can't be used", plugins.problems(self.root)[0])
 
 
 CHECKED = """
@@ -1302,6 +1642,47 @@ class SettingsTest(PluginTestCase):
 
 
 class LoadingTest(PluginTestCase):
+    def test_a_load_that_ends_while_the_plugins_are_listed_is_never_read_as_on(self):
+        """The list reads a plugin's state, then whether it is loading; a load that ended in between read as plain "on",
+        as if it had never failed, or had not been loaded. It shows only on a busy machine."""
+        real, read = loader.loading, plugins.entries
+
+        def ended(found):
+            until = time.monotonic() + 20
+            while real(found) and time.monotonic() < until:
+                time.sleep(0.01)
+            return real(found)
+
+        def ends_after(root):
+            found = read(root)
+            for entry in found:
+                ended(entry)
+            return found
+
+        def state(name):
+            return {item["name"]: item["state"] for item in plugins.listing(self.root)}[name]
+
+        for when, patch in (("as it is asked about", (loader, "loading", ended)),
+                            ("just after the states are read", (plugins, "entries", ends_after))):
+            for end, ending in (("failed", "raise RuntimeError('broken')"), ("loaded", "def register(mv): pass")):
+                with self.subTest(end, when=when):
+                    name = f"{end}-{patch[1]}"
+                    self.write_plugin(name, {"module": "plugin", "extends": ["dashboard.action"]},
+                                      {"plugin.py": "import time\ntime.sleep(1)\n" + ending + "\n"})
+                    self.enable(name)
+                    loader.active(self.root, wait=0)
+                    self.assertEqual(state(name), "loading")
+                    with mock.patch.object(*patch):
+                        self.assertEqual(state(name), end)
+        with self.subTest("nothing is read again when no load ended"), mock.patch.object(
+                plugins, "entries", side_effect=read) as reads:
+            plugins.listing(self.root)
+            self.assertEqual(reads.call_count, 1)
+        with self.subTest("loads that keep ending never hold the list up"), mock.patch.object(
+                loader, "generation", side_effect=range(1000)) as asked:
+            self.assertTrue(plugins.listing(self.root))
+            self.assertLess(asked.call_count, 20)
+
     def test_bootstrap_lines_are_bounded(self):
         """A plugin's bootstrap lines are bounded in count and length and refused if they hold any line separator;
         a break goes unnoticed because the extra text silently enters every agent's bootstrap, costing context or
@@ -1485,6 +1866,7 @@ class ApiTest(PluginTestCase):
         worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root).agent("worker")
         found = worker.message(sent["id"])
         self.assertEqual(found, {"at": sent["at"], "delivery": "steer", "as_user": False, "text": "the secret plan",
+                                 "outcome": {"state": "unknown", "at": None},
                                  "from": {"name": "plugin relay", "plugin": "relay", "agent_id": None,
                                           "kind": "plugin", "universe": None}})
         self.assertTrue(native.framed_text(self.root, sent).startswith("Message from plugin relay"))  # the agent's
@@ -1505,6 +1887,164 @@ class ApiTest(PluginTestCase):
             with self.assertRaises(api.AgentGone):
                 worker.message(sent["id"])
         self.assertFalse(directory.exists())  # and the read never made it again
+
+    def test_a_plugin_sees_later_whether_a_message_reached_the_agent(self):
+        """send() gives the message's ID however the send ends, and agent.message(id) says from mv2's saved records
+        whether it reached the agent, with anything unsure as unknown; a break makes a plugin resend what the agent
+        already has, or take a dismissed or failed message for one that arrived (1.23)."""
+        from multiverse.runtime import native
+        from multiverse.universe import mailbox
+        self.write_plugin("courier", {"module": "plugin", "permissions": ["agents.read", "messages.read",
+                                                                          "messages.send"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("courier")
+        directory = self.agent("worker")
+        worker = api.Plugin(loader.load(self.entry("courier"))).universe(self.root).agent("worker")
+        when, later = "2026-12-02T10:00:00+00:00", "2026-12-02T11:00:00+00:00"
+        proof = {"transcript_confirmed": True}
+        rows = [  # (what mv2 saved, how it was sent, the outcome)
+            ("nothing yet", "steer", {}, ("unknown", None)),
+            ("waiting", "steer", {"submission_state": "pending"}, ("unknown", None)),
+            ("being handed over", "steer", {"submission_state": "submitting"}, ("unknown", None)),
+            ("taken, not seen in the conversation", "follow-up", {"submission_state": "accepted"}, ("unknown", None)),
+            ("unsure", "steer", {"submission_state": "unknown"}, ("unknown", None)),
+            ("can no longer be checked", "steer", {"submission_state": "accepted", "uncheckable_reported_at": when},
+             ("unknown", None)),
+            ("seen in the conversation", "steer", {"submission_state": "accepted", "native_receipt": proof,
+                                                   "transcript_confirmed_at": when}, ("confirmed", when)),
+            ("seen, by a record with no time", "steer", {"submission_state": "accepted", "native_receipt": proof},
+             ("confirmed", None)),
+            ("seen after it was dismissed", "steer", {"submission_state": "accepted", "native_receipt": proof,
+                                                      "transcript_confirmed_at": later, "dismissed_at": when},
+             ("confirmed", later)),
+            ("an older try was seen, the last failed", "steer",
+             {"submission_state": "failed", "attempts": [{"state": "native_queued", "value": proof},
+                                                         {"state": "error"}]}, ("confirmed", None)),
+            ("refused, its copy waiting in the inbox", "steer",
+             {"submission_state": "failed", "attempts": [{"state": "error"}]}, ("waiting", None)),
+            ("refused, with no copy kept", "steer", {"submission_state": "failed", "attempts": [
+                {"state": "error"}], "failed_inbox_copy": False}, ("failed", None)),
+            ("lost when the agent stopped, its copy waiting", "steer",
+             {"submission_state": "cancelled", "failed_inbox_copy": True}, ("waiting", None)),
+            ("lost when the agent stopped, with no copy kept", "steer", {
+                "submission_state": "cancelled", "failed_inbox_copy": False}, ("failed", None)),
+            ("no connection, for good", "steer", {"submission_state": "launch-only", "attempts": [
+                {"state": "unavailable", "value": {"launch_only": True, "final": True}}]}, ("failed", None)),
+            ("refused, and its copy read from the inbox", "steer",
+             {"submission_state": "failed", "attempts": [{"state": "error"}], "failed_inbox_copy": True,
+              "inbox_copy_read_at": when}, ("read", when)),
+            ("lost, and its copy read from the inbox", "steer",
+             {"submission_state": "cancelled", "failed_inbox_copy": True, "inbox_copy_read_at": when}, ("read", when)),
+            ("unsure, and its copy read from the inbox", "follow-up",
+             {"submission_state": "unknown", "inbox_copy_read_at": when}, ("read", when)),
+            ("its copy read, then dismissed", "steer", {"submission_state": "launch-only", "attempts": [
+                {"state": "unavailable", "value": {"launch_only": True, "final": True}}],
+                "inbox_copy_read_at": when, "dismissed_at": later}, ("read", when)),
+            ("its copy read, then seen in the conversation", "follow-up",
+             {"submission_state": "accepted", "native_receipt": proof, "transcript_confirmed_at": later,
+              "inbox_copy_read_at": when}, ("confirmed", later)),
+            ("refused, then dismissed, its copy still waiting", "steer", {
+                "submission_state": "failed", "attempts": [{"state": "error"}], "dismissed_at": when},
+             ("waiting", None)),
+            ("refused with no copy kept, then dismissed", "steer", {
+                "submission_state": "failed", "attempts": [{"state": "error"}], "failed_inbox_copy": False,
+                "dismissed_at": when}, ("dismissed", when)),
+            ("unsure, then dismissed", "steer", {"submission_state": "unknown", "dismissed_at": when},
+             ("dismissed", when)),
+            ("seen, at a time that isn't one", "steer", {"submission_state": "accepted", "native_receipt": proof,
+                                                         "transcript_confirmed_at": "soon"}, ("confirmed", None)),
+            ("times that aren't times", "steer", {"submission_state": "unknown", "dismissed_at": 3,
+                                                  "transcript_confirmed_at": "soon"}, ("unknown", None)),
+            ("for its inbox only", "inbox-only", {}, ("inbox", None))]
+        for label, delivery, saved, outcome in rows:
+            with self.subTest(label):
+                sent = mailbox.append_message(directory, "hello", {"name": "user"}, delivery)
+                if saved:
+                    mailbox.update_message(directory, sent["id"], **saved)
+                if "failed_inbox_copy" in saved:  # an older mv2 kept none
+                    mailbox.update_message(directory, sent["id"], failed_inbox_copy=saved["failed_inbox_copy"])
+                self.assertEqual(worker.message(sent["id"])["outcome"], dict(zip(("state", "at"), outcome)))
+        def outcome(sent, **saved):
+            mailbox.update_message(directory, sent["id"], **saved)
+            return worker.message(sent["id"])["outcome"]["state"]
+
+        with self.subTest("an inbox-only message sent on as a follow-up: its copy waits until it's seen"):
+            sent = mailbox.append_message(directory, "framed", {"name": "user"}, "follow-up", inbox_only_text="hello")
+            self.assertEqual([outcome(sent, submission_state=state) for state in ("accepted", "unknown", "failed")],
+                             ["waiting"] * 3)
+            self.assertEqual(outcome(sent, inbox_copy_read_at=when), "read")
+        for label, retired, expected in (("no longer this conversation's, so no copy is shown", {"old"}, "failed"),
+                                         ("whose conversation can't be told", None, "unknown"),
+                                         ("this conversation's", set(), "waiting")):
+            with self.subTest("refused", label=label), mock.patch.object(mailbox, "_retired_targets",
+                                                                        return_value=retired):
+                sent = mailbox.append_message(directory, "hello", {"name": "user"}, "steer", target_session="old")
+                self.assertEqual(outcome(sent, submission_state="failed", attempts=[{"state": "error"}]), expected)
+        for saved, expected in (({}, "inbox"), ({"submission_state": "manual"}, "inbox"),
+                                ({"submission_state": "accepted"}, "unknown"),
+                                ({"submission_state": "unknown"}, "unknown"),
+                                ({"submission_state": "failed"}, "unknown"),
+                                ({"submission_state": "cancelled"}, "unknown"),
+                                ({"attempts": [{"state": "native_queued"}]}, "unknown"),
+                                ({"submission_state": "accepted", "native_receipt": proof}, "confirmed"),
+                                ({"submission_state": "failed", "dismissed_at": when}, "dismissed")):
+            with self.subTest("a message from before mv2 kept a format number", saved=saved):
+                for delivery in ("follow-up", "steer"):
+                    self.assertEqual(mailbox.outcome({"id": "a", "text": "hello", "delivery": delivery}, saved,
+                                                     directory)["state"], expected)
+        with self.subTest("an old follow-up with its try in native-delivery.json"):
+            sent = mailbox.append_message(directory, "hello", {"name": "user"}, "follow-up")
+            lines = (directory / "inbox.jsonl").read_text().splitlines()
+            (directory / "inbox.jsonl").write_text("".join(
+                json.dumps({key: value for key, value in json.loads(line).items()
+                            if key != "schema" or json.loads(line)["id"] != sent["id"]}) + "\n" for line in lines))
+            (directory / "native-delivery.json").write_text(json.dumps({sent["id"]: [{"state": "native_queued"}]}))
+            self.assertEqual(worker.message(sent["id"])["outcome"]["state"], "unknown")
+            (directory / "native-delivery.json").unlink()
+        with self.subTest("a failed send: the agent's inbox still has it, so it isn't called failed"), \
+                mock.patch.object(native, "send_or_wake", side_effect=RuntimeError("no")):
+            result = worker.send("only once", delivery="steer")
+            self.assertIn("only once", [message["text"] for message in worker.inbox()])
+            self.assertEqual(worker.message(result.id)["outcome"]["state"], "waiting")
+        with self.subTest("a send refused after it was saved: the error names the message"):
+            from multiverse.plugins import access as levels
+            with mock.patch.object(native, "send_or_wake", side_effect=levels.Denied("too little access")), \
+                    self.assertRaises(api.AccessDenied) as caught:
+                worker.send("saved first", delivery="steer")
+            self.assertEqual(worker.message(caught.exception.message_id)["text"], "saved first")
+        with self.subTest("a send refused before it was saved: the error names none"), \
+                self.assertRaises(api.Error) as caught:
+            worker.send("hello", delivery="sideways")
+        self.assertIsNone(caught.exception.message_id)
+        for label, receipt in (("taken", {"state": "native_queued", "reason": "queued"}),
+                               ("refused", {"state": "unavailable", "reason": "no"}),
+                               ("unsure", {"state": "unknown", "reason": "maybe"})):
+            with self.subTest("the ID of a send that ends", how=label), \
+                    mock.patch.object(native, "send_or_wake", return_value=receipt):
+                result = worker.send("hello", delivery="steer")
+                self.assertEqual(worker.message(result.id)["text"], "hello")
+        with self.subTest("the ID of a send that raises"), \
+                mock.patch.object(native, "send_or_wake", side_effect=RuntimeError("no")):
+            self.assertEqual(worker.message(worker.send("hello again", delivery="steer").id)["text"], "hello again")
+        with self.subTest("the ID of an inbox-only send"):
+            result = worker.send("for later", delivery="inbox-only")
+            self.assertEqual((worker.message(result.id)["text"], worker.message(result.id)["outcome"]["state"]),
+                             ("for later", "inbox"))
+        with self.subTest("the ID of a send a focus holds"):
+            from multiverse.tools import send as send_tool
+            with mock.patch.object(send_tool.focus, "holds", return_value=True), mock.patch.object(
+                    send_tool.focus, "hold", side_effect=lambda folder, save: ({"id": "f"}, save("f"))):
+                held = worker.send("while you wait", delivery="steer")
+            self.assertEqual((held.state, worker.message(held.id)["text"],
+                              worker.message(held.id)["outcome"]["state"]), ("held", "while you wait", "inbox"))
+        with self.subTest("mv2's own result still names no message"):
+            self.assertNotIn("id", result.record)
+            self.assertNotIn("id", held.record)
+        with self.subTest("reading changes nothing"):
+            before = {path: path.read_bytes() for path in directory.iterdir() if path.is_file()}
+            worker.message(result.id)
+            self.assertEqual({path: path.read_bytes() for path in directory.iterdir() if path.is_file()}, before)
+        self.assertIsNone(api.SendResult(True, "steer", "ok").id)  # made by hand, as a plugin's own test may
 
     def test_a_messages_sender_says_what_kind_it_is_and_an_agents_universe(self):
         """agent.message(id) says whether a person, mv2, an agent or a plugin sent it, and an agent's universe (1.22); else a plugin guesses from which fields are set and the name "user", and searches every universe for the agent."""
@@ -1542,6 +2082,32 @@ class ApiTest(PluginTestCase):
                 found = worker.message(sent["id"])["from"]
                 self.assertEqual((found["kind"], found["universe"]), (kind, universe))
                 self.assertEqual(found["name"], sender["name"])  # what mv2 recorded, as before
+                self.assertLessEqual(set(found), {"name", "agent_id", "plugin", "kind", "universe"})
+                mailbox.append_message(directory, f"listed {label}", sender, "inbox-only", as_user=as_user)
+                for [listed] in (worker.history(last=1), worker.inbox()[-1:]):  # the same in every reading (1.23)
+                    self.assertEqual(listed["text"], f"listed {label}")
+                    self.assertEqual(listed["from"], {**sender, "kind": kind, "universe": universe})
+
+    def test_a_message_with_no_readable_sender_is_still_listed(self):
+        """A damaged or old message has no sender mv2 can read: inbox() and history() still list it, as unknown (1.23);
+        a break raises there, so a plugin sees none of the agent's messages."""
+        from multiverse.universe import mailbox
+        self.write_plugin("reader", {"module": "plugin", "permissions": ["agents.read", "messages.read"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("reader")
+        worker = api.Plugin(loader.load(self.entry("reader"))).universe(self.root)
+        directory = self.agent("worker")
+        worker = worker.agent("worker")
+        for sender in (None, "someone", ["x"]):
+            with self.subTest(sender=sender):
+                sent = mailbox.append_message(directory, "words", {"name": "user"}, "inbox-only")
+                path = directory / "inbox.jsonl"
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[-1]["from"] = sender
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                for found in (worker.history(last=1)[0], worker.inbox()[-1], worker.message(sent["id"])):
+                    self.assertEqual((found["text"], found["from"]["kind"], found["from"]["universe"]),
+                                     ("words", "unknown", None))
 
     def test_an_ask_that_isnt_answered_says_why_in_a_code(self):
         """agent.ask refuses with api.AskError and a code that is the same for every harness (1.22); else a plugin matches each harness's wording, which changes."""

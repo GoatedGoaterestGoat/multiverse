@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 from uuid import uuid4
 
 from multiverse.store import read, write
@@ -15,6 +16,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 class PluginItemsTest(BaseTest):
     def setUp(self):
         super().setUp()
+        # The bar gives its unread counter 1 s and shows 'inbox ?' past it. These tests compare one bar with another,
+        # and a loaded machine can take longer to start that counter.
+        self.enterContext(patch.object(statusline, 'INBOX_TIMEOUT', 30))
         self.agent, self.launch = str(uuid4()), str(uuid4())
         self.directory = self.root / "state/agents" / self.agent
         self.properties = {"id": self.agent, "universe_id": read(self.root / "universe.json")["id"],
@@ -65,7 +69,6 @@ class PluginItemsTest(BaseTest):
             def spy(path, *args, **kwargs):
                 opened.append(path.name)
                 return real(path, *args, **kwargs)
-            from unittest.mock import patch
             with patch.object(Path, "open", spy):
                 self.render()
             self.assertNotIn("off.txt", opened)
@@ -91,8 +94,12 @@ class PluginItemsTest(BaseTest):
             self.item("cost", "$1")
             self.assertEqual(statusline.render(self.root, self.agent, "other-launch", "codex"), "")
             script = PROJECT / "src/multiverse/terminal/statusline.py"
-            result = subprocess.run([sys.executable, "-S", "-I", str(script), str(self.root), self.agent, self.launch,
-                                     "codex"], text=True, capture_output=True, timeout=30,
+            # The script's own counter gets the same wait as setUp's.
+            code = ("import select; wait = select.select; "
+                    "select.select = lambda *a: wait(*a[:3], None if a[3] is None else 30); "
+                    "import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+            result = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(script), str(self.root), self.agent,
+                                     self.launch, "codex"], text=True, capture_output=True, timeout=60,
                                     env={"PATH": os.environ.get("PATH", "")})
             self.assertEqual(result.stdout.strip(), baseline + " · $1", result.stderr)
             self.item("cost", "$2")  # replaced live: the next refresh reads it again

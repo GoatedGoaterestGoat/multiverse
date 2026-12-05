@@ -27,10 +27,11 @@ def configure(parser):
 
 
 def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, delivery="steer", queue_only=False,
-        force=False, json=False, _present=None, _present_error=None, _note_for=None, as_user=False):
+        force=False, json=False, _present=None, _present_error=None, _note_for=None, as_user=False, _saved=None):
     """`_note_for` is a focus id: mv2's own note about that focus's held messages, sent only while no newer
     focus has begun. `as_user` (a plugin's message only): the agent reads it as the person's own, as bare text;
-    mv2's record still names the plugin. Inside an agent's session it does nothing."""
+    mv2's record still names the plugin. Inside an agent's session it does nothing. `_saved` is called with the ID
+    of each message as it is saved: the result itself names none."""
     access.require('act', f'send to {agent}')
     if delivery not in ('steer', 'follow-up', 'inbox-only'):
         raise ValueError('Delivery must be steer, follow-up, or inbox-only')
@@ -124,7 +125,7 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
             if unread_senders is None:
                 unread_senders = _unread_senders(caller) if _present or _present_error else set()
             result, receipt = _send_one(root, directory, text, sender, delivery, queue_only, _note_for, holds,
-                                        as_user)
+                                        as_user, saved=_saved)
             failed_inbox = result.pop('failed_inbox', None)
             running = bool(_present and result.get('delivery') != 'inbox-only'
                            and receipt.get('state') in ('error', 'unavailable') and running_for_delivery_advice(directory))
@@ -229,7 +230,8 @@ def _skipped(sender, text, delivery, reason):
              'reason': reason}, {})
 
 
-def _send_one(root, directory, text, sender, delivery, queue_only, note_for=None, holds=True, as_user=False):
+def _send_one(root, directory, text, sender, delivery, queue_only, note_for=None, holds=True, as_user=False, *,
+              saved=None):
     with lock(directory / '.send.lock'):
         if queue_only:
             delivery = 'inbox-only'
@@ -238,7 +240,7 @@ def _send_one(root, directory, text, sender, delivery, queue_only, note_for=None
         if upgraded:
             delivery = 'follow-up'
         result, receipt = _deliver_one(root, directory, text, sender, delivery, note_for, holds,
-                                       upgraded=upgraded, as_user=as_user)
+                                       upgraded=upgraded, as_user=as_user, saved=saved)
         if upgraded and result.get('saved') and (result['delivery'] == 'follow-up' or result['state'] == 'held'):
             result['upgraded_from'] = 'inbox-only'
         return result, receipt
@@ -263,7 +265,8 @@ def _upgrade_unavailable(root, directory, properties):
         return True  # No native attempt happened; keep the original inbox-only message.
 
 
-def _deliver_one(root, directory, text, sender, delivery, note_for, holds=True, *, upgraded=False, as_user=False):
+def _deliver_one(root, directory, text, sender, delivery, note_for, holds=True, *, upgraded=False, as_user=False,
+                 saved=None):
     """The send lock covers the dependency decision, focus hold, save and native admission."""
     # A focus starts only under the send lock, so a newer one cannot begin between this check and the send.
     if note_for is not None and (focus.current(directory) or (focus.last(directory) or {}).get('id') != note_for):
@@ -274,6 +277,8 @@ def _deliver_one(root, directory, text, sender, delivery, note_for, holds=True, 
     if held:
         # An agent's: saved as inbox-only, so nothing reaches the harness while the agent waits on the user.
         record, message = held
+        if saved is not None:
+            saved(message['id'])
         return ({**{key: message[key] for key in ('at', 'from', 'text', 'delivery', 'intended')}, 'state': 'held',
                  'saved': True, 'ok': True, 'focus': record,
                  'reason': 'Focused, so saved as an inbox-only message'}, {})
@@ -330,6 +335,8 @@ def _deliver_one(root, directory, text, sender, delivery, note_for, holds=True, 
             message = append_message(directory, text, sender, delivery, target_session=target,
                                      inbox_only_text=original_text if upgraded and delivery == 'follow-up' else None,
                                      as_user=as_user)
+    if saved is not None:
+        saved(message['id'])
     result = {key: message[key] for key in ('at', 'from', 'text', 'delivery')}
     if upgrade_unavailable:
         result['upgrade_unavailable'] = True

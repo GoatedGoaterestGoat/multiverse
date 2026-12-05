@@ -14,6 +14,10 @@ IDENTITY_FORMAT = '#{pid}\t#{start_time}\t#{session_id}\t#{pane_id}\t#{@mv2_agen
 ORIGIN_FORMAT = IDENTITY_FORMAT + '\t#{pane_tty}\t#{client_name}'
 
 
+class ChildInspectionTimeout(RuntimeError):
+    """The child's parent could not be checked in time, before any signal."""
+
+
 class UnboundTarget(ValueError):
     """A pane, session or client operation lacks its server identity."""
 
@@ -384,8 +388,11 @@ class Tmux:
         child_pid = runtime.get('pid')
         if not isinstance(child_pid, int) or child_pid <= 0 or runner_pid <= 0:
             raise ValueError('Native process has not registered yet; retry after startup')
-        parent = subprocess.run(['ps', '-p', str(child_pid), '-o', 'ppid='],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+        try:
+            parent = subprocess.run(['ps', '-p', str(child_pid), '-o', 'ppid='],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+        except subprocess.TimeoutExpired as error:
+            raise ChildInspectionTimeout('Native process ownership lookup timed out') from error
         if parent.returncode == 1 and not parent.stdout.strip():
             return  # The native child exited; its runner is finishing cleanup.
         if parent.returncode or parent.stdout.strip() != str(runner_pid):

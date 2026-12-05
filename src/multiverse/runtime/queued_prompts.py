@@ -275,6 +275,14 @@ def for_send(root, agent):
     return result['value']
 
 
+def follow_ups(root, agent):
+    """How many of mv2's follow-ups the harness is known to hold (0 when none is, or it can't tell), with the report
+    and the unconfirmed sender IDs."""
+    found, _, unconfirmed = for_send(root, agent)
+    count = sum(entry.mode == 'follow-up' for entry in found.entries) if found.state == 'ok' else 0
+    return count, found, unconfirmed
+
+
 def report(root, agent):
     """Report queued mv2 inputs only; absence never establishes delivery or loss."""
     return for_send(root, agent)[0]

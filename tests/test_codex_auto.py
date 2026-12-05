@@ -15,6 +15,7 @@ from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.types import CommandSpec, LaunchContext, Message, NativeEndpoint, NativeResult, SessionHandle
 from multiverse.universe.mailbox import append_message, message_record, update_message
 from multiverse.store import read, write
+from multiverse.tools import inspect
 from multiverse.tools.capabilities import run as capabilities
 from native_safety import isolated_home
 from test_multiverse import TerminalBase, BaseTest, until
@@ -235,6 +236,8 @@ else:
         self.assertEqual(resumed['native_session_id'], native_id)
         self.assertEqual(resumed['runtime']['native_mode']['mode'], 'bridge')
         self.assertEqual(resumed['runtime']['native_versions'], {'cli': '0.159.3', 'daemon': '0.160.0'})
+        self.assertTrue(any('reapplied' in note for note in resumed['notices']))
+        self.assertIn('reapplied', inspect.cli_run(self.root, agent=first['id']))
         request = read(directory / 'launches' / resumed['runtime']['launch_id'] / 'request.json')
         self.assertIn(native_id, request['argv'])
         self.assertEqual(request['rpc_proxy']['settings']['resume_permissions'],
@@ -246,6 +249,19 @@ else:
         with patch.object(native, 'stop', return_value=NativeResult('ok')):
             lifecycle.kill(self.root, first['id'])
         (directory / 'executed.json').unlink()
+        self.configure(args=['--dangerously-bypass-approvals-and-sandbox', '-c', 'developer_instructions="change"'])
+        message = append_message(directory, 'saved queue wake', {}, delivery='follow-up')
+        with patch.object(native.NativeExecutor, 'rpc',
+                          return_value=NativeResult('ok', value={'exclude': [], 'writable_roots': []})):
+            with self.assertRaisesRegex(RuntimeError, 'developer_instructions'):
+                lifecycle.start(self.root, resume=first['id'], socket_path=self.socket,
+                                resume_message_id=message['id'], _queue_wake=True)
+        saved, tracking = message_record(directory, message['id'])
+        self.assertEqual(saved['text'], 'saved queue wake')
+        self.assertEqual(tracking.get('submission_state', 'pending'), 'pending')
+        self.assertIsNone(tracking.get('deferred_launch_id'))
+        self.assertFalse((directory / 'executed.json').exists())
+        self.configure(args=['--dangerously-bypass-approvals-and-sandbox'])
         self.set_case(failure='unavailable again')
         plain, directory = self.launch(resume=first['id'], native_home=self.work / 'different-home',
                                        wait=True, wait_timeout=5)

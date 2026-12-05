@@ -6,7 +6,6 @@ from uuid import uuid4
 
 from multiverse import harnesses
 from multiverse.harnesses.codex import ask, run, run_history, transcripts
-from multiverse.harnesses.codex.plugins import CHECKED_VERSION
 from multiverse.harnesses.types import NativeResult, ObservedBinding, RunFailure, RunReply, SessionHandle, TranscriptRowsChanged
 from multiverse.runtime import native, runs
 from multiverse.store import write
@@ -44,7 +43,7 @@ class CodexAskTests(BaseTest):
             return runs.run_once(adapter, prepare(), root=self.root, plugin='core-ask', environment={})
 
         executor.run_once.side_effect = preflight
-        for gate, versions in (('CLI preflight', [unchecked]), ('plan recheck', [CHECKED_VERSION, unchecked])):
+        for gate, versions in (('CLI preflight', [unchecked]), ('plan recheck', [max(run.VERSIONS), unchecked])):
             with self.subTest(gate=gate), patch.object(run, 'executable', return_value='/fixture/codex'), \
                     patch.object(run, 'codex_version', side_effect=versions), \
                     patch.object(run, 'login_home', return_value=self.home), patch.object(runs, '_execute') as execute:

@@ -5,7 +5,7 @@ from .. import display, harnesses, store, universe
 from ..runtime import native
 from ..universe import agents, focus, mailbox
 from ._common import delivery_summary, delivery_waits_for_restart
-from ._messaging import delivery_line, running_for_delivery_advice
+from ._messaging import delivery_advice_state, delivery_line
 
 
 def configure(parser):
@@ -69,6 +69,7 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
     counts = {}
     details = []
     running = None
+    cannot_wake = False
 
     def report_inbox_read(message):
         nonlocal finalized
@@ -142,8 +143,9 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
             accepted = accepted or started_wake
             if not outside_lineage and not accepted and not cancelled_copy and state not in (('failed', 'launch-only') if retry else ('failed', 'pending', 'submitting', 'unknown', 'cancelled')):
                 continue
-            final = native.finalize_launch_only(root, directory, message['id']) if state in ('failed', 'pending') and not outside_lineage and not final_lineage else None
-            if final is not None and final.get('state') != 'read' and retry:
+            final = (native.finalize_launch_only(root, directory, message['id'])
+                     if state in ('failed', 'pending') and not outside_lineage and not final_lineage else None)
+            if final is not None and retry and final.get('value', {}).get('final') is True:
                 finalized += 1
                 continue
             if outside_lineage:
@@ -219,11 +221,11 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
             present = _present_error if summary.get('ok') is False and _present_error else _present
             # A check can share one observation. A retry may have started a new launch before the next failure.
             if not restart and receipt.get('state') in ('error', 'unavailable') and (retry or running is None):
-                running = running_for_delivery_advice(directory)
+                running, cannot_wake = delivery_advice_state(directory, root=root if check else None)
             line = display.with_notices(delivery_line(name, receipt, delivery=message['delivery'], check=check, retry=retry, accepted=accepted,
                                   wake=current.get('delivery_method') == 'resume_prompt', text=message['text'],
                                   failed_inbox=failed_inbox,
-                                  running=running, restart_reported=bool(restart)), receipt)
+                                  running=running, cannot_wake=cannot_wake, restart_reported=bool(restart)), receipt)
             if check:
                 details.append((present, line))
             else:

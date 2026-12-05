@@ -11,7 +11,7 @@ import shutil
 import stat
 from pathlib import Path
 
-from ..store import lock, read, write
+from ..store import lock, read_unblocked, write
 from . import installer, loader, trust
 
 
@@ -73,7 +73,7 @@ def _cache(name):
     read is left as it is, with the reason."""
     path = trust.user_directory() / name
     try:
-        data = read(path)
+        data = read_unblocked(path)
     except FileNotFoundError:
         return {}, None
     except (OSError, ValueError) as error:

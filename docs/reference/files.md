@@ -87,7 +87,7 @@ mv2 briefly retries missing reads of its replaced plugin records, including sett
 
 This file says which plugins are on in this universe. A missing file, or a plugin it doesn't name, means the plugin's default. The default is off, except for bundled plugins marked on, such as typeahead.
 
-Subverses don't inherit the file. `mv2 plugins enable`, `disable` and `grant` and the dashboard's `P` write it. An unusable file turns every plugin off in that universe until it's repaired, so a torn file never turns on a plugin you turned off or gives back access you took away; `mv2 doctor` says why. A missing file means the defaults.
+Subverses don't inherit the file. `mv2 plugins enable`, `disable` and `grant` and the dashboard's `P` write it. An unusable file turns every plugin off in that universe until it's repaired, so a torn file never turns on a plugin you turned off or gives back access you took away. Until then, no agent starts there or in a universe below it; `mv2 doctor` says why. A missing file means the defaults.
 
 ```json
 {"schema": 1, "enabled": {"compaction": true, "remote": false}, "access": {"compaction": "spend"},
@@ -98,8 +98,9 @@ Subverses don't inherit the file. `mv2 plugins enable`, `disable` and `grant` an
 | --- | --- |
 | `schema` | Always `1`. |
 | `enabled` | Plugin name to `true` (on) or `false` (off). |
-| `access` | Plugin name to the access level granted here: `observe`, `spend` or `act`. A plugin that is on with none recorded has what it asks for. |
+| `access` | Plugin name to the access level granted here: `observe`, `spend` or `act`. A plugin that is on with none recorded has what it asks for, or the least if it is a new personal install. |
 | `access_ceiling` | No plugin here has more than this level: `observe` makes the universe read-only for plugins. `null` (the default) sets no ceiling. |
+| `required` | The plugins no agent here may start without, written by `mv2 plugins require`: `{"universe": ID, "plugins": [names]}`. The ID says whose list it is, because a new subverse copies its parent's. |
 | `theme` | The plugin whose dashboard colors to use, or `null`. |
 | `events` | How long the event journal keeps closed segments: `retain_days` (default `7`) and `max_mb` (default `32`). |
 
@@ -130,7 +131,7 @@ mv2 and the plugins write here, so leave it alone.
 | `NAME/events.cursor.journal` | The journal (`journal-id`) that cursor belongs to, so a journal that started again is delivered from its start. Written after the cursor: an interrupted write delivers again, never skips. Older mv2 ignores it. |
 | `NAME/handlers.json` | The last event each of the plugin's handlers finished, so a restarted worker never gives a handler an event twice. |
 | `host/` | In a top-level universe: `host.lock`, `status.json` and `host.log` for the plugin host, `projected.json` once its turn projection has published what agents staged before it started (what a service's `caught_up` waits for), and `turn-wake`, the pipe that wakes its turn projection lane. |
-| `registry.json` | Each plugin that's on here: the event types it subscribes to, the source that found it, and, for one found only in your own environment (`MV2_PLUGIN_PATH`, a package found only through your `PYTHONPATH`), its folder. Every process here records the plugin's events from it, and finds it there, at the content pinned for it when you turned it on (`mv2 plugins trust NAME` approves an edit). One only an agent's own environment finds is marked `private`: its event types are recorded for it, never its folder. Written when you turn a plugin on or off and when you list the plugins. |
+| `registry.json` | Each plugin that's on here: the event types it subscribes to, the source that found it, and, for one found only in your own environment (`MV2_PLUGIN_PATH`, a package found only through your `PYTHONPATH`), its folder. Every process here records the plugin's events from it, and finds it there, at the content pinned for it when you turned it on (`mv2 plugins trust NAME` approves an edit). One only an agent's own environment finds is marked `private`: its event types are recorded for it, never its folder. A plugin that's off keeps its folder here until you turn it off yourself, so an agent that turned it off can turn it on again only from there. Written when you turn a plugin on or off and when you list the plugins. |
 | `events.log` | Events that could not be recorded. |
 | `migrate-failed.json`, `not-installed-notified.json` | Settings conversions that failed, and notices already given about a plugin that isn't installed. |
 
@@ -153,6 +154,8 @@ A plugin's items, such as the compaction plugin's `compaction`, are keys in `ite
 ## harnesses/NAME/harness.json
 
 Each directory under `harnesses/` is a harness you can pass to `spawn --harness NAME`. See [Harnesses](../use/harnesses.md).
+Use a regular file or a symlink to a regular file for `harness.json`. mv2
+reports a pipe or directory at that path as unreadable and asks you to replace it with a regular file.
 
 ### Schema 2
 
@@ -183,7 +186,8 @@ Schema 2 points at a built-in adapter and adjusts it:
 | `args` | Extra arguments for spawn and resume, inserted after the executable and before the prompt. |
 | `spawn_args`, `resume_args` | Extra arguments for spawn only or resume only, after `args`. |
 | `env` | Variables (name to string) set for every spawn and resume. It can't set `MV2_*`, `PATH`, `HOME`, `CODEX_THREAD_ID`, `CLAUDECODE`, or the storage variables mv2 reads (`CODEX_HOME` and `CODEX_SQLITE_HOME` for Codex, `CLAUDE_CONFIG_DIR` for Claude). Pi's can set `PI_CODING_AGENT_DIR`, which mv2 does not use to locate Pi sessions: spawn records that value, and a resume keeps the recorded one and names a changed setting or shell value it ignored; `mv2 resume --start-fresh` takes the current one. |
-| `unset_env` | Variables removed from the agent's environment. It replaces the default list, `NO_COLOR`. A variable named in `env` is kept. `CODEX_THREAD_ID`, parent Claude session markers and parent Antigravity CLI session markers ([environment](environment.md)) are always removed when inherited. |
+| `unset_env` | Variables removed from the agent's environment. It replaces the default list, `NO_COLOR`. A persistent launch refuses a request to remove a variable needed for its identity, storage or executable search. `CODEX_THREAD_ID`, parent Claude session markers and parent Antigravity CLI session markers ([environment](environment.md)) are always removed when inherited. |
+| `native_settings` | An optional JSON object for adapters that support native settings in their launch. Its values are literal, including braces such as `{name}`. An adapter without native settings support refuses a nonempty object. Claude takes Claude Code settings here, on every launch ([your own settings](../use/harnesses.md#claude-code)). |
 | `inbox_bridge` | The live connection (the bridge). For Codex, Claude and Antigravity CLI, unset connects if it can and otherwise launches launch-only, `true` requires the connection, and `false` never connects. For Pi, it is off unless `true`. |
 | `system_prompt_snapshot` | Claude only. `"off"`, the default, gives a resumed agent the current bootstrap. `"on"` keeps the system prompt Claude recorded at the conversation's first request, so a bootstrap change reaches only new conversations. A `--system-prompt-snapshot` flag in `args` or `resume_args` overrides it. |
 
@@ -276,6 +280,11 @@ Each agent has one directory, named by its UUID. mv2 writes everything in it.
 | `launches/UUID/` | One directory per spawn or resume. |
 | `launches/UUID/.mv2-listen-proof` | Private file (mode `0600`) exchanging a fresh launch check between `mv2 listen` and an opted-in runner. The runner removes it on orderly exit. The next launch of that agent removes a leftover file if the previous launch is proven stopped and the file still has its recorded identity. Checks against a leftover file go unanswered. |
 
+`runtime.json` keeps `native_relay.bound: true` on relay loss when the
+same launch already passed its initial native binding. Its relay state stays
+`lost`. A resumed conversation may use this proof to identify the last
+launch that completed binding.
+
 `runtime.json` temporarily keeps a reported `working` or `idle` as
 `deferred_stop_status` when a stopping launch still has a waiting status.
 A newer `waiting` or `unknown` report clears the deferral. A refused
@@ -327,7 +336,8 @@ Each launch directory holds:
 
 | File | Meaning |
 | --- | --- |
-| `bootstrap.md` | The bootstrap text this launch received. |
+| `bootstrap.md` | The base bootstrap text for this launch. |
+| `pi-bootstrap.md` | Pi's selected bootstrap, including the plugins that take part in the launch. |
 | `task.md` | The initial or wake prompt. |
 | `request.json` | The argv and environment the runner started. |
 | `registration.json` | Progress while the launch is being prepared, which keeps the runner waiting. |
@@ -337,7 +347,7 @@ Each launch directory holds:
 | `cleanup.json`, `roles/` | Whether this launch's own connections and helpers have closed. A resume or a finished `kill` waits for them. |
 | `.connections.lock` | Serializes connection records with cleanup inspection. Readers use an existing lock without creating one. An empty regular lock left by an older inspection is not startup evidence. |
 | `native-refusal.json` | A native refusal recorded for this launch, such as Codex's "open in another app". |
-| Adapter launch files | Private (`0600`) files declared by an adapter, such as Antigravity CLI's `AGENTS.md`, `settings.json`, `.agents/hooks.json`, and ephemeral handoff files (`agy-ls.json`) removed when the runner exits normally (a force-killed runner leaves them until cleanup). |
+| Adapter launch files | Private (`0600`) files declared by an adapter, such as Antigravity CLI's `AGENTS.md`, `settings.json`, `agy-user-statusline.json`, `.agents/hooks.json`, and ephemeral handoff files (`agy-ls.json`) removed when the runner exits normally (a force-killed runner leaves them until cleanup). |
 
 ## subverses/ and trash/
 
@@ -353,15 +363,18 @@ To restore an agent or subverse, move its entry back to its `origin`. `mv2 trash
 | --- | --- |
 | `~/.multiverse/templates/NAME/` | Your own templates, found by `init --template NAME` before the bundled ones. |
 | `~/.multiverse/plugins/NAME/` | Your own plugins, which every universe can turn on. |
-| `~/.multiverse/trusted-plugins.json` | The universe plugins you trusted, the plugins `mv2 plugins install` placed, and the folders a universe records: each one's path, the SHA-256 of its files, when, and the event types those files follow, which the journal reads instead of hashing anything. Written by `mv2 plugins trust`, `untrust`, `install`, `update`, `remove`, `prune`, and by turning on a plugin a universe records. Removing it starts over with nothing trusted; one that can't be read stops the plugins checked against it and is never written over. |
-| `~/.multiverse/plugin-installs.json` | What `mv2 plugins install` placed in `~/.multiverse/plugins/`: each plugin's source, the ref asked for, the commit, the folder inside the repository, the SHA-256 of its files and what it could do then. `update` and `remove` act only on what it names. A universe's own installs (`--here`) are in its `state/plugin-installs.json`. |
+| `~/.multiverse/required-plugins/` | The plugins you required with `mv2 plugins require`, one file per universe, named for its ID and folder: a copy of `required` in its `plugins.json`. If the two differ, no agent starts in that universe or below it. A file whose name names no universe is ignored |
+| `~/.multiverse/trusted-plugins.json` | The universe plugins you trusted, the plugins `mv2 plugins install` placed, and the folders a universe records: each one's path, the SHA-256 of its files, when, the entries of universes' `plugins/` it was trusted at with each universe's ID (`places`), and the event types those files follow, which the journal reads instead of hashing anything. Written by `mv2 plugins trust`, `untrust`, `install`, `update`, `remove`, `prune`, and by turning on a plugin a universe records. Removing it starts over with nothing trusted; one that can't be read stops the plugins checked against it and is never written over. |
+| `~/.multiverse/plugin-installs.json` | What `mv2 plugins install` placed in `~/.multiverse/plugins/`: each plugin's source, the ref asked for, the commit, the folder inside the repository, the SHA-256 of its files, what it could do then, and whether it has only the least access where no grant is recorded (`least`). `update` and `remove` act only on what it names. A universe's own installs (`--here`) are in its `state/plugin-installs.json`. |
 | `~/.multiverse/plugin-staging/` | Plugins fetched by `mv2 plugins install` or `update`, waiting for your yes. Anything left there for a day is removed. A universe's own installs stage in its `state/plugin-staging/`. |
 | `~/.multiverse/plugin-cache/SHA256/` | The copy of a trusted universe plugin that actually runs, with `.mv2-files`, the files it was made with. A copy whose listed files were edited doesn't run. A copy nothing trusts and nothing used for 14 days is removed, and `mv2 plugins prune` removes a copy that only the pins it removes used, once nothing has used it for 14 days. |
 | `~/.multiverse/plugin-secrets/` | Plugins' secrets where there's no system keychain: `secrets.json` (0600, in a 0700 folder) holds their values by universe id, plugin and key, and `index.json` says which are set and in which store, never a value. With a keychain, the values are there instead, under the service `mv2 plugin secret`. |
 | `~/.multiverse/plugin-packages/KEY/` | A plugin's Python packages, installed with your yes (`site/`, put on its import path after mv2's own) and `.mv2-packages.json`, what was installed. KEY comes from the plugin's name, its requirements file and the Python. A folder nothing used for 14 days is removed. |
+| `~/.multiverse/cache/claude-settings/` | One empty file for each set of Claude settings that Claude has accepted, named after a SHA-256 of the settings, Claude's version and file, and the paths, times and sizes of Claude's managed settings files. It holds no values. At most 256 are kept, and deleting them only means the next launch checks again. |
 | `~/.multiverse/plugin-fingerprints.json`, `~/.multiverse/pycache/`, `~/.multiverse/installed-plugins.json` | Caches: universe plugins' hashes by file sizes and times, Python bytecode for plugins imported from a universe's own directory, and the pip-installed plugins of each Python environment. They are safe to delete. `mv2 plugins prune` removes the entries for plugin folders and Pythons that are gone. |
-| `~/.multiverse/plugin-load-timeouts.json` | Plugins whose load ran past 10 s, by their files. Later processes wait for such a plugin at most 0.5 s, and a launch leaves it out while it still loads. The entry goes when the plugin loads, its files change, or 10 minutes pass. It is safe to delete. |
+| `~/.multiverse/plugin-load-timeouts.json` | Plugins whose load ran past 10 s, by their files. Later processes wait for such a plugin at most 0.5 s. A launch that the plugin would be in always waits the full 10 s, and is refused if it still hasn't loaded. The entry goes when the plugin loads, its files change, or 10 minutes pass. It is safe to delete. |
 | `~/.multiverse/tmux-servers/` | Server identity records and per-socket recovery locks, keyed by the canonical socket path. The records retain the socket, PID, process start token and tmux start epoch; they contain no prompts. A locked caller removes its touched record and lock once that server is proven gone, or a lone lock when no record was written. Waiters recheck the lock's identity before entering. Live, uncertain and damaged records remain; there is no directory-wide sweep. |
 | `~/.multiverse/run/` | Private runtime directory (mode `0700`), overridden by `MV2_RUN_DIR`. `tmux.sock` serves new agent terminals unless `MV2_TMUX_SOCKET` selects another address. `native/LAUNCH/rpc.sock` is a launch's private bridge socket; its launch folder is removed on exit. See [Environment](environment.md). |
+| `~/.multiverse/run/claude-settings/LAUNCH.json` | All the Claude settings of one running launch, when the person's own could hold a secret (folder `0700`, file `0600`). Claude reads it again at `/restart`. The runner removes it when the launch ends. After a crash, or if mv2 is killed while it writes the file, it can stay until the agent's next launch, also after `mv2 remove`. You may delete these files while no agent runs. |
 | Legacy tmux server `multiverse-v2`, `/tmp/mv2-native-LAUNCH/` | Older launches keep these saved addresses until stopped and resumed. Discovery still checks the old server. |
 | Codex, Claude, Antigravity CLI and Pi storage | Native conversations stay where each harness keeps them (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `~/.gemini/antigravity-cli`); mv2 never moves or deletes them. |

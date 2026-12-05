@@ -21,6 +21,8 @@ def _own(root, on_error=None):
                     harnesses._configured(path.parent.name, meta)
             except (ValueError, TypeError) as error:
                 detail = error.reason if isinstance(error, records.RecordError) else str(error)
+                if kind == 'harnesses' and detail == 'cannot be read: not a regular file':
+                    detail += '. Replace it with a regular file'
                 problem = ValueError(f'{path}: {detail}')
                 if on_error is None:
                     raise problem from error
@@ -63,7 +65,7 @@ def command(root, query, arguments="", *, on_error=None):
     return Path(entry["path"], filename).read_text() + (f"\nUser arguments:\n{arguments}\n" if arguments else "")
 
 
-def bootstrap(root, properties):
+def bootstrap(root, properties, *, omit_plugins=(), include_plugins=True):
     # Only the short bootstrap and identity are automatic. Catalog bodies stay on disk.
     text = (root / "bootstrap.md").read_text().strip() + "\n\n" + "\n".join([
         f'Universe: {read(root / "universe.json")["name"]} ({properties["universe_id"]})',
@@ -71,14 +73,14 @@ def bootstrap(root, properties):
         f"Universe files: {root}",
         f'Your state: {root / "state" / "agents" / properties["id"]}',
     ]) + "\n"
-    lines = _plugin_lines(root)
+    lines = _plugin_lines(root, omit_plugins) if include_plugins else []
     return text + ("\n" + "".join(line + "\n" for line in lines) if lines else "")
 
 
-def _plugin_lines(root):
+def _plugin_lines(root, omit_plugins=()):
     """At most 2 short lines from each plugin on here, in plugin-name order, after the identity lines."""
     from .. import plugins
     try:
-        return plugins.bootstrap_lines(root)
+        return plugins.bootstrap_lines(root, omit=omit_plugins)
     except Exception:
         return []

@@ -33,6 +33,29 @@ class RelayHealthTest(BaseTest):
         self.enterContext(patch.object(native, 'observe', return_value={'live': 'alive'}))
         self.enterContext(patch.object(native.NativeExecutor, 'check_session'))
 
+    def test_relay_loss_preserves_only_proved_binding(self):
+        """A lost relay can still prove that this launch reached binding and kept its preparation."""
+        cases = (
+            (None, False),
+            ({'state': 'lost'}, False),
+            ({'state': 'lost', 'bound': 1}, False),
+            ({'state': 'lost', 'bound': 'true'}, False),
+            ({'state': 'ready'}, True),
+            ({'state': 'lost', 'bound': True}, True),
+        )
+        for previous, bound in cases:
+            with self.subTest(previous=previous):
+                agents.update_runtime(self.directory, self.launch, native_relay=previous)
+                for detail in ('socket gone', 'upstream closed'):
+                    self.publish(detail)
+                    relay = agents.runtime(self.directory)['native_relay']
+                    self.assertEqual(relay['state'], 'lost')
+                    self.assertEqual(relay['detail'], detail)
+                    if bound:
+                        self.assertIs(relay['bound'], True)
+                    else:
+                        self.assertNotIn('bound', relay)
+
     def test_send_waits_or_fails_before_rpc_unless_the_relay_is_bound(self):
         """While the relay is starting, binding or lost, a send waits or fails before any RPC, wait_ready fails at
         once, and stop and receipt lookup still reach the exact thread; a break submits into a dead socket or makes

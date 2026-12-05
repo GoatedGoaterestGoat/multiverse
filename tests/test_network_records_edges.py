@@ -292,7 +292,12 @@ class NetworkEdgeRecordsTest(BaseTest):
         context = LaunchContext('spawn', {'agent_dir': str(self.root / 'state' / 'agents' / 'worker'),
                                          'workspace': str(self.work), 'bootstrap_json': '"bootstrap"'})
         command = CommandSpec(argv=('fake-codex',))
+        flags = {'config': {}, 'shell': {}, 'unset': ()}
         plan = codex_plugins.harness.LaunchPlan(environment={'KNOWN': 'yes'})
+
+        def plugin_environment():
+            prepared = codex_plugins.prepare(context, command, flags=flags, cli=(0, 173, 0))
+            return prepared.plan.environment.get('KNOWN')
+
         with patch.object(codex_plugins.harness, 'launch_plan', return_value=plan):
-            self.assert_gaps(self.root / 'universe.json',
-                             lambda: codex_plugins.prepare(context, command).plan.environment.get('KNOWN'), 'yes', None)
+            self.assert_gaps(self.root / 'universe.json', plugin_environment, 'yes', None)

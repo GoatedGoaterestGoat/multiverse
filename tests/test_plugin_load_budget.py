@@ -166,3 +166,50 @@ class LoadBudgetTest(PluginTestCase):
             self.assertEqual(plugins.dashboard_panel(root, "widgets:thing", wait=0)[1], "plugin:Thing")
             [item] = [item for item in plugins.listing(root) if item["name"] == "widgets"]
             self.assertEqual((item["state"], item["settings"]["screen"]), ("loaded", "plugin:Screen"))
+
+    def test_a_load_that_ends_while_the_plugins_are_listed_never_reads_as_on(self):
+        """A listing made as loads end says failed (or loaded), never on; a break goes unnoticed because it needs a
+        load to end in the few milliseconds between two reads, and the person sees a failed plugin with no reason."""
+        names = ("first", "second", "third")  # one ends after each reading of the entries; "last" after them all
+        root = self.case("ending", *names, "last")
+        gates = {name: self.work / f"ends-{name}" for name in (*names, "last")}
+        for name, gate in gates.items():
+            self.addCleanup(gate.touch)
+            self.write_plugin(name, {"module": "plugin"}, {"plugin.py": f"""
+import time
+from pathlib import Path
+
+def register(mv):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and not Path({str(gate)!r}).exists():
+        time.sleep(0.01)
+    raise RuntimeError("load failure")
+"""})
+        plugins._record(root, plugins.entries(root))  # what the first listing does once; it starts no load
+        read, errors, ended = plugins.entries, loader.errors, []
+
+        def end(name, found):
+            [entry] = [entry for entry in found if entry.name == name]
+            self.assertEqual((entry.state, loader.loading(entry)), ("on", True), name)  # its load really was under way
+            gates[name].touch()
+            self.assertTrue(self.wait_for(lambda: not loader.loading(entry), 60), name)
+
+        def reading(asked):
+            """The entries as they are, then one load ends: each reading is out of date as soon as it is made."""
+            found = read(asked)
+            if len(ended) < len(names):
+                ended.append(names[len(ended)])
+                end(ended[-1], found)
+            return found
+
+        def recent():
+            end("last", read(root))
+            return errors()
+        with mock.patch.object(loader, "LOAD_SECONDS", 90):
+            loader.active(root, wait=0)  # all of them start in the background
+            with mock.patch.object(plugins, "entries", reading), mock.patch.object(loader, "errors", recent):
+                states = {item["name"]: item["state"] for item in plugins.listing(root)}
+        self.assertTrue(ended)
+        for name in names:  # however often the listing read them
+            self.assertEqual(states[name], "failed" if name in ended else "loading", name)
+        self.assertIn(states["last"], ("loading", "failed"))

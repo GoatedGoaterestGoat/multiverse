@@ -1,13 +1,18 @@
 """The bundled template installs cleanly and keeps prompt bodies out of the bootstrap."""
+from dataclasses import replace
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from multiverse import universe
+from multiverse import plugins, universe
+from multiverse.plugins import loader
+from multiverse.plugins.testing import plugin_module
 from multiverse.runtime import model_choices
-from multiverse.tools import init
+from multiverse.tools import init, refresh
 from multiverse.ui.backend import LocalBackend
 from multiverse.universe import catalog
 from multiverse.universe import templates
@@ -110,14 +115,14 @@ class BaseTemplateTest(unittest.TestCase):
         import os
         from multiverse import harnesses
         environment = dict(os.environ)
-        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
+        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6",
+                                "claude-haiku-5-5"},
                               ("fable", "opus", "sonnet", "haiku"), "claude-opus-4-7"),
                    "codex": ({"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"}, (), "gpt-6-sol"),
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
         for template in ("base", "Silicon23"):
             root = templates.create(self.work / template, template, template, self.work)
-            agy_default = "gemini-4-neon" if template == "base" else "gemini-4-hydrogen"
-            for harness, default in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol"), ("agy", agy_default)):
+            for harness, default in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon")):
                 with self.subTest(f"{template} {harness}"):
                     adapter = harnesses.load(root, harness)
                     self.assertEqual(adapter.default_model, default)
@@ -133,6 +138,85 @@ class BaseTemplateTest(unittest.TestCase):
                     for name in aliases:
                         self.assertTrue(model_choices.check(root, adapter, name, environment=environment).ok, name)
                     self.assertFalse(model_choices.check(root, adapter, outside, environment=environment).ok)
+
+
+COMPACTION = Path(__file__).resolve().parents[1] / "plugins" / "compaction"
+SETTINGS = "plugin-settings/compaction.json"
+
+
+class Silicon23CompactionTest(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name).resolve()
+        loader.reset()
+        self.addCleanup(loader.reset)
+
+    def made(self, name, template):
+        return templates.create(self.work / name / ".multiverse", name, str(template), self.work / name)
+
+    def test_without_the_plugin_its_settings_are_no_problem(self):
+        """The template ships settings for an optional plugin: with it off, or not installed (a plain clone), a new
+        universe must not start with a doctor problem or a conversion notice."""
+        for case, found, template in [(case, found, template) for case, found in (("off", loader.CHECKOUT),
+                                      ("not installed", None)) for template in ("base", "Silicon23")]:
+            with self.subTest(case, template=template), mock.patch.object(loader, "CHECKOUT", found):
+                loader.reset()
+                root = self.made(f'{case.replace(" ", "-")}-{template}', template)
+                before = (root / SETTINGS).read_bytes()
+                self.assertEqual(plugins.migrate_on_first_use(root), [])
+                self.assertEqual(plugins.problems(root), [])
+                self.assertEqual((root / SETTINGS).read_bytes(), before)
+
+    @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
+    def test_claude_gets_the_templates_budget_and_fallback_and_everything_else_the_plugins_defaults(self):
+        """The plugin ignores a key it doesn't know and a fallback model the harness won't run, so a misspelled key or a
+        model missing from the template's subset takes effect as nothing, with only a settings note to say why."""
+        support = plugin_module(COMPACTION, "support")
+        bare = self.work / "bare"  # the plugin's own defaults: base without its plugin settings
+        shutil.copytree(templates.TEMPLATES / "base", bare)
+        shutil.rmtree(bare / "plugin-settings")
+        used = {}
+        for template, source in (("defaults", bare), ("base", "base"), ("Silicon23", "Silicon23")):
+            root = self.made(template, source)
+            plugins.set_enabled(root, "compaction", True, grant="act")
+            _, problem, _, notes = plugins.settings_of(root, "compaction")
+            self.assertEqual((problem, notes), (None, ()), template)
+            claude, problem = support.state(root, "claude", "claude")
+            self.assertIsNone(problem)
+            used[template] = claude, [support.config.load(root).for_harness(name) for name in ("codex", "pi", "agy")]
+        (defaults, others), (plain, base_others), (claude, same) = used["defaults"], used["base"], used["Silicon23"]
+        self.assertEqual(defaults.default.budget, 0)
+        self.assertEqual(plain, replace(defaults, builder=replace(defaults.builder, fallback_model="claude-sonnet-4-6")))
+        self.assertEqual(claude, replace(plain, default=replace(plain.default, budget=150000)))
+        self.assertEqual((base_others, same), (others, others))
+
+    @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
+    def test_refresh_gives_the_budget_only_to_a_universe_with_no_settings_of_its_own(self):
+        """A universe made before the template had the file: refresh must never replace its own budget, nor put the
+        template's file in front of an old compaction.json, whose conversion would then be lost without a word."""
+        template = self.work / "Silicon23"
+        shutil.copytree(templates.TEMPLATES / "Silicon23", template)
+        shutil.rmtree(template / "plugin-settings")
+        roots = {name: self.made(name, template) for name in ("none", "own", "old")}
+        own = {"schema": 2, "harnesses": {"claude": {"default": {"budget": 70000}}}}
+        write(roots["own"] / SETTINGS, own)
+        write(roots["old"] / "compaction.json",
+              {"schema": 1, "enabled": True, "harnesses": {"claude": {"default": {"budget": 90000}}}})
+        shutil.copytree(templates.TEMPLATES / "Silicon23" / "plugin-settings", template / "plugin-settings")
+
+        def action(name):
+            changes = refresh.run(roots[name], apply=True)["universes"][0]["changes"]
+            return {change["path"]: change["action"] for change in changes}.get(SETTINGS)
+        budget = lambda name: read(roots[name] / SETTINGS)["harnesses"]["claude"]["default"]["budget"]
+        self.assertEqual((action("none"), budget("none")), ("add", 150000))
+        self.assertEqual((action("own"), read(roots["own"] / SETTINGS)), ("local", own))
+        self.assertEqual(action("old"), "deferred")
+        self.assertFalse((roots["old"] / SETTINGS).exists())
+        [line] = plugins.migrate_on_first_use(roots["old"])
+        self.assertIn("converted compaction.json to " + SETTINGS, line)
+        self.assertEqual((action("old"), budget("old")), ("local", 90000))
 
 
 if __name__ == "__main__":

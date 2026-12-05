@@ -79,11 +79,10 @@ def queued(root, directory, name, own, turn):
     """
     try:
         # The target's own universe: an agent focusing itself may have another one selected.
-        report, _, unconfirmed = queued_prompts.for_send(directory.parents[2], directory.name)
+        count, report, unconfirmed = queued_prompts.follow_ups(directory.parents[2], directory.name)
     except Exception:
         return {"queued_follow_ups": None, "queue_note": None}  # Never fails a focus that has begun.
     complete = report.state == "ok" and report.coverage == "complete"
-    count = sum(entry.mode == "follow-up" for entry in report.entries) if report.state == "ok" else 0
     whom, whose = ("you", "your") if own else (name, "its")
     if count:
         noun = "message was" if count == 1 else "messages were"

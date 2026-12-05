@@ -342,7 +342,7 @@ def _accepted_queued(identifier, state, native_id, launch_id, held):
             or isinstance(queued_id, str) and bool(queued_id))
 
 
-def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None,
+def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None, observed_missing=None,
                         paused_native_id=None, paused_launch_id=None, paused_message_ids=None):
     """Count failures and accepted, unconfirmed receipts in the current paused queue in one inbox read.
 
@@ -367,20 +367,37 @@ def delivery_indicators(agent_dir, name, *, is_final=None, observed_missing=None
         if not failed and not queued:
             return None, 0
         _, _, messages = _messages(agent_dir)
-        failures = paused = 0
+        failures = inbox_failures = paused = 0
+        cannot_wake = bool(failed and wake_unavailable and wake_unavailable())
+        retired = cache(lambda: _retired_targets(agent_dir))
         for _, message in messages:
             if message.get('schema') != 2 or message.get('delivery') not in ('steer', 'follow-up'):
                 continue
             identifier = message.get('id')
             if identifier in failed and not (is_final and is_final(message, states[identifier])):
                 failures += 1
+                state = states[identifier]
+                value = _last_receipt_value(state)
+                if ((cannot_wake or isinstance(value, dict) and value.get('read_inbox') is True)
+                        and _failed_inbox_status(message, state, retired) == 'waiting'):
+                    inbox_failures += 1
             if identifier in queued:
                 target = states[identifier].get('target_session') or message.get('target_session')
                 if target == paused_native_id:
                     paused += 1
                     queued.remove(identifier)
-    problem = (f'{failures} {"message" if failures == 1 else "messages"} not delivered: '
-               f'mv2 deliver {name} --retry or --dismiss') if failures else None
+    if not failures:
+        return None, paused
+    summary = f'{failures} {"message" if failures == 1 else "messages"} not delivered'
+    retry = f'mv2 deliver {name} --retry or --dismiss'
+    no_wake = (f'This harness cannot wake the agent with a message. '
+               f'Run mv2 deliver {name} --dismiss to clear the delivery warnings.')
+    if not inbox_failures:
+        return (f'{summary}. {no_wake}' if cannot_wake else f'{summary}: {retry}'), paused
+    saved = 'message' if inbox_failures == 1 else 'messages'
+    problem = f'{summary}. Have {name} run mv2 inbox to read {inbox_failures} saved {saved}.'
+    if failures > inbox_failures:
+        problem += ' ' + (no_wake if cannot_wake else f'For the other {failures - inbox_failures}, run {retry}.')
     return problem, paused
 
 
@@ -464,6 +481,34 @@ def _delivery_confirmed(state):
     return False
 
 
+def outcome(message, state, directory):
+    """What the saved records say became of a message: {state, at}, the same for every harness. Reads no conversation
+    and settles nothing. `failed` is only a definite failure that left the agent no copy; anything unsure is
+    `unknown`."""
+    def answer(name, at=None):
+        return {'state': name, 'at': at if _dated(at) else None}
+
+    if _delivery_confirmed(state):
+        return answer('confirmed', state.get('transcript_confirmed_at'))  # proof outlasts a dismissal or a later try
+    old = message.get('schema') != 2  # listed in the inbox whatever became of a try to deliver it
+    tried = state.get('submission_state') not in (None, 'manual') or any(
+        state.get(key) for key in ('attempts', 'native_receipt', 'last_receipt'))
+    if message.get('delivery') == 'inbox-only' or old and not tried:
+        return answer('inbox')
+    if _dated(state.get('inbox_copy_read_at')):
+        return answer('read', state['inbox_copy_read_at'])
+    copy, unsure = inbox_copy(message, state) or _failed_copy(message, state), old
+    if copy:
+        retired = cache(lambda: _retired_targets(directory))
+        if _copy_in_lineage(message, state, retired):
+            return answer('waiting')  # the inbox shows it, so it must not be sent again
+        unsure = retired() is None  # nothing proves the agent can no longer read the copy
+    if _dated(state.get('dismissed_at')):
+        return answer('dismissed', state['dismissed_at'])
+    failed = state.get('submission_state') in ('failed', 'cancelled', 'launch-only')
+    return answer('failed' if failed and not unsure else 'unknown')
+
+
 def _failed_copy(message, state):
     """Expose definite native failures without reopening accepted or confirmed input."""
     if (state.get('failed_inbox_copy') is not True or message.get('schema') != 2
@@ -471,7 +516,8 @@ def _failed_copy(message, state):
             or state.get('submission_state') not in ('failed', 'cancelled') or _delivery_confirmed(state)):
         return False
     value = _last_receipt_value(state)
-    return not (isinstance(value, dict) and value.get('launch_only') is True)
+    return (not isinstance(value, dict) or value.get('launch_only') is not True
+            or value.get('read_inbox') is True)
 
 
 def _retired_targets(directory):

@@ -1,11 +1,13 @@
 """Commands on an agent (message, focus, inbox, kill, resume, attach) and the runner that keeps backend calls off the
 event loop."""
 import asyncio
+from functools import partial
 from pathlib import Path
 
 from textual import work
 
 from ..display import clean
+from ..errors import WeakenedLimits
 from ..tools.inbox import readable
 from ..tools.unfocus import summary as unfocus_summary
 from ..tools.answer import outcome as answer_outcome
@@ -21,9 +23,10 @@ FOCUS_LENGTHS = (("5m", "5 minutes", {"duration": "5m"}), ("20m", "20 minutes", 
 
 class AgentCommands:
     """MultiverseApp's actions on the selected agent, and the operation runner they share."""
-    def submit_operation(self, label, callback, *args, after=None, describe=None, plugin=False):
+    def submit_operation(self, label, callback, *args, after=None, describe=None, plugin=False, starts=None):
         """Run a backend call off the event loop. `describe(result)` may give the
-        status line as (message, error); otherwise it says the label completed.
+        status line as (message, error); otherwise it says the label completed. `starts` names the agent it starts,
+        for the question a start with weaker plugin limits asks first.
 
         `plugin` marks a call into plugin code. It runs in a daemon thread, and q does not wait for it: one
         that never returns is left behind, where the dashboard's own operations make q wait until they finish."""
@@ -32,20 +35,25 @@ class AgentCommands:
         self.operating = True
         self.operating_plugin = plugin
         self.set_status(label + "…")
-        self.execute_operation(label, callback, args, after, describe, plugin)
+        self.execute_operation(label, callback, args, after, describe, plugin, starts)
 
     @work(group="operation", exit_on_error=False)
-    async def execute_operation(self, label, callback, args, after, describe, plugin=False):
-        succeeded, result = False, None
+    async def execute_operation(self, label, callback, args, after, describe, plugin=False, starts=None):
+        succeeded, result, question = False, None, None
         try:
             result = await (in_daemon(callback, *args) if plugin else asyncio.to_thread(callback, *args))
             message, error = (describe(result) if describe else None) or (label + " complete.", False)
             self.set_status(message, error=error)
             succeeded = True
+        except WeakenedLimits as error:  # nothing has started
+            question = error
+            self.set_status(f"{clean(starts or 'It')} isn't started yet: answer the question first.")
         except Exception as error:
             reason = self.code_watch.explain(error)  # old code mixed with new code gets its own sentence
             self.set_status(f"{label} failed: {reason}", error=True)
             self.notify(reason, title=label, severity="error", markup=False)
+            if self.draft:
+                self.draft.failed = True  # its menu would cover the reason: closed until the next key or click
         finally:
             self.operating = self.operating_plugin = False
         # A scan started before the action may contain old state. Finish it, then
@@ -54,7 +62,27 @@ class AgentCommands:
             await self.workers.wait_for_complete([w for w in self.workers if w.group == "scan"])
         if succeeded and after:
             after(result)
+        if question:
+            self.ask_weaker_limits(question, label, callback, args, after, describe, starts)
         self.refresh_snapshot()
+
+    def ask_weaker_limits(self, question, label, callback, args, after, describe, starts):
+        """Ask before a start that weakens a required plugin's limits. A yes covers only the limits shown: core asks
+        again if they change. Cancel comes first, so a key meant for another screen starts nothing."""
+        name, lines = clean(starts or "the agent"), [clean(line) for line in question.lines]
+        if len(lines) > 1:  # a short terminal scrolls them: say how many there are
+            lines.insert(0, f"{len(lines)} limits would be weaker:")
+
+        def answered(choice):
+            if choice != "start":
+                self.set_status(f"{name} wasn't started: its plugin limits would be weaker.")
+                return
+            self.submit_operation(label, partial(callback, confirmation=question.fingerprint), *args, after=after,
+                                  describe=describe, starts=starts)
+
+        self.push_screen(ChoiceScreen(f"Start {name} with weaker limits?", [("cancel", "Cancel"),
+                                                                            ("start", "Start anyway")],
+                                      description="\n".join(lines)), answered)
 
     def damaged_selection(self, recoverable=None):
         """True, with the status line saying why, when the selected agent's record cannot be read: nothing can act on it.
@@ -213,7 +241,8 @@ class AgentCommands:
             return
         if self.ready() and self.selected and self.selected["live"] in ('stopped', 'dormant'):
             agent = dict(self.selected)
-            self.submit_operation("Resume agent", self.backend.resume, Path(agent["universe"]), agent["id"])
+            self.submit_operation("Resume agent", self.backend.resume, Path(agent["universe"]), agent["id"],
+                                  starts=agent["name"])
 
     def action_attach(self):
         if self.ready() and self.selected and self.damaged_selection():

@@ -18,10 +18,9 @@ import tomllib
 from urllib.parse import parse_qsl, urlsplit
 
 from ...plugins import harness, manifest, trust
-from ...store import is_file_replaced
 
 
-CHECKED_VERSION = (0, 172, 0)  # native layouts and unmanaged side-thread protocol
+CHECKED_VERSION = (0, 174, 0)  # native layouts and unmanaged side-thread protocol
 CONFIG_VERSION = (0, 159, 3)  # checked versioned config schema
 MCP_VERSION = (0, 162, 1)     # isolated native spawn verified on this release
 _versions = {}
@@ -275,221 +274,341 @@ def _server(value, directory, permissions):
         if key in server and not _strings(server[key]):
             raise ValueError(f'MCP {key} must be an array of tool names')
     for key in ('startup_timeout_sec', 'tool_timeout_sec'):
-        if key in server and (type(server[key]) not in (int, float) or not math.isfinite(server[key]) or server[key] <= 0):
+        if key in server and (type(server[key]) not in (int, float) or not 0 < server[key] < 2**64
+                              or float(server[key]) >= 2**64):
             raise ValueError(f'MCP {key} must be a positive finite number')
     return server
 
 
 @dataclass
+class CodexAddition:
+    name: str
+    defaults: dict
+    detail: dict
+    text: str | None
+    fingerprint: str
+    manifest_entry: object = None
+
+
+def _leaves(path, value):
+    if isinstance(value, dict) and value:
+        for key, item in value.items():
+            yield from _leaves(path + '.' + key, item)
+    else:
+        yield path, value
+
+
+def _entry(name, directory, entry, *, bridge, cli, mode, user):
+    fields = entry.fields
+    mcp_reason = None
+    if 'mcp_servers' in fields:
+        if mode != 'spawn':
+            mcp_reason = 'plugin MCP activation is supported on spawn only'
+        elif cli is not None and cli < MCP_VERSION:
+            mcp_reason = 'plugin MCP needs Codex ' + version_text(MCP_VERSION) + ' or newer'
+    if cli is None and not (mcp_reason and fields.keys() == {'mcp_servers'}):
+        raise harness.Unread('the Codex CLI version could not be read')
+    if cli is not None and cli < CONFIG_VERSION:
+        raise harness.Omit('the Codex CLI does not have verified plugin configuration support', failure=False)
+    unknown = set(fields) - {'config', 'instructions', 'mcp_servers'}
+    if unknown:
+        raise ValueError('unsupported Codex entry fields: ' + ', '.join(sorted(unknown)))
+    loaded = manifest.load(directory)
+    detail = {'entry': loaded.harnesses['codex'].index(entry), 'cli_version': version_text(cli),
+              'daemon_version': None, 'mode': 'bridge' if bridge else 'plain',
+              'state': 'prepared', 'config_keys': [], 'mcp_servers': [], 'suppressed': [], 'skipped': []}
+    config = fields.get('config', {})
+    definitions = {} if mcp_reason else fields.get('mcp_servers', {})
+    if mcp_reason:
+        detail['skipped'].append({'field': 'mcp_servers', 'reason': mcp_reason})
+    if not isinstance(config, dict) or not isinstance(definitions, dict):
+        raise ValueError('Codex config and mcp_servers must be objects')
+    defaults = {}
+
+    def add(key, value, reason):
+        if reason:
+            detail['skipped'].append({'field': key, 'reason': reason})
+        elif any(overlaps(key, path) for path in user):
+            detail['suppressed'].append(key)
+        else:
+            defaults[key] = value
+            return True
+        return False
+
+    for key, value in config.items():
+        _config(key, value)
+        if add(key, value, None):
+            detail['config_keys'].append(key)
+    from .identity import VOLATILE
+    for local, definition in definitions.items():
+        if not isinstance(local, str) or not _name.fullmatch(local):
+            raise ValueError('MCP server names must contain lowercase letters, digits, hyphens or underscores')
+        native_name = 'mv2_' + name.replace('-', '_') + '_' + local.replace('-', '_')
+        prefix = 'mcp_servers.' + native_name
+        if any(key == prefix or key.startswith(prefix + '.') for key in defaults):
+            raise ValueError('MCP namespace collision')
+        server = _server(definition, directory, loaded.permissions)
+        if bridge and VOLATILE.intersection(server.get('env_vars', [])):
+            raise ValueError('Shared Codex MCP servers cannot reference launch identity or attachment sockets')
+        kept = [add(key, value, None) for key, value in _leaves(prefix, server)]
+        if any(kept):
+            detail['mcp_servers'].append(native_name)
+            detail['mcp_state'] = 'prepared'
+    text = None
+    if 'instructions' in fields:
+        path = _inside(directory, fields['instructions'], 'instructions')
+        with path.open('rb') as stream:
+            data = stream.read(harness.ANSWER_BYTES + 1)
+        if len(data) > harness.ANSWER_BYTES:
+            raise ValueError('instructions exceeds 32 KiB')
+        text = data.decode('utf-8')
+        if '\0' in text:
+            raise ValueError('instructions must not contain NUL characters')
+        detail['instructions'] = {'path': fields['instructions'], 'sha256': hashlib.sha256(data).hexdigest(),
+                                  'state': 'prepared'}
+    if not defaults and text is None:
+        if detail['skipped']:
+            detail.update(state='skipped', reason='; '.join(item['reason'] for item in detail['skipped']))
+        elif detail['suppressed']:
+            detail['state'] = 'suppressed'
+    return CodexAddition(name, defaults, detail, text, _plugin_fingerprint(directory), entry)
+
+
+def _uses_daemon(item):
+    return item.text is not None or any(not key.startswith('tui.') for key in item.defaults)
+
+
+def _daemon_entry(item, daemon, *, final):
+    """Qualify a retained entry for the daemon without reconsidering other offers."""
+    detail = {**item.detail, 'daemon_version': version_text(daemon)}
+    if not final:
+        return replace(item, detail={**detail, 'awaiting_daemon_version': True})
+    if item.manifest_entry is None or not _uses_daemon(item):
+        return replace(item, detail=detail)
+    reason = ('the Codex daemon version could not be read' if daemon is None else
+              item.manifest_entry.fits(daemon) or
+              ('Codex daemon config is unsupported' if daemon < CONFIG_VERSION else None))
+    if reason is None and detail['mcp_servers'] and daemon < MCP_VERSION:
+        reason = 'plugin MCP needs Codex ' + version_text(MCP_VERSION) + ' or newer'
+    if reason is None:
+        detail['state'] = 'requested'
+        if detail['mcp_servers']:
+            detail['mcp_state'] = 'requested'
+        return replace(item, detail=detail)
+    skipped = [*detail['config_keys'], *('mcp_servers.' + name for name in detail['mcp_servers'])]
+    if 'instructions' in detail:
+        skipped.append('instructions')
+        detail['instructions'] = {**detail['instructions'], 'state': 'skipped'}
+    detail['skipped'] = [*detail['skipped'], *({'field': key, 'reason': reason} for key in skipped)]
+    detail.pop('mcp_state', None)
+    detail.update(state='skipped', reason=reason, config_keys=[], mcp_servers=[])
+    return replace(item, defaults={}, detail=detail, text=None)
+
+
+def _defaults(additions):
+    return {key: value for entry in additions for key, value in entry.defaults.items()}
+
+
+def _conflicts(one, other):
+    return sorted({left if left == right else left + ' / ' + right
+                   for left, a in one.items() for right, b in other.items()
+                   if overlaps(left, right) and (left != right or type(a) is not type(b) or a != b)})
+
+
+def _size(additions):
+    defaults = _defaults(additions)
+    return sum(len(key.encode()) + len(toml_value(value).encode()) + 4 for key, value in defaults.items()) + sum(
+        len(item.text.encode()) + len(item.name.encode()) + 52 for item in additions if item.text is not None)
+
+
+class CodexChecks(harness.LaunchChecks):
+    """Validate each complete Codex offer before comparing it with other plugins."""
+
+    def __init__(self, context, flags, *, bridge, cli, connection_lost, connection_off):
+        from .launch_flags import AUTH_ENV
+        self.context, self.bridge, self.cli = context, bridge, cli
+        self.connection_lost = connection_lost
+        self.connection_off = connection_off
+        self.reserved = AUTH_ENV | frozenset(flags['unset'])
+        self.user = flags['config']
+        self.tool_set = flags['shell'].get('set', {}) if bridge else {}
+        self.details = {}
+        self.offers = {}
+
+    def check(self, offer):
+        for key, value in offer.environment.items():
+            if self.tool_set.get(key, value) != value:
+                raise harness.Omit(f'the harness already sets {key} for Codex tools')
+        entries = []
+        self.details[offer.name] = entries
+        for name, plugin_dir, entry in offer.codex:
+            try:
+                candidate = _entry(name, Path(plugin_dir).resolve(), entry, bridge=self.bridge,
+                                   cli=self.cli, mode=self.context.mode, user=self.user)
+            except harness.Unread as error:
+                if harness._person_chose(harness.universe_of(self.context.values.get('agent_dir')), name):
+                    raise
+                raise harness.Omit(str(error), failure=False) from None
+            except (OSError, ValueError, TypeError, UnicodeError, OverflowError) as error:
+                entries.append(CodexAddition(name, {}, {'state': 'skipped', 'reason': str(error)}, None, ''))
+                raise harness.Omit(str(error)) from None
+            if conflict := _conflicts(_defaults(entries), candidate.defaults):
+                raise harness.Omit('its Codex entries set ' + ', '.join(conflict) + ' differently')
+            entries.append(candidate)
+        if _size(entries) > harness.ANSWER_BYTES:
+            raise harness.Omit('its Codex settings must be at most 32 KiB')
+        overrides = tuple({'key': key, 'by': 'the launch settings'}
+                          for entry in entries for key in entry.detail['suppressed'])
+        applied = tuple(entry for entry in entries if entry.defaults or entry.text is not None)
+        if entries and not applied and all(entry.detail['state'] == 'skipped' for entry in entries):
+            # A spawn-only MCP omit can coexist with an independent runtime contribution.
+            if not offer.environment and not offer.problems and not offer.modes:
+                raise harness.Omit('; '.join(entry.detail['reason'] for entry in entries), failure=False)
+        checked = replace(offer, codex=applied, overridden=(*offer.overridden, *overrides))
+        self.offers[offer.name] = checked
+        return checked
+
+    def compare(self, one, other):
+        left, right = _defaults(one.codex), _defaults(other.codex)
+        conflicts = _conflicts(left, right)
+        # Normalized plugin names must never share a native MCP server.
+        a = {key.split('.')[1] for key in left if key.startswith('mcp_servers.')}
+        b = {key.split('.')[1] for key in right if key.startswith('mcp_servers.')}
+        return [*conflicts, *('mcp_servers.' + name for name in sorted(a & b))]
+
+
+def _instruction_argument(bootstrap):
+    return 'developer_instructions=' + toml_value(bootstrap)
+
+
+def _omit_daemon_mismatch(plan, name, offer, reason):
+    """Drop guard variables and mode claims when no declared entry can run."""
+    record = plan.plugins[name]
+    for key in ('added', 'overridden', 'problem', 'mode'):
+        record.pop(key, None)
+    for problem in offer.problems:
+        plan.problems.remove(problem)
+    plan.modes = [item for item in plan.modes if item['plugin'] != name]
+    plan.skip(name, reason, failure=False)
+
+
+@dataclass
 class Prepared:
-    plan: object
+    plan: harness.LaunchPlan
     bootstrap: str
-    defaults: dict = field(default_factory=dict)  # literal-dot CLI paths
+    defaults: dict = field(default_factory=dict)
     session_config: dict = field(default_factory=dict)
     user_config: dict = field(default_factory=dict)
     mcp_environment: dict = field(default_factory=dict)
+    instructions: str = ''
 
     def apply(self, command):
         argv = list(command.argv)
-        # Replace only the core bootstrap; explicit user instructions were
-        # already used to suppress additions in prepare().
-        core = 'developer_instructions='
-        for index in range(len(argv)):
-            if argv[index] == '--':
+        # The recipe owns the one developer-instructions operand.
+        for index, item in enumerate(argv[:argv.index('--')] if '--' in argv else argv):
+            if item.startswith('developer_instructions=') and argv[index - 1] == '-c':
+                argv[index] = _instruction_argument(self.bootstrap)
                 break
-            if argv[index].startswith(core):
-                argv[index] = core + toml_value(self.bootstrap)
-                break
-        additions = [piece for key, value in sorted(self.defaults.items()) for piece in ('-c', key + '=' + toml_value(value))]
+        additions = [piece for key, value in sorted(self.defaults.items())
+                     for piece in ('-c', key + '=' + toml_value(value))]
         argv[1:1] = additions
         return replace(command, argv=tuple(argv), environment=self.plan.environment, plugins=self.plan.record())
 
 
-def prepare(context, command, *, bridge=False, daemon=None, final=False, settings=None, harness_name='codex'):
-    """Validate and compose one mode's plan; failures lose contributions, never the launch."""
-    if not isinstance(daemon, (tuple, list)) or len(daemon) != 3 or any(type(v) is not int or v < 0 for v in daemon):
-        daemon = None
-    else:
-        daemon = tuple(daemon)
-    directory = Path(context.values.get('agent_dir', ''))
-    root = directory.parents[2] if len(directory.parents) > 2 else None
-    bootstrap = json.loads(context.values['bootstrap_json'])
-    if root is None or not is_file_replaced(root / 'universe.json'):
-        return Prepared(harness.LaunchPlan(environment=dict(command.environment)), bootstrap)
-    cli, version_read = None, False
-    def selected_version():
-        nonlocal cli, version_read
-        if not version_read:
-            cli = codex_version(command.argv[0], context.values['workspace'])
-            version_read = True
-        return cli
-    # Environment contributions belong to the launched process. They are not
-    # implicit MCP declarations and may contain credentials.
-    base_env = dict(command.environment)
-    if bridge and not final:
-        return Prepared(harness.LaunchPlan(environment=base_env), bootstrap)
-    info = harness.LaunchInfo(root, directory.name, context.values.get('name', directory.name),
-                             context.mode, 'codex', harness_name, daemon if bridge else selected_version, bridge)
-    plan = harness.launch_plan(info, base_environment=base_env)
-    if plan.plugins:
-        selected_version()
-    for record in plan.plugins.values():
+def prepare(context, command, *, flags, cli, bridge=False, daemon=None, final=False, harness_name='codex',
+            connection_lost=None, connection_off=None):
+    """Plan the selected mode early, then apply daemon-specific checks to the saved answers."""
+    daemon = tuple(daemon) if (isinstance(daemon, (tuple, list)) and len(daemon) == 3
+                              and all(type(v) is int and v >= 0 for v in daemon)) else None
+    cache = context.check.cache if context.check else {}
+    # Budget before starting the daemon. A contribution whose version range
+    # will exclude it at the actual greeting still counts in this first pass.
+    # The connected pass can remove effects but never admits another offer.
+    key = ('codex-plugin-plan', context.mode, bridge, cli, harness_name, connection_lost, connection_off,
+           json.dumps(flags['config'], sort_keys=True), tuple(sorted(command.environment.items())))
+    if key not in cache:
+        checks = CodexChecks(context, flags, bridge=bridge, cli=cli, connection_lost=connection_lost,
+                             connection_off=connection_off)
+        if harness.universe_of(context.values.get('agent_dir')) is None:
+            plan = harness.LaunchPlan(environment=dict(command.environment))
+        else:
+            plan = harness.plan_for(context, 'codex', harness_name, version=cli, bridge=bridge,
+                                    base_environment=command.environment, checks=checks)
+        # A combined size refusal belongs to the launch, not native settings
+        # validation, which can turn an exception into per-plugin omissions.
+        size = _size(plan.codex)
+        if size > harness.TOTAL_BYTES:
+            names = ', '.join(dict.fromkeys(entry.name for entry in plan.codex))
+            raise harness.TooMuch(f'The plugins here add {(size + 1023) // 1024} KiB of Codex settings, more than '
+                                  f'{harness.TOTAL_BYTES // 1024} KiB. Turn one off with mv2 plugins disable NAME. '
+                                  f'Contributors are {names}.')
+        cache[key] = plan, checks.details, checks.offers
+    plan, details, offers = deepcopy(cache[key])
+    if bridge and final and daemon is None:
+        root = harness.universe_of(context.values.get('agent_dir'))
+        for name in {entry.name for entry in plan.codex if _uses_daemon(entry)}:
+            if harness._person_chose(root, name):
+                plan.skip(name, 'the Codex daemon version could not be read')
+                plan.unread[name] = 'Codex daemon'
+        harness.refuse_broken(plan, root)
+    accepted = {id(entry) for entry in plan.codex}
+    contributions = []
+    daemon_omitted = False
+    for name, record in plan.plugins.items():
         record['codex_launch'] = {'cli_version': version_text(cli), 'daemon_version': version_text(daemon),
                                   'mode': 'bridge' if bridge else 'plain'}
-    prepared = Prepared(plan, bootstrap)
-    explicit = [arg.format_map(context.values) for arg in
-                [*(settings or {}).get('args', []), *(settings or {}).get(context.mode + '_args', [])]]
-    user = list(overrides(explicit))
-    instructions_replaced = any(overlaps(key, 'developer_instructions') for key, _ in user)
-    configs, servers, instructions, namespaces = [], [], [], set()
-    for number, (name, plugin_dir, entry) in enumerate(plan.codex):
-        record = plan.plugins[name]
-        detail = {'entry': number, 'cli_version': version_text(cli), 'daemon_version': version_text(daemon),
-                  'mode': 'bridge' if bridge else 'plain', 'state': 'prepared',
-                  'config_keys': [], 'mcp_servers': [], 'suppressed': [], 'skipped': []}
-        record.setdefault('codex', []).append(detail)
-        plugin_dir = Path(plugin_dir).resolve()
-        try:
-            if cli is None:
-                raise ValueError('the Codex CLI version could not be read')
-            if cli < CONFIG_VERSION:
-                raise ValueError('Codex plugin config needs CLI ' + version_text(CONFIG_VERSION) + ' or newer')
-            fields = entry.fields
-            unknown = set(fields) - {'config', 'instructions', 'mcp_servers'}
-            if unknown:
-                raise ValueError('unsupported Codex entry fields: ' + ', '.join(sorted(unknown)))
-            config = fields.get('config', {})
-            if not isinstance(config, dict):
-                raise ValueError('Codex config must be an object of dotted keys')
-            for key, value in config.items():
-                _config(key, value)
-            definitions = fields.get('mcp_servers', {})
-            if not isinstance(definitions, dict):
-                raise ValueError('mcp_servers must be an object')
-            loaded_manifest = manifest.load(plugin_dir)
-            detail['entry'] = loaded_manifest.harnesses['codex'].index(entry)
-            permissions = loaded_manifest.permissions
-            checked = []
-            for local, definition in definitions.items():
-                if not isinstance(local, str) or not _name.fullmatch(local):
-                    raise ValueError('MCP server names must contain lowercase letters, digits, hyphens or underscores')
-                native_name = 'mv2_' + name.replace('-', '_') + '_' + local.replace('-', '_')
-                server = _server(definition, plugin_dir, permissions)
-                if bridge:
-                    from .identity import VOLATILE
-                    if VOLATILE.intersection(server.get('env_vars', [])):
-                        raise ValueError('Shared Codex MCP servers cannot reference launch identity or attachment sockets')
-                checked.append((native_name, server))
-            text = None
-            if 'instructions' in fields:
-                path = _inside(plugin_dir, fields['instructions'], 'instructions')
-                data = path.read_bytes()
-                if len(data) > 256 * 1024:
-                    raise ValueError('instructions exceeds 256 KiB')
-                text = data.decode('utf-8')
-                if '\0' in text:
-                    raise ValueError('instructions must not contain NUL characters')
-                detail['instructions'] = {'path': fields['instructions'], 'sha256': hashlib.sha256(data).hexdigest()}
-            record['fingerprint'] = _plugin_fingerprint(plugin_dir)
-        except (OSError, ValueError, TypeError) as error:
-            detail.update(state='skipped', reason=str(error))
-            continue
-        server_reason = None
-        if bridge and final:
-            server_reason = entry.fits(daemon) if daemon is not None else 'the Codex daemon version could not be read'
-            if server_reason is None and daemon < CONFIG_VERSION:
-                server_reason = 'Codex daemon config needs ' + version_text(CONFIG_VERSION) + ' or newer'
-        for key, value in config.items():
-            if not key.startswith('tui.'):
-                namespaces.add(key)
-            tui_reason = entry.fits(cli) if key.startswith('tui.') else None
-            if tui_reason:
-                detail['skipped'].append({'field': key, 'reason': tui_reason})
-            elif server_reason and not key.startswith('tui.'):
-                detail['skipped'].append({'field': key, 'reason': server_reason})
-            elif any(overlaps(key, path) for path, _ in user) or (key == 'tui.alternate_screen' and '--no-alt-screen' in explicit):
-                detail['suppressed'].append(key)
-            else:
-                configs.append((key, value, detail))
-        for native_name, definition in checked:
-            namespaces.add('mcp_servers.' + native_name)
-            reason = ('plugin MCP activation is supported on spawn only' if context.mode != 'spawn' else
-                      server_reason or ('plugin MCP needs Codex ' + version_text(MCP_VERSION) + ' or newer'
-                                        if cli < MCP_VERSION or bridge and final and daemon < MCP_VERSION else None))
-            if reason:
-                detail['skipped'].append({'field': 'mcp_servers.' + native_name, 'reason': reason})
-            else:
-                servers.append((native_name, definition, detail))
-        if text is not None:
-            if instructions_replaced:
-                detail['suppressed'].append('instructions')
-            elif server_reason:
-                detail['skipped'].append({'field': 'instructions', 'reason': server_reason})
-            else:
-                instructions.append((name, number, text, detail))
-                detail['instructions']['state'] = 'prepared'
-        if bridge and not final:
-            detail['awaiting_daemon_version'] = True
-    claims = {}
-    for key, value, detail in configs:
-        claims.setdefault(key, []).append((value, detail))
-    for key, owners in claims.items():
-        if any(value != owners[0][0] for value, _ in owners):
-            for _, detail in owners:
-                detail['skipped'].append({'field': key, 'reason': 'conflicting defaults from Codex plugin entries'})
-            continue
-        prepared.defaults[key] = owners[0][0]
-        for _, detail in owners:
-            detail['config_keys'].append(key)
-    claims = {}
-    for name, definition, detail in servers:
-        claims.setdefault(name, []).append((definition, detail))
-    for name, owners in claims.items():
-        if len(owners) != 1:
-            for _, detail in owners:
-                detail['skipped'].append({'field': 'mcp_servers.' + name, 'reason': 'MCP namespace collision'})
-            continue
-        definition, detail = owners[0]
-        applied = False
-        for field_name, value in definition.items():
-            fields = value.items() if isinstance(value, dict) else [(None, value)]
-            for subkey, item in fields:
-                path = 'mcp_servers.' + name + '.' + field_name + ('.' + subkey if subkey is not None else '')
-                if any(overlaps(path, key) for key, _ in user):
-                    detail['suppressed'].append(path)
-                else:
-                    prepared.defaults[path] = item
-                    applied = True
-        if applied:
-            detail['mcp_servers'].append(name)
-            detail['mcp_state'] = 'requested' if bridge and final else 'prepared'
-    for name, _, text, _ in sorted(instructions, key=lambda value: (value[0], value[1])):
-        prepared.bootstrap += f'\n\n<plugin_instructions name="{name}">\n{text}\n</plugin_instructions>'
-    session_defaults = [(key, value) for key, value in prepared.defaults.items() if not key.startswith('tui.')]
-    prepared.session_config = config_tree(session_defaults)
+        entries = details.get(name, ())
+        if bridge:
+            projected = [_daemon_entry(entry, daemon, final=final) for entry in entries]
+        else:
+            projected = entries
+        offer = offers.get(name)
+        if entries:
+            if record.get('state') == 'skipped':
+                for entry in projected:
+                    if entry.detail['state'] != 'skipped':
+                        entry.detail.update(state='skipped', reason=record['reason'])
+            elif final and bridge and 'codex' in record.get('added', ()) and all(
+                    entry.detail['state'] == 'skipped' for entry in projected):
+                reason = '; '.join(dict.fromkeys(entry.detail['reason'] for entry in projected))
+                _omit_daemon_mismatch(plan, name, offer, reason)
+                daemon_omitted = True
+            contributions.extend(after for before, after in zip(entries, projected) if id(before) in accepted)
+            record['codex'] = [entry.detail for entry in projected]
+            if entries[0].fingerprint:
+                record['fingerprint'] = entries[0].fingerprint
+    if daemon_omitted:
+        plan.environment = dict(command.environment)
+        for name, offer in offers.items():
+            if plan.plugins[name].get('state') != 'skipped':
+                plan.environment.update(offer.environment)
+    plan.status_items = [item for item in plan.status_items
+                         if plan.plugins.get(item.get('plugin'), {}).get('state') != 'skipped']
+    context = context.with_bootstrap(plan.omitted)
+    bootstrap = json.loads(context.values['bootstrap_json'])
+    if bridge and flags.get('binding_bootstrap'):
+        # The relay binds the conversation. Strip only the recipe's own
+        # trailing binder before adding user or plugin instructions.
+        bootstrap = bootstrap.rstrip().removesuffix(flags['binding_bootstrap'].strip()).rstrip()
+    instructions = '\n\n'.join(part for part in (flags.get('instructions'),
+        *(f'<plugin_instructions name="{item.name}">\n{item.text}\n</plugin_instructions>'
+          for item in contributions if item.text is not None)) if part)
+    bootstrap = '\n\n'.join(part for part in (bootstrap, instructions) if part)
+    if not bridge:
+        size = len(_instruction_argument(bootstrap).encode())
+        if size > harness.ARGUMENT_BYTES:
+            raise harness.TooMuch(f'The Codex developer instructions argument is {size} bytes. This system allows '
+                                  f'{harness.ARGUMENT_BYTES} bytes per argument. Shorten the bootstrap or native '
+                                  'developer instructions, or disable an instruction plugin.')
+    defaults = _defaults(contributions)
+    prepared = Prepared(plan, bootstrap, defaults, instructions=instructions)
     if bridge:
+        prepared.session_config = config_tree((key, value) for key, value in defaults.items()
+                                              if not key.startswith('tui.'))
         launch_env = {**context.environment, **plan.environment}
-        target_id = context.values.get('agent_id', directory.name)
-        if context.environment.get('MV2_AGENT_ID') != target_id:
-            launch_env = {key: value for key, value in launch_env.items() if not key.startswith('MV2_')}
         for name, server in prepared.session_config.get('mcp_servers', {}).items():
-            prepared.mcp_environment[name] = {key: launch_env[key] for key in server.get('env_vars', [])
-                                              if key in launch_env}
-    forwarded = [(key, value) for key, value in user if any(overlaps(key, ns) for ns in namespaces)
-                 and (context.mode == 'spawn' or not key.startswith('mcp_servers'))]
-    prepared.user_config = config_tree(forwarded)
-    for record in plan.plugins.values():
-        details = record.get('codex', [])
-        for detail in details:
-            if detail['state'] != 'skipped':
-                accepted = bool(detail['config_keys'] or detail['mcp_servers'] or
-                                detail.get('instructions', {}).get('state') == 'prepared')
-                if not accepted and detail['skipped']:
-                    detail.update(state='skipped', reason='; '.join(item['reason'] for item in detail['skipped']))
-                elif not accepted and detail['suppressed']:
-                    detail['state'] = 'suppressed'
-                elif bridge and final and accepted:
-                    detail['state'] = 'requested'
-        if details and all(detail['state'] == 'skipped' for detail in details):
-            record.update(state='skipped', reason='; '.join(detail['reason'] for detail in details))
+            prepared.mcp_environment[name] = {key: launch_env[key] for key in server.get('env_vars', []) if key in launch_env}
+        prepared.user_config = config_tree((key, value) for key, value in flags['config'].items()
+                                           if not key.startswith('tui.')
+                                           and (context.mode == 'spawn' or not key.startswith('mcp_servers')))
     return prepared

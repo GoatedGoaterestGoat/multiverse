@@ -254,7 +254,7 @@ class ClaudeTurnProjectionTest(BaseTest):
             if ready is None:
                 ready = time.monotonic() + .15
             if time.monotonic() < ready:
-                raise transcripts.Retry('Native session identity is updating; retry shortly')
+                raise transcripts.Retry()
             return read_rows(*args, **kwargs)
 
         with patch.object(events, 'subscribers', return_value=['fixture']), \

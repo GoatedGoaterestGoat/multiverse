@@ -829,6 +829,39 @@ describe('stored rows', () => {
     await startupResume($ as never, world(on, { MV2_FIRST_TASK: '1' }), true)
   })
 
+  // From 2.1.334 Claude raises classic.SessionStart again for a plugin that finished loading after its session started.
+  // Counted twice, it would move the agent twice or reset what the load knows, such as the wake's startup witness.
+  test('a session start heard twice moves the agent once and loses nothing the mod holds', async ($, on) => {
+    const w = world(on)
+    await answer($, R1)  // the session is known: s1
+    for (const [source, session] of [['startup', 's1'], ['resume', 's1'], ['clear', 's2'], ['fork', 's3']] as const) {
+      for (let heard = 0; heard < 2; heard++) await $.classic.SessionStart({ source, session_id: session } as never)
+      await until(w, () => w.moves.some((m) => m.session === session), 20, 100)
+    }
+    await w.clock.advance(5000)
+    expect(w.moves.map((m) => [m.previous, m.session, m.reason])).toEqual([['s1', 's2', 'clear'], ['s2', 's3', 'fork']])
+    await prompt($, P1)
+    w.disk.push(P1)
+    for (const source of ['startup', 'resume', 'clear', 'fork']) await $.classic.SessionStart({ source, session_id: 's3' } as never)
+    await $.turn.start({ text: 'go', turnId: 't1' } as never)
+    await until(w, () => w.stored().some((s) => s.through === P1), 30, 100)
+    const mine = w.stored().filter((s) => s.through === P1)
+    expect(mine).toEqual([{ ...edge({ through: P1, starting: true, first: P1 }), session: 's3' }])
+    expect(w.moves.length).toBe(2)
+  })
+
+  test("a wake's startup resume heard twice keeps the wake's witness", async ($, on) => {
+    const w = world(on, { MV2_FIRST_TASK: '1' })
+    await $.session.start({ cwd: '/w' } as never)
+    for (let heard = 0; heard < 2; heard++) await $.classic.SessionStart({ source: 'resume', session_id: 's1' } as never)
+    await prompt($, P1)
+    await $.classic.SessionStart({ source: 'resume', session_id: 's1' } as never)  // and once more, after its prompt
+    w.disk.push(P1)
+    await $.turn.start({ text: 'wake', turnId: 't1' } as never)
+    await until(w, () => w.turns().length > 0, 30, 100)
+    expect([w.moves, w.turns().map((s) => s.task)]).toEqual([[], [P1]])
+  })
+
   test("a /resume moves the agent as a /clear does, and the resumed conversation's first report names its first row", async ($, on) => {
     // A typed /resume raises no session.start (2.1.332), and the conversation it resumes holds rows of an earlier
     // launch: its reports must go under it, and core must not derive those rows again.

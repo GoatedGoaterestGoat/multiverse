@@ -526,7 +526,11 @@ class TranscriptCoreTest(BaseTest):
             t.rows(self.root, self.directory, after=t._pack(t.CURSOR_PREFIX, foreign))
         with (self.directory / '.launch.lock').open('a') as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with self.assertRaises(t.Retry):
+            with self.assertRaisesRegex(t.Retry, "agent's launch lock is busy"):
+                t.rows(self.root, self.directory)
+        with patch.object(t.native, 'session_snapshot',
+                          side_effect=ValueError('Launch changed while reading native session identity; retry')):
+            with self.assertRaisesRegex(t.Retry, 'transcript is temporarily unavailable'):
                 t.rows(self.root, self.directory)
         self.provider.during_body = lambda: write(self.directory / 'runtime.json', {'launch_id': 'new-launch'})
         with self.assertRaises(t.Retry):

@@ -11,21 +11,23 @@ Everything lives in `src/multiverse/`.
 | `cli.py` | The `mv2` command line. `COMMANDS` lists every command, and each maps to a module in `tools/`. |
 | `tools/` | One module per command, each with `configure(parser)` and `run(...)`. The dashboard calls the same `run` functions. `runtime_update.py` is for harness integrations, not a command. |
 | `universe/` | Everything on disk. The package resolves universes and walks subverses. Its modules are `agents` (agent records), `mailbox` (inbox, read position, delivery tracking), `focus` (whether agents' steer and follow-up messages to an agent wait in its inbox, and until when), `templates` (install and refresh), `catalog` (skills, commands, workflows, bootstrap), `relocate` and `trash`. |
-| `runtime/` | Everything that runs. Its modules are `lifecycle` (spawn, resume, wake, readiness, listing, kill), `launch_files` (anchored private launch-file writes and cleanup), `native` (runs adapter specs, shell callbacks, delivers messages, keeps receipts), `rpc` (JSON-RPC transport and launch relay), `recovery` (reconnecting idle Codex terminals) and `runner` (the process in each agent's pane). |
+| `runtime/` | Everything that runs. Its modules are `lifecycle` (spawn, resume, wake, readiness, listing, kill), `launch_files` (anchored private launch-file writes and cleanup), `private_files` (text kept off a program's command line), `native` (runs adapter specs, shell callbacks, delivers messages, keeps receipts), `rpc` (JSON-RPC transport and launch relay), `recovery` (reconnecting idle Codex terminals) and `runner` (the process in each agent's pane). |
 | `terminal/` | tmux: commands, pane tags, liveness from panes, and the status line script tmux runs. |
 | `harnesses/` | Adapters. `types.py` is the contract and `base.py` holds the shared argv rendering. There is one package each for `claude`, `codex`, `pi` and `agy`, plus `legacy` for schema-1 definitions. See [harness adapters](harness-adapters.md). |
 | `plugins/` | The plugin system: discovery, manifests, trust, `plugins.json` and per-plugin settings, the loader and its failure boundaries, the `mv` API, launch contributions (`harness.py`), the event journal (`events.py`) and the plugin host (`host.py`). Bundled plugins live in `plugins/builtin/`. See [plugins](plugins.md). |
 | `ui/` | The dashboard. See [below](#how-the-dashboard-is-built). |
 | `templates/` | The bundled `base` template. See [templates](templates.md). |
 | `store.py` | Atomic JSON writes, file locks, IDs and timestamps. |
+| `errors.py` | Errors that core, the adapters and plugins share, such as `LaunchRefused`. It loads nothing else from mv2, so raising one loads no harness; adapters import `LaunchRefused` from `harnesses/types.py`. |
+| `session_ids.py` | Checks a session ID. It loads nothing else from mv2, so the tmux bar's unread counter loads no harness; adapters import it from `harnesses/types.py`. |
 | `display.py` | Text for people that the CLI and dashboard share: states, labels, usage. |
 
 Dependencies point one way:
 
-1. `store`, `terminal` and `display` import nothing else from mv2.
-2. `harnesses` imports `store`.
-3. `plugins` imports `store`, `terminal` and `universe`. `universe` and `runtime` record events through it with imports inside functions, so a plugin problem never stops a send or a launch.
-4. `universe` imports `store`, `terminal` and the contract types in `harnesses`.
+1. `store`, `errors`, `session_ids`, `terminal` and `display` import nothing else from mv2.
+2. `harnesses` imports `store`, `errors` and `session_ids`.
+3. `plugins` imports `store`, `errors`, `terminal` and `universe`. `universe` and `runtime` record events through it with imports inside functions, so a plugin problem never stops a send or a launch.
+4. `universe` imports `store`, `session_ids`, `terminal` and the contract types in `harnesses`. What the unread counter loads (`mailbox`, `records`, `sessions`) loads no harness to count.
 5. `runtime` imports everything above.
 6. The entry points sit on top: `tools`, `ui`, `cli`, and `plugins/__main__.py` (the helper actions that harness hooks run).
 
@@ -80,13 +82,37 @@ runner.py LAUNCH_DIR                                tmux pane
      remove the pane unless the launch failed during startup
 ```
 
+Core checks the executable in the pane's workspace and launch `PATH`, including mv2's bin directory.
+
 Shared-service adapters are prepared again after the endpoint is available. Both preparations receive the same proven storage-key selection, so unknown legacy keys keep their inherited behavior in the final connected tool environment.
+
+Core checks required plugins on the prepared command. A fallback needs
+its own proof. If it cannot provide that proof, core keeps the reason
+and only uses it if the launch needs to fall back. The runner checks
+the current requirements before starting the selected child. A startup
+retry has no proof of its own, so it cannot start with any required
+plugin. A refusal before the child starts keeps a wake message for retry.
+If preparation of a resume or wake fails the plugin check, inspect shows
+when that attempt was refused.
+Claude's `/restart` keeps the plugin settings, directories and variables
+the launch passed, but mv2 doesn't check them again. Claude 2.1.334 also
+drops mv2's messaging socket on that restart.
 
 The runner waits for its child in bounded intervals so it can handle a terminal hangup even when a helper thread receives the signal. A hangup or termination signal records a stop request; registration, startup and child-wait checkpoints act on it outside subprocess's locks. Repeated signals cannot interrupt cleanup. The shutdown path closes the runner's helpers and terminates its own child; shared native services stay running.
 
 Adapters only describe a launch. They return a `CommandSpec` and never touch tmux or runtime files. Core validates socket lengths before asking the adapter, but creates the run directory and performs terminal recovery only after the adapter accepts the launch. Core owns processes, tmux, records and locks. The tmux creation reply binds pane operations to its server PID and start time, separately from the OS proof needed to signal that server. Each bound command checks that identity in the same tmux command group before acting; a replacement server cannot inherit the pane merely by reusing its number. A new spawn refused before native preparation releases its name. Once native preparation begins, a failed launch keeps its record with the error, so `mv2 resume` can retry.
 
-A selected command may describe one argv-only startup retry. The runner considers it only after a nonzero exit before readiness, binding or delivery. A pending screen observation keeps this window open for up to 55 seconds; a recognized composer closes it. A short caller wait may return process readiness, but leaves the runner's observation and retry window open. Commands without supported screen observation keep the two-second startup window. The adapter must recognize the exact diagnostic from that owned pane. Core removes only a matching leading prelude that this runner actually printed before the candidate; other output remains part of the diagnostic check. Under the launch lock, the runner records the selected argv and notices before starting the replacement child. It never retries a live warning or an already-started conversation.
+A selected command may describe one startup retry. The runner considers it
+only after a nonzero exit before readiness, binding or delivery. A pending
+screen observation keeps this window open for up to 55 seconds. A recognized
+composer closes it. A short caller wait may return process readiness while
+the runner keeps observing. Commands without screen observation keep the
+two-second startup window. The adapter must recognize the exact diagnostic
+from the owned pane. Core strips matching leading notices it printed.
+Under the launch lock, the runner records the replacement command before
+starting the replacement child. If the adapter proves an extension
+failure stopped Pi before input, the runner records the reason and keeps
+the waking message available for retry after the extension is fixed.
 
 ## How a message flows
 
@@ -112,7 +138,7 @@ adapter.send, per harness
 mv2 deliver AGENT --check -> adapter.get_delivery -> receipt
 ```
 
-An inbox-only send upgraded because of a blocked-on dependency also saves its original text. A definite `failed` or `launch-only` result commits an inbox fallback and a retry dismissal together in the delivery ledger. The original message ID and native evidence stay in history; no replacement message is appended. Inbox reads include that fallback even if their cursor already passed the native row, and mark it read only after successful output. Deferred startup failures use the same transition. For this tagged upgrade only, pending, accepted, submitting, unknown or otherwise unconfirmed input also has an inbox view with a possible-duplicate note. This view neither changes native tracking nor starts another submission. `native_receipt.transcript_confirmed` equal to true or a valid timezone-bearing `transcript_confirmed_at` suppresses an unread copy; acceptance alone does not. One per-message copy read timestamp survives later native state changes, including deferred failure or proved loss. The original remains a single history row; the copy can overlap delivery in the conversation by design. Waiters and cached counters watch the delivery ledger as well as the log and cursor. The dashboard, inbox command and tmux counter share the mailbox's unread rules. Dashboard and tmux reads request nonblocking inbox locks; the CLI retains its normal launch and inbox locks. The standalone counter forks a short-lived reader with a one-second deadline, without loading the CLI or starting another interpreter. History and ledgers have no size cap. Missing history with saved inbox evidence is damage in every reader. Native retry checks the final disposition after each evidence refresh; a failed tagged upgrade written by a pre-update runner is final even without the new dismissal marker.
+An inbox-only send upgraded because of a blocked-on dependency also saves its original text. A definite `failed` or `launch-only` result commits an inbox fallback and a retry dismissal together in the delivery ledger. The original message ID and native evidence stay in history; no replacement message is appended. Inbox reads include that fallback even if their cursor already passed the native row, and mark it read only after successful output. Deferred startup failures use the same transition. For this tagged upgrade only, pending, accepted, submitting, unknown or otherwise unconfirmed input also has an inbox view with a possible-duplicate note. This view neither changes native tracking nor starts another submission. `native_receipt.transcript_confirmed` equal to true or a valid timezone-bearing `transcript_confirmed_at` suppresses an unread copy; acceptance alone does not. One per-message copy read timestamp survives later native state changes, including deferred failure or proved loss. The original remains a single history row; the copy can overlap delivery in the conversation by design. Waiters and cached counters watch the delivery ledger as well as the log and cursor. The dashboard, inbox command and tmux counter share the mailbox's unread rules. Dashboard and tmux reads request nonblocking inbox locks; the CLI retains its normal launch and inbox locks. The standalone counter forks a short-lived reader with a one-second deadline, without loading the CLI or a harness, or starting another interpreter. History and ledgers have no size cap. Missing history with saved inbox evidence is damage in every reader. Native retry checks the final disposition after each evidence refresh; a failed tagged upgrade written by a pre-update runner is final even without the new dismissal marker.
 
 Explicit steers and follow-ups gain an unread inbox view when a writer records a new `failed` or `cancelled` delivery with the inbox-copy marker and there is no positive delivery evidence. Pre-submission failures carry the same marker in their separate proof record. The inbox checks the lineage journal to keep retired input out after `--start-fresh`. The copy read timestamp prevents another unread view and makes explicit retry skip that failure under the launch lock. `listen` checks the same unread view after any active focus ends and watches the delivery ledger, pre-submission proof directory and lineage journal.
 

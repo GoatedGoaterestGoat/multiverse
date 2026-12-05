@@ -10,10 +10,11 @@ from unittest.mock import Mock, patch
 from multiverse.runtime import attachments, lifecycle, native
 from multiverse.store import now, read, uid, write
 from multiverse.tools import deliver, doctor, inspect, list_agents, send
+from multiverse.tools._messaging import delivery_line
 from multiverse.universe import mailbox, templates
 from multiverse import harnesses
 from multiverse.harnesses.claude import BRIDGE, CONVERSATION_MISSING, FRESH_SESSION, NEVER_USED, NOT_REGISTERED
-from multiverse.harnesses.types import NativeResult, Message, NativeEndpoint, RestartRequired, SessionHandle
+from multiverse.harnesses.types import Capability, NativeResult, Message, NativeEndpoint, RestartRequired, SessionHandle
 from multiverse.ui.inspector import agent_state
 from test_multiverse import BaseTest
 
@@ -61,6 +62,15 @@ class DeliveryProblemTest(BaseTest):
         row = lifecycle.listing(self.root)[0]
         self.assertEqual(row['delivery_problem'], expected)
         self.assertNotIn('PRIVATE BODY', expected)
+
+    def test_doctor_shows_a_plugin_launch_blocker_before_delivery_advice(self):
+        """Retry advice can send a person back to the same failed wake before they see what blocked it."""
+        self.message('failed')
+        blocker = 'Plugin guard failed to load: RuntimeError: fixture plugin failed'
+        advice = 'recipient: 1 message not delivered: mv2 deliver recipient --retry or --dismiss'
+        with patch.object(doctor, '_plugins', return_value=[blocker]):
+            problems = doctor.run(self.root)['problems']
+        self.assertLess(problems.index(blocker), problems.index(advice))
 
     def test_a_recorded_bridge_restart_is_visible_before_sending_and_while_input_waits(self):
         """A launch-local restart diagnosis must reach every inspection surface without a native probe."""
@@ -169,7 +179,7 @@ class DeliveryProblemTest(BaseTest):
                                              "It is waiting in recipient's inbox. A retry submits it as a prompt if it is still unread.")
                         else:
                             self.assertIn('Saved; resume it', lines[-1])
-                with patch.object(deliver, 'running_for_delivery_advice') as observed:
+                with patch.object(deliver, 'delivery_advice_state') as observed:
                     deliver.run(self.root, agent=name, check=check, retry=not check, json=True)
                     observed.assert_not_called()
 
@@ -396,6 +406,101 @@ class DeliveryProblemTest(BaseTest):
                     self.assertNotIn('get_delivery', supported)
         executor.write_lines.assert_not_called()
         self.assertNotEqual(plain.capabilities(replace(rows[0][2], agent_id=''))['send_steer'].mechanism, 'launch-only')
+
+    def test_fallback_codex_retry_says_the_launch_is_plain(self):
+        """A fallback launch has no bridge to wait for, even if the refusal mentions a bound ID."""
+        root = self.universe('fallback')
+        facts = {**self.running(), 'native_mode': {'mode': 'plain', 'policy': 'auto',
+                                                  'fallback_reason': 'The shared service could not start'}}
+        directory = self.recipient(root, facts, harness='codex')
+        self.message('failed', directory)
+        lines = []
+        with patch.object(native, 'observe', return_value={'live': 'alive'}), \
+                patch.object(native.NativeExecutor, 'check_session'):
+            for command in ('retry', 'check'):
+                with self.subTest(command=command):
+                    lines.clear()
+                    report = deliver.run(root, agent='recipient', _present=lines.append, **{command: True})
+                    self.assertFalse(report['ok'])
+                    self.assertIn('this launch does not support messaging', lines[-1])
+                    self.assertNotIn('still starting', lines[-1])
+        starting = {'state': 'unavailable', 'reason': 'Native launch is still binding'}
+        self.assertIn('the session is still starting', delivery_line('recipient', starting))
+
+    def test_unsupported_wake_diagnostics_offer_manual_reading(self):
+        """A saved input can remain unread after switching to a harness that cannot wake."""
+        self.message('failed')
+        manifest = self.root / 'harnesses/claude/harness.json'
+        original = read(manifest)
+        write(manifest, CUSTOM)
+        with patch.object(native, 'observe', return_value={'live': 'alive'}):
+            self.assertEqual(deliver.delivery_advice_state(self.directory, root=self.root), (True, False))
+        expected = '1 message not delivered. Have recipient run mv2 inbox to read 1 saved message.'
+        self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'], expected)
+        self.assertTrue(any(expected in reason for reason in doctor.run(self.root)['problems']))
+        retry = '1 message not delivered: mv2 deliver recipient --retry or --dismiss'
+        with patch.object(lifecycle, 'observe', return_value={'live': 'alive'}):
+            self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'], retry)
+        manifest.write_text('{')
+        self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'], retry)
+        write(manifest, original)
+        self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'], retry)
+
+        write(manifest, CUSTOM)
+        other = self.message('failed')
+        mailbox.update_message(self.directory, other['id'], failed_inbox_copy=False)
+        dismiss = ('This harness cannot wake the agent with a message. '
+                   'Run mv2 deliver recipient --dismiss to clear the delivery warnings.')
+        mixed = '2 messages not delivered. Have recipient run mv2 inbox to read 1 saved message. ' + dismiss
+        self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'], mixed)
+        lines = []
+        deliver.run(self.root, agent='recipient', check=True, _present=lines.append)
+        self.assertIn('Have recipient run mv2 inbox', lines[1])
+        self.assertIn('--dismiss', lines[2])
+        self.assertNotIn(' --retry', '\n'.join(lines))
+        self.assertNotIn('A retry submits it as a prompt', '\n'.join(lines))
+        write(manifest, original)
+        lines.clear()
+        deliver.run(self.root, agent='recipient', check=True, _present=lines.append)
+        self.assertIn('mv2 deliver recipient --retry', lines[1])
+        write(manifest, CUSTOM)
+        mailbox.inbox(self.directory)
+        self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'],
+                         '1 message not delivered. ' + dismiss)
+
+    def test_refused_retry_keeps_an_unread_inbox_copy(self):
+        """A delivery check or refusal can reclassify failures and accidentally hide their unread copies."""
+        write(self.directory / 'runtime.json', self.running())
+        definition = self.root / 'harnesses/claude/harness.json'
+        manifest = read(definition)
+        manifest['settings']['inbox_bridge'] = False
+        write(definition, manifest)
+        wake = self.message('failed')
+        other = mailbox.append_message(self.directory, 'other failed input', {}, delivery='follow-up')
+        mailbox.update_message(self.directory, other['id'], submission_state='failed',
+                               attempts=[{'state': 'error', 'reason': 'No submission'}])
+        ledger = self.directory / 'inbox-state.json'
+        before = ledger.read_bytes()
+        capabilities = harnesses.ClaudeAdapter.capabilities
+        def no_wake(adapter, session):
+            return {**capabilities(adapter, session), 'wake': Capability('unavailable')}
+        def late_refusal(*_):
+            return {}  # Let send report that delivery is unavailable.
+        for live, command, caps in (('alive', 'retry', capabilities), ('alive', 'check', capabilities),
+                                    ('dormant', 'retry', no_wake), ('dormant', 'check', no_wake),
+                                    ('alive', 'retry', late_refusal)):
+            with self.subTest(live=live, command=command, capabilities=caps.__name__), \
+                    patch.object(native, 'observe', return_value={'live': live}), \
+                    patch.object(native.NativeExecutor, 'check_session'), \
+                    patch.object(harnesses.ClaudeAdapter, 'capabilities', caps):
+                ledger.write_bytes(before)
+                result = deliver.run(self.root, agent='recipient', **{command: True})
+                self.assertEqual([m['id'] for m in mailbox.inbox(self.directory, peek=True)['messages']],
+                                 [wake['id'], other['id']])
+                if caps is not late_refusal:
+                    self.assertEqual(ledger.read_bytes(), before)
+                self.assertFalse(result['ok'])
+                self.assertEqual(len(result['messages']), 2)
 
     def test_launch_only_refusal_is_final_and_failed_wakes_stay_retryable(self):
         """A policy refusal stays final until explicit retry sees messaging connected, including after a ledger reset, while a
@@ -629,14 +734,13 @@ class DeliveryProblemTest(BaseTest):
                     deliver.run(root, agent='recipient', check=True, _present=lines.append)
                 self.assertEqual(lines.pop(0), 'recipient: 2 not delivered.')
                 self.assertEqual(len(lines), 2)
-                for line in lines:
-                    self.assertIn('inbox-only', line)
-                    self.assertIn('attach', line)
-                    self.assertNotIn('resume it', line)
+                self.assertIn('inbox-only', lines[0])
+                self.assertIn('attach', lines[0])
+                self.assertIn("It is waiting in recipient's inbox", lines[1])
                 history = mailbox.inbox(directory, all_messages=True)['messages']
-                self.assertEqual([m['tracking']['submission_state'] for m in history], ['launch-only'] * 2)
-                self.assertEqual(deliver.run(root, agent='recipient', check=True)['messages'], [])
-                self.assertEqual(deliver.run(root, agent='recipient', retry=True)['messages'], [])
+                self.assertEqual([m['tracking']['submission_state'] for m in history], ['launch-only', 'failed'])
+                self.assertEqual(len(deliver.run(root, agent='recipient', check=True)['messages']), 1)
+                self.assertEqual(len(deliver.run(root, agent='recipient', retry=True)['messages']), 1)
                 self.assertEqual(doctor.run(root)['problems'], [])
 
     def test_paused_queue_displays_only_accepted_unconfirmed_queued_messages(self):

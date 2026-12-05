@@ -6,7 +6,7 @@ import re
 from string import Formatter
 
 from .types import CAPABILITIES, Capability, CommandSpec, LaunchContext, NativeResult, SessionHandle, Message, Executor
-from .types import RestartRequired, normalize_session_id
+from .types import LaunchArguments, LaunchRefused, RestartRequired, normalize_session_id
 
 FIELDS = {'name', 'agent_id', 'session_id', 'bootstrap', 'bootstrap_json', 'task', 'agent_dir',
           'harness_dir', 'session_file', 'bootstrap_file', 'task_file', 'workspace', 'model', 'adapter_dir',
@@ -75,6 +75,7 @@ class ConfiguredAdapter:
     # The built-in adapter a harness uses ('codex', 'claude', 'pi'); '' for a local definition.
     family = ''
     resume_prompt_args = None
+    supports_native_settings = False
     # The harness's storage: core records each one's value or absence at spawn and replays it on resume.
     storage_env = ()
     # Whether settings.env may set them. Not where mv2 finds sessions through them (Claude, Codex): their
@@ -92,9 +93,18 @@ class ConfiguredAdapter:
     @classmethod
     def configured(cls, name, settings):
         unknown = set(settings) - {'executable', 'model', 'args', 'spawn_args', 'resume_args', 'unset_env', 'env',
-                                   'inbox_bridge', 'models', 'model_names'}
+                                   'inbox_bridge', 'models', 'model_names', 'native_settings'}
         if unknown:
             raise ValueError(f'Unknown harness settings: {sorted(unknown)}')
+        native_settings = settings.get('native_settings', {})
+        if not isinstance(native_settings, dict):
+            raise LaunchRefused('settings.native_settings must be a JSON object')
+        try:
+            json.dumps(native_settings, allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as error:
+            raise LaunchRefused('settings.native_settings must contain valid JSON values') from error
+        if native_settings and not cls.supports_native_settings:
+            raise LaunchRefused('This adapter does not use settings.native_settings. Remove it from this harness definition.')
         names = settings.get('model_names', {})
         if (not isinstance(names, dict) or any(
                 not isinstance(text, str) or not text.strip() or any(char in text for char in ('\0', '\n', '\r'))
@@ -115,20 +125,30 @@ class ConfiguredAdapter:
         executable = settings.get('executable', spec['spawn'][0])
         if not isinstance(executable, str) or not executable or '\0' in executable:
             raise ValueError('executable must be a nonempty string')
+        common = tuple(arguments(settings.get('args', []), 'args'))
+        sources = {}
         for mode in ('spawn', 'resume'):
             argv = spec[mode]
             argv[0] = executable
-            extra = [*arguments(settings.get('args', []), 'args'),
-                     *arguments(settings.get(mode + '_args', []), mode + '_args')]
+            extra = tuple(arguments(settings.get(mode + '_args', []), mode + '_args'))
+            sources[mode] = LaunchArguments(tuple(argv), common, extra)
             position = argv.index('--') if '--' in argv else 1
-            argv[position:position] = extra
+            argv[position:position] = [*common, *extra]
         result = cls(name, spec)
+        result._argument_sources = sources
+        result.native_settings = native_settings
         result.settings = settings
         result._configure_launch()
         return result
 
     def _configure_launch(self):
         pass
+
+    def launch_arguments(self, mode):
+        """The recipe and explicit argument fragments before formatting any placeholders."""
+        if sources := getattr(self, '_argument_sources', None):
+            return sources[mode]
+        return LaunchArguments(tuple(self.spec[mode]))
 
     def __init__(self, name, spec):
         self.name, self.spec = name, spec
@@ -167,11 +187,11 @@ class ConfiguredAdapter:
             raise ValueError(f'env and unset_env both name {", ".join(both)}')
         return dict(env)
 
-    def _launch_command(self, context: LaunchContext):
+    def _launch_command(self, context: LaunchContext, *, recipe=None):
         if context.mode not in self.spec:
             raise ValueError(f'Harness does not support {context.mode}')
         values = {**context.values, 'model': context.model or ''}
-        recipe = self.spec[context.mode]
+        recipe = self.spec[context.mode] if recipe is None else recipe
         if self.package and context.mode == 'spawn' and not values.get('task'):
             recipe = recipe[:-1]  # each built-in recipe ends with its initial prompt
             if recipe and recipe[-1] == '--':

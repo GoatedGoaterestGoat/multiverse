@@ -11,8 +11,8 @@ from .launch import LaunchProtocol, navigation_environments, navigation_workspac
 from .protocol import object_field, result
 from .side import local_error
 
-VERSION = (0, 172, 0)
-VERSIONS = frozenset(((0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), VERSION))
+VERSION = (0, 174, 0)
+VERSIONS = frozenset(((0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), VERSION))
 # Pinned app-server-protocol common.rs reads. New thread-scoped methods fail
 # closed instead of accidentally granting stale-widget mutation authority.
 READ_ONLY = frozenset(('thread/goal/get', 'thread/queue/list', 'thread/attachment/list',
@@ -120,6 +120,8 @@ class Selection:
         if not isinstance(home, str) or not Path(home).is_absolute():
             raise local_error('Conversation navigation needs recorded storage; use a normal mv2 resume first', identifier)
         settings = {**self.root.settings, 'native_id': target}
+        settings.pop('resume_checks', None)
+        settings.pop('unconfirmed_resume', None)
         if target is None:
             settings['navigation_grants'] = deepcopy(self.root.current_grants)
         parser = LaunchProtocol(settings)

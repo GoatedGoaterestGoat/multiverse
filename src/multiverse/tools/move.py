@@ -1,4 +1,7 @@
 """Move a stopped agent, or a subverse whose agents are all stopped, to another universe."""
+from pathlib import Path
+import shlex
+
 from ..universe import relocate
 from .. import universe
 
@@ -16,14 +19,27 @@ def cli_run(root=None, *, target, destination, subverse=False, json=False):
         return record
     where = record.get("universe")
     if subverse:
-        return f"Moved subverse {record.get('name') or target} to {where}."
-    from pathlib import Path
+        again = _trust_again(where)
+        return f"Moved subverse {record.get('name') or target} to {where}." + (
+            f" Review the plugins you trusted there, then trust them again: {'; '.join(again)}" if again else "")
     from ..store import read
     try:
         name = read(Path(where) / "universe.json").get("name")
     except (OSError, ValueError, TypeError):
         name = None
     return f"Moved {record.get('name') or target} to {name} ({where})." if name else f"Moved {record.get('name') or target} to {where}."
+
+
+def _trust_again(where):
+    """The commands that trust the plugins of a universe that moved, and of those in it, again, for copies that are there
+    to review."""
+    try:
+        from ..plugins import loader
+        return [f"mv2 -u {shlex.quote(str(scope))} plugins trust {found.name}"
+                for scope in universe.tree(Path(where)) for found in loader.entries(scope)
+                if found.on and found.state == "changed" and loader.reviewable(found.directory, found.name)]
+    except Exception:  # it moved: whatever the listing meets, that is said
+        return []
 
 
 def run(root=None, *, target, destination, subverse=False, json=False):  # `json`: presentation only

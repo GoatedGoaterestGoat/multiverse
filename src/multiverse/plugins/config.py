@@ -4,8 +4,9 @@
      "access_ceiling": null, "theme": null}
 
 `access` records the level a person granted a plugin here (1.13); a plugin that
-is on with none recorded has what its manifest requests. `access_ceiling` caps
-every plugin here (observe makes a read-only universe).
+is on with none recorded has what its manifest requests (loader.ungranted has the exception). `access_ceiling` caps
+every plugin here (observe makes a read-only universe). `required` names the plugins
+no agent may start without (1.23, plugins/requirements.py), and is never read here.
 
 It is the only on/off switch for a plugin. A missing file, or a plugin it does
 not name, means the plugin's manifest default. There is no inheritance between
@@ -14,7 +15,9 @@ as the defaults, with the reason for `mv2 plugins` and `mv2 doctor`.
 """
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import stat
 
 from ..store import lock, retry_missing, write
 from . import access as levels
@@ -22,7 +25,7 @@ from .manifest import check_name
 
 FILE = "plugins.json"
 # "keys" chose between plugins' dashboard keys, which are gone; a file that still has it reads as before.
-KNOWN_FIELDS = {"schema", "enabled", "theme", "keys", "events", "access", "access_ceiling"}
+KNOWN_FIELDS = {"schema", "enabled", "theme", "keys", "events", "access", "access_ceiling", "required"}
 
 
 @dataclass(frozen=True)
@@ -49,17 +52,33 @@ def path(root):
     return Path(root) / FILE
 
 
+def _text(file):
+    """A regular file's text, or that of the one it links to: opened so that a pipe is never waited on."""
+    descriptor = os.open(file, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(None, "isn't a regular file")
+        with open(descriptor, encoding="utf-8", closefd=False) as opened:
+            return opened.read()
+    finally:
+        os.close(descriptor)
+
+
 def _raw(root, *, observed=False):
     """The file's JSON object, {} when it is missing; ValueError when it cannot be used."""
     try:
-        text = retry_missing(path(root).read_text, observed=observed)
+        text = retry_missing(lambda: _text(path(root)), observed=observed)
     except FileNotFoundError:
+        if path(root).is_symlink():
+            raise ValueError(f"{path(root)}: is a link to a file that isn't there") from None
         return None
     except OSError as error:
         raise ValueError(f"{path(root)}: {error.strerror or error}") from None
+    except ValueError as error:  # not UTF-8
+        raise ValueError(f"{path(root)}: {error}") from None
     try:
         data = json.loads(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise ValueError(f"{path(root)}: not valid JSON: {error}") from None
     if not isinstance(data, dict):
         raise ValueError(f"{path(root)}: must be a JSON object")

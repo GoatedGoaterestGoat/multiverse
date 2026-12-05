@@ -332,8 +332,11 @@ def _snapshot(root, reference, *, allow_navigation=False, reconcile=True, deadli
         from .navigation import Switching
         if isinstance(error, Switching):
             raise Retry(str(error)) from None
-        if 'retry' in str(error).lower():
-            raise Retry('Native session identity is updating; retry shortly') from None
+        reason = str(error)
+        if 'retry' in reason.lower():
+            if reason == native.LAUNCH_LOCK_BUSY:
+                raise Retry(reason) from None
+            raise Retry('The transcript is temporarily unavailable. Retry shortly.') from None
         raise Unavailable('Native session identity or storage is not recorded reliably; repair the agent records') from None
 
 

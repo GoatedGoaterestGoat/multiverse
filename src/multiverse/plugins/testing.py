@@ -505,8 +505,8 @@ class FakeSlash:
     replaced, and this test's agents count as running with mv2's bridge; nothing reaches a terminal or a session.
 
     `commands` are the api.SlashCommand the harness lists. Each run takes the next answer: a dict of what the
-    harness reports (state, default "ran"; output, prompted, model, effort, session_id), "queued" (sent, with no
-    result until finish(id, answer)) or "lost" (the agent's launch ends before it runs). `requests` holds each run
+    harness reports (state, default "ran"; output, reason, prompted, model, effort, session_id), "queued" (sent, with
+    no result until finish(id, answer)) or "lost" (the agent's launch ends before it runs). `requests` holds each run
     the harness was sent, oldest first: {id, command, args}."""
 
     def __init__(self, test, commands, answers):
@@ -841,6 +841,10 @@ class PluginTestCase(unittest.TestCase):
                            MV2_PLUGIN_PATH=os.pathsep.join(
                                str(path) for path in (self.plugin, self.plugins_dir) if path is not None))
         patcher = mock.patch.dict(os.environ, environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # What is required is read in the account's own home too (1.23): the test's, never the user's.
+        patcher = mock.patch("multiverse.plugins.requirements._account_home", lambda: self.home)
         patcher.start()
         self.addCleanup(patcher.stop)
         loader.reset()

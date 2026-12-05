@@ -1,8 +1,11 @@
 """Adapter boundary: specifications and observations, never tmux or state writes."""
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+import json
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Sequence
-from uuid import UUID
+
+from ..errors import LaunchRefused  # noqa: F401 - adapters and core import it from here
+from ..session_ids import normalize_session_id  # noqa: F401 - adapters and core import it from here
 
 
 Effect = Literal['observe', 'spend', 'act']
@@ -15,26 +18,24 @@ EFFECTS: Mapping[str, Effect] = {
         'agent_identity_policy', 'agent_identity_problem', 'allow_recorded_launch',
         'attachment_ready', 'attachment_recovery', 'retained_usage', 'navigation_target',
         'connection_problem', 'status_watch', 'supports_launch_refusal',
-        'launch_started', 'launch_refusal', 'launch_prompt', 'startup_retryable', 'workspace_trust',
+        'launch_started', 'launch_refusal', 'launch_prompt', 'startup_retryable', 'startup_failure', 'workspace_trust',
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
-        'models', 'model_names', 'check_model', 'run_options', 'display_pane', 'slash_commands', 'slash_result',
+        'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
+        'run_options', 'display_pane', 'slash_commands', 'slash_result',
         'waiting_prompts', 'prompt_outcome', 'queued_prompts',
     ), 'observe'),
     'ask': 'spend',
     'run_plan': 'spend',
-    **dict.fromkeys(('spawn', 'resume', 'stop', 'send', 'continue_queued', 'launch_proxy', 'run_slash', 'answer_prompt', 'shell_callback'), 'act'),
+    **dict.fromkeys(('spawn', 'resume', 'finalize_launch_argv', 'stop', 'send', 'continue_queued',
+                   'launch_proxy', 'run_slash', 'answer_prompt', 'shell_callback'), 'act'),
 }
 
 
 class BridgeUnavailable(ValueError):
     """Preparation failed before a native child or conversation was started."""
-
-
-class LaunchRefused(ValueError):
-    """Decline launch preparation with an actionable reason and let core preserve the spawn task."""
 
 
 @dataclass(frozen=True)
@@ -63,13 +64,6 @@ class LocalProtocolError(Exception):
         super().__init__(message)
         self.request_id, self.destination, self.code = request_id, destination, code
 
-
-def normalize_session_id(value: str) -> str:
-    """Normalize the UUID used by current harnesses; never discover a session."""
-    try:
-        return str(UUID(value))
-    except (ValueError, TypeError, AttributeError) as error:
-        raise ValueError('Native session ID must be a UUID') from error
 
 @dataclass(frozen=True)
 class Capability:
@@ -177,14 +171,19 @@ class AgentIdentitySpec:
 
 @dataclass(frozen=True)
 class StartupRetrySpec:
-    """One replacement argv after a proved, exited pre-start native refusal.
-
-    Core retains every other selected command field. The adapter's
-    startup_retryable snapshot predicate must identify the exact native error;
-    only core can authorize a retry and publish these conditional notices.
-    """
+    """One replacement after startup_retryable identifies a native refusal."""
     argv: tuple[str, ...]
     notices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WeakenedLimit:
+    """A person's effective native input weakens a limit supplied by this plugin."""
+    plugin: str
+    what: str
+    by: str
+    fingerprint: str
+    keep: str
 
 
 @dataclass(frozen=True)
@@ -206,6 +205,8 @@ class CommandSpec:
     # Presentation for this selected candidate, including a late plain fallback.
     notices: tuple[str, ...] = ()
     startup_retry: StartupRetrySpec | None = None
+    # Evidence for startup_failure to diagnose an exit before any input.
+    startup_failure: Mapping[str, Any] | None = None
     # Relative paths and UTF-8 contents core writes into launches/<launch_id>/ (0600); never outside it.
     launch_files: Mapping[str, str] = field(default_factory=dict)
     # Relative paths inside launches/<launch_id>/ that core unlinks when this launch ends or fails before release.
@@ -216,6 +217,16 @@ class CommandSpec:
     mouse: bool = False
     # Let a sandboxed listener ask this launch's runner to verify its own child.
     runner_listen: bool = False
+    # A trusted adapter attests that these plugins' full contributions are in this candidate.
+    proved_plugins: tuple[str, ...] = ()
+    # Reasons an adapter could not prove a plugin in this exact candidate.
+    plugin_proof_problems: Mapping[str, str] = field(default_factory=dict)
+    weakened_limits: tuple[WeakenedLimit, ...] = ()
+    # A flag whose value core moves to a private file (runtime/private_files.py) once the launch is settled; the
+    # program gets the file's path. Only for a command without a startup_retry or fallback.
+    private_flag: str | None = None
+    # Why an unavailable fallback cannot start, for use only if fallback is needed.
+    fallback_refusal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -250,6 +261,44 @@ class RpcSpec:
 
 
 @dataclass(frozen=True)
+class LaunchArguments:
+    """Unexpanded recipe and the two argument arrays from harness.json."""
+    recipe: tuple[str, ...]
+    args: tuple[str, ...] = ()
+    mode_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LaunchCheck:
+    """Read-only launch validation, also used by doctor without an agent or a task body."""
+    operation: Literal['spawn', 'resume', 'wake', 'queue-wake']
+    mode: Literal['spawn', 'resume']
+    definition: Path
+    workspace: Path
+    environment: Mapping[str, str | None]
+    has_task: bool = False
+    session: 'SessionHandle | None' = None
+    model: str | None = None
+    effort: str | None = None
+    # A pass can share native settings proof across equivalent candidates.
+    cache: dict = field(default_factory=dict, compare=False, repr=False)
+    values: Mapping[str, str] = field(default_factory=dict)
+    # As in LaunchContext: None denotes a complete selection.
+    storage_keys: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class LaunchBootstrap:
+    base: str
+    plugin_lines: tuple[tuple[str, str], ...]
+    tail: str = ''
+
+    def render(self, omitted=()):
+        lines = [line + '\n' for name, line in self.plugin_lines if name not in omitted]
+        return self.base + ('\n' + ''.join(lines) if lines else '') + self.tail
+
+
+@dataclass(frozen=True)
 class LaunchContext:
     mode: Literal['spawn', 'resume']
     values: Mapping[str, str]
@@ -263,6 +312,21 @@ class LaunchContext:
     # tuple proves no storage keys. Omitted legacy keys retain native inheritance.
     storage_keys: tuple[str, ...] | None = None
     effort: str | None = None
+    check: LaunchCheck | None = None
+    # The base environment without this mode's shared service inputs.
+    plain_environment: Mapping[str, str] | None = None
+    bootstrap_for: Callable[[frozenset[str]], str] | None = field(default=None, compare=False, repr=False)
+    bootstrap_parts: Callable[[], LaunchBootstrap] | None = field(default=None, compare=False, repr=False)
+    # Owned by this lifecycle.start() call, shared by both preparation passes.
+    plugin_answers: dict | None = field(default=None, compare=False, repr=False)
+
+    def with_bootstrap(self, omitted: Sequence[str] = ()):
+        """Render startup text after the selected plan identifies failed contributions."""
+        if self.bootstrap_for is None:
+            return self
+        bootstrap = self.bootstrap_for(frozenset(omitted))
+        return replace(self, values={**self.values, 'bootstrap': bootstrap,
+                                     'bootstrap_json': json.dumps(bootstrap, ensure_ascii=False)})
 
 
 @dataclass(frozen=True)

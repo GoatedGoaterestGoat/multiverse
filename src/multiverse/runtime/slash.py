@@ -93,7 +93,11 @@ def commands(root, agent):
 
 
 def _outcome(record):
-    return CommandResult(**{**record['result'], 'changed': tuple(record['result'].get('changed', ()))})
+    saved = record['result']
+    # An older mv2 saved "Ran" as the reason of every run that worked, which explains nothing: read as none. The
+    # saved record stays as it is.
+    reason = None if saved.get('state') == 'ran' and saved.get('reason') == 'Ran' else saved.get('reason')
+    return CommandResult(**{**saved, 'reason': reason, 'changed': tuple(saved.get('changed', ()))})
 
 
 
@@ -204,7 +208,8 @@ def _complete(directory, record, reply):
     return _save(directory, record, replace(current, state=state, output=output,
                  prompted=value.get('prompted') is True, changed=tuple(changed),
                  saved_default=state == 'ran' and record.get('changes_settings') is True,
-                 reason=value.get('reason') or reply.reason or None))
+                 # One that ran has a reason only to explain the output it lacks.
+                 reason=value.get('reason') or (None if state == 'ran' else reply.reason) or None))
 
 
 def result(root, agent, id):

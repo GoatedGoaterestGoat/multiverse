@@ -31,6 +31,18 @@ class PlainPermissionsTest(unittest.TestCase):
                         command = adapter.spawn(context) if mode == 'spawn' else adapter.resume(session, context)
                         plain = command.fallback if command.native_mode['mode'] == 'bridge' else command
                         self.assertEqual(plain.native_mode['mode'], 'plain')
+                        if plain is not command:
+                            self.assertIsNone(command.startup_retry, 'Bridge grants never use the plain retry')
+                        if 'read-only' in flags:
+                            self.assertNotIn('--add-dir', plain.argv)
+                            self.assertIsNone(plain.startup_retry)
+                            notice = plain.notices[-1]
+                            self.assertIn(values['agent_dir'], notice)
+                            self.assertIn('session-bind, report and inbox need approval', notice)
+                            self.assertIn('fail with approval policy never', notice)
+                            self.assertIn('--sandbox workspace-write', notice)
+                            self.assertEqual(plain.argv[-1], values['task'] if mode == 'spawn' else values['session_id'])
+                            continue
                         index = plain.argv.index('--add-dir')
                         self.assertEqual(plain.argv[index + 1], values['agent_dir'])
                         retry = plain.startup_retry
@@ -39,11 +51,10 @@ class PlainPermissionsTest(unittest.TestCase):
                         self.assertEqual(plain.notices, (), 'Notice applies only when native refusal selects the retry')
                         self.assertIn('read-only', retry.notices[-1])
                         self.assertIn(values['agent_dir'], retry.notices[-1])
-                        if '-a' in flags and flags[flags.index('-a') + 1] == 'never':
-                            self.assertIn('with approval policy never, they fail', retry.notices[-1])
+                        self.assertIn('session-bind, report and inbox need approval', retry.notices[-1])
+                        self.assertIn('fail with approval policy never', retry.notices[-1])
+                        self.assertIn('--sandbox workspace-write', retry.notices[-1])
                         self.assertEqual(retry.argv[-1], values['task'] if mode == 'spawn' else values['session_id'])
-                        if plain is not command:
-                            self.assertIsNone(command.startup_retry, 'Bridge grants never use the plain retry')
         with self.subTest('plugin config prefixes preserve generated-root provenance'):
             plan = Mock(environment={})
             plan.record.return_value = {}

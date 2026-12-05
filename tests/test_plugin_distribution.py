@@ -188,8 +188,8 @@ class InstallTest(PluginTestCase):
         with mock.patch.object(loader, "CHECKOUT", checkout / "plugins"):
             self.assertEqual(list(plugins.submodules()), ["compaction"])
             self.enable("compaction")
-            # compaction is a known optional plugin: on but not installed, with no old file waiting, is a note.
-            self.assertIn("mv2 plugins install compaction", plugins.notes(self.root)[0])
+            # On but not installed refuses its launches, so doctor counts it as a problem, with the command.
+            self.assertTrue([line for line in plugins.problems(self.root) if "mv2 plugins install compaction" in line])
             result = plugins.install("compaction")
             self.assertTrue(result["installed"])
             self.assertEqual(self.entry("compaction").source, "checkout")

@@ -7,14 +7,57 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+from multiverse.plugins import requirements
+from multiverse.plugins.harness import LaunchPlan
 from multiverse.runtime import lifecycle, runner, rpc
 from multiverse.store import read, write
 from multiverse.universe import agents
-from multiverse.tools import inspect, send
+from multiverse.tools import inspect, resume, send, spawn
 from test_native_backends import NativeBackendTest
 
 
 class CommandNoticeTest(NativeBackendTest):
+    def test_runner_cannot_use_a_fallback_with_unconfirmed_weaker_limits(self):
+        """An available connected plan cannot authorize weaker limits on a runner-selected fallback."""
+        requirements.change(self.root, 'guard', True)
+        launch, proxy = self.fallback_fixture(False, False)
+        request = {**read(launch / 'request.json'), 'proved_plugins': ['guard'],
+                   'weaker_limits_policy': {'ask': True, 'target': ['worker']}}
+        request['fallback'].update(proved_plugins=['guard'], weakened_limits=[
+            {'plugin': 'guard', 'what': 'Extra write access.', 'by': 'settings.json',
+             'keep': 'Remove the added entry.', 'fingerprint': 'fallback'},
+        ])
+        write(launch / 'request.json', request)
+        with patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
+                patch.object(rpc, 'LaunchProxy', return_value=proxy), \
+                patch.object(runner, 'process_started', return_value=None), \
+                patch.object(runner, 'launch_diagnostic', return_value={}), \
+                patch.object(runner.subprocess, 'Popen') as child:
+            self.assertEqual(runner.main(), 1)
+        child.assert_not_called()
+        self.assertIn('Plugin guard has weaker limits.', agents.runtime(self.directory)['error'])
+        self.assertEqual(read(launch / 'request.json'), request)
+
+    def test_runner_fallback_has_to_prove_required_plugins_itself(self):
+        """The runner must not reuse the bridge proof for the plain child when policy changes."""
+        requirements.change(self.root, 'sandbox', True)
+        for refusal in (None, 'required launch plugins sandbox', 'Plugin guard needs a live connection.'):
+            with self.subTest(refusal=refusal):
+                launch, proxy = self.fallback_fixture(False, False)
+                request = {**read(launch / 'request.json'), 'proved_plugins': ['sandbox']}
+                if refusal:
+                    request.update(fallback=None, fallback_refusal=refusal)
+                write(launch / 'request.json', request)
+                with patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
+                        patch.object(rpc, 'LaunchProxy', return_value=proxy), \
+                        patch.object(runner, 'process_started', return_value=None), \
+                        patch.object(runner, 'launch_diagnostic', return_value={}), \
+                        patch.object(runner.subprocess, 'Popen') as child:
+                    self.assertEqual(runner.main(), 1)
+                child.assert_not_called()
+                self.assertEqual(read(launch / 'request.json'), request)
+                self.assertIn(refusal or 'required launch plugins sandbox', agents.runtime(self.directory)['error'])
+
     def test_startup_retry_is_once_after_exit_and_before_any_readiness_or_delivery(self):
         """A retry cannot repeat accepted work or mistake native errors for runner notices; shared-pane output and generation races otherwise lose retries or duplicate turns."""
         launch, proxy = self.fallback_fixture(False, False)
@@ -23,17 +66,18 @@ class CommandNoticeTest(NativeBackendTest):
         write(launch / 'request.json', original)
         diagnostic = f'Candidate cannot use its generated root ({self.directory}).'
         saved = 'Saved native storage retained.'
+        fallback = 'Starting without the live connection. Native launch relay unavailable: relay unavailable.\n'
         for label, notices, capture, expected in (
                 ('only native output', [], diagnostic, diagnostic),
-                ('retained home notice', [saved], saved + '\n' + diagnostic, diagnostic),
-                ('multiple printed notices', [saved, 'Plugin note.'], saved + '\nPlugin note.\n' + diagnostic, diagnostic),
-                ('wrapped notice', [saved], 'Saved native sto\nrage retained.\n' + diagnostic, diagnostic),
+                ('retained home notice', [saved], saved + '\n' + fallback + diagnostic, diagnostic),
+                ('multiple printed notices', [saved, 'Plugin note.'], saved + '\nPlugin note.\n' + fallback + diagnostic, diagnostic),
+                ('wrapped notice', [saved], 'Saved native sto\nrage retained.\n' + fallback + diagnostic, diagnostic),
                 ('native screen cleared the notice', [saved], diagnostic, diagnostic),
                 ('unprinted discarded notice', [], 'Discarded bridge note.\n' + diagnostic, None),
                 ('changed notice', [saved], 'Saved different storage retained.\n' + diagnostic, None),
                 ('native prefix', [saved], 'Native chrome\n' + saved + '\n' + diagnostic, None),
-                ('native suffix', [saved], saved + '\n' + diagnostic + '\nNative chrome', diagnostic + '\nNative chrome'),
-                ('known prelude at end stays', [saved], saved + '\n' + diagnostic + '\n' + saved, diagnostic + '\n' + saved),
+                ('native suffix', [saved], saved + '\n' + fallback + diagnostic + '\nNative chrome', diagnostic + '\nNative chrome'),
+                ('known prelude at end stays', [saved], saved + '\n' + fallback + diagnostic + '\n' + saved, diagnostic + '\n' + saved),
                 ('known notice joined to native text', [saved], saved + diagnostic, None)):
             with self.subTest(output=label):
                 request = {**original, 'notices': ['Discarded bridge note.'], 'resume_notices': [],
@@ -172,10 +216,21 @@ class CommandNoticeTest(NativeBackendTest):
         discarded fallback's notes never do, and a bad optional note never changes the launch; kept because notices
         once went missing from some results (c6153d5)."""
         original = self.adapter.command
+        with self.subTest('a launch recorded before plugin plans still returns its notices'):
+            facts = agents.runtime(self.directory)
+            facts.pop('plugins')
+            write(self.directory / 'runtime.json', {**facts, 'launch_notices': ['Saved home kept.']})
+            self.assertEqual(lifecycle.launch_result(self.root, self.directory)['notices'], ['Saved home kept.'])
         with self.subTest('a late fallback replaces the discarded notes before its child starts'):
             launch, proxy = self.fallback_fixture(False, False)
             request = read(launch / 'request.json')
             request.update(notices=['Saved home kept.', 'Bridge only.'], resume_notices=['Saved home kept.'])
+            bridge_plan = LaunchPlan()
+            bridge_plan.skip('bridge-plugin', 'only the bridge could use this offer')
+            agents.update_runtime(self.directory, launch.name, plugins=bridge_plan.record())
+            plain_plan = LaunchPlan()
+            plain_plan.skip('plain-plugin', 'its environment conflicts with the launch')
+            request['fallback']['plugins'] = plain_plan.record()
             request['fallback']['notices'] = ['Plain only.\nSafe text.']
             write(launch / 'request.json', request)
             process = Mock(pid=123)
@@ -192,6 +247,7 @@ class CommandNoticeTest(NativeBackendTest):
                     patch('multiverse.terminal.tmux.owned', return_value=(self.backend, '%1')), \
                     patch.object(runner, 'launch_diagnostic', return_value={}):
                 self.assertEqual(runner.main(), 0)
+            selected += plain_plan.problems
             self.assertEqual(lifecycle.launch_result(self.root, self.directory)['notices'], selected)
             self.assertEqual(inspect.cli_run(self.root, agent=self.result['id'], json=True)['notices'], selected)
         with self.subTest('spawn and resume keep the selected command and storage notes once'):
@@ -237,6 +293,41 @@ class CommandNoticeTest(NativeBackendTest):
                 result = lifecycle.start(self.root, resume=self.result['id'], socket_path='/fake')
                 self.assertEqual(result.get('notices', []), [])
                 self.assertEqual(result['native_session_id'], self.properties['native_session_id'])
+
+    def test_launch_commands_report_omitted_plugins_without_inspect(self):
+        """An omission recorded by the selected plan can be invisible to the caller of spawn, resume or wake."""
+        plan = LaunchPlan()
+        plan.skip('alpha', 'it has observe access here', starts=True)
+        plan.skip('beta', 'it has spend access here', starts=True)
+        self.assertEqual(len(plan.problems), 2)
+        original = self.adapter.command
+
+        def command(context):
+            return replace(original(context), plugins=plan.record())
+
+        def wake(*, json):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = send.cli_run(self.root, agent=self.result['id'], text='wake', json=json)
+            return result if json else output.getvalue()
+
+        with patch.object(self.adapter, 'command', side_effect=command), \
+                patch('multiverse.runtime.native.observe', return_value={'live': 'dormant'}):
+            for as_json in (False, True):
+                suffix = 'json' if as_json else 'text'
+                for label, launch in (
+                    ('spawn', lambda: spawn.cli_run(self.root, name=f'noted-{suffix}',
+                                                  harness='service-test', json=as_json)),
+                    ('resume', lambda: resume.cli_run(self.root, agent=self.result['id'], json=as_json)),
+                    ('wake', lambda: wake(json=as_json)),
+                ):
+                    with self.subTest(command=label, json=as_json):
+                        result = launch()
+                        if as_json:
+                            self.assertEqual(result.get('notices'), plan.problems)
+                        else:
+                            for problem in plan.problems:
+                                self.assertEqual(result.splitlines().count(problem), 1)
 
 
 def load_tests(loader, tests, pattern):

@@ -190,6 +190,24 @@ class SlashTest(BaseTest):
         self.assertEqual((properties['model'], properties['effort']), ('third', 'high'))
         self.assertIn("Also saved as the person's default for this harness.",
                       tool.cli_run(self.root, agent=self.agent, result=model_only.id))
+        # Why a run has no output is shown in place of "no output"; a harness's own word for success is not.
+        for value, shown in (({'reason': "mv2 can't tell its result"}, "mv2 can't tell its result"), ({}, 'Command ran with no output.'),
+                             ({'output': 'Done', 'reason': 'why'}, 'Done')):
+            with self.subTest(value=value):
+                quiet = slash.run(self.root, self.agent, 'compact', wait=False)
+                self.receipts[quiet.id] = NativeResult('ok', 'Ran', {'state': 'ran', 'session_id': self.session, **value})
+                self.assertEqual(tool.cli_run(self.root, agent=self.agent, result=quiet.id), shown)
+        # A result an older mv2 saved holds the adapter's "Ran" as its reason: shown as before, and no reason to the API.
+        path = self.directory / 'slash' / f'{quiet.id}.json'
+        saved = read(path)
+        for output, reason, shown in ((None, 'Ran', 'Command ran with no output.'), ('Done', 'Ran', 'Done'),
+                                      (None, "mv2 can't tell its result", "mv2 can't tell its result")):
+            with self.subTest(output=output, saved_reason=reason):
+                write(path, {**saved, 'result': {**saved['result'], 'output': output, 'reason': reason}})
+                before = path.read_bytes()
+                self.assertEqual(tool.cli_run(self.root, agent=self.agent, result=quiet.id), shown)
+                self.assertEqual(slash.result(self.root, self.agent, quiet.id).reason, None if reason == 'Ran' else reason)
+                self.assertEqual(path.read_bytes(), before)  # reading it rewrites nothing
         cleared = slash.run(self.root, self.agent, 'clear', wait=False)
         new_session = str(uuid4())
         self.receipts[cleared.id] = NativeResult('ok', value={'state': 'ran', 'session_id': new_session})

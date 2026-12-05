@@ -68,6 +68,7 @@ class TreeEditing:
     def draft_key(self, event):
         if self.operating:
             return
+        self.draft.failed = False
         if event.key == "escape":
             self.cancel_draft()
         elif event.key == "enter" and self.draft.active == "harness":
@@ -104,7 +105,7 @@ class TreeEditing:
             self.set_status(f"{clean(values['name'])}'s model and effort are unchanged.")
             return
         self.submit_operation(draft.verb, getattr(self.backend, draft.operation), *draft.arguments(values),
-                              after=self.created, describe=draft.describe)
+                              after=self.created, describe=draft.describe, starts=values["name"])
 
     def created(self, result):
         draft, self.draft = self.draft, None

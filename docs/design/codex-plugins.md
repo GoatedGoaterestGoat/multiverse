@@ -126,14 +126,14 @@ and the server's `ping` tool, without a model turn. A further isolated probe per
 in `config`. Resume succeeded, but that server was absent from its MCP inventory.
 Thus v1 promises new MCP activation on spawn only; on resume it can observe
 retained servers but cannot promise an added/changed contribution took effect.
-Cold-resume activation needs separate native proof before widening that contract.
+A resume skips a plugin's MCP definitions before validating them. Its other
+applicable contributions are checked as usual. Cold-resume activation needs separate native proof before widening that contract.
 Record requested versus observed state and never restart/unload a user's shared
 service to force plugin config through.
 
 **Merge and precedence.** Resolve core-owned launch settings separately. Conflicting
-non-additive defaults from two plugins lose the conflicting contribution with
-an actionable diagnostic; plugin-name order is not a silent winner. Distinct
-MCP namespaces compose. Insert remaining plugin defaults before the user's
+non-additive defaults from enabled plugins refuse the launch and name the
+plugins and settings to fix. Distinct MCP namespaces compose. Insert remaining plugin defaults before the user's
 applicable `args` and `spawn_args`/`resume_args`, never after `--`. Recognize
 `-c KEY=VALUE`, attached `-cKEY=VALUE`, `--config KEY=VALUE`, `--config=KEY=VALUE`
 and native feature aliases. A user override of an ancestor, descendant or the
@@ -152,9 +152,13 @@ semantic-version bounds. An unknown/prerelease version needs explicit support,
 not lexical comparison. Check the selected executable, not hardcoded `codex`.
 CLI-only settings gate on the CLI version; bridge-side config also gates on the
 actual daemon version, which mv2 already records separately and may differ.
-Version compatibility does not replace protocol validation. An unsupported
-entry is skipped with a reason; a broken plugin never prevents the core launch.
-Keep a valid plain fallback and report contributions again after mode selection.
+A known version mismatch is recorded as a skip. If mv2 needs a CLI or daemon
+version to qualify an applicable plugin entry and cannot read it, a plugin
+the person enabled or required refuses the launch. A plugin enabled only by
+default is skipped with a note. An enabled plugin whose applicable settings
+fail validation also refuses the launch. An invalid plain plan does not
+prevent an eligible connected launch. If mv2 needs the plain fallback, it
+reports the refusal with the plugin and what to fix.
 
 `runtime.json.plugins` records each plugin name/version/fingerprint and entry,
 CLI/daemon versions, selected mode, accepted instruction snapshot/hash, applied

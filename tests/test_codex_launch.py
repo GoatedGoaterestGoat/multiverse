@@ -1,11 +1,12 @@
 """Codex remote launch relay with a scripted offline app-server."""
 import asyncio
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import tempfile
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -16,8 +17,8 @@ from websockets.asyncio.server import unix_serve
 from multiverse.universe import agents
 from multiverse.runtime import queue_continuation, rpc
 from multiverse.harnesses.codex import CodexAdapter
-from multiverse.harnesses.codex.launch import LaunchProtocol
-from multiverse.harnesses.types import LaunchContext, NativeEndpoint, NativeResult, SessionHandle
+from multiverse.harnesses.codex.launch import LaunchProtocol, launch_settings
+from multiverse.harnesses.types import LaunchCheck, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, SessionHandle
 from multiverse.store import read, write
 
 
@@ -78,9 +79,10 @@ class CodexLaunchTest(unittest.TestCase):
             # 0.163.0's screens are checked too, so it gets no notice: its checks stay on.
             for version, relation in (((0, 154, 0), 'older'), ((0, 162, 1), 'older'), ((0, 163, 0), None),
                                       ((0, 164, 0), None), ((0, 165, 0), 'older'), ((0, 166, 0), None),
-                                      ((0, 167, 0), None), ((0, 167, 1), None), ((0, 167, 2), None), ((0, 169, 0), None), ((0, 170, 0), None), ((0, 171, 0), None), ((0, 172, 0), None),
+                                      ((0, 167, 0), None), ((0, 167, 1), None), ((0, 167, 2), None), ((0, 169, 0), None), ((0, 170, 0), None),
+                                      ((0, 171, 0), None), ((0, 172, 0), None), ((0, 173, 0), None), ((0, 174, 0), None),
                                       ((0, 169, 1), 'older'), ((0, 170, 1), 'older'),
-                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'newer'), (None, None)):
+                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'newer'), (None, None)):
                 with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
                     for mode in ('spawn', 'resume'):
                         adapter = CodexAdapter.configured('codex', {})
@@ -109,8 +111,8 @@ class CodexLaunchTest(unittest.TestCase):
             (['-sread-only', '-a=on-request'], {'sandbox': 'read-only', 'approvalPolicy': 'on-request'}),
             (['-sworkspace-write'], {'sandbox': 'workspace-write'}),
             (['-anever'], {'approvalPolicy': 'never'}),
-            (['--dangerously-bypass-approvals-and-sandbox', '-sread-only'],
-             {'sandbox': 'danger-full-access', 'approvalPolicy': 'never'}),
+            (['-c', 'approval_policy="never"'], {'approvalPolicy': 'never'}),
+            (['--sandbox=read-only', '-sread-only'], {'sandbox': 'read-only'}),
             ([], {}),
         ]
         for mode in ('spawn', 'resume'):
@@ -125,7 +127,8 @@ class CodexLaunchTest(unittest.TestCase):
                         if mode == 'resume':
                             self.assertEqual(command.argv[-1], self.native_id)
                         for flag in flags:
-                            self.assertNotIn(flag, command.argv)
+                            if flag != '-c':
+                                self.assertNotIn(flag, command.argv)
                         self.assertEqual(settings[preference], flags)
                         protocol = LaunchProtocol(command.rpc_proxy.settings)
                         request = protocol.outgoing({'id': 1, 'method': 'thread/' + ('start' if mode == 'spawn' else 'resume'),
@@ -137,14 +140,12 @@ class CodexLaunchTest(unittest.TestCase):
                         self.assertEqual(protocol.incoming({'id': 1, 'result': {
                             'thread': {'id': self.native_id, 'cwd': '/workspace'}, **policy}}), self.native_id)
         for flags in (['--profile', 'custom'], ['-pcustom'], ['--approve-for-me'], ['--not-so-yolo'],
-                      ['-c', 'approval_policy="never"'], ['-c', 'network.enabled=false'],
-                      ['--config=permissions.custom={{}}']):
+                      ['-c', 'network.enabled=false'], ['--config=permissions.custom={{}}']):
             for mode in ('spawn', 'resume'):
                 with self.subTest(unmappable=flags, mode=mode):
-                    from multiverse.harnesses.types import BridgeUnavailable
                     adapter = CodexAdapter.configured('codex', {'inbox_bridge': True, mode + '_args': flags})
                     executor = Mock()
-                    with self.assertRaisesRegex(BridgeUnavailable, 'cannot map'):
+                    with self.assertRaisesRegex(LaunchRefused, 'cannot map'):
                         context = replace(self.context, executor=executor)
                         adapter.spawn(context) if mode == 'spawn' else adapter.resume(session, context)
                     executor.rpc.assert_not_called()
@@ -154,9 +155,8 @@ class CodexLaunchTest(unittest.TestCase):
                 'exclude': ['AWS_*'], 'writable_roots': ['/native-root'], 'workspace_policy': {}})
             command = CodexAdapter.configured('codex', {'inbox_bridge': True}).spawn(
                 replace(self.context, executor=executor))
-            exclusions = next(command.argv[index + 1] for index, value in enumerate(command.argv[:-1])
-                              if value == '-c' and command.argv[index + 1].startswith('shell_environment_policy.exclude='))
-            self.assertIn('AWS_*', json.loads(exclusions.partition('=')[2]))
+            policy = command.rpc_proxy.settings['plugin_config']['shell_environment_policy']
+            self.assertIn('AWS_*', policy['exclude'])
             self.assertIn('/native-root', command.rpc_proxy.settings['roots'])
             executor.rpc.assert_called_once()
         # No resume grant is inferred from a spawn-only preference.
@@ -166,7 +166,7 @@ class CodexLaunchTest(unittest.TestCase):
         for flags in (['--sandbox'], ['--sandbox=wrong'], ['-s'], ['-sread-only', '--sandbox=workspace-write'],
                       ['-a'], ['--ask-for-approval=wrong'], ['-anever', '-aon-request'],
                       ['--dangerously-bypass-approvals-and-sandbox=true'], ['--yolo=true'],
-                      ['--yolo', '-aon-request']):
+                      ['--yolo', '-aon-request'], ['--yolo', '-sread-only']):
             for mode in ('spawn', 'resume'):
                 with self.subTest(mode=mode, malformed=flags):
                     adapter = CodexAdapter.configured('codex', {'inbox_bridge': True, mode + '_args': flags})
@@ -176,6 +176,558 @@ class CodexLaunchTest(unittest.TestCase):
                         adapter.spawn(context) if mode == 'spawn' else adapter.resume(session, context)
                     executor.rpc.assert_not_called()
                 executor.rpc.assert_not_called()
+
+    def test_managed_options_are_checked_before_rendering_the_literal_input(self):
+        """An alias or positional argument can move the exact workspace, session or task."""
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
+        with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=(0, 173, 0)):
+            adapter = CodexAdapter.configured('codex', {'inbox_bridge': False,
+                'args': ['-C/workspace', '-mgpt-6.2-sol', '-cmodel="gpt-6.2-sol"'],
+                'resume_args': ['--cd=/workspace']})
+            context = replace(self.context, resume_prompt='--last')
+            command = adapter.resume(session, context)
+            self.assertEqual(command.argv.count('--cd'), 1)
+            self.assertEqual(command.argv.count('--model'), 1)
+            self.assertEqual(command.argv[-3:], ('--', self.native_id, '--last'))
+            self.assertNotIn('--no-daemon', command.argv)
+            selector = CodexAdapter.configured('codex', {'resume_args': ['--last']})
+            with self.assertRaisesRegex(LaunchRefused, r'Remove --last'):
+                selector.resume(session, context)
+            for raw in (['--', '--search'], ['exec'], ['--cd=/elsewhere'],
+                        ['-mother'], ['--remote=unix:///unowned.sock'], ['--cloud'], ['--env', 'cloud-id']):
+                with self.subTest(args=raw):
+                    adapter = CodexAdapter.configured('codex', {'args': raw})
+                    with self.assertRaises(LaunchRefused):
+                        adapter.resume(session, replace(context, model='gpt-6.2-sol'))
+
+    def test_native_config_approval_policy_survives_plain_selection(self):
+        """Codex's TOML approval types exceed what the bridge's grant codec can carry."""
+        from multiverse.harnesses.codex.plugins import config_tree, overrides
+
+        granular = {'sandbox_approval': False, 'rules': True, 'mcp_elicitations': False}
+        policies = (
+            (['-c', 'approval_policy="untrusted"'], 'untrusted'),
+            (['-c', 'approval_policy="on-failure"'], 'on-failure'),
+            (['-c', 'approval_policy={{granular={{sandbox_approval=false,rules=true,mcp_elicitations=false}}}}'],
+             {'granular': granular}),
+            (['-c', 'approval_policy.granular.sandbox_approval=false', '-c', 'approval_policy.granular.rules=true',
+              '-c', 'approval_policy.granular.mcp_elicitations=false'], {'granular': granular}),
+        )
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
+        executor = Mock()
+        context = replace(self.context, executor=executor)
+        for args, expected in policies:
+            for bridge in (False, None, True):
+                settings = {} if bridge is None else {'inbox_bridge': bridge}
+                adapter = CodexAdapter.configured('codex', {**settings, 'args': args})
+                for render in (lambda: adapter.spawn(context), lambda: adapter.resume(session, context)):
+                    with self.subTest(policy=expected, bridge=bridge):
+                        if bridge is True:
+                            with self.assertRaisesRegex(LaunchRefused, 'bridge cannot map this native approval_policy'):
+                                render()
+                            continue
+                        command = render()
+                        self.assertEqual(config_tree(overrides(command.argv[1:]))['approval_policy'], expected)
+                        self.assertEqual(command.native_mode['mode'], 'plain')
+                        if bridge is None:
+                            self.assertIn('cannot map this native approval_policy', command.native_mode['fallback_reason'])
+        executor.rpc.assert_not_called()
+
+    def test_image_list_and_deep_native_config_keep_the_startup_boundary(self):
+        """A multi-file image flag must end before the literal task, and a malformed nesting must refuse cleanly."""
+        adapter = CodexAdapter.configured('codex', {'inbox_bridge': False, 'args': ['-i', 'a.png', 'b.png', '--search']})
+        command = adapter.spawn(self.context)
+        self.assertIn('--image=a.png', command.argv)
+        self.assertIn('--image=b.png', command.argv)
+        self.assertEqual(command.argv[-2:], ('--', '--literal prompt'))
+        for argument in ('fixture=' + '[' * 3000 + ']' * 3000, 'fixture.' * 3000 + 'value=1'):
+            adapter = CodexAdapter.configured('codex', {'args': ['-c', argument]})
+            with self.assertRaisesRegex(LaunchRefused, 'too deeply nested'):
+                adapter.spawn(self.context)
+
+    def test_doctor_and_launch_share_native_model_effort_selection(self):
+        """Raw aliases must reach the canonical model check instead of overriding argv later."""
+        adapter = CodexAdapter.configured('codex', {'args': ['-mgpt-6.2-sol'],
+            'resume_args': ['--config=model_reasoning_effort="medium"']})
+        for operation in ('resume', 'wake', 'queue-wake'):
+            check = LaunchCheck(operation, 'resume', Path('/fixture/harness.json'), Path('/workspace'), {},
+                                model='harness-default')
+            self.assertEqual(adapter.select_launch_options(check, explicit_model=None, explicit_effort=None),
+                             ('gpt-6.2-sol', 'medium'))
+            self.assertEqual(adapter.select_launch_options(check, explicit_model='gpt-6.2-sol',
+                                                            explicit_effort='medium'), ('gpt-6.2-sol', 'medium'))
+            for model, effort in (('another', None), (None, 'high'), (None, 'default')):
+                with self.assertRaises(LaunchRefused):
+                    adapter.select_launch_options(check, explicit_model=model, explicit_effort=effort)
+
+    def test_native_config_read_null_options_keep_the_bridge(self):
+        """Serialized optional fields cross both config/read and bridge preparation."""
+        # Codex 0.173 config_manager_service serializes ConfigToml, including
+        # all seven unset Option fields in ShellEnvironmentPolicyToml.
+        unset = dict.fromkeys(('inherit', 'ignore_default_excludes', 'exclude', 'set',
+                               'include_only', 'filters', 'experimental_use_profile'))
+        workspace = {'writable_roots': ['/native-root'], 'network_access': False,
+                     'exclude_tmpdir_env_var': True, 'exclude_slash_tmp': False}
+        for shell, workspace_policy, expected in (
+                (unset, None, {}),
+                ({**unset, 'inherit': 'core', 'ignore_default_excludes': False,
+                  'set': {'FIXTURE_TOOL': 'kept'}, 'filters': {'FIXTURE_*': 'exclude'},
+                  'experimental_use_profile': False},
+                 workspace, {'inherit': 'core', 'ignore_default_excludes': False,
+                             'set': {'FIXTURE_TOOL': 'kept'}, 'filters': {'FIXTURE_*': 'exclude'},
+                             'experimental_use_profile': False}),
+                ({**unset, 'exclude': ['FIXTURE_*'], 'include_only': ['*'], 'set': {}},
+                 workspace, {'exclude': ['FIXTURE_*'], 'include_only': ['*'], 'set': {}})):
+            with self.subTest(policy=expected):
+                reply = {'result': {'config': {'shell_environment_policy': shell,
+                    'sandbox_workspace_write': workspace_policy}, 'origins': {}}}
+
+                def native_rpc(spec):
+                    plan = spec.plan()
+                    self.assertEqual(next(plan).method, 'initialize')
+                    request = plan.send({'result': {'userAgent': 'codex_cli_rs/0.173.0 (Mac OS; arm64)'}})
+                    self.assertEqual(request.method, 'config/read')
+                    with self.assertRaises(StopIteration) as outcome:
+                        plan.send(reply)
+                    result = outcome.exception.value
+                    self.assertEqual(result.value['shell_policy'], expected)
+                    self.assertEqual(result.value['workspace_policy'], workspace_policy or {})
+                    return result
+
+                context = replace(self.context, executor=Mock(rpc=native_rpc),
+                                  environment={'CODEX_HOME': '/fixture-home'})
+                with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=(0, 173, 0)):
+                    command = CodexAdapter.configured('codex', {'inbox_bridge': True}).spawn(context)
+                self.assertEqual(command.native_mode['mode'], 'bridge')
+                settings = command.rpc_proxy.settings
+                policy = LaunchProtocol(settings).outgoing(
+                    {'id': 1, 'method': 'thread/start', 'params': {}})['params']['config']
+                self.assertNotIn(None, policy['shell_environment_policy'].values())
+                self.assertEqual(policy['shell_environment_policy']['set']['CODEX_HOME'], '/fixture-home')
+                if workspace_policy is not None:
+                    self.assertIn('/native-root', policy['sandbox_workspace_write']['writable_roots'])
+                    self.assertFalse(policy['sandbox_workspace_write']['network_access'])
+                    self.assertTrue(policy['sandbox_workspace_write']['exclude_tmpdir_env_var'])
+
+    def test_native_config_read_rejects_malformed_policy_values(self):
+        """Unset wire options are allowed, but a malformed daemon reply cannot grant tool access."""
+        for config, error in (
+                ({'shell_environment_policy': []}, 'shell_environment_policy must be an object'),
+                ({'shell_environment_policy': {'inherit': 'wrong'}}, 'inherit must be all'),
+                ({'shell_environment_policy': {'set': {'FIXTURE': None}}}, 'set must be a table'),
+                ({'shell_environment_policy': {'filters': {'*': None}}}, 'filters must map'),
+                ({'sandbox_workspace_write': False}, 'sandbox_workspace_write must be an object'),
+                ({'sandbox_workspace_write': {'writable_roots': None}}, 'writable roots must be an array'),
+                ({'sandbox_workspace_write': {'network_access': None}}, 'network_access must be a boolean')):
+            with self.subTest(error=error):
+                plan = launch_settings('/workspace')
+                next(plan)
+                plan.send({'result': {}})
+                with self.assertRaisesRegex(ValueError, error):
+                    plan.send({'result': {'config': config}})
+
+    def test_native_tool_filters_are_checked_after_planned_sets(self):
+        """A frontend can retain its variables while native tools lose the agent identity."""
+        environment = {'PATH': '/bin', 'MV2_AGENT_ID': 'agent', 'MV2_AGENT_DIR': '/agent',
+                       'MV2_UNIVERSE': '/universe', 'MV2_CLI': '/bin/mv2'}
+        context = replace(self.context, environment=environment, agent_environment=environment)
+        for bridge in (False, True, None):
+            for path, literal in (('include_only', '["PATH"]'), ('filters', '{{PATH="include"}}')):
+                with self.subTest(bridge=bridge, path=path):
+                    settings = {} if bridge is None else {'inbox_bridge': bridge}
+                    adapter = CodexAdapter.configured('codex', {**settings,
+                        'args': ['-c', f'shell_environment_policy.{path}={literal}']})
+                    with self.assertRaisesRegex(LaunchRefused, 'required tool identity'):
+                        adapter.spawn(context)
+            settings = {} if bridge is None else {'inbox_bridge': bridge}
+            adapter = CodexAdapter.configured('codex', {**settings,
+                'args': ['-c', 'shell_environment_policy.filters={{"MV2_*"="include",'
+                               '"CODEX_*"="include", PATH="include"}}']})
+            command = adapter.spawn(context)
+            if bridge is not False:
+                frame = LaunchProtocol(command.rpc_proxy.settings).outgoing({'id': 1,
+                    'method': 'thread/start', 'params': {}})
+                policy = frame['params']['config']['shell_environment_policy']
+                self.assertEqual(policy['filters']['MV2_*'], 'include')
+                self.assertNotIn('exclude', policy)
+                self.assertEqual(policy['set']['MV2_AGENT_ID'], 'agent')
+
+    def test_doctor_and_launch_use_mode_specific_tool_identity(self):
+        """A filter can be valid only on the bridge, while managed overrides are invalid in either mode."""
+        from multiverse.harnesses.codex.identity import STABLE, VOLATILE
+
+        stable = dict.fromkeys(STABLE, 'fixture')
+        storage = {'CODEX_HOME': '/codex-home', 'HOME': '/home'}
+        environment = {**stable, **dict.fromkeys(VOLATILE, 'launch'), 'MV2_RUN_DIR': '/run', **storage}
+        check = LaunchCheck('spawn', 'spawn', Path('/fixture/harness.json'), Path('/workspace'), environment)
+        context = replace(self.context, environment=environment, agent_environment=stable)
+        allowlist = 'shell_environment_policy.include_only=' + json.dumps(sorted(STABLE | {'CODEX_HOME'}))
+        for bridge in (False, True, None):
+            settings = {} if bridge is None else {'inbox_bridge': bridge}
+            for invalid in ('MV2_AGENT_ID', 'CODEX_HOME', 'PATH'):
+                adapter = CodexAdapter.configured('codex', {**settings,
+                    'args': ['-c', f'shell_environment_policy.set.{invalid}="foreign"']})
+                with self.assertRaisesRegex(LaunchRefused, f'cannot replace {invalid}'):
+                    adapter.validate_launch(check)
+                with self.assertRaisesRegex(LaunchRefused, f'cannot replace {invalid}'):
+                    adapter.spawn(context)
+            adapter = CodexAdapter.configured('codex', {**settings, 'args': ['-c', allowlist]})
+            if bridge is False:
+                for inspect in (lambda: adapter.validate_launch(check), lambda: adapter.spawn(context)):
+                    with self.assertRaisesRegex(LaunchRefused, 'required tool identity'):
+                        inspect()
+                continue
+            adapter.validate_launch(check)
+            command = adapter.spawn(context)
+            self.assertEqual(command.native_mode['mode'], 'bridge')
+            self.assertIsNone(command.fallback)
+            policy = command.rpc_proxy.settings['plugin_config']['shell_environment_policy']
+            self.assertEqual(set(policy['include_only']), STABLE | {'CODEX_HOME'})
+            self.assertNotIn('MV2_LAUNCH_ID', policy.get('set', {}))
+        unsupported = CodexAdapter.configured('codex', {'args': ['-c', allowlist, '--no-daemon']})
+        with self.assertRaisesRegex(LaunchRefused, 'required tool identity'):
+            unsupported.validate_launch(check)
+        with self.assertRaisesRegex(LaunchRefused, 'Plain launch is also unavailable'):
+            unsupported.spawn(context)
+
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
+        for launch_mode in ('spawn', 'resume'):
+            for foreign in ('/fixture/native', None):
+                with self.subTest(mode=launch_mode, storage_value=foreign):
+                    adapter = CodexAdapter.configured('codex', {'inbox_bridge': True, 'args': ['-c', allowlist]})
+                    storage_check = replace(check, mode=launch_mode, operation=launch_mode,
+                                            environment={**environment, 'CLAUDE_CONFIG_DIR': foreign},
+                                            session=session if launch_mode == 'resume' else None)
+                    selected = {'CLAUDE_CONFIG_DIR': foreign} if foreign is not None else {}
+                    keys = None if launch_mode == 'spawn' else ('CLAUDE_CONFIG_DIR',)
+                    storage_context = replace(context, check=replace(storage_check, session=None), storage_keys=keys,
+                                              environment={**environment, **selected})
+                    render = (lambda: adapter.spawn(storage_context)) if launch_mode == 'spawn' else (
+                        lambda: adapter.resume(session, storage_context))
+                    if foreign is not None:
+                        with self.assertRaisesRegex(LaunchRefused, 'required tool identity CLAUDE_CONFIG_DIR'):
+                            adapter.validate_launch(storage_check)
+                        with self.assertRaisesRegex(LaunchRefused, 'required tool identity CLAUDE_CONFIG_DIR'):
+                            render()
+                    else:
+                        adapter.validate_launch(storage_check)
+                        self.assertEqual(render().native_mode['mode'], 'bridge')
+
+        # An older conversation can inherit a foreign variable without its
+        # launch selecting that storage. Match the read-only mask to preparation.
+        unselected = replace(storage_check, environment={**environment, 'CLAUDE_CONFIG_DIR': '/fixture/ambient'})
+        adapter.validate_launch(SimpleNamespace(**{**vars(unselected), 'storage_keys': ()}))
+        ambient = replace(storage_context, environment=unselected.environment, storage_keys=())
+        self.assertEqual(adapter.resume(session, ambient).native_mode['mode'], 'bridge')
+
+    def test_default_resume_and_wakes_keep_the_existing_connection_policy(self):
+        """A shared-settings notice must not disable the live connection or let a queued wake go plain."""
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
+        for operation in ('resume', 'wake', 'queue-wake'):
+            for bridge in (False, True, None):
+                with self.subTest(operation=operation, bridge=bridge):
+                    settings = {} if bridge is None else {'inbox_bridge': bridge}
+                    adapter = CodexAdapter.configured('codex', settings)
+                    check = LaunchCheck(operation, 'resume', Path('/fixture/harness.json'),
+                                        Path('/workspace'), {}, session=session)
+                    prompt = 'saved wake' if operation == 'wake' else None
+                    executor = Mock()
+                    executor.rpc.return_value = NativeResult('ok', value={'exclude': [], 'writable_roots': []})
+                    context = replace(self.context, check=check, executor=executor, resume_prompt=prompt,
+                                      model='gpt-6.2-sol', effort='medium')
+                    with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=(0, 174, 0)):
+                        if bridge is False and operation == 'queue-wake':
+                            with self.assertRaisesRegex(LaunchRefused, 'Queued wake delivery requires its native bridge'):
+                                adapter.resume(session, context)
+                            executor.rpc.assert_not_called()
+                            continue
+                        command = adapter.resume(session, context)
+                    self.assertEqual(command.native_mode['mode'], 'plain' if bridge is False else 'bridge')
+                    self.assertEqual(command.rpc_proxy is None, bridge is False)
+                    self.assertNotIn('--no-daemon', command.argv)
+                    self.assertEqual(executor.rpc.call_count, int(bridge is not False))
+                    suffix = command.argv[command.argv.index('--') + 1:]
+                    self.assertEqual(suffix, (self.native_id, prompt) if prompt else (self.native_id,))
+                    self.assertEqual(command.argv[command.argv.index('--model') + 1], 'gpt-6.2-sol')
+                    self.assertIn('model_reasoning_effort="medium"', command.argv)
+                    self.assertEqual(any('reapplied' in note for note in command.notices),
+                                     bridge is not False)
+                    if operation == 'queue-wake':
+                        self.assertIsNone(command.fallback)
+                        executor.rpc.return_value = NativeResult('unavailable', 'fixture service down')
+                        with self.assertRaisesRegex(LaunchRefused, 'fixture service down'):
+                            adapter.resume(session, context)
+
+    def test_unchecked_release_keeps_explicit_plain_resume(self):
+        """Qualifying an embedded resume must not remove the existing plain path on a newer CLI."""
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
+        adapter = CodexAdapter.configured('codex', {'inbox_bridge': False})
+        check = LaunchCheck('resume', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {}, session=session)
+        context = replace(self.context, check=check)
+        for version in ((0, 171, 0), (0, 175, 0), None):
+            with self.subTest(version=version), patch(
+                    'multiverse.harnesses.codex.plugins.codex_version', return_value=version):
+                command = adapter.resume(session, context)
+                self.assertEqual(command.native_mode['mode'], 'plain')
+                self.assertIsNone(command.rpc_proxy)
+                self.assertNotIn('--no-daemon', command.argv)
+                self.assertEqual(command.argv[-2:], ('--', self.native_id))
+
+    def test_changed_shared_settings_require_proof_before_resume_input(self):
+        """A refusal must leave the last settings available for an exact retry."""
+        from multiverse.harnesses.launch_config import REQUIRED_ENV
+        from multiverse.runtime.launch_files import ensure_launch_dir, write_request
+
+        with tempfile.TemporaryDirectory() as home:
+            directory = Path(home) / 'agent'
+            directory.mkdir()
+            launch = str(uuid4())
+            session = SessionHandle('agent', 'codex', '/workspace', launch_id=launch, native_id=self.native_id,
+                                    native_mode={'mode': 'bridge'}, native_relay={'state': 'ready'})
+            check = LaunchCheck('queue-wake', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {},
+                                session=session)
+            context = replace(self.context, values={**self.values, 'agent_dir': str(directory)}, model='gpt-6.2-sol',
+                              effort='medium')
+            base = CodexAdapter.configured('codex', {})
+            original = base.spawn(context)
+            request = {'argv': list(original.argv), 'rpc_proxy': asdict(original.rpc_proxy),
+                       'unset_env': list(original.unset_env),
+                       'env': {'MV2_AGENT_ID': 'agent', 'MV2_AGENT_DIR': str(directory), 'MV2_LAUNCH_ID': launch}}
+            ensure_launch_dir(directory, launch)
+            write_request(directory, launch, request)
+            executor = Mock()
+            executor.rpc.return_value = NativeResult('ok', value={'exclude': [], 'writable_roots': []})
+            pending = replace(context, check=check)
+            connected = replace(pending, executor=executor)
+            self.assertEqual(base.resume(session, connected).native_mode['mode'], 'bridge')
+
+            for config, setting in (
+                    ('developer_instructions="private replacement"', 'developer_instructions'),
+                    ('shell_environment_policy.set.FIXTURE="private change"', 'env.FIXTURE'),
+                    ('model_verbosity="high"', 'model_verbosity')):
+                with self.subTest(setting=setting):
+                    adapter = CodexAdapter.configured('codex', {'args': ['-c', config]})
+                    provisional = adapter.resume(session, pending)
+                    self.assertIsNone(provisional.fallback)
+                    self.assertIn(setting, provisional.rpc_proxy.settings['unconfirmed_resume'])
+                    with self.assertRaisesRegex(LaunchRefused, setting) as refused:
+                        adapter.resume(session, connected)
+                    self.assertNotIn('private', str(refused.exception))
+
+            automatic = replace(pending, check=replace(check, operation='resume', cache={}))
+            changed_instructions = CodexAdapter.configured('codex', {'args': ['-c', 'developer_instructions="new"']})
+            self.assertIsNone(changed_instructions.resume(session, automatic).fallback)
+            offline = Mock()
+            offline.rpc.return_value = NativeResult('unavailable', 'fixture service down')
+            with self.assertRaisesRegex(LaunchRefused, 'developer_instructions'):
+                changed_instructions.resume(session, replace(automatic, executor=offline))
+
+            wake = replace(pending, resume_prompt='saved ordinary wake', check=replace(check, operation='wake', cache={}))
+            allowed = sorted(REQUIRED_ENV - {'MV2_IDENTITY_MODE'})
+            policy = 'shell_environment_policy.include_only=' + json.dumps(allowed)
+            filtered = CodexAdapter.configured('codex', {'args': ['-c', policy]})
+            with self.assertRaisesRegex(LaunchRefused, 'shell_environment_policy'):
+                filtered.resume(session, wake)
+            executor.rpc.return_value = NativeResult('ok', value={'shell_policy': {'include_only': allowed}})
+            fallback = base.resume(session, replace(wake, executor=executor))
+            self.assertEqual(fallback.native_mode['mode'], 'plain')
+            self.assertEqual(fallback.argv[-1], 'saved ordinary wake')
+            executor.rpc.return_value = NativeResult('ok', value={'exclude': [], 'writable_roots': []})
+
+            unset = CodexAdapter.configured('codex', {'unset_env': ['NO_COLOR', 'FIXTURE_REMOVE']})
+            with self.assertRaisesRegex(LaunchRefused, r'unset_env\.FIXTURE_REMOVE'):
+                unset.resume(session, connected)
+            legacy = unset.spawn(context)
+            legacy_request = {**request, 'unset_env': list(legacy.unset_env), 'rpc_proxy': asdict(legacy.rpc_proxy)}
+            legacy_request['rpc_proxy']['settings'].pop('requested_settings')
+            write_request(directory, launch, legacy_request)
+            legacy_context = replace(connected, check=replace(check, cache={}))
+            self.assertEqual(unset.resume(session, legacy_context).native_mode['mode'], 'bridge')
+            with self.assertRaisesRegex(LaunchRefused, r'unset_env\.FIXTURE_REMOVE'):
+                base.resume(session, legacy_context)
+            write_request(directory, launch, request)
+
+            changed = replace(connected, effort='high')
+            command = base.resume(session, changed)
+            self.assertEqual(command.rpc_proxy.settings['resume_checks'], {'model_reasoning_effort': 'high'})
+            self.assertIsNone(command.fallback)
+            resume = {'id': 1, 'method': 'thread/resume', 'params': {'threadId': self.native_id}}
+            reply = {'thread': {'id': self.native_id, 'cwd': '/workspace'}, 'reasoningEffort': 'high'}
+            for actual in ({}, {'reasoningEffort': 'medium'}, {'reasoningEffort': 'high'}):
+                protocol = LaunchProtocol(command.rpc_proxy.settings)
+                protocol.outgoing(resume)
+                result = {**reply, **actual} if actual else {'thread': reply['thread']}
+                if actual.get('reasoningEffort') == 'high':
+                    self.assertEqual(protocol.incoming({'id': 1, 'result': result}), self.native_id)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'model_reasoning_effort'):
+                        protocol.incoming({'id': 1, 'result': result})
+                    with self.assertRaisesRegex(ValueError, 'binding is not confirmed'):
+                        protocol.outgoing({'method': 'turn/start', 'params': {'threadId': self.native_id}})
+
+            attempt = str(uuid4())
+            ensure_launch_dir(directory, attempt)
+            write_request(directory, attempt, {**request, 'rpc_proxy': asdict(command.rpc_proxy),
+                'env': {**request['env'], 'MV2_LAUNCH_ID': attempt}})
+            failed = replace(session, launch_id=attempt, native_mode=command.native_mode, native_relay={'state': 'lost'})
+            retry = replace(changed, check=replace(check, session=failed, cache={}))
+            self.assertEqual(base.resume(failed, retry).rpc_proxy.settings['resume_checks'],
+                             {'model_reasoning_effort': 'high'})
+            restored = replace(retry, effort='medium')
+            self.assertNotIn('resume_checks', base.resume(failed, restored).rpc_proxy.settings)
+            lost = replace(failed, native_relay={'state': 'lost', 'bound': True})
+            after_loss = replace(restored, check=replace(check, session=lost, cache={}))
+            self.assertEqual(base.resume(lost, after_loss).rpc_proxy.settings['resume_checks'],
+                             {'model_reasoning_effort': 'medium'})
+
+            rooted = CodexAdapter.configured('codex', {'args': ['--add-dir=/allowed']})
+            request['rpc_proxy'] = asdict(rooted.spawn(context).rpc_proxy)
+            write_request(directory, launch, request)
+            connected = replace(connected, check=replace(check, cache={}))
+            self.assertEqual(rooted.resume(session, connected).native_mode['mode'], 'bridge')
+            self.assertEqual(base.resume(session, connected).native_mode['mode'], 'bridge')
+            alias = CodexAdapter.configured('codex', {
+                'args': ['-c', 'sandbox_workspace_write.writable_roots=["/allowed"]']})
+            kept = alias.resume(session, connected)
+            self.assertNotIn('sandbox_workspace_write', kept.rpc_proxy.settings['plugin_user_config'])
+            self.assertNotIn('/allowed', kept.rpc_proxy.settings['roots'])
+            other = CodexAdapter.configured('codex', {'args': ['--add-dir=/different']})
+            with self.assertRaisesRegex(LaunchRefused, 'sandbox_workspace_write.writable_roots'):
+                other.resume(session, connected)
+
+    def test_user_settings_survive_legacy_resume_and_renamed_bootstrap(self):
+        """An mv2 update, a moved record or an older plain launch must not mimic an authored change."""
+        from multiverse.runtime.launch_files import ensure_launch_dir, write_request
+
+        with tempfile.TemporaryDirectory() as home:
+            directory = Path(home) / 'agent'
+            directory.mkdir()
+            launch = str(uuid4())
+            launch_dir = ensure_launch_dir(directory, launch)
+            generated = 'Old mv2 startup text'
+            (launch_dir / 'bootstrap.md').write_text(generated)
+            env = {'MV2_AGENT_ID': 'agent', 'MV2_AGENT_DIR': '/former/agent', 'MV2_LAUNCH_ID': launch,
+                   'FIXTURE_ENV': 'unchanged'}
+            original = ['codex', '-mgpt-6.2-sol', '--config', 'model_reasoning_effort="medium"',
+                        '-c', 'shell_environment_policy.exclude=["SECOND_*","first_*"]',
+                        '-c', 'shell_environment_policy.set.FIXTURE_SHELL="unchanged"']
+            instructions = 'Private authored instruction'
+            adapter = CodexAdapter.configured('codex', {
+                'env': {'FIXTURE_ENV': 'unchanged'},
+                'args': ['--model=gpt-6.2-sol', '-c', 'shell_environment_policy.filters={{"first_*"="exclude","second_*"="exclude"}}',
+                         '-c', 'shell_environment_policy.set.FIXTURE_SHELL="unchanged"',
+                         '-c', 'shell_environment_policy.inherit="all"',
+                         '-c', 'shell_environment_policy.ignore_default_excludes=true',
+                         '-c', 'developer_instructions=' + json.dumps(instructions)]})
+            session = SessionHandle('agent', 'codex', '/workspace', launch_id=launch, native_id=self.native_id)
+            executor = Mock()
+            executor.rpc.return_value = NativeResult('ok', value={'exclude': [], 'writable_roots': []})
+            values = {**self.values, 'agent_dir': str(directory), 'name': 'renamed',
+                      'bootstrap_json': json.dumps('New mv2 startup text')}
+            prepared = replace(self.context, values=values, effort='medium', executor=executor)
+            for mode in ('plain', 'bridge', 'missing'):
+                with self.subTest(mode=mode):
+                    if mode == 'plain':
+                        request = {'argv': [*original, '-c', 'developer_instructions=' + json.dumps(instructions)],
+                                   'env': env}
+                    else:
+                        settings = {'workspace': '/workspace', 'bootstrap': instructions,
+                                    'plugin_config': {'shell_environment_policy': {'set': {'FIXTURE_ENV': 'unchanged'}}}}
+                        request = {'argv': [*original, '-c', 'shell_environment_policy.exclude=["MV2_*","NO_COLOR"]'],
+                                   'rpc_proxy': {'settings': settings}, 'env': env}
+                    if mode == 'missing':
+                        (launch_dir / 'request.json').unlink()
+                    else:
+                        write_request(directory, launch, request)
+                    saved = replace(session, native_mode={'mode': mode}, native_relay={'state': 'ready'}
+                                    if mode == 'bridge' else None)
+                    check = LaunchCheck('resume', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {},
+                                        session=saved)
+                    # With no prior record, independently verifiable explicit
+                    # fields still receive a reply check.
+                    command = adapter.resume(saved, replace(prepared, check=check))
+                    self.assertEqual(command.native_mode['mode'], 'bridge')
+                    self.assertIn('mv2 startup text', ' '.join(command.notices))
+                    checks = command.rpc_proxy.settings.get('resume_checks')
+                    self.assertEqual(checks, {'model': 'gpt-6.2-sol', 'model_reasoning_effort': 'medium'}
+                                     if mode == 'missing' else None)
+                    self.assertEqual(any('unavailable for comparison' in note for note in command.notices),
+                                     mode == 'missing')
+
+            selected = CodexAdapter.configured('codex', {}).resume(
+                saved, replace(prepared, check=check, model='gpt-6.2-astra'))
+            self.assertIsNone(selected.fallback)
+            self.assertEqual(selected.rpc_proxy.settings['resume_checks']['model'], 'gpt-6.2-astra')
+            protocol = LaunchProtocol(selected.rpc_proxy.settings)
+            protocol.outgoing({'id': 1, 'method': 'thread/resume', 'params': {'threadId': self.native_id}})
+            with self.assertRaisesRegex(ValueError, 'model'):
+                protocol.incoming({'id': 1, 'result': {'model': 'gpt-6.2-sol', 'reasoningEffort': 'medium',
+                    'thread': {'id': self.native_id, 'cwd': '/workspace'}}})
+
+            # A legacy plain record stored allowed directories in argv.
+            rooted = CodexAdapter.configured('codex', {'args': ['--add-dir=/fixture/grant']})
+            plain_env = {key: value for key, value in env.items() if key != 'FIXTURE_ENV'}
+            write_request(directory, launch, {'argv': [*original[:4], '--add-dir', env['MV2_AGENT_DIR'],
+                                                       '--add-dir=/fixture/grant'], 'env': plain_env})
+            plain = replace(session, native_mode={'mode': 'plain'})
+            check = LaunchCheck('resume', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {}, session=plain)
+            retained = rooted.resume(plain, replace(prepared, check=check, model='gpt-6.2-sol'))
+            self.assertEqual(retained.native_mode['mode'], 'bridge')
+            self.assertNotIn('resume_checks', retained.rpc_proxy.settings)
+
+            bridge = adapter.spawn(prepared)
+            write_request(directory, launch, {'argv': list(bridge.argv), 'env': env,
+                                               'rpc_proxy': asdict(bridge.rpc_proxy)})
+            saved = replace(session, native_mode=bridge.native_mode, native_relay={'state': 'ready'})
+            check = LaunchCheck('queue-wake', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {},
+                                session=saved)
+            another = {**values, 'bootstrap_json': json.dumps('Another mv2 update')}
+            command = adapter.resume(saved, replace(prepared, values=another, check=check))
+            self.assertEqual(command.native_mode['mode'], 'bridge')
+            self.assertNotIn('resume_checks', command.rpc_proxy.settings)
+            self.assertIn(instructions, command.rpc_proxy.settings['bootstrap'])
+
+    def test_shared_resume_compares_inherited_shell_defaults_and_changed_model(self):
+        """A native default can differ from the stock value, and changed models require an exact reply."""
+        from multiverse.runtime.launch_files import ensure_launch_dir, write_request
+
+        with tempfile.TemporaryDirectory() as home:
+            directory = Path(home)
+            launch = str(uuid4())
+            ensure_launch_dir(directory, launch)
+            values = {**self.values, 'agent_dir': str(directory)}
+            executor = Mock()
+            executor.rpc.return_value = NativeResult('ok', value={
+                'shell_policy': {'ignore_default_excludes': False}, 'writable_roots': []})
+            context = replace(self.context, values=values, model='gpt-6.2-sol', executor=executor)
+            adapter = CodexAdapter.configured('codex', {
+                'args': ['-c', 'shell_environment_policy.ignore_default_excludes=true']})
+            original = adapter.spawn(context)
+            write_request(directory, launch, {'argv': list(original.argv), 'rpc_proxy': asdict(original.rpc_proxy),
+                'env': {'MV2_AGENT_ID': 'agent', 'MV2_AGENT_DIR': str(directory), 'MV2_LAUNCH_ID': launch}})
+            session = SessionHandle('agent', 'codex', '/workspace', launch_id=launch, native_id=self.native_id,
+                                    native_mode=original.native_mode, native_relay={'state': 'ready'})
+            check = LaunchCheck('resume', 'resume', Path('/fixture/harness.json'), Path('/workspace'), {},
+                                session=session)
+            ready = replace(context, check=check)
+            plain = CodexAdapter.configured('codex', {})
+            with self.assertRaisesRegex(LaunchRefused, r'shell_environment_policy\.ignore_default_excludes'):
+                plain.resume(session, ready)
+            executor.rpc.return_value = NativeResult('ok', value={'shell_policy': {}, 'writable_roots': []})
+            self.assertEqual(plain.resume(session, ready).native_mode['mode'], 'bridge')
+            updated = adapter.resume(session, replace(ready, model='gpt-6.2-astra'))
+            self.assertIsNone(updated.fallback)
+            self.assertEqual(updated.rpc_proxy.settings['resume_checks'], {'model': 'gpt-6.2-astra'})
+            request = {'id': 1, 'method': 'thread/resume', 'params': {'threadId': self.native_id}}
+            for model in ('gpt-6.2-sol', 'gpt-6.2-astra'):
+                protocol = LaunchProtocol(updated.rpc_proxy.settings)
+                protocol.outgoing(request)
+                reply = {'id': 1, 'result': {'thread': {'id': self.native_id, 'cwd': '/workspace'}, 'model': model}}
+                if model == 'gpt-6.2-astra':
+                    self.assertEqual(protocol.incoming(reply), self.native_id)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'model'):
+                        protocol.incoming(reply)
 
     def test_wake_waits_for_exact_tui_starting_turn_reply(self):
         """A wake prompt counts as submitted only on the exact thread's successful turn/start reply; a break goes

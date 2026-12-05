@@ -423,7 +423,10 @@ class GuardTest(StandInHome):
                 self.assertEqual(loader.active(self.root, wait=0), [])  # its load goes on in the background
                 # What a test's cleanup does before the load times out: HOME is the real one again.
                 os.environ["HOME"] = str(self.real)
-                time.sleep(0.8)
+                kept, end = self.home / ".multiverse" / loader.LOAD_TIMEOUTS, time.monotonic() + 20
+                while not kept.is_file() and time.monotonic() < end:  # 0.4 s after the load starts, however slowly
+                    time.sleep(0.02)
+                time.sleep(0.2)  # and whatever it would write elsewhere beside that
             self.assertEqual(self.new_violations(), [], "the late timeout wrote into the real home")
             self.assertFalse((self.real / ".multiverse").exists())
             self.assertTrue((self.home / ".multiverse" / loader.LOAD_TIMEOUTS).is_file())  # where it started

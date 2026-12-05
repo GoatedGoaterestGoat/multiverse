@@ -64,7 +64,9 @@ Footer { background: $mv-mantle; }
 .drawer #inspector { width: 100%; max-width: 100%; height: 12; max-height: 60%; border-left: none; border-top: solid $mv-surface1; }
 .drawer #inspect-label { display: none; }
 .drawer #inspect-meta { display: none; }
+#inspect-state.tall { max-height: 16; }
 .drawer #inspect-state { max-height: 5; }
+.drawer #inspect-state.tall { max-height: 7; }
 .drawer #inspect-work { max-height: 2; }
 .drawer #pane-scroll { margin-top: 0; }
 .short.drawer #inspect-work { max-height: 1; }
@@ -111,3 +113,4 @@ ColumnsScreen .cerror { height: auto; color: $mv-red; }
 #inspect-prompt { height: auto; max-height: 8; display: none; }
 .drawer #inspect-prompt { max-height: 3; }
 .view-error { height: auto; color: $mv-red; padding: 0 1; }
+ChoiceScreen #dialog-title { width: 100%; height: auto; }

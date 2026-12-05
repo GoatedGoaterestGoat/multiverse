@@ -19,11 +19,12 @@ import json
 import os
 import re
 from pathlib import Path
+import shlex
 import shutil
 import tempfile
 import time
 
-from ..store import lock, now, read, retry_missing, write
+from ..store import lock, now, read_unblocked, retry_missing, write
 
 FILE = "trusted-plugins.json"
 CACHE = "plugin-cache"
@@ -143,7 +144,7 @@ def current(directory):
 
 def _fingerprints():
     try:
-        data = retry_missing(lambda: read(user_directory() / FINGERPRINTS))
+        data = retry_missing(lambda: read_unblocked(user_directory() / FINGERPRINTS))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -229,26 +230,69 @@ def copy_events(value):
 def keep_events(directory, value, events):
     """Keep `events` with the pin of `directory` when it still pins `value` and keeps no types yet (a pin made
     before they were kept): written under the trust lock; True when it wrote."""
-    directory = Path(directory).resolve()
-    path = user_directory() / FILE
+    return _complete(Path(directory).resolve(), lambda record: "events" not in record
+                     and record.get("fingerprint") == value, events=sorted(events))
+
+
+def _complete(directory, still, **fields):
+    """Add `fields` to the record of `directory` while `still(record)`, decided and written under the trust lock; True
+    when it wrote."""
     with lock(user_directory() / ".trusted-plugins.lock"):
         try:
             records = _records(strict=True)
         except MapUnreadable:
             return False
         record = records.get(str(directory))
-        if not isinstance(record, dict) or record.get("fingerprint") != value or "events" in record:
+        if not isinstance(record, dict) or not still(record):
             return False
-        records[str(directory)] = {**record, "events": sorted(events)}
-        write(path, {"schema": 1, "plugins": records})
+        records[str(directory)] = {**record, **fields}
+        write(user_directory() / FILE, {"schema": 1, "plugins": records})
     return True
 
 
-def _pin_record(value, events):
+def _pin_record(value, events, before, entry):
     record = {"fingerprint": value, "trusted_at": now()}
     if events is not None:
         record["events"] = sorted(events)  # the approved copy's event types: the journal reads them, never hashes
+    if places := _with_place(before, entry):
+        record["places"] = places
     return record
+
+
+def places_of(record):
+    """{entry of a universe's plugins/: that universe's ID, or None} where a trust record's copy was trusted: the folder
+    itself, or a link that leads to it. Kept so that a link or a universe that moved is noticed."""
+    record = record if isinstance(record, dict) else {}
+    one, places = record.get("place"), record.get("places")  # `place`: one link, as it was written at first
+    return {**({one: None} if isinstance(one, str) else {}), **(places if isinstance(places, dict) else {})}
+
+
+def _with_place(record, entry):
+    owner = universe_of(entry)
+    linked = str(Path(entry).resolve()) != str(entry)
+    return {**places_of(record), **({str(entry): owner} if owner is not None or linked else {})}
+
+
+def universe_of(entry):
+    """The ID of the universe whose plugins/ `entry` is in; None when it is in none, or that can't be told."""
+    folder = Path(entry).parent
+    try:
+        found = read_regular(folder.parent / "universe.json") if folder.name == "plugins" else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    identity = found.get("id") if isinstance(found, dict) else None
+    return identity if isinstance(identity, str) and identity else None
+
+
+def keep_place(entry):
+    """Complete the record of the copy at `entry`, in a universe's plugins/, made before records kept places: only while
+    its files are exactly those trusted, so it approves nothing. Returns whether it wrote."""
+    directory = Path(entry).resolve()
+    record = _records().get(str(directory))
+    if not isinstance(record, dict) or verify(directory)[0] != "trusted":
+        return False
+    places = _with_place(record, entry)
+    return places != places_of(record) and _complete(directory, lambda now: now == record, places=places)
 
 
 def _remember(directory, value_signature, value):
@@ -381,7 +425,7 @@ def _copy_intact(target, value):
     target = Path(target)
     present = _present(target)
     try:
-        listed = json.loads((target / LISTED).read_text())
+        listed = read_unblocked(target / LISTED)
     except FileNotFoundError:
         listed = None
     except (OSError, ValueError):
@@ -508,9 +552,39 @@ def verify(directory):
     return ("trusted", value) if record.get("fingerprint") == value else ("changed", None)
 
 
-def trust(directory):
-    """Trust the plugin at `directory` as it is now; returns its fingerprint."""
-    directory = Path(directory).resolve()
+def when_trusted(path):
+    """The manifest of the plugin a person trusted at `path` (as the trust list names it), from mv2's copy of it; None
+    when that can't be told."""
+    from . import manifest
+    try:
+        return manifest_now(cache_directory(_records()[str(path)]["fingerprint"]))
+    except (KeyError, TypeError, ValueError, OSError, RecursionError, manifest.ManifestError):
+        return None
+
+
+def manifest_now(directory):
+    """The manifest in `directory`, read so that a pipe put there is never waited on."""
+    from . import manifest
+    return manifest.load_bytes(directory, read_regular(Path(directory) / manifest.FILE, raw=True))
+
+
+def trust(directory, *, exact=False, place=None):
+    """Trust the plugin at `directory` as it is now; returns its fingerprint. Raises ValueError when it isn't there, has
+    no plugin.json that can be read, or was trusted as another plugin, or with `exact` when it now leads to another
+    folder than the one named. `place`: its entry in a universe's plugins/, which may be a link."""
+    from . import manifest
+    named, directory = directory, Path(directory).resolve()
+    if exact and str(directory) != str(named):
+        raise ValueError(f"{named} now leads to another folder, {directory}, so nothing was trusted")
+    if not directory.is_dir():
+        raise ValueError(f"{directory} isn't there, so nothing was trusted")
+    try:
+        name, was = manifest.load(directory).name, when_trusted(directory)
+    except manifest.ManifestError as error:
+        raise ValueError(f"{error}, so nothing was trusted") from None
+    if was is not None and was.name != name:
+        raise ValueError(f"{directory} was trusted as {was.name} and now says {name}, so nothing was trusted: put the "
+                         f"name back, or run mv2 plugins prune {shlex.quote(str(directory))} first")
     before = signature(directory)
     value, raw = fingerprint_with(directory)
     if signature(directory) == before:
@@ -519,7 +593,7 @@ def trust(directory):
     path = user_directory() / FILE
     with lock(user_directory() / ".trusted-plugins.lock"):
         records = _records(strict=True)
-        records[str(directory)] = _pin_record(value, events)
+        records[str(directory)] = _pin_record(value, events, records.get(str(directory)), place or directory)
         write(path, {"schema": 1, "plugins": records})
     prune_cache()
     return value
@@ -532,7 +606,7 @@ def pin(directory, value, events=None):
     directory = Path(directory).resolve()
     with lock(user_directory() / ".trusted-plugins.lock"):
         records = _records(strict=True)
-        records[str(directory)] = _pin_record(value, events)
+        records[str(directory)] = _pin_record(value, events, records.get(str(directory)), directory)
         write(user_directory() / FILE, {"schema": 1, "plugins": records})
 
 
@@ -549,7 +623,7 @@ def pin_first(directory, value, events=None):
             return False
         if str(directory) in records:
             return False
-        records[str(directory)] = _pin_record(value, events)
+        records[str(directory)] = _pin_record(value, events, None, directory)
         write(path, {"schema": 1, "plugins": records})
         return True
 

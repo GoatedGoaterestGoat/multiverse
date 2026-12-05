@@ -40,7 +40,7 @@ When two sources have a plugin with the same name, the first in this order wins:
 | `checkout` | `plugins/NAME/` in the mv2 checkout you run: optional Git submodules | Yes |
 | `bundled` | Inside mv2 itself | Yes |
 
-A plugin that's on behaves the same in every process of the universe, however you found it. Listing the plugins (`mv2 plugins`, `P`) records what events each one follows, so agents' processes record them too. A plugin gets an event type it newly follows as soon as the files that run say so, without waiting for a listing: at once for one that runs as it is (edited, updated, or come with an mv2 upgrade), and when you approve the edit for one that runs at approved content (`mv2 plugins trust`). That includes a package installed in the Python that runs mv2 (`pip install`, editable or not): it isn't pinned, so after `pip install -U` each process runs the new version once it restarts. Turning a plugin on, or listing the plugins in your own shell while it's on, also records, for one only your own environment finds (`MV2_PLUGIN_PATH`, or a package found only through your `PYTHONPATH`, such as another Python's), its folder, pinned at the files it has then, the ones your shell already runs. From then on every process, your own included, runs exactly those files and records the events they follow: after you edit it, `mv2 plugins` and `P` show it as changed until you run `mv2 plugins trust NAME`, and from then on every process records the events the approved files follow. Only you record a folder: turning a plugin on from an agent, or an agent's listing, records just its events, and no listing ever moves a recorded folder or approves an edit. After moving a plugin, turn it off, then on again where your environment finds its new place (a plugin that's on is never moved from one folder to another while on).
+A plugin that's on behaves the same in every process of the universe, however you found it. Listing the plugins (`mv2 plugins`, `P`) records what events each one follows, so agents' processes record them too. A plugin gets an event type it newly follows as soon as the files that run say so, without waiting for a listing: at once for one that runs as it is (edited, updated, or come with an mv2 upgrade), and when you approve the edit for one that runs at approved content (`mv2 plugins trust`). That includes a package installed in the Python that runs mv2 (`pip install`, editable or not): it isn't pinned, so after `pip install -U` each process runs the new version once it restarts. Turning a plugin on, or listing the plugins in your own shell while it's on, also records, for one only your own environment finds (`MV2_PLUGIN_PATH`, or a package found only through your `PYTHONPATH`, such as another Python's), its folder, pinned at the files it has then, the ones your shell already runs. From then on every process, your own included, runs exactly those files and records the events they follow: after you edit it, `mv2 plugins` and `P` show it as changed until you run `mv2 plugins trust NAME`, and from then on every process records the events the approved files follow. Only you record a folder: turning a plugin on from an agent, or an agent's listing, records just its events, and no listing ever moves a recorded folder or approves an edit. After moving a plugin, turn it off, then on again where your environment finds its new place (a plugin that's on is never moved from one folder to another while on). If an agent turns such a plugin off, or its switch is edited by hand, mv2 remembers the folder you turned it on from: an agent can turn it on again only from there, and only as you approved it. To use another folder, turn it off yourself, even though it's already off (`mv2 plugins disable NAME`), then on. If you edit such a plugin, it reads `changed` in every universe that finds that folder, also where it's off. `mv2 plugins trust NAME` in any of them approves the edit for all of them.
 
 An untrusted universe copy never hides a plugin of the same name from another source. A trusted copy does, and `mv2 plugins` and the `P` screen say what it overrides. Installing a plugin doesn't turn it on in any universe.
 
@@ -106,8 +106,9 @@ The switch lives in the universe's `plugins.json`, which you can also edit by ha
 {"schema": 1, "enabled": {"compaction": true, "remote": false}}
 ```
 
+- If `plugins.json` is there but can't be used (damaged, a folder, a pipe, or a link to a file that isn't there), agents in that universe and in the ones below it don't start. Nobody can tell which plugins they need. The message and `mv2 doctor` name the file and what is wrong. Fix it, or move it away to start over, which turns off the plugins it listed. mv2 never overwrites it. A missing file is fine, and `MV2_PLUGINS=off` starts agents without plugins.
 - A plugin that `plugins.json` doesn't name stays at its default. Every plugin is off by default, except typeahead.
-- Nothing is inherited. A subverse has its own `plugins.json`, so a plugin that is on in the root stays off in a subverse until you turn it on there.
+- A subverse has its own `plugins.json`. A new subverse starts with a copy of its parent's, unless you make it with `--template`. After that, turning a plugin on or off in one changes nothing in the other.
 - Running agents keep the plugins they launched with, so a plugin you turn on reaches an agent at its next launch (`mv2 kill`, then `mv2 resume`). A plugin can react sooner to being turned off: with compaction off, a running agent's next `/compact` is Claude's own.
 
 ### Access
@@ -126,14 +127,15 @@ mv2 plugins enable compaction --grant spend    # grants spend without asking
 mv2 plugins grant compaction observe           # changes it later
 ```
 
-- **What it asks for:** `enable` and `info` say the level a plugin asks for and the least it can work with, with its own reason. You grant that level or a lower one, never below its least. A plugin with less than it asks for offers fewer features.
+- **What it asks for:** `enable` and `info` say the level a plugin asks for and the least it can work with, with its own reason. You grant that level or a lower one, never below its least. If you grant none of them, or the universe's `access_ceiling` is below its least, the plugin isn't turned on, and `enable` says so. A plugin with less than it asks for offers fewer features.
 - **What it can do here:** `info`, `enable` and the Plugins screen list what its level allows, then what that level holds back, each with the level it needs (`send messages ... (needs act)`). What a plugin's own code does, such as listening on a port, no level holds back. While it is off, they list what it asks to do.
 - **Without a terminal,** `enable` grants the plugin's least level and says how to grant more.
-- **No grant recorded** means the plugin has what it asks for, so plugins that were on before levels existed keep working.
+- **Already turned on:** `plugins.json` may turn a plugin on before it's installed. If no grant is recorded, `install` asks which level it gets, and records the least where nobody can be asked. For one of this checkout's own plugins it always records the least. The output says which level it got. This covers only the universe you install from. If you install a personal plugin that another universe already turns on with no grant, it has only the least access there. For more, run `mv2 -u UNIVERSE plugins grant NAME LEVEL`. A plugin installed before this rule keeps the access it has, through updates too, and so does a folder you put in place by hand.
+- **No grant recorded** means the plugin has what it asks for, so plugins that were on before levels existed keep working. A new personal install has the least access instead.
 - **Agents can't raise a grant.** From an agent, `enable` grants at most the plugin's least level and `grant` won't raise one; both print the command a person runs. Like permissions, this guards against mistakes, not against an agent that edits `plugins.json`.
 - **Read-only:** `"access_ceiling": "observe"` in `plugins.json` caps every plugin in that universe, and `MV2_EFFECTS=observe` caps every plugin in one command or dashboard.
 
-A call above a plugin's level fails with a reason, such as `planner has observe access here; send needs act`, and a launch addition that needs more is left out, with the reason on the agent's `mv2 inspect` `Note:` line. Each says what holds the plugin back and how to change it: its grant (`mv2 plugins grant`), the universe's `access_ceiling`, or `MV2_EFFECTS` for that process. A plugin that is on but held below the least level it can work with is reported by `mv2 plugins` and `mv2 doctor`.
+A call above a plugin's level fails with a reason, such as `planner has observe access here; send needs act`, and what it would add to a launch stays out when that needs more, with the reason on the agent's `mv2 inspect` `Note:` line. Each says what holds the plugin back and how to change it: its grant (`mv2 plugins grant`), the universe's `access_ceiling`, or `MV2_EFFECTS` for that process. A plugin that is on but held below the least level it can work with is reported by `mv2 plugins` and `mv2 doctor`, and agents it would be part of don't start until you grant it or turn the plugin off.
 
 ## Set a plugin's secrets
 
@@ -165,7 +167,7 @@ mv2 plugins settings notifier --set notify.done=false --unset max_age_seconds
 
 Each plugin keeps its settings for a universe in `plugin-settings/NAME.json`. If the plugin's schema or its own settings check refuses an edit, nothing is written and the command exits 1 with the reason. A plugin whose code can't run here (untrusted, failed to load, safe mode) has only its schema checked, and `mv2 plugins settings` says so. In the dashboard, press `P`, select the plugin and press `Enter` (Configure). This opens the plugin's own settings screen, or fields built from its schema, whether the plugin is on or off there. If its code can't run (untrusted, failed to load, safe mode), the screen says why.
 
-Settings that can't be used never stop a launch. Instead, the plugin acts as off in that universe until they're fixed: `mv2 plugins` lists it as `unusable`, and `mv2 plugins settings NAME` and `mv2 doctor` say why.
+While a plugin's settings can't be used, agents it would be part of [don't start](#when-a-plugin-breaks), and everything else of it acts as off in that universe. `mv2 plugins` lists it as `unusable`, and `mv2 plugins settings NAME` and `mv2 doctor` say why.
 
 A plugin's own check can also pass the settings with notes, such as a key it ignores. The settings stay usable, and `mv2 plugins info`, `mv2 plugins settings` and the Plugins screen show each note as `Note: ...`. `mv2 doctor` lists each one as a problem, naming the settings file, until it's fixed.
 
@@ -185,11 +187,43 @@ A repository can carry plugins in its `.multiverse/plugins/`, and cloning the re
 - `trust NAME` trusts the universe's own copy, even when a bundled, checkout or personal plugin has the same name. It says which copy it trusted and what that copy now overrides. Use this to run your own fork of a plugin such as compaction.
 - Python bytecode and test-tool caches are left out of the hash and never run, so running a plugin's own tests keeps it trusted.
 - Any change to the files makes the plugin `changed`, and you must trust it again.
+- If a copy you trusted is changed, broken, deleted, moved, or a link that now leads elsewhere, no other copy of that plugin is used in its place. While it is on, agents that should have it don't start. The message names the copy and what happened. Put it back, trust it again if its files are there, or turn the plugin off. To use another copy instead, give the trusted one up with `mv2 plugins prune FOLDER`, or with `mv2 plugins remove NAME` if you installed it. If the copy is another universe's folder that a link here leads to, `prune` takes back that universe's trust too, so it has to be trusted there again. Removing the link isn't enough. Deleting it isn't enough.
+  - This holds for copies in this universe's `plugins/`, in the personal folder, and in a folder you turned the plugin on from. What you trusted in another universe doesn't count here.
+  - For copies you trusted before this rule came, your own mv2 adds what was missing from the trust list when it lists that universe's plugins, while a copy's files are exactly those you trusted. An agent's mv2 never does. A link or a universe that changed before that isn't noticed. `mv2 plugins` names a link that leads to files nobody trusted.
+  - mv2 tells which plugin a copy was from its own copy of the files. If that copy is gone too, it goes by the folder's name.
+  - If a universe moved, by `mv2 move --subverse` or by hand, its plugins must be trusted again there. Until then agents that should have them don't start. The message names the old and the new place. A copy of a universe whose original is still there was never trusted, and neither is one whose `universe.json` was replaced.
 - Removing `~/.multiverse/trusted-plugins.json` starts trust over: every plugin you trusted needs `mv2 plugins trust` again. If the file is there but can't be read (damaged, or a link), the plugins mv2 would check against it don't run, path plugins included, `mv2 plugins` names the file to fix or remove, and `mv2 plugins trust` won't write over it, so you can still restore it.
 - mv2 runs a copy of exactly the files you trusted, kept in `~/.multiverse/plugin-cache/`. If that copy's files are edited, the plugin is listed as changed and doesn't run; the problem names the copy to remove, and mv2 then makes it again from the trusted plugin.
 - Only universe plugins need trust. The other sources hold code that you or mv2 installed.
 
-### Remove the records of plugins you no longer use
+### Require a plugin
+
+When agents must never run without a plugin, such as one that sets their sandbox, require it:
+
+```sh
+mv2 plugins require NAME
+```
+
+From then on, mv2 starts an agent in that universe, or in any universe below it, only when it can prove that the plugin is in that launch. Otherwise it refuses and says why. Turning the plugin off doesn't change that. Agents that are already running keep running. `mv2 plugins require NAME --off` takes it back.
+
+- **Where it works now:** mv2 can prove it for Claude agents with the live connection. Where a plugin is required, every other agent is refused: Codex, Pi, Antigravity CLI, and Claude without the connection.
+- **Universes below:** a subverse needs everything the universes above it require. It can add more, and can't remove any.
+- **Only you:** agents can't change the list through mv2, and `MV2_PLUGINS=off` doesn't skip it.
+- **Two lists:** mv2 keeps the list in the universe's `plugins.json` and in a file of its own in `~/.multiverse/required-plugins/`. If they differ, or one can't be read, no agent starts in that universe or below it, and mv2 names the file. Run the same command again to settle them. If the folder `~/.multiverse/required-plugins/` itself can't be read, no agent starts anywhere, because nothing shows which universes it covers.
+- **Another `HOME`:** mv2 also reads the copies in your account's own home, whatever `HOME` says, so starting mv2 with another `HOME` hides nothing. If the copies in your own home can't be read, no agent starts under another `HOME` either. The same holds when your own home, `~/.multiverse` or a folder of yours above them (or above where they link to) can't be searched, even if nothing is required: the refusal names the folder and the `chmod` command that opens it again. `mv2 plugins require` writes in `HOME` only, so a refusal names the `HOME` to use when it is another one.
+- **Moved, copied or replaced universes:** a moved or copied universe keeps its requirement. A new universe in a folder where a required one was is refused until you run `mv2 plugins require NAME --off` there. If you require a plugin there instead, it keeps what the earlier one required too. Changing one never changes the other.
+- **What it can't stop:**
+  - An agent that can write to both lists can get around it. So can one that can write to mv2's launch files in `state/`. A sandbox must deny those.
+  - Claude's own settings files can turn off a plugin or its hooks. For a required plugin, mv2 reads those files when it starts an agent, and refuses if they do. It doesn't read them again while the agent runs.
+  - A permission flag of yours can override a required plugin's, and a project's settings file can loosen a sandbox at the next start. When mv2 finds that, it asks you in a terminal or the dashboard before it [starts or resumes](../cli/agents.md) the agent. Without a terminal, or with `--json`, it refuses and names `--accept-weaker-limits`. A start by an agent, a plugin or a message shows a warning and goes on. mv2 looks only when the agent starts. What helps is in "What a required plugin doesn't prevent" under [Claude Code](harnesses.md#claude-code).
+  - mv2 doesn't prepare a conversation you resume by hand. Claude's `/restart` keeps what the launch passed, but mv2 doesn't check it again.
+  - A subverse that is a link to a folder somewhere else gets nothing from the universes above the link.
+  - If the copy is gone, and `plugins.json` is gone too or too damaged to show a list, nothing shows that anything was required.
+- **Which plugins:** only one that adds something to a Claude launch can be required, because mv2 could never prove that another one is there. There is one exception: a plugin written for a plugin API older than 1.23 whose code adds to launches. Its manifest can't say which harnesses the code adds to, so mv2 lets you require it. If it adds nothing to Claude, no agent starts until you take the requirement back with `mv2 plugins require NAME --off`.
+
+`mv2 plugins` marks a required plugin, and `mv2 doctor` says why no agent can start. A harness that can't prove it is a problem there only where an agent uses that harness. The rest are one note for the whole tree.
+
+## Remove the records of plugins you no longer use
 
 ```sh
 mv2 plugins prune                       # the records of plugin folders that are gone
@@ -250,12 +284,24 @@ A broken plugin loses only its own part of mv2:
 - Its inspector line shows `unavailable`.
 - Its command fails with `mv2: plugin NAME: …`. An error the command gives on purpose (a `ValueError`, `OSError`, `KeyError` or `RuntimeError`) prints `mv2: MESSAGE`, as a built-in command's does.
 
-A launch goes on without the plugin and records why in the agent's `runtime.json`. `mv2 inspect` shows the reason on a `Note:` line, for a plain launch as well as a bridged one. No plugin can stop a launch, a send, `mv2 list` or the dashboard.
+**If an agent should have the plugin, it doesn't start.** A plugin that is on is expected to be there, so mv2 refuses the launch. The message names each such plugin, what is wrong, and what to do: fix it, or run `mv2 plugins disable NAME`. A message that would have woken the agent is kept. The agents that don't start are those of the harnesses the plugin is for. That covers a plugin that:
+
+- isn't installed, isn't trusted, or changed since you trusted it
+- fails to load, or is still loading (try again)
+- has settings that can't be used, or less access than it needs
+- gives something the launch can't take, or too much of it
+- disagrees with another plugin, or would change what the harness definition sets
+- might not fit, because mv2 can't read the harness's version, when you turned the plugin on or require it (try again)
+- needs the live connection, when that can't be made and you turned the plugin on or require it
+
+**The agent starts without the plugin** when the plugin isn't for that harness or version, when you turned the live connection off, when a plugin that is on only by default misses the connection or can't be checked against the harness's version, and when a plugin works with the access you gave it but that isn't enough for launches. If finding the plugins fails in some other way, agents start without them, with a warning. With `MV2_PLUGINS=off`, they start without plugins.
+
+`mv2 inspect` and the inspector say which plugins stayed out and why, also a plugin you turned on that adds only to other harnesses. Spawn, resume and a send that wakes the agent also say it, in `notices` with `--json`, for a plugin you turned on that is for another version of the harness (whether or not the connection is off), that misses the connection you turned off, or that you gave too little access, and for one that is on only by default when the harness's version can't be read. With `MV2_PLUGINS=off`, all of them say only that no plugin is in the launch, for Claude, Codex, Pi and Antigravity CLI agents. Plugins add no settings, variables or folders to a custom harness, only status-line items and capabilities, so nothing is said there.
 
 | Where | What you see |
 | --- | --- |
 | `mv2 plugins`, `mv2 plugins info NAME` | Each plugin's state and the reason it isn't working |
-| `mv2 doctor` | The same, plus the plugins' own checks |
+| `mv2 doctor` | The same, plus the plugins' own checks. It doesn't ask plugins what they add to a launch, so it can't show what goes wrong only there |
 | Dashboard header and `P` | `N plugin errors` for errors in the open dashboard, with the last ones per plugin on `P` |
 | `state/plugins/NAME/errors.log` | Every recorded error, with its traceback |
 
@@ -264,7 +310,7 @@ A launch goes on without the plugin and records why in the agent's `runtime.json
 | `loading` | Its code is still loading | Wait. It shows on the next refresh after it loads |
 | `failed` | Its code failed to load, or took longer than 10 s | Run `mv2 plugins info NAME`. A slow load is used once it finishes. Otherwise mv2 tries again once its files change |
 | `unusable` | Its settings here can't be used, so it acts as off here | `mv2 plugins settings NAME` |
-| `untrusted`, `changed` | A universe plugin that isn't trusted, or has changed since you trusted it | Review it, then `mv2 plugins trust NAME` |
+| `untrusted`, `changed` | A plugin that isn't trusted, or has changed since you trusted it: one in the universe's `plugins/`, or one found by path that you turned on before, in this universe or another | Review it, then run the command its message names: `mv2 plugins trust NAME`. If it was turned on from another folder, turn it off, then on again |
 | `incompatible` | It needs another plugin API | Update mv2 or the plugin, as the reason says |
 | `invalid` | Its `plugin.json` can't be used | Fix or remove it |
 | `missing` | It is on in `plugins.json` but not installed | `mv2 plugins install NAME`, or turn it off |

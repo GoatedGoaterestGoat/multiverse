@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { TranscriptReceipts } from '../src/multiverse/harnesses/pi/transcript.ts';
 import multiverse from '../src/multiverse/harnesses/pi/extension.ts';
 const directories = [], fixtures = [];
 const originalInterval = global.setInterval;
 global.setInterval = () => { throw Error('No periodic polling permitted'); };
-async function fixture({ failSend = false, wrongSession = false, stale = false, env = {} } = {}) {
+async function fixture({ failSend = false, wrongSession = false, stale = false, env = {}, commands = [] } = {}) {
   const directory = mkdtempSync('/tmp/mv2-pi-'); directories.push(directory);
   const file = join(directory, 'session.jsonl'), socket = join(directory, 'control.sock');
   writeFileSync(file, JSON.stringify({ type: 'session', id: 'native' }) + '\n');
@@ -18,7 +19,7 @@ async function fixture({ failSend = false, wrongSession = false, stale = false, 
   Object.assign(process.env, env);
   const events = {}, calls = [], sent = [], warnings = [], paths = [];
   let currentFile = wrongSession ? '/other/file' : file;
-  const pi = { on(name, fn) { events[name] = fn; }, registerCommand() {},
+  const pi = { on(name, fn) { events[name] = fn; }, registerCommand() {}, getCommands: () => commands,
     sendMessage(message, options) {
       if (failSend) throw Error('native failure');
       sent.push({ message, options });
@@ -75,6 +76,14 @@ try {
   assert.equal((await broken.request()).state, 'unknown');
   // Unknown outcome is not retried by core; extension must not call native twice.
   await broken.request(); assert.equal(broken.sent.length, 0);
+  const extension = fileURLToPath(new URL('../src/multiverse/harnesses/pi/extension.ts', import.meta.url));
+  const named = await fixture({ commands: [
+    { name: 'multiverse:1', source: 'extension', sourceInfo: { path: '/other/extension.ts' } },
+    { name: 'multiverse:2', source: 'extension', sourceInfo: { path: extension } },
+  ] });
+  assert.deepEqual(named.warnings, ['Multiverse: Pi renamed /multiverse to /multiverse:2 because the command name is already in use.']);
+  assert.equal((await named.request()).state, 'native_queued');
+  assert.deepEqual(f.warnings, []);
   for (const options of [{ wrongSession: true }, { stale: true }]) {
     const blocked = await fixture(options); await assert.rejects(blocked.request());
   }

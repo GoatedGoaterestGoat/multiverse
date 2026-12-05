@@ -1,7 +1,9 @@
 """Refresh updates unedited definition files from the template and never overwrites local edits."""
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -39,6 +41,46 @@ class RefreshTest(unittest.TestCase):
 
     def actions(self, **options):
         return {change["path"]: change["action"] for change in self.plan(**options)["changes"]}
+
+    def test_harness_readers_refuse_special_files(self):
+        """A FIFO in a harness definition must neither wait for a writer nor look like a local deletion."""
+        path = self.root / "harnesses/codex/harness.json"
+        path.unlink()
+        pipe = self.work / "pipe"
+        os.mkfifo(pipe)
+        probe = """
+import sys
+from pathlib import Path
+from multiverse import harnesses
+from multiverse.tools import doctor, refresh
+
+root = Path(sys.argv[1])
+if sys.argv[2] == "load":
+    harnesses.load(root, "codex")
+elif sys.argv[2] == "refresh":
+    refresh.run(root)
+else:
+    doctor.cli_run(root)
+"""
+        for kind, make in (("pipe", lambda: os.mkfifo(path)),
+                           ("link to pipe", lambda: path.symlink_to(pipe)),
+                           ("directory", path.mkdir)):
+            make()
+            try:
+                for reader in ("load", "refresh", "doctor"):
+                    with self.subTest(kind=kind, reader=reader):
+                        result = subprocess.run([sys.executable, "-c", probe, str(self.root), reader],
+                                                capture_output=True, text=True, timeout=5)
+                        output = result.stdout + result.stderr
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(str(path), output)
+                        self.assertIn("cannot be read: not a regular file. Replace it with a regular file", output)
+                        self.assertNotIn("[Errno 22]", output)
+            finally:
+                if kind == "directory":
+                    path.rmdir()
+                else:
+                    path.unlink()
 
     def test_refresh_never_overwrites_or_resurrects_local_state(self):
         """refresh decides each file from manifest, template and local hashes: unedited files update with a backup,

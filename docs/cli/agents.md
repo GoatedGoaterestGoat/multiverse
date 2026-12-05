@@ -17,6 +17,17 @@ mv2 spawn --name tester --harness claude --model sonnet --task-file brief.md --w
 | `--model` | Model ID or alias; passed to the harness unless a subset or effort requires validation |
 | `--effort` | Set effort for this agent only; supported by Claude and Codex, with a refusal for unsupported harnesses or levels. Give `--model` too when the launch has no recorded or configured model. `default` leaves effort unset when the subset permits it |
 | `--wait`, `--wait-timeout SECONDS` | Return only once the agent can receive messages or has failed. The timeout defaults to 60 s |
+| `--accept-weaker-limits` | Accept weaker limits from a required plugin for this spawn or resume |
+
+If your settings weaken a required plugin's limits, `spawn` and `resume`
+show what changed and ask whether to continue once. Press Ctrl-C or
+Ctrl-D at the question to cancel the launch. Without a terminal, or with
+`--json`, mv2 refuses and names `--accept-weaker-limits`.
+A spawn stopped by the confirmation leaves the name free and saves no task.
+Repeat the command with its task to try again.
+An agent, plugin, or message that starts a session shows a warning and
+continues. The flag has no effect on those launches. `mv2 inspect`
+shows the warning from the last launch.
 
 A harness can [narrow its model and effort choices](../use/harnesses.md#narrow-the-available-choices). Those choices apply to both spawn and resume. Without a subset or a recorded or requested effort, spawn, resume and wake pass the model spelling unchanged to the harness, including choices saved by older mv2 versions. The harness decides whether it can use that model. A subset or effort choice still requires model validation.
 
@@ -90,6 +101,10 @@ mv2 resume worker --effort default
 
 `kill` (alias `stop`) cancels the agent's current work, ends its process and closes its pane, then prints `Stopped NAME.` If mv2 couldn't confirm the work was cancelled, the line says so and why; `--json` prints the record. Its record, inbox and native conversation are kept, so `resume` continues the same conversation. You can resume an agent that is `stopped` or `dormant`. If a caller storage override is ignored to preserve the saved conversation, the resume summary explains it on a separate line (also with `--wait`); `--json` includes it in `notices`. A message that wakes the agent returns the same notice.
 
+If a process ownership check times out twice, mv2 keeps the pane and tells
+you to run `mv2 stop NAME` again. A live agent can still receive messages
+after the failed stop.
+
 `kill --attachment-only` closes mv2's terminal and connection without requesting native cancellation. Work owned by a separate native service, such as a Codex bridge conversation, keeps running. Work owned by the terminal process ends when that process closes; the flag does not preserve it. You can also close a refused Codex terminal this way before a new `mv2 resume`, leaving the other client's conversation alone.
 
 If you stop an agent while a steer or follow-up is still waiting in mv2 for the launch to be ready, mv2 records it as a delivery failure. The stop output counts unread inbox copies left by that stop. It shows `mv2 deliver NAME --retry` when you can retry a message. That command submits a retryable message as a prompt only while its inbox copy is unread. Messages that were upgraded from inbox-only return to the inbox.
@@ -150,7 +165,7 @@ mv2 trash                                  # list what's in the trash
 mv2 trash --empty                          # delete it permanently
 ```
 
-Stop agents before you move or remove them. A subverse can move only when all its agents are stopped. A moved agent keeps its inbox and conversation. `move` prints `Moved NAME to UNIVERSE (PATH).` or `Moved subverse NAME to PATH.`, and `remove` prints `Moved NAME to the trash.`, and `trash` lists one entry per line, such as `agent worker, removed 2026-10-18 00:30 UTC`. All three take `--json` for the records.
+Stop agents before you move or remove them. A subverse can move only when all its agents are stopped. A moved agent keeps its inbox and conversation. `move` prints `Moved NAME to UNIVERSE (PATH).` or `Moved subverse NAME to PATH.`, with the commands that trust its plugins again for those you trusted that are still there, and `remove` prints `Moved NAME to the trash.`, and `trash` lists one entry per line, such as `agent worker, removed 2026-10-18 00:30 UTC`. All three take `--json` for the records.
 
 Move and remove use the same ownership checks when `runtime.json` is missing or
 its launch identity is damaged. A tagged terminal, a live or unverified recorded

@@ -38,8 +38,8 @@ Put global options before the command, as in `mv2 -u /path/to/project list`. Eve
 | [`attach`](#attach) | Attach to the owned live terminal pane. |
 | [`inspect`](#inspect) | Show an agent's key facts and the end of its live terminal. |
 | [`send`](#send) | Save and deliver a message to the exact native session. |
-| [`inbox`](#inbox) | Read messages as sender/content blocks; use --json for scripts. |
-| [`held`](#held) | Read the steer and follow-up messages held during your last focus, and mark only those read. |
+| [`inbox`](#inbox) | Read messages as sender/content blocks, with a note when follow-ups are queued for you; use --json for scripts. |
+| [`held`](#held) | Read only the steers and follow-ups your last focus held, and mark them read; says when follow-ups are queued for you. |
 | [`listen`](#listen) | Wait in a background shell for unread inbox messages without marking them read. |
 | [`focus`](#focus) | Focus an agent while it needs the user: steer and follow-up messages from agents wait in the agent's inbox. |
 | [`unfocus`](#unfocus) | End an agent's focus: messages reach it normally again. Says what waits in its inbox. |
@@ -134,7 +134,7 @@ mv2 command name ...
 Launch an agent in a tagged tmux pane.
 
 ```sh
-mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] [--model MODEL] [--effort EFFORT] [--wait] [--wait-timeout WAIT_TIMEOUT] [--json]
+mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] [--model MODEL] [--effort EFFORT] [--wait] [--wait-timeout WAIT_TIMEOUT] [--accept-weaker-limits] [--json]
 ```
 
 | Argument | Value | Description | Default |
@@ -147,6 +147,7 @@ mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] 
 | `--effort` | `EFFORT` | Effort for this agent only, from its model's allowed levels; default leaves it unset when permitted |  |
 | `--wait` |  | Wait until the launch is ready or failed |  |
 | `--wait-timeout` | `WAIT_TIMEOUT` | Readiness limit with --wait, in seconds | `60` |
+| `--accept-weaker-limits` |  | Accept weaker required-plugin limits once. Has no effect on agent, plugin or message launches, including wakes |  |
 | `--json` |  | Print the full launch record as JSON |  |
 
 Use at most one of `--task`, `--task-file`.
@@ -156,7 +157,7 @@ Use at most one of `--task`, `--task-file`.
 Resume an agent, or explicitly recover its missing native conversation.
 
 ```sh
-mv2 resume [--model MODEL] [--effort EFFORT] [--start-fresh] [--wait] [--wait-timeout WAIT_TIMEOUT] [--json] agent
+mv2 resume [--model MODEL] [--effort EFFORT] [--start-fresh] [--wait] [--wait-timeout WAIT_TIMEOUT] [--accept-weaker-limits] [--json] agent
 ```
 
 | Argument | Value | Description | Default |
@@ -167,6 +168,7 @@ mv2 resume [--model MODEL] [--effort EFFORT] [--start-fresh] [--wait] [--wait-ti
 | `--start-fresh` |  | Recover a missing conversation with a new one, only after every candidate storage proves it absent |  |
 | `--wait` |  | Wait until the launch is ready or failed |  |
 | `--wait-timeout` | `WAIT_TIMEOUT` | Readiness limit with --wait, in seconds | `60` |
+| `--accept-weaker-limits` |  | Accept weaker required-plugin limits once. Has no effect on agent, plugin or message launches, including wakes |  |
 | `--json` |  | Print the full launch record as JSON |  |
 
 ## stop
@@ -303,7 +305,7 @@ Use at most one of `--text`, `--file`, `--stdin`.
 
 ## inbox
 
-Read messages as sender/content blocks; use --json for scripts.
+Read messages as sender/content blocks, with a note when follow-ups are queued for you; use --json for scripts.
 
 ```sh
 mv2 inbox [--agent AGENT] [--all] [--after AFTER] [--peek] [--json] [--last LAST] [--since SINCE] [--wait] [--timeout TIMEOUT]
@@ -323,7 +325,7 @@ mv2 inbox [--agent AGENT] [--all] [--after AFTER] [--peek] [--json] [--last LAST
 
 ## held
 
-Read the steer and follow-up messages held during your last focus, and mark only those read.
+Read only the steers and follow-ups your last focus held, and mark them read; says when follow-ups are queued for you.
 
 ```sh
 mv2 held [--json]
@@ -586,12 +588,12 @@ mv2 update [--check] [--json] [--plugin-fetch-timeout SECONDS]
 List, turn on or off, configure, trust and check plugins.
 
 ```sh
-mv2 plugins [--grant {observe,spend,act}] [--set KEY=VALUE] [--unset KEY] [--prune] [--load DIR] [--apply] [--recursive] [--dir DIRECTORY] [--install-packages] [--clear] [--here] [--yes] [--json] [ACTION] [name] [LEVEL]
+mv2 plugins [--grant {observe,spend,act}] [--set KEY=VALUE] [--unset KEY] [--prune] [--load DIR] [--apply] [--recursive] [--dir DIRECTORY] [--install-packages] [--clear] [--here] [--off] [--yes] [--json] [ACTION] [name] [LEVEL]
 ```
 
 | Argument | Value | Description | Default |
 | --- | --- | --- | --- |
-| `ACTION` |  | list (default), info, enable, disable, grant, settings, trust, untrust, check, host, events, install, update, remove, migrate, new, packages, secrets, secret or prune | `list` |
+| `ACTION` |  | list (default), info, enable, disable, grant, settings, trust, untrust, require, check, host, events, install, update, remove, migrate, new, packages, secrets, secret or prune | `list` |
 | `name` |  | The plugin (for check: its directory; for host: start, stop, restart or status; for new: the new plugin's name; for install: a git URL[@REF][#PATH] or a plugin's folder; for update: NAME[@REF]; for prune: the plugin folders whose records to remove, if any) |  |
 | `LEVEL` |  | grant: observe, spend or act; secret: the KEY |  |
 | `--grant` | `observe`, `spend`, `act` | enable: the access level to grant it here (otherwise a terminal asks; without one, its minimum) |  |
@@ -605,5 +607,6 @@ mv2 plugins [--grant {observe,spend,act}] [--set KEY=VALUE] [--unset KEY] [--pru
 | `--install-packages` |  | enable, packages: install the plugin's Python packages without asking (the person only) |  |
 | `--clear` |  | secret: remove this universe's value (a parent's, if set, is used again) |  |
 | `--here` |  | install, update, remove: in this universe's plugins/, not your personal plugins |  |
+| `--off` |  | require: take it back, so agents here may start without the plugin again |  |
 | `--yes` |  | install, update, prune: go ahead without asking (the person only), after showing what it is |  |
 | `--json` |  | Print the full result as JSON |  |

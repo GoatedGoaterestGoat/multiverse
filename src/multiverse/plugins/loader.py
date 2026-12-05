@@ -18,7 +18,8 @@ never share modules and nothing is added to sys.path. Each loaded plugin is kept
 for the life of the process. Whether it counts in a universe is decided there,
 from that universe's plugins.json, every time.
 """
-from dataclasses import dataclass, field
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 import hashlib
 import importlib
 import json
@@ -27,6 +28,7 @@ import importlib.util
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import shlex
 import sys
 import threading
 import time
@@ -36,7 +38,7 @@ import types
 from ..store import now, open_regular, retry_missing, is_file_replaced
 from . import access as levels, config, manifest as manifests, settings as settings_files, trust
 
-API_VERSION = (1, 22)
+API_VERSION = (1, 23)
 BUNDLED = Path(__file__).parent / "builtin"
 # plugins/ beside src/ when this code runs from a checkout; None when it runs from an installed package.
 _REPOSITORY = Path(__file__).resolve().parents[3]
@@ -207,7 +209,8 @@ class Entry:
     problem: str | None = None
     shadowed: list = field(default_factory=list)  # [(source, directory)]
     loaded: Loaded | None = None
-    set_aside: list = field(default_factory=list)  # [(source, directory, state)]: universe copies not trusted now
+    least: bool = False  # it has its least access where no grant is recorded (installer.least)
+    as_trusted: tuple = ()  # (the manifest a person trusted, or None when that can't be told), for a copy edited since
 
     @property
     def usable(self):
@@ -283,6 +286,20 @@ def _recorded(root, directory, name=None, source=None, pinned=None):
     return paths is None or folder in paths
 
 
+def _recorded_elsewhere(root, name, directory):
+    """The folder the universe records for this plugin name, when `directory` isn't that folder; else None."""
+    from . import registry
+    from .installer import entry_path
+    recorded = (registry.known(root) or {}).get(name, {}).get("directory") if root is not None else None
+    if recorded is None:
+        return None
+    try:
+        spellings = {str(Path(directory).resolve()), os.path.abspath(directory), str(entry_path(directory))}
+    except (OSError, RuntimeError):
+        spellings = {os.path.abspath(directory)}
+    return None if recorded in spellings else recorded
+
+
 def _unreadable_registry(root, source):
     """For a plugin of a source another process may lack, verified because the universe's registry can't be read
     (nothing proves it isn't recorded): that file, else None. Trust is no remedy there: mv2 plugins trust refuses a
@@ -311,6 +328,13 @@ def _pinned_paths():
     return paths
 
 
+SOURCES = ("path", "universe", "personal", "installed", "checkout", "bundled")  # the first copy found runs
+
+
+def _rank(source):
+    return SOURCES.index(source) if source in SOURCES else 0
+
+
 def _with_recorded(root, found):
     """`found` plus the folders the universe's registry records for plugins that are on there, each right after the
     source that found it in the person's process: a plugin in their MV2_PLUGIN_PATH, or a package of another
@@ -326,16 +350,14 @@ def _with_recorded(root, found):
             seen.add(directory.resolve())
         except (OSError, RuntimeError):
             continue
-    order = ("path", "universe", "personal", "installed", "checkout", "bundled")
-    rank = lambda source: order.index(source) if source in order else 0  # noqa: E731
-    result = [(source, directory, rank(source)) for source, directory in found]
+    result = [(source, directory, _rank(source)) for source, directory in found]
     for source, directory in recorded:
         if directory in seen or not (directory / manifests.FILE).is_file():
             continue
         seen.add(directory)
         # Where its own source's plugins would be, whether or not this process finds any of them.
-        position = sum(1 for _, _, other in result if other <= rank(source))
-        result.insert(position, ("recorded", directory, rank(source)))
+        position = sum(1 for _, _, other in result if other <= _rank(source))
+        result.insert(position, ("recorded", directory, _rank(source)))
     return [(source, directory) for source, directory, _ in result]
 
 
@@ -392,10 +414,10 @@ def _installed_remembered():
     Up to INSTALLED_KEPT signatures are kept per Python executable, the least recently used dropped, so processes
     whose sys.path differs do not make each other scan and rewrite in turn. The newest stays in the entry's own
     fields, which older mv2 reads; the others are in its `recent`, which it ignores."""
-    from ..store import read
+    from ..store import read_unblocked
     path, key, signature = trust.user_directory() / INSTALLED, sys.executable, _environment_signature()
     try:
-        data = retry_missing(lambda: read(path))
+        data = retry_missing(lambda: read_unblocked(path))
         entry = data.get("environments", {}).get(key)
     except (OSError, ValueError, AttributeError):
         data, entry = {}, None
@@ -437,11 +459,11 @@ def _write_installed(path, data, key, entries):
     """Write this Python's scan, under the file's lock, into what the file holds now: another Python's scan written
     since, or an entry mv2 plugins prune removed since `data` was read, is kept as it is (`data` is used only when
     the file can't be read now)."""
-    from ..store import lock, read, write
+    from ..store import lock, read_unblocked, write
     try:
         with lock(path.with_name(f".{INSTALLED}.lock")):
             try:
-                data = read(path)
+                data = read_unblocked(path)
             except FileNotFoundError:
                 data = {}
             except (OSError, ValueError):
@@ -622,7 +644,7 @@ def declared(root):
     root = Path(root) if root is not None else None
     found = _source_directories(root)
     signature = (os.environ.get("MV2_PLUGIN_PATH", ""), safe_mode(),
-                 _stat(config.path(root)) if root is not None else None,
+                 (_lstat(config.path(root)), _stat(config.path(root))) if root is not None else None,
                  tuple((source, str(directory), _stat(directory / manifests.FILE)) for source, directory in found))
     with _lock:
         cached = _declared.get(root)
@@ -693,38 +715,173 @@ def _managed(directory, pins):
             or (installer.in_personal(directory) and installer.marked(directory)))
 
 
+def _lost(root):
+    """{name: (source, place, manifest as trusted, what is wrong)} of the copies a person trusted in this universe's
+    plugins/, the personal folder or a folder it records, that aren't there now as they were trusted. No other copy stands
+    in for them (the user's decision of 2026-12-02)."""
+    from . import leftovers, registry
+    pins = trust.pins_now() if root is not None else None
+    if not pins:
+        return {}
+    bases = {str(place): source for source, folder in (("universe", Path(root)), ("personal", trust.user_directory()))
+             for place in ((folder / "plugins").resolve(), folder.resolve() / "plugins")}  # one that became a link, too
+    recorded = {value["directory"]: name for name, value in registry.read(root).items() if value["directory"]}
+    links = {}  # where each link in this universe's plugins/ leads: a record from before links were kept has none
+    try:
+        links = {os.path.realpath(entry): entry for entry in (Path(root).resolve() / "plugins").iterdir()
+                 if entry.is_symlink()}
+    except OSError:
+        pass
+    found = {}
+    here = Path(root).resolve() / "plugins"
+    identity = trust.universe_of(here / "any")
+    known = {place for record in pins.values() for place in trust.places_of(record)} | set(pins)
+    for path, record in pins.items():
+        kept = trust.places_of(record)
+        if identity is not None and (moved := _moved(path, kept, here, identity, known)) is not None:
+            found[moved[0]] = moved[1]
+        # Where this universe has it: the folder itself, the link it was trusted through, or one that leads to it.
+        places = [Path(each) for each in (path, *kept, links.get(path)) if each is not None]
+        place = next((each for each in places if str(each.parent) in bases), Path(path))
+        source = "recorded" if path in recorded else bases.get(str(place.parent))
+        was = trust.when_trusted(path)
+        name = recorded.get(path) or (was.name if was is not None else place.name)
+        what = _what_happened(place, path, name) if source is not None else None
+        if what is None:
+            continue
+        again = f" (or review it and run mv2 plugins trust {name})" if what == EDITED else ""
+        installed = (leftovers._installed(path) or "").rpartition("remove it with ")[2]
+        back, also = "Put it back as it was", ""
+        if str(place) != path and source == "universe":  # a link here
+            back = "Put the link back" if what in (GONE, RELINKED, RENAMED) else back
+        if not installed and (taken := _also_taken([path, *kept], here.parent, str(place) != path)):
+            also = f", which also takes {taken},"
+        found[name] = (source, place, was, f"{name}'s trusted copy, {place}, {what}. No other copy is used in its place. "
+                       f"{back}{again}, or give it up with {installed or f'mv2 plugins prune {shlex.quote(path)}'}{also} "
+                       "to use another copy")
+    return found
+
+
+def _moved(path, kept, here, identity, known):
+    """(name, as in _lost) of the copy trusted at `path` in a place of `kept` that this universe, `identity`, had before
+    it moved; None when there is none. A copy of a universe whose old place is still its own was never trusted."""
+    for old in (Path(place) for place, owner in kept.items() if owner == identity):
+        if old.parent != here and str(here / old.name) not in known and (
+                trust.universe_of(old) != identity or old.parent.resolve() == here):
+            was, new = trust.when_trusted(path), here / old.name
+            name = was.name if was is not None else old.name
+            again = f"Review it and run mv2 plugins trust {name}" if reviewable(new, name) else "Put it back"
+            return name, ("universe", new, was, f"{name}'s trusted copy, {new}, was trusted at {old}, before this "
+                          f"universe moved. No other copy is used in its place. {again}, or give it up with mv2 plugins "
+                          f"prune {shlex.quote(path)} to use another copy")
+    return None
+
+
+EDITED, GONE, RELINKED, RENAMED = ("changed since it was trusted", "is gone", "now leads to another folder",
+                                   "has another name now")
+
+
+def _also_taken(places, root, linked):
+    """What giving up the trust of a folder found at `places` takes besides that of the universe at `root`; None when it
+    takes nothing else."""
+    others = sorted({str(Path(place).parent.parent) for place in places if trust.universe_of(place)} - {str(root)})
+    if len(others) == 1:
+        return f"back the trust of universe {others[0]}, so it has to be trusted there again"
+    if others:
+        return f"back the trust of {len(others)} other universes, so it has to be trusted there again"
+    return "it from any other universe that uses that folder" if linked else None
+
+
+def reviewable(directory, name):
+    """Whether plugin `name` is there, with a plugin.json that can be read: what mv2 plugins trust NAME takes."""
+    try:
+        return trust.manifest_now(directory).name == name
+    except (manifests.ManifestError, OSError, ValueError, RecursionError):
+        return False
+
+
+def _what_happened(place, path, name):
+    """What became of the copy of plugin `name` trusted at `path`, found by its entry `place`; None when it is there as it
+    was trusted."""
+    try:
+        os.lstat(place)
+        if place.name not in os.listdir(place.parent):  # only its case differs, where the file system takes either
+            return RENAMED
+        if str(place.resolve()) != path:
+            return RELINKED
+        if not os.path.lexists(path):
+            return "leads to a folder that is gone"
+        if not os.path.lexists(place / manifests.FILE):
+            return "has no plugin.json any more"
+        now = trust.manifest_now(place).name
+    except (FileNotFoundError, NotADirectoryError):
+        return GONE
+    except (OSError, RuntimeError):
+        return "can't be read"
+    except (manifests.ManifestError, ValueError):
+        return "has a plugin.json that can't be used"
+    if now != name:
+        return f"now calls itself {now}"
+    return None if trust.verify(place)[0] == "trusted" else EDITED
+
+
 def _entries_uncached(root, checks=True, pins=None, sources=None):
     settings = config.load(root, observed=True) if root is not None else config.Config()
     chosen, shadowed, invalid, untrusted, trusted = {}, {}, {}, {}, {}
+    edited = {}  # name -> (source, directory) of a copy a person trusted and that changed: no other copy stands in
     pins = (pins if pins is not None else _pinned(root))[0]
     pinned = _pinned_paths()
     for source, directory in (_source_directories(root) if sources is None else sources):
         try:
             found = manifests.load(directory)
         except manifests.ManifestError as error:
+            found = None
             invalid.setdefault(directory.name, (source, directory, str(error)))
-            continue
+        name = found.name if found is not None else directory.name
         if (source in ("universe", "recorded") or _managed(directory, pins)
-                or _recorded(root, directory, found.name, source, pinned)) and found.name not in chosen:
+                or _recorded(root, directory, found and name, source, pinned)) and name not in chosen:
             state, value = trust.verify(directory)
-            if state != "trusted":
-                # An untrusted copy in a universe never hides the plugin another source provides (a repository's
+            # While the trust list can't be read, nobody can tell whether a person trusted this copy.
+            was = trust.when_trusted(directory.resolve()) if state == "changed" else None
+            if (state == "changed" and found is not None and (was is None or was.name == name)
+                    or state == "untrusted" and trust.pins_now() is None):
+                edited.setdefault(name, (source, directory))
+            if state != "trusted" and found is not None:
+                # A copy nobody trusted never hides the plugin another source provides (a repository's
                 # plugins/typeahead must not turn the bundled typeahead off); alone, it is listed as untrusted.
-                untrusted.setdefault(found.name, (source, directory, found, state))
+                if edited.get(name) == (source, directory):
+                    untrusted[name] = (source, directory, found)
+                elif name not in edited:
+                    untrusted.setdefault(name, (source, directory, found))
                 continue
-            trusted[found.name] = value
-        if found.name in chosen:
-            shadowed.setdefault(found.name, []).append((source, directory))
+            if found is not None:
+                trusted[name] = value
+        if found is None:
+            continue
+        if name in chosen or name in edited:
+            shadowed.setdefault(name, []).append((source, directory))
         else:
-            chosen[found.name] = (source, directory, found)
-    aside = {}
-    for name, (source, directory, found, state) in untrusted.items():
+            chosen[name] = (source, directory, found)
+    for name, (source, directory, found) in untrusted.items():
         if name in chosen:
             shadowed.setdefault(name, []).append((source, directory))
-            aside.setdefault(name, []).append((source, directory, state))
         else:
             chosen[name] = (source, directory, found)
             trusted[name] = None
+    lost = {}
+    for name, copy in _lost(root).items():
+        source, directory, now = chosen.get(name) or (None, None, None)
+        # A copy that comes first runs, and so does one of the same place that was trusted there meanwhile. A recorded
+        # folder has its own messages, unless the plugin is on and another copy would run.
+        if (source is not None and (_rank(source), not trusted.get(name)) < (_rank(copy[0]), True)
+                or copy[0] == "recorded" and (source is None or trusted.get(name, "as it is") is None
+                                              or not settings.is_on(name))):
+            continue
+        chosen.pop(name, None)
+        if source is not None and Path(directory) != copy[1]:
+            shadowed.setdefault(name, []).insert(0, (source, directory))
+            now = None
+        lost[name] = (*copy, now)
     result = {}
     for name, (source, directory, found) in chosen.items():
         # A pre-plugin settings file turns nothing on: its first-use conversion writes the switch into plugins.json.
@@ -739,7 +896,16 @@ def _entries_uncached(root, checks=True, pins=None, sources=None):
             result[name] = Entry(name, "failed", on, source, directory, found, problem=(
                 f"{name} could not be read: {type(error).__name__}" + (f": {text[0]}" if text else "")),
                 shadowed=shadowed.get(name, []))
-        result[name].set_aside = aside.get(name, [])
+    for name, (source, place, was, problem, now) in lost.items():
+        result[name] = Entry(name, "changed", settings.is_on(name), source, place, now or was, problem,
+                             shadowed=shadowed.get(name, []), as_trusted=(was,))
+    from . import installer
+    for name, found in result.items():
+        if found.source == "personal" and found.directory is not None and _managed(found.directory, pins):
+            marked = installer.least()
+            found.least = marked is None or name in marked
+    for name in set(edited) & set(result) - set(lost):
+        result[name].as_trusted = (trust.when_trusted(Path(result[name].directory).resolve()),)
     for name, (source, directory, problem) in invalid.items():
         if name not in result:
             result[name] = Entry(name, "invalid", settings.is_on(name), source, directory, problem=problem)
@@ -780,6 +946,14 @@ def _entry(root, name, on, source, directory, found, shadowed, fingerprint=None,
                 entry.problem = f"{where} can't run while {unreadable} can't be read; fix it, or remove it and list " \
                                 f"the plugins again"
                 return entry
+            elsewhere = _recorded_elsewhere(root, name, directory)
+            if elsewhere is not None:
+                # Trust would approve the recorded folder, not this one: a plugin that's on moves by going off first.
+                was = "is on" if on else "was turned on"
+                entry.problem = (f"{name} {was} here from {elsewhere}, and {directory} is another folder; to use it, a "
+                                 f"person reviews it, then runs mv2 plugins disable {name} and mv2 plugins enable "
+                                 f"{name}")
+                return entry
             entry.problem = (f"{where}, which changed since it was trusted" if trusted == "changed" else
                              f"{where}, which isn't trusted") + f"; review it, then run mv2 plugins trust {name}"
             return entry
@@ -787,7 +961,8 @@ def _entry(root, name, on, source, directory, found, shadowed, fingerprint=None,
             entry.state = trusted
             entry.problem = (f"{name} is in this universe's plugins/ and is not trusted; review it, then run "
                              f"mv2 plugins trust {name}" if trusted == "untrusted" else
-                             f"{name} changed since it was trusted; review it, then run mv2 plugins trust {name}")
+                             f"{name} in {directory} changed since it was trusted; review it, then run mv2 plugins "
+                             f"trust {name}")
             return entry
         try:
             # What runs is the copy of exactly the trusted bytes, never the universe's directory itself.
@@ -855,7 +1030,7 @@ def entry(root, name):
 
 def access_level(root, found, *, observed=False):
     """The access level plugin `found` has in universe `root`: None where it is off; else the level granted there
-    (none recorded: what it requests), never above its request, capped by the universe's access_ceiling and by
+    (none recorded: ungranted()), never above its request, capped by the universe's access_ceiling and by
     MV2_EFFECTS for this process.
 
     Decided from one read of plugins.json, whether it is on included, not from what `found` was read with: a
@@ -867,9 +1042,15 @@ def access_level(root, found, *, observed=False):
     if not settings.is_on(found.name, found.manifest.default if found.source == "bundled" else "off"):
         return None
     request = found.manifest.access.request
-    granted = settings.access.get(found.name, request)
+    granted = settings.access.get(found.name, ungranted(found))
     return levels.lowest(*(level for level in (granted, request, settings.ceiling, levels.process_ceiling())
                            if level is not None))
+
+
+def ungranted(found):
+    """The level `found` has where no grant is recorded: what it requests, or the least it can work with when mv2 plugins
+    install placed it, until a person picks one there."""
+    return found.manifest.access.minimum if found.least else found.manifest.access.request
 
 
 def limits(root, found):
@@ -881,7 +1062,7 @@ def limits(root, found):
     request = found.manifest.access.request
     settings = config.load(root, observed=True) if root is not None else config.Config()
     found_limits = [("MV2_EFFECTS", levels.process_ceiling()), ("access_ceiling", settings.ceiling),
-                    ("grant", settings.access.get(found.name))]
+                    ("grant", settings.access.get(found.name, ungranted(found)))]
     return [(what, level) for what, level in found_limits
             if level is not None and levels.rank(level) < levels.rank(request)]
 
@@ -896,14 +1077,20 @@ def raise_hint(root, name, needs):
     request = found.manifest.access.request if found is not None and found.manifest is not None else None
     if request is not None and levels.rank(request) < levels.rank(needs):
         return f"it asks for at most {request}, so no grant gives it {needs}"
-    caps = [(what, level) for what, level in (limits(root, found) if found is not None else [])
-            if levels.rank(level) < levels.rank(needs)]
-    if caps and caps[0][0] == "MV2_EFFECTS":
-        return f"MV2_EFFECTS={caps[0][1]} caps every plugin in this process: run it without MV2_EFFECTS"
-    if caps and caps[0][0] == "access_ceiling":
-        return (f"this universe's plugins.json caps every plugin at {caps[0][1]} (access_ceiling): a person can "
-                f"raise or remove it there")
-    return f"a person can grant it with: mv2 plugins grant {name} {needs}"
+    return (cap_hint(root, found, needs) if found is not None and found.on else None) or (
+        f"a person can grant it with: mv2 plugins grant {name} {needs}")
+
+
+def cap_hint(root, found, needs):
+    """What caps every plugin below `needs` here, whether `found` is on or not, and how to change it; None when nothing
+    does. Its own grant is no such cap."""
+    for what, level in limits(root, replace(found, on=True)):
+        if what == "grant" or levels.rank(level) >= levels.rank(needs):
+            continue
+        return (f"MV2_EFFECTS={level} caps every plugin in this process: run it without MV2_EFFECTS"
+                if what == "MV2_EFFECTS" else f"this universe's plugins.json caps every plugin at {level} "
+                f"(access_ceiling): a person can raise or remove it there")
+    return None
 
 
 def _package_name(found):
@@ -1224,13 +1411,17 @@ def generation():
     return _generation
 
 
-def active(root, wait=None):
+in_launch = ContextVar("in_launch", default=False)  # its plugins were loaded before it took its lock
+
+
+def active(root, wait=None, patient=None):
     """The plugins on in this universe, loaded, sorted by name. One that fails to load is left out.
 
     Every plugin not loaded yet starts loading at once, side by side, and this waits for them at most `wait`
-    seconds in all (default: until each load ends, within LOAD_SECONDS); one still loading then is left out of
-    this answer only. What must include every plugin (a launch plan) waits; what shows a plugin on its next
-    refresh (the dashboard) waits REFRESH_WAIT, so a register() that hangs costs its first screen that at most."""
+    seconds in all (default: until each load ends, within LOAD_SECONDS, but briefly for one that hung before, unless it
+    may add to a launch of the harness `patient`); one still loading then is left out of this answer only. What shows a
+    plugin on its next refresh (the dashboard) waits REFRESH_WAIT, so a register() that hangs costs its first screen
+    that at most."""
     if safe_mode():
         return []
     usable = [found for found in entries(root) if found.usable]
@@ -1239,11 +1430,15 @@ def active(root, wait=None):
             load(found, wait=0)  # starts its load in the background, unless it is loaded already
         except PluginError:
             pass
+    if wait is None and in_launch.get():
+        wait = KNOWN_SLOW_WAIT
     deadline = None if wait is None else time.monotonic() + max(0.0, wait)
     result = []
     for found in usable:
         try:
-            result.append(load(found, wait=None if deadline is None else max(0.0, deadline - time.monotonic())))
+            # Patient: each has its whole time, counted from when its own load started.
+            result.append(load(found, wait=LOAD_SECONDS + 1 if patient and found.manifest.launches(patient) else
+                               None if deadline is None else max(0.0, deadline - time.monotonic())))
         except PluginError:
             continue
     return result

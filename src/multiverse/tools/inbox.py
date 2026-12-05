@@ -1,4 +1,4 @@
-"""Read messages as sender/content blocks; use --json for scripts."""
+"""Read messages as sender/content blocks, with a note when follow-ups are queued for you; use --json for scripts."""
 from datetime import datetime, timedelta, timezone
 import json as json_module
 import re
@@ -8,6 +8,7 @@ from ..universe import agents
 from .. import store, universe
 from ..universe import mailbox
 from ._common import add_agent, callback
+from ._messaging import queued_note
 
 # What an unread message shows; `intended` marks a steer or follow-up that a focus held, and `as_user` a plugin's
 # message relaying the person's words, listed as theirs.
@@ -41,7 +42,10 @@ def since_time(value):
 
 
 def run(root=None, *, agent=None, after=None, all_messages=False, peek=False,
-        json=False, last=None, since=None, limit=50, wait=False, timeout=None, _present=None):
+        json=False, last=None, since=None, limit=50, wait=False, timeout=None, check_queue=False, _present=None):
+    """`check_queue` adds `queue_note` when an agent reading its own inbox has follow-ups queued; the command line asks
+    for it. That read can take up to 2 s, so it's made while no lock is held, and by `wait` only as it times out: a
+    message it waited for is never shown later for it."""
     access.require('observe' if peek or all_messages else 'act', 'read inbox' if peek or all_messages else 'mark inbox read')
     if wait and (all_messages or after is not None or last is not None or since is not None):
         raise ValueError('--wait reads unread messages; history options cannot be combined with it')
@@ -61,13 +65,17 @@ def run(root=None, *, agent=None, after=None, all_messages=False, peek=False,
     cutoff = since_time(since)
     previous = None
     result = {'messages': [], 'cursor': 0}
+    note = queued_note(directory, 'inbox') if check_queue and not wait else None
     class NoUnread(Exception):
         pass
+    def noted(value):
+        return {**value, 'queue_note': note} if note else value
     def present(value):
         nonlocal result
         result = public_result(value)
         if wait and not result['messages']:
             raise NoUnread()
+        result = noted(result)
         if _present:
             _present(root, result)
     while True:
@@ -87,10 +95,11 @@ def run(root=None, *, agent=None, after=None, all_messages=False, peek=False,
                 except NoUnread:
                     previous = current
                 else:
-                    return public_result(value)
+                    return noted(public_result(value))
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining <= 0:
-            return {**result, 'timed_out': True, 'ok': False}
+            note = queued_note(directory, 'inbox') if check_queue else None
+            return noted({**result, 'timed_out': True, 'ok': False})
         time.sleep(min(.2, remaining) if remaining is not None else .2)
 
 
@@ -174,20 +183,25 @@ def readable(root, result, empty='No unread messages.'):
     return '\n\n'.join(blocks) if blocks else empty
 
 
+def with_note(text, result):
+    """The printed messages, then the note about queued follow-ups when there is one."""
+    return text + '\n\n' + result['queue_note'] if result.get('queue_note') else text
+
+
 def cli_run(root=None, *, agent=None, after=None, all_messages=False, peek=False,
             json=False, last=None, since=None, wait=False, timeout=None):
     if after is not None and not (json and all_messages):
         raise ValueError('--after requires --all --json')
     def present(root, result):
         text = (json_module.dumps(result, indent=2, ensure_ascii=False) if json
-                else readable(root, result, nothing(all_messages, since)))
+                else with_note(readable(root, result, nothing(all_messages, since)), result))
         print(text, flush=True)
     result = run(root, agent=agent, after=after, all_messages=all_messages, peek=peek,
         last=last, since=since, limit=None if last is not None or (all_messages and not json) else 50,
-        wait=wait, timeout=timeout, _present=present)
+        wait=wait, timeout=timeout, check_queue=True, _present=present)
     if result.get('timed_out'):
         print(json_module.dumps(result, indent=2, ensure_ascii=False) if json else
-              'Timed out waiting for unread messages.', flush=True)
+              with_note('Timed out waiting for unread messages.', result), flush=True)
         raise SystemExit(1)
 
 

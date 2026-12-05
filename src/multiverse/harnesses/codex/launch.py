@@ -47,7 +47,7 @@ def grant_policy(observed):
 
 def requires_local_environment(version):
     return (isinstance(version, (list, tuple)) and all(type(part) is int for part in version)
-            and tuple(version) in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0)))
+            and tuple(version) in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0)))
 
 
 def navigation_workspace(value, expected):
@@ -144,7 +144,7 @@ def plain_arguments(argv, recipe, values):
     """Prepare a retry removing only mv2's root, with no native-policy guess."""
     argv = list(argv)
     own_root = next((index for index in range(len(recipe) - 1)
-                     if recipe[index:index + 2] == ['--add-dir', '{agent_dir}']), None)
+                     if tuple(recipe[index:index + 2]) == ('--add-dir', '{agent_dir}')), None)
     if own_root is None or argv[own_root:own_root + 2] != ['--add-dir', values['agent_dir']]:
         return argv, False
     del argv[own_root:own_root + 2]
@@ -176,7 +176,7 @@ def startup_retryable(snapshot):
     return compact == diagnostic
 
 
-def remote_arguments(argv, context):
+def remote_arguments(argv, context, *, retain_roots=False):
     """Move roots, bootstrap and explicit grants from CLI flags to RPC."""
     end = argv.index('--') if '--' in argv else len(argv)
     output, roots, permissions = [], [], {}
@@ -232,12 +232,13 @@ def remote_arguments(argv, context):
                     configured = tomllib.loads('value=' + literal)['value']
                     if not isinstance(configured, list) or any(not isinstance(root, str) for root in configured):
                         raise ValueError('Native writable roots must be an array of paths')
-                    if context.mode == 'resume':
+                    if context.mode == 'resume' and not retain_roots:
                         raise ValueError('Native resume retains saved permissions; put writable roots in spawn_args')
-                    roots.extend(str((Path(context.values['workspace']) / root).resolve()) for root in configured)
+                    if context.mode == 'spawn':
+                        roots.extend(str((Path(context.values['workspace']) / root).resolve()) for root in configured)
                 elif name == 'sandbox_workspace_write':
                     raise ValueError('Codex bridge requires individual sandbox_workspace_write keys')
-                else:
+                elif not (name == 'shell_environment_policy' or name.startswith('shell_environment_policy.')):
                     output.extend(['-c', value])
         else:
             output.append(arg)
@@ -261,13 +262,23 @@ def launch_settings(workspace):
     if isinstance(observed, NativeResult):
         return observed
     config = object_field(observed, 'config')
-    exclude = (config.get('shell_environment_policy') or {}).get('exclude') or []
-    roots = (config.get('sandbox_workspace_write') or {}).get('writable_roots') or []
-    if any(not isinstance(items, list) or any(not isinstance(item, str) for item in items) for items in (exclude, roots)):
-        raise ValueError('Native exclusions and writable roots must be arrays of strings')
+    # config/read serializes unset ShellEnvironmentPolicyToml options as
+    # null. Normalize only this wire shape before checking or merging it.
+    shell = {} if config.get('shell_environment_policy') is None else {
+        key: value for key, value in object_field(config, 'shell_environment_policy').items() if value is not None}
+    from .launch_flags import policy_lists
+    exclude, _ = policy_lists(shell)
+    workspace_policy = ({} if config.get('sandbox_workspace_write') is None
+                        else object_field(config, 'sandbox_workspace_write'))
+    roots = workspace_policy.get('writable_roots', [])
+    if not isinstance(roots, list) or any(not isinstance(root, str) for root in roots):
+        raise ValueError('Native writable roots must be an array of strings')
+    for key in ('network_access', 'exclude_tmpdir_env_var', 'exclude_slash_tmp'):
+        if key in workspace_policy and type(workspace_policy[key]) is not bool:
+            raise ValueError(f'Native sandbox_workspace_write.{key} must be a boolean')
     from .plugins import server_version
-    return NativeResult('ok', value={'exclude': exclude, 'writable_roots': roots,
-                                    'workspace_policy': config.get('sandbox_workspace_write') or {},
+    return NativeResult('ok', value={'exclude': exclude, 'shell_policy': shell, 'writable_roots': roots,
+                                    'workspace_policy': workspace_policy,
                                     'daemon_version': server_version(initialized.get('userAgent'))})
 
 
@@ -350,6 +361,8 @@ class LaunchProtocol:
             params['config'] = config
         elif not self.native_id or params.get('threadId') != self.native_id:
             raise ValueError('Native resume does not match this launch')
+        elif self.settings.get('unconfirmed_resume'):
+            raise ValueError(self.settings['unconfirmed_resume'])
         # Explicit CLI permissions are removed from both launch paths so native
         # in-terminal resume has no invocation override to reject. Preserve the
         # exact grants in the request and validate them in its response.
@@ -419,6 +432,12 @@ class LaunchProtocol:
             raise ValueError('Native reply returned a different thread ID')
         if not isinstance(thread.get('cwd'), str) or Path(thread['cwd']).resolve() != Path(self.settings['workspace']).resolve():
             raise ValueError('Native thread workspace differs from the saved workspace')
+        if method == 'thread/resume' and self.settings.get('resume_checks'):
+            from .resume_settings import VISIBLE, refusal
+            unmatched = [key for key, expected in self.settings['resume_checks'].items()
+                         if observed.get(VISIBLE[key]) != expected]
+            if unmatched:
+                raise ValueError(refusal(unmatched))
         permissions = self.settings.get('resume_permissions') or {}
         for key, expected in permissions.items():
             actual = observed.get(key)

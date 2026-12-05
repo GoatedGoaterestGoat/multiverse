@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from . import manifest as manifests, trust
-from ..store import lock, now, read, retry_missing, write
+from ..store import lock, now, read, read_unblocked, retry_missing, write
 
 RECORD = "plugin-installs.json"
 STAGING = "plugin-staging"
@@ -338,13 +338,13 @@ def read_map(path, written):
     missing then is Uncertain, never plain absence. Otherwise absence is the plain answer, read once and never
     waited for."""
     try:
-        found = read(path)
+        found = read_unblocked(path)
     except FileNotFoundError:
         # Absent unless something says otherwise: its writers' lock, or the file itself seen there now.
         if not (written.exists() or path.exists()):
             raise
         try:
-            found = retry_missing(lambda: read(path), path=path)
+            found = retry_missing(lambda: read_unblocked(path), path=path)
         except FileNotFoundError:
             raise Uncertain(f"{path} is missing though it was written before: restore it") from None
     if not written.exists():  # written before its writers' lock existed (this branch's early installs): now it does
@@ -363,6 +363,15 @@ def _pins():
         return trust._records(strict=True, wait=trust.written_before())
     except trust.MapUnreadable as error:
         raise InstallError(str(error)) from None
+
+
+def least():
+    """The names of personal installs that have the least access where no grant is recorded; None when that can't be told,
+    so every install does."""
+    try:
+        return {name for name, record in Place().records(sure=True).items() if "least" in record}
+    except InstallError:
+        return None
 
 
 def managed_personal(candidates=None):
@@ -655,7 +664,26 @@ def cancel(key, root=None):
     return True
 
 
-def confirm(key, root=None):
+def _settled(root, summary, grant):
+    """The grant recorded for a plugin that `root` turns on already, before its files arrive: `grant`, or the least it
+    can work with; None when there is nothing to choose."""
+    from . import access as levels, config, unchosen
+    name, wanted = summary["name"], summary["powers"]["access"]
+    if summary["update"] is not None or not unchosen(root, name, wanted["request"], wanted["minimum"]):
+        return None
+    level = levels.check(grant or wanted["minimum"], "grant")
+    if levels.rank(level) < levels.rank(wanted["minimum"]):
+        raise InstallError(f"{name} needs at least {wanted['minimum']} access, so nothing was installed")
+    if levels.rank(level) > levels.rank(wanted["request"]):
+        raise InstallError(f"{name} asks for at most {wanted['request']} access, so nothing was installed")
+    try:
+        config.set_grant(root, name, level)
+    except (OSError, ValueError) as error:
+        raise InstallError(f"{name}'s access couldn't be recorded, so nothing was installed: {error}") from None
+    return level
+
+
+def confirm(key, root=None, grant=None):
     """Install (or update to) exactly the staged files of preview `key`; the person's yes."""
     where = _where(key, root)
     stage = _claim(where, key) if where is not None else None
@@ -686,6 +714,7 @@ def confirm(key, root=None):
                 if not _owned(target, own):
                     raise InstallError(f"{target} isn't the folder mv2 plugins install placed (moved or replaced "
                                        f"since): nothing was updated")
+            granted = _settled(root, summary, grant)
             previous = trust._records().get(str(target.resolve()))
             # Pinned before the files arrive: in between, the old files read as changed, never as unpinned. With
             # the event types of the staged bytes the fingerprint was just checked on.
@@ -704,7 +733,9 @@ def confirm(key, root=None):
                     "location": summary["location"], "ref": summary["ref"], "path": summary["path"],
                     "commit": summary["commit"], "follows": summary["follows"], "branch": summary["branch"],
                     "version": summary["version"], "fingerprint": summary["fingerprint"], "powers": summary["powers"],
-                    "installed_at": own.get("installed_at", stamp) if own else stamp, "updated_at": stamp}
+                    "installed_at": own.get("installed_at", stamp) if own else stamp, "updated_at": stamp,
+                    # Where no grant is recorded it has the least access. One installed before this rule keeps its own.
+                    **({"least": True} if not own or "least" in own else {})}
                 where.save(records)
             except BaseException as error:
                 try:  # put back exactly what was there: the old folder, its pin, and no record of the new one
@@ -743,7 +774,7 @@ def confirm(key, root=None):
         loader._changed()
         return {"name": name, "version": summary["version"], "commit": summary["commit"], "target": str(target),
                 "placement": where.kind, "updated": summary["update"] is not None,
-                "packages": summary["powers"]["packages"]}
+                "packages": summary["powers"]["packages"], "granted": granted}
     finally:
         if not keep:
             shutil.rmtree(stage, ignore_errors=True)

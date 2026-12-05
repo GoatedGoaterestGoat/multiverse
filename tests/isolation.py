@@ -66,6 +66,8 @@ def isolate(test):
     test.addCleanup(temporary.cleanup)
     test.enterContext(mock.patch.dict(os.environ, isolated_environment(Path(temporary.name).resolve()),
                                       clear=True))
+    # What is required is read in the account's own home too: here the test's. An mv2 it starts reads the real one.
+    test.enterContext(mock.patch("multiverse.plugins.requirements._account_home", lambda: Path(os.environ["HOME"])))
     return Path(os.environ["HOME"])
 
 

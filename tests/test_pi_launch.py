@@ -1,0 +1,398 @@
+"""Pi launch composition through the adapter and runner, without native sessions."""
+from dataclasses import asdict, replace
+import json
+import os
+from shlex import quote
+import socket
+import sys
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from multiverse import harnesses
+from multiverse.harnesses.pi import PiAdapter, launch as pi_launch
+from multiverse.harnesses.types import LaunchBootstrap, LaunchContext, LaunchRefused, SessionHandle
+from multiverse.plugins import harness, requirements
+from multiverse.plugins.testing import PluginTestCase
+from multiverse.runtime import lifecycle, runner
+from multiverse.store import read, write
+from multiverse.tools import doctor, inspect, send
+from multiverse.universe import agents, mailbox
+
+
+class PiLaunchTest(PluginTestCase):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.root / 'state' / 'agents' / str(uuid4())
+        self.launch = self.directory / 'launches' / str(uuid4())
+        self.launch.mkdir(parents=True)
+        self.workspace = self.work / 'project'
+        self.session = self.directory / 'session.jsonl'
+        self.native = str(uuid4())
+        self.definition = self.root / 'harnesses' / 'pi' / 'harness.json'
+        self.bootstrap = LaunchBootstrap('mv2 startup\n', (('broken', 'bad startup'), ('good', 'good startup')),
+                                         '\nPi startup\n')
+
+    def adapter(self, **settings):
+        write(self.definition, {'schema': 2, 'adapter': 'pi',
+                                'settings': {'executable': sys.executable, **settings}})
+        return harnesses.load(self.root, 'pi')
+
+    def context(self, **changes):
+        values = {'name': 'worker', 'workspace': str(self.workspace), 'session_file': str(self.session),
+                  'agent_id': self.directory.name, 'agent_dir': str(self.directory), 'model': '',
+                  'harness_dir': str(self.definition.parent), 'control_socket': str(self.work / 'pi.sock'),
+                  'bootstrap_file': str(self.launch / 'bootstrap.md'), 'task_file': str(self.launch / 'task.md'),
+                  'task': ''}
+        fields = dict(mode='spawn', values=values, environment={'HOME': str(self.home)},
+                      bootstrap_for=self.bootstrap.render, bootstrap_parts=lambda: self.bootstrap)
+        return LaunchContext(**{**fields, **changes})
+
+    def session_handle(self, workspace=None):
+        row = {'type': 'session', 'id': self.native, 'cwd': str(workspace or self.workspace)}
+        self.session.write_text(json.dumps(row) + '\n')
+        return SessionHandle(self.directory.name, 'pi', str(self.workspace), native_id=self.native,
+                             session_file=str(self.session))
+
+    def test_managed_args_keep_one_target_and_all_additive_options(self):
+        """A native operand resembling a separator could move mv2's flags into the prompt without an error."""
+        extra = ['--append-system-prompt', '--', '--append-system-prompt', 'extra.md',
+                 '-e', 'my-extension', '--plugin-option=value', '--mode', 'text']
+        common = ['-n', '{name}', '--session', '{session_file}', '--model', 'provider/test', *extra]
+        for bridge in (False, True):
+            with self.subTest(bridge=bridge):
+                adapter = self.adapter(args=common, inbox_bridge=bridge, model='default',
+                                       spawn_args=['--offline'], resume_args=['-ne'])
+                context = self.context()
+                values = {**context.values, 'task': 'first input'}
+                spawn = adapter.spawn(replace(context, values=values))
+                core = ('--name', 'worker', '--session', str(self.session), '--append-system-prompt',
+                        str(self.launch / pi_launch.BOOTSTRAP_FILE))
+                bridged = ('--extension', str(PiAdapter.package / 'extension.ts')) if bridge else ()
+                self.assertEqual(spawn.argv, (sys.executable, *bridged, *extra, '--offline', *core,
+                                              '@' + values['task_file'], '--model', 'provider/test'))
+                self.assertEqual(spawn.control_endpoint is not None, bridge)
+                fresh = adapter.spawn(replace(context, values={**values, 'task': '@input'}, resume_prompt='@input'))
+                self.assertEqual(fresh.argv, spawn.argv)
+                wake = adapter.resume(self.session_handle(), replace(context, resume_prompt='--literal input'))
+                self.assertEqual(wake.argv, (sys.executable, *bridged, *extra, '-ne', *core,
+                                             '--model', 'provider/test', '--', '--literal input'))
+                self.assertEqual(wake.launch_files[pi_launch.BOOTSTRAP_FILE], self.bootstrap.render())
+                advice = 'then retry delivery' if bridge else 'have it run mv2 inbox'
+                with self.assertRaisesRegex(LaunchRefused, f'beginning with @.*{advice}'):
+                    adapter.resume(self.session_handle(), replace(context, resume_prompt='@literal input'))
+
+    def test_wake_with_at_sign_only_suggests_retry_when_pi_is_bridged(self):
+        """Send and inspect must show the right recovery when Pi cannot take a wake prompt as text."""
+        self.session_handle()
+        write(self.directory / 'properties.json', {
+            'id': self.directory.name, 'universe_id': read(self.root / 'universe.json')['id'], 'name': 'worker',
+            'harness': 'pi', 'workspace': str(self.workspace), 'native_session_id': self.native, 'task': ''})
+        write(self.directory / 'runtime.json', {'state': 'stopped', 'launch_id': str(uuid4())})
+        for bridge in (False, True):
+            with self.subTest(bridge=bridge):
+                self.adapter(inbox_bridge=bridge)
+                lines = []
+                result = send.run(self.root, agent='worker', delivery='follow-up', text='@literal input',
+                                  _present_error=lines.append)
+                self.assertFalse(result['ok'])
+                line, = lines
+                self.assertIn('Pi reads a wake prompt beginning with @ as a file', line)
+                self.assertEqual('mv2 deliver worker --retry' in line, bridge)
+                self.assertEqual('A retry submits it' in line, bridge)
+                self.assertEqual('run mv2 inbox' in line, not bridge)
+                self.assertIn('It is waiting in worker\'s inbox', line)
+                problem = inspect.cli_run(self.root, agent='worker', json=True)['delivery_problem']
+                self.assertIn('run mv2 inbox to read 1 saved message', problem)
+                self.assertEqual('For the other 1, run mv2 deliver worker --retry' in problem, bridge)
+                if not bridge:
+                    self.assertNotIn('--retry', problem)
+
+        with patch.object(mailbox, '_retired_targets', return_value={self.native}):
+            self.assertNotIn('mv2 inbox', mailbox.delivery_problem(self.directory, 'worker'))
+        mailbox.inbox(self.directory, limit=1)
+        problem = inspect.cli_run(self.root, agent='worker', json=True)['delivery_problem']
+        self.assertEqual(problem, '1 message not delivered: mv2 deliver worker --retry or --dismiss')
+
+    def test_invalid_operation_or_session_is_refused_before_start(self):
+        """Pi accepts several alternative selectors silently, so a successful launch can lose the saved target."""
+        context = self.context(model='selected')
+        for mode, options, reason in (
+            ('spawn', ['--session-id', self.native], 'persistent Pi conversation'),
+            ('spawn', ['--', 'loose'], 'positional argument or separator'),
+            ('spawn', ['@file'], 'positional argument or separator'),
+            ('spawn', ['--mode', 'rpc'], 'interactive Pi terminal'),
+            ('spawn', ['--print'], 'persistent Pi conversation'),
+            ('spawn', ['--name=elsewhere'], 'Pass --name'),
+            ('spawn', ['--name', 'elsewhere'], 'agent name'),
+            ('spawn', ['--model', 'elsewhere'], 'selected model'),
+            ('resume', ['--fork', 'another'], 'persistent Pi conversation'),
+            ('resume', ['--session', 'another.jsonl'], 'exact conversation'),
+            ('resume', ['--continue'], 'persistent Pi conversation'),
+        ):
+            with self.subTest(mode=mode, options=options):
+                adapter = self.adapter(**{mode + '_args': options})
+                with self.assertRaisesRegex(LaunchRefused, f'settings.{mode}_args: .*{reason}'):
+                    if mode == 'resume':
+                        adapter.resume(self.session_handle(), context)
+                    else:
+                        adapter.spawn(context)
+        previous_workspace = self.work / 'before-move'
+        adapter = self.adapter()
+        session = self.session_handle(workspace=previous_workspace)
+        with self.assertRaisesRegex(LaunchRefused, 'restore its old path or link it to the new one') as error:
+            adapter.resume(session, context)
+        self.assertIn(str(previous_workspace), str(error.exception))
+        self.assertIn(str(self.workspace), str(error.exception))
+        previous_workspace.symlink_to(self.workspace, target_is_directory=True)
+        self.assertIn(str(self.session), adapter.resume(session, context).argv)
+
+    def test_preparation_bootstrap_is_not_evidence_of_a_launched_agent(self):
+        """A later name conflict otherwise leaves the unpublished Pi reservation behind."""
+        self.adapter()
+        saved = set(self.directory.parent.iterdir())
+        check_name = lifecycle.check_available_name
+        backend = Mock()
+
+        def check(root, name, **options):
+            if directory := options.get('exclude'):
+                path, = directory.glob('launches/*/' + pi_launch.BOOTSTRAP_FILE)
+                self.assertTrue(path.is_file())
+                raise ValueError('Agent name taken during preparation')
+            return check_name(root, name, **options)
+
+        with patch.object(lifecycle, 'Tmux', return_value=backend), \
+                patch.object(lifecycle, 'check_available_name', side_effect=check):
+            with self.assertRaisesRegex(ValueError, 'taken during preparation'):
+                lifecycle.start(self.root, name='half', harness='pi', socket_path=str(self.work / 'tmux.sock'))
+        self.assertEqual(set(self.directory.parent.iterdir()), saved)
+        backend.create.assert_not_called()
+
+        # A process killed before it can run cleanup can leave the same staged files.
+        (self.launch / 'bootstrap.md').write_text('base')
+        (self.launch / 'task.md').write_text('task')
+        (self.launch / pi_launch.BOOTSTRAP_FILE).write_text('selected')
+        self.assertTrue(agents.orphaned(self.directory))
+        (self.launch / 'ready').touch()
+        self.assertFalse(agents.orphaned(self.directory))
+
+    def test_pi_keeps_native_default_and_ignores_inherited_benchmark(self):
+        """An old model placeholder and a shell-only benchmark setting can both reach a launch without a model."""
+        adapter = self.adapter(args=['--model', '{model}'])
+        ambient = {'PI_STARTUP_BENCHMARK': '1'}
+        context = replace(self.context(), environment=ambient)
+        command = adapter.spawn(context)
+        self.assertNotIn('--model', command.argv)
+        self.assertIn('PI_STARTUP_BENCHMARK', command.unset_env)
+        with patch.dict(os.environ, ambient):
+            self.assertNotIn('PI_STARTUP_BENCHMARK', runner.launch_environment({
+                'env': {'MV2_CLI': '/bin/mv2', **command.environment}, 'unset_env': command.unset_env,
+            }))
+            self.assertFalse(any('PI_STARTUP_BENCHMARK' in problem for _, problem in doctor.check(self.root)))
+            backend = Mock()
+            local_socket = str(self.work / 'tmux.sock')
+            backend.create.return_value = {'socket': local_socket, 'session': '$1', 'pane': '%1'}
+            with patch.object(lifecycle, 'Tmux', return_value=backend):
+                launched = lifecycle.start(self.root, name='worker', harness='pi', socket_path=local_socket)
+        self.assertIsNone(launched['model'])
+        self.adapter(env={'PI_STARTUP_BENCHMARK': 'true'})
+        problems = [problem for _, problem in doctor.check(self.root) if 'PI_STARTUP_BENCHMARK' in problem]
+        self.assertTrue(problems, problems)
+        self.assertTrue(all(f'{self.definition}: settings.env:' in problem for problem in problems))
+        with self.assertRaisesRegex(LaunchRefused, 'Remove PI_STARTUP_BENCHMARK'):
+            harnesses.load(self.root, 'pi').spawn(self.context())
+
+    def test_argument_model_is_recorded_and_doctor_checks_unsafe_flags(self):
+        """A raw Pi model must survive resume and its conflict with a named target must stop the launch."""
+        # The empty runner fixture is not a saved agent.
+        self.launch.rmdir()
+        self.launch.parent.rmdir()
+        self.directory.rmdir()
+        self.adapter(args=['--model', 'provider/test'], model='default')
+        backend = Mock()
+        socket = str(self.work / 'tmux.sock')
+        backend.create.return_value = {'socket': socket, 'session': '$1', 'pane': '%1'}
+        with patch.object(lifecycle, 'Tmux', return_value=backend):
+            agent = lifecycle.start(self.root, name='worker', harness='pi', socket_path=socket)
+            directory = agents.directory(self.root, agent['id'])
+            saved = read(directory / 'properties.json')
+            self.assertEqual(saved['model'], 'provider/test')
+            with self.assertRaisesRegex(ValueError, 'selected model'):
+                lifecycle.start(self.root, name='other', harness='pi', model='elsewhere', socket_path=socket)
+            before = (directory / 'runtime.json').read_bytes()
+            message = mailbox.append_message(directory, '@literal', {'kind': 'person'}, delivery='steer')
+            session = {'type': 'session', 'id': self.native, 'cwd': str(self.workspace)}
+            (directory / 'session.jsonl').write_text(json.dumps(session) + '\n')
+            with patch.object(lifecycle, 'observe', return_value={'live': 'dormant'}), \
+                    patch.object(lifecycle, '_wake_socket', return_value=socket), \
+                    patch.object(lifecycle.native, 'framed_text', return_value='@literal'):
+                with self.assertRaisesRegex(ValueError, 'beginning with @'):
+                    lifecycle.start(self.root, resume=agent['id'], resume_message_id=message['id'], socket_path=socket)
+            self.assertEqual((directory / 'runtime.json').read_bytes(), before)
+            _, tracking = mailbox.message_record(directory, message['id'])
+            self.assertFalse(tracking.get('attempts'))
+        self.assertFalse(any('selected model' in problem for _, problem in doctor.check(self.root)))
+        self.adapter(args=['--name', 'worker'])
+        self.assertFalse(any('keep the agent name' in problem for _, problem in doctor.check(self.root)))
+        self.adapter(args=['--name', 'someone-else'])
+        names = [problem for _, problem in doctor.check(self.root) if 'keep the agent name' in problem]
+        self.assertEqual(len(names), 1, names)
+        self.assertIn('(resume worker, wake worker)', names[0])
+        self.adapter(resume_args=['--print'])
+        problems = doctor.check(self.root)
+        self.assertTrue(any('settings.resume_args:' in problem and 'persistent Pi conversation' in problem
+                            for _, problem in problems), problems)
+
+    def extension_plugin(self, name, environment, *, needs_bridge=False):
+        code = f"""from multiverse.plugins import api
+def register(mv):
+    @mv.launch.contribute('pi')
+    def contribute(info):
+        return api.Contribution(environment={environment!r})
+"""
+        directory = self.write_plugin(name, {
+            'module': 'plugin', 'extends': ['launch', 'statusline'], 'permissions': ['harness.pi'],
+            'harnesses': {'pi': [{'extension': 'extension.ts', 'needs_bridge': needs_bridge}]}, 'statusline': {name: {}},
+        }, {'plugin.py': code, 'extension.ts': '// fixture'})
+        self.enable(name)
+        return str(directory / 'extension.ts')
+
+    def test_only_an_explicit_bridge_opt_out_names_the_plugins_that_need_it(self):
+        """Pi normally runs plain, and --no-extensions still loads explicit plugin and bridge paths."""
+        extension = self.extension_plugin('guard', {}, needs_bridge=True)
+        for declared in (None, False, True):
+            with self.subTest(inbox_bridge=declared), patch.object(harness, 'version_of', return_value=(0, 84, 3)):
+                settings = {} if declared is None else {'inbox_bridge': declared}
+                command = self.adapter(args=['--no-extensions'], **settings).spawn(self.context())
+                if declared is False:
+                    [problem] = command.plugins['problems']
+                    self.assertIn('plugin guard', problem)
+                    self.assertIn('settings.inbox_bridge = false', problem)
+                else:
+                    self.assertNotIn('problems', command.plugins)
+                self.assertEqual(extension in command.argv, declared is True)
+                self.assertEqual(command.control_endpoint is not None, declared is True)
+
+    def candidate(self, *, bridge=True):
+        broken = self.extension_plugin('broken', {'BROKEN_ENV': '1', 'SHARED_ENV': 'same', 'BASE_ENV': 'keep'})
+        good = self.extension_plugin('good', {'GOOD_ENV': '1', 'SHARED_ENV': 'same'})
+        person = self.workspace / 'person.ts'
+        person.write_text('// fixture')
+        adapter = self.adapter(args=['--extension', 'person.ts'], env={'BASE_ENV': 'keep'}, inbox_bridge=bridge)
+        with patch.object(harness, 'version_of', return_value=(0, 84, 3)) as version:
+            command = adapter.spawn(self.context())
+        version.assert_called_once_with(sys.executable)
+        return adapter, command, broken, good, str(person)
+
+    @staticmethod
+    def diagnostic(path, problem='extension factory failed'):
+        return f'Error: Failed to load extension "{path}": {problem}\n\n{pi_launch._HINT}\n'
+
+    def test_only_complete_owned_pre_input_failures_name_the_plugins(self):
+        """A late, generic or incomplete Pi error cannot prove which plugin stopped the launch."""
+        adapter, command, broken, good, person = self.candidate(bridge=False)
+        data = command.startup_failure
+        self.assertIsNone(command.startup_retry)
+        evidence = {'argv': list(command.argv), 'exit_code': 1, 'agent_dir': str(self.directory)}
+        for error, exit_code in (
+            ('unrelated exception\n' + pi_launch._HINT, 1),
+            (self.diagnostic(broken).splitlines()[0], 1),
+            (self.diagnostic(person), 1),
+            (self.diagnostic(broken, 'Tool "collision" conflicts with /some/other/extension.ts'), 1),
+            (self.diagnostic(broken), 2),
+        ):
+            with self.subTest(error=error, exit_code=exit_code):
+                self.assertIsNone(adapter.startup_failure({**evidence, 'text': error, 'exit_code': exit_code}, data))
+        self.assertIsNone(adapter.startup_failure({**evidence, 'text': self.diagnostic(broken)},
+                                                   {**data, 'version': [0, 84, 4]}))
+        conflict = self.diagnostic(broken, f'Tool "collision" conflicts with {good}')
+        reason = adapter.startup_failure({**evidence, 'text': conflict}, data)
+        self.assertIn('plugins broken, good', reason)
+        self.assertIn('Fix the listed extensions', reason)
+        for name in ('broken', 'good'):
+            self.assertIn(f'mv2 -u {quote(str(self.root))} plugins disable {name}', reason)
+        self.session.write_text('{"type":"session"}\n{"type":"message"}\n')
+        self.assertIsNone(adapter.startup_failure({**evidence, 'text': conflict}, data))
+
+    def test_runner_only_diagnoses_its_pi_launch_before_binding(self):
+        """Bridge registration, partial output and a staged successor cannot prove a pre-input refusal."""
+        adapter, command, broken, _, person = self.candidate()
+        request = lifecycle._request(list(command.argv), {'MV2_LAUNCH_ID': self.launch.name}, command,
+                                     asdict(command.control_endpoint), None)
+        write(self.directory / 'properties.json', {'id': self.directory.name, 'native_session_id': None})
+        write(self.launch / 'request.json', request)
+        request = read(self.launch / 'request.json')
+        facts = {'launch_id': self.launch.name, 'state': 'running', 'pid': 101, 'startup_delivery': 'waiting',
+                 'plugins': command.plugins}
+        write(self.directory / 'runtime.json', facts)
+        backend = Mock()
+        diagnostic = self.diagnostic(broken, f'Flag "--collision" conflicts with {person}')
+        backend.run.return_value = diagnostic
+        child, start = Mock(pid=101), Mock()
+        child.poll.return_value = 1
+
+        def inspect_failure():
+            return runner.retry_startup(self.launch, request, adapter, child, .1, start, native_id=None)
+
+        with patch('multiverse.terminal.tmux.owned', return_value=(backend, '%1')):
+            for extra in ({'native_bridge': 'pi-socket-v1'}, {'startup_delivery': 'ready'}, {'launch_id': 'replacement'}):
+                write(self.directory / 'runtime.json', {**facts, **extra})
+                self.assertIsNone(inspect_failure())
+            write(self.directory / 'runtime.json', facts)
+            for prefix in ('Warning: earlier\n' * runner.OUTPUT_LINES, 'x' * runner.OUTPUT_BYTES + '\n'):
+                backend.run.return_value = prefix + diagnostic
+                self.assertIsNone(inspect_failure())
+            backend.run.return_value = diagnostic
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bound:
+                bound.bind(request['control_endpoint']['address'])
+                self.assertIsNone(inspect_failure())
+            (self.work / 'pi.sock').unlink()
+            before = (self.directory / 'runtime.json').read_bytes()
+            with self.assertRaisesRegex(runner.StartupInputRefused, r'plugin broken .* Fix the listed extensions'):
+                inspect_failure()
+            self.assertEqual((self.directory / 'runtime.json').read_bytes(), before)
+            self.assertEqual(read(self.launch / 'request.json'), request)
+            start.assert_not_called()
+        write(self.directory / 'runtime.json', {**facts, 'native_bridge': 'pi-socket-v1'})
+        child.poll.return_value = None
+        self.assertTrue(runner.wait_startup_candidate(self.directory, self.launch.name, child,
+                                                      runner.time.monotonic(), bridge_ready=True))
+        child.wait.assert_not_called()
+
+    def test_refused_pi_start_keeps_the_wake_and_starts_no_replacement(self):
+        """An extension failure before input must neither lose the waiting wake nor start Pi without the plugin."""
+        from multiverse.runtime import registration
+
+        self.session_handle()
+        _, command, broken, _, _ = self.candidate(bridge=False)
+        write(self.directory / 'properties.json', {'name': 'worker', 'harness': 'pi', 'id': self.directory.name,
+                                                   'native_session_id': self.native})
+        message = mailbox.append_message(self.directory, 'keep this wake', {'kind': 'person'}, delivery='follow-up')
+        mailbox.update_message(self.directory, message['id'], submission_state='submitting',
+                               wake_launch_id=self.launch.name)
+        request = lifecycle._request(list(command.argv),
+            {'MV2_UNIVERSE': str(self.root), 'MV2_CLI': '/bin/mv2', 'MV2_LAUNCH_ID': self.launch.name},
+            command, None, message['id'])
+        write(self.launch / 'request.json', request)
+        write(self.directory / 'runtime.json', {'launch_id': self.launch.name, 'state': 'running',
+                                                'plugins': command.plugins})
+        backend = Mock()
+        backend.run.return_value = self.diagnostic(broken)
+        child = Mock(pid=101)
+        child.poll.return_value = child.wait.return_value = 1
+        with patch.object(runner.sys, 'argv', ['runner', str(self.launch)]), \
+                patch.object(registration, 'wait_for_release'), \
+                patch.object(runner, 'process_started', return_value=None), \
+                patch.object(lifecycle, '_event'), \
+                patch('multiverse.terminal.tmux.owned', return_value=(backend, '%1')), \
+                patch.object(runner.subprocess, 'Popen', return_value=child) as popen:
+            self.assertEqual(runner.main(), 1)
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.kwargs['env']['BROKEN_ENV'], '1')
+        record = agents.runtime(self.directory)
+        self.assertEqual(record['state'], 'failed')
+        self.assertIn('plugin broken', record['error'])
+        self.assertEqual(record['plugins']['plugins']['broken']['state'], 'loaded')
+        saved, tracking = mailbox.message_record(self.directory, message['id'])
+        self.assertEqual(saved['text'], 'keep this wake')
+        self.assertEqual(tracking['submission_state'], 'failed')
+        self.assertEqual(mailbox.failed_inbox_status(self.directory, saved, tracking), 'waiting')

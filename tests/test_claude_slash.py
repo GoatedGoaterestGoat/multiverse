@@ -159,6 +159,14 @@ class ClaudeSlashTest(BaseTest):
         self.assertEqual((reply.state, reply.value), ('ok', {'state': 'ran', 'output': 'Compacted', 'prompted': False,
                          'model': 'claude-haiku-5-5', 'session_id': session.native_id, 'saved_default': False}))
         self.assertTrue(path.exists())  # kept: --result may read it again
+        # A run the mod couldn't tell from another at the same time says so; one that just printed nothing doesn't, and
+        # neither does one with its own output or a prompt of its own.
+        unclear = "Command finished, but mv2 can't tell its result from another /compact run at the same time."
+        for change, reason in (({'text': None, 'unclear': True}, unclear), ({'text': None}, None), ({'unclear': True}, None),
+                               ({'text': None, 'prompted': True, 'unclear': True}, None)):
+            with self.subTest(change=change):
+                self.result_file(run_id, {**ran, **change})
+                self.assertEqual(self.adapter.slash_result(session, request).value.get('reason'), reason)
         for state in ('failed', 'refused'):
             with self.subTest(state=state):
                 self.result_file(run_id, {'id': run_id, 'state': state, 'reason': 'why', 'at': 1})

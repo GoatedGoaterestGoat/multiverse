@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from ..store import retry_missing, is_file_replaced, exists_replaced, now, read, uid, write
+from ..store import retry_missing, is_file_replaced, exists_replaced, now, open_regular, read, uid, write
 from . import shipped_harnesses, trash
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 # What each definition file looked like when it was installed or last refreshed,
@@ -28,9 +28,17 @@ def mergeable(path):
 WHOLE = {("settings", "models")}
 
 
+def _definition_bytes(path):
+    path = Path(path)
+    if mergeable(Path(*path.parts[-3:])):
+        with open_regular(path) as stream:
+            return stream.read()
+    return path.read_bytes()
+
+
 def _text(path):
     try:
-        return Path(path).read_bytes().decode("utf-8")
+        return _definition_bytes(path).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -173,7 +181,7 @@ def definition_files(directory):
     files = {}
     for path in sorted(directory.rglob("*")):
         relative = path.relative_to(directory)
-        if (relative.parts[0] in UNMANAGED or path.is_dir()
+        if (relative.parts[0] in UNMANAGED or (path.is_dir() and not mergeable(relative))
                 or any(part.startswith(".") or part == "__pycache__" for part in relative.parts)):
             continue
         files[relative.as_posix()] = path
@@ -181,7 +189,12 @@ def definition_files(directory):
 
 
 def fingerprint(path):
-    return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    try:
+        return "sha256:" + hashlib.sha256(_definition_bytes(path)).hexdigest()
+    except OSError as error:
+        if error.strerror == 'not a regular file':
+            raise OSError(f'{path}: cannot be read: not a regular file. Replace it with a regular file') from None
+        raise
 
 
 def _current(path):

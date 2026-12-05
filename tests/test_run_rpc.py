@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
+from unittest.mock import patch
 
 from multiverse.harnesses.types import CommandSpec, RunFailure, RunFile, RunLink, RunPlan, RunReply
 from multiverse.runtime import runs
@@ -125,17 +127,23 @@ class RunRpcTests(BaseTest):
         outside.mkdir()
         target = outside / 'auth'
         target.write_text('outside sentinel')
-        seen = []
+        seen = {}
+        timeout = 60
         def dialogue(channel):
             channel.send({'ignore_term': True, 'replace_nested': str(outside)})
-            seen.append(channel.receive())
-            channel.receive()
+            seen.update(channel.receive())
+            # The reply confirms the fork and symlink replacement. Expire the caller's
+            # deadline on the next receive, leaving the supervisor's cleanup clock real.
+            with patch.object(runs, 'time') as clock:
+                clock.monotonic.return_value = time.monotonic() + timeout
+                channel.receive()
         with self.assertRaises(RunFailure) as caught:
-            self.run_once(RpcProvider(target, dialogue), timeout=1)
+            self.run_once(RpcProvider(target, dialogue), timeout=timeout)
+        self.assertTrue(seen, 'The child did not acknowledge the fork and symlink replacement')
         self.assertEqual(caught.exception.kind, 'timeout')
         self.assertTrue(caught.exception.confirmed)
-        self.assertTrue(stopped(seen[0]['pid']))
-        self.assertTrue(stopped(seen[0]['grandchild']))
+        self.assertTrue(stopped(seen['pid']))
+        self.assertTrue(stopped(seen['grandchild']))
         self.assertEqual(target.read_text(), 'outside sentinel')
         self.no_content()
 

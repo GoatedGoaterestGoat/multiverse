@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(/{fixture_home}/secondbrain/permissions/**)",
+      "Read(/{fixture_home}/secondbrain/permissions/key)",
+      "Edit(/{fixture_home}/secondbrain/apprentice/**)"
+    ]
+  },
+  "sandbox": {
+    "allowUnsandboxedCommands": false,
+    "enabled": true,
+    "filesystem": {
+      "denyRead": [
+        "{fixture_home}/secondbrain/permissions/key"
+      ],
+      "denyWrite": [
+        "{fixture_home}/secondbrain/permissions",
+        "{fixture_home}/secondbrain/apprentice",
+        "{fixture_home}/.multiverse",
+        "{fixture_home}/secondbrain/workspace/.claude",
+        "{fixture_home}/secondbrain/workspace/.mcp.json",
+        "{fixture_home}/secondbrain/workspace/.git"
+      ]
+    },
+    "network": {
+      "allowUnixSockets": [
+        "{link_socket}",
+        "{standin_socket}"
+      ]
+    }
+  }
+}

@@ -295,6 +295,170 @@ class InstallerTest(PluginTestCase):
                     call()
             self.assertTrue((target / "plugin.json").is_file())  # the universe's is untouched
 
+    def test_an_install_gives_other_universes_only_the_least_access(self):
+        """A personal install is found in every universe, and one may turn the name on already, with no grant, which meant
+        all it asks for. It is the least until a person picks there; a break hands access to a universe nobody looked at,
+        or lets an agent raise it, or takes away what an older install has."""
+        from multiverse.plugins import config
+        folder = self.work / "sources" / "wide"
+        folder.mkdir(parents=True)
+
+        def release(version):
+            (folder / "plugin.json").write_text(json.dumps({
+                "schema": 1, "name": "wide", "version": version, "api": "1.13", "module": "plugin",
+                "access": {"request": "act", "minimum": "observe", "why": "it looks"}}))
+            (folder / "plugin.py").write_text(CODE)
+
+        def level(root):
+            loader.reset()
+            return loader.access_level(root, plugins.entry(root, "wide"))
+
+        other = self.subverse("other")
+        config.set_enabled(other, "wide", True)
+        release("1.0.0")
+        shown = plugins.install_preview(str(folder), self.root)
+        plugins.install_confirm(shown["key"], self.root)
+        self.assertEqual(level(other), "observe")
+        self.assertEqual(config.load(other).access, {})  # nothing is written in a universe nobody chose for
+        shown = plugins.entry_access(other, "wide")
+        self.assertEqual((shown["level"], shown["granted"]), ("observe", None))
+        self.assertIn(("grant", "observe"), [(item["by"], item["level"]) for item in shown["limited_by"]])
+        self.assertIn("mv2 plugins grant wide act", loader.raise_hint(other, "wide", "act"))
+        with self.subTest("an agent never raises it"), mock.patch.object(plugins, "from_agent", return_value=True):
+            for raising in (lambda: plugins.set_grant(other, "wide", "act"),
+                            lambda: plugins.set_enabled(other, "wide", True, grant="act")):
+                with self.assertRaises(plugins.PluginError):
+                    raising()
+            self.assertEqual(level(other), "observe")
+        with self.subTest("kept through an update"):
+            release("2.0.0")
+            plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
+            self.assertEqual((plugins.entry(other, "wide").manifest.version, level(other)), ("2.0.0", "observe"))
+        with self.subTest("a person picks there"):
+            plugins.set_grant(other, "wide", "spend")
+            self.assertEqual(level(other), "spend")
+            config.forget(other, "wide")
+            config.set_enabled(other, "wide", True)
+        record = trust.user_directory() / installer.RECORD
+        with self.subTest("a record that can't be read gives no more"):
+            before = record.read_bytes()
+            record.write_text("{")
+            self.assertIn(level(other), ("observe", None))
+            record.unlink()
+            self.assertIn(level(other), ("observe", None))
+            record.write_bytes(before)
+        with self.subTest("an install from before this update keeps what it has"):
+            data = json.loads(record.read_text())
+            for odd in ("yes", False, None, 0):  # only a missing mark means an older install
+                data["plugins"]["wide"]["least"] = odd
+                record.write_text(json.dumps(data))
+                self.assertEqual(level(other), "observe")
+            release("2.1.0")
+            plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
+            self.assertEqual(level(other), "observe")
+            data = json.loads(record.read_text())
+            data["plugins"]["wide"].pop("least")
+            record.write_text(json.dumps(data))
+            self.assertEqual(level(other), "act")
+            release("3.0.0")  # and through its updates
+            plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
+            self.assertEqual((plugins.entry(other, "wide").manifest.version, level(other)), ("3.0.0", "act"))
+        with self.subTest("gone with the install"):
+            plugins.remove_installed("wide")
+            hand = self.home / ".multiverse" / "plugins" / "wide"
+            hand.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(folder, hand)  # put in place by hand: its access is as it was
+            self.assertEqual(level(other), "act")
+
+    def test_a_plugin_already_turned_on_gets_only_the_access_a_person_picks(self):
+        """plugins.json may turn a plugin on before it is installed, with no grant recorded, which means all it asks for:
+        install asks for a level, or records the least where nobody can be asked, before its files arrive; a break
+        gives a plugin access nobody chose, in a universe where nothing looks new."""
+        from multiverse.plugins import config
+        file = self.root / "plugins.json"
+
+        def source(name, request="act", minimum="observe"):
+            folder = self.work / "sources" / name
+            folder.mkdir(parents=True)
+            (folder / "plugin.json").write_text(json.dumps({
+                "schema": 1, "name": name, "version": "1.0.0", "api": "1.13", "module": "plugin",
+                "access": {"request": request, "minimum": minimum, "why": "it looks"}}))
+            (folder / "plugin.py").write_text(CODE)
+            return str(folder)
+
+        def on(name, **access):
+            file.write_text(json.dumps({"schema": 1, "enabled": {name: True}, "access": access}))
+
+        def answer(*answers):
+            return (mock.patch.object(sys.stdin, "isatty", return_value=True),
+                    mock.patch.object(sys.stdout, "isatty", return_value=True, create=True),
+                    mock.patch("builtins.print"), mock.patch("builtins.input", side_effect=answers))
+
+        for number, (label, request, minimum, before, picked, recorded) in enumerate((
+                ("nobody can be asked: the least", "act", "observe", {}, None, "observe"),
+                ("a person picks less than it asks for", "act", "observe", {}, "spend", "spend"),
+                ("a person picks all", "act", "observe", {}, "", "act"),
+                ("a grant recorded before stays", "act", "observe", {"*": "spend"}, None, "spend"),
+                ("nothing to choose", "act", "act", {}, None, None))):
+            with self.subTest(label):
+                name = f"look-{number}"
+                path = source(name, request, minimum)
+                on(name, **{name: level for level in before.values()})
+                seen, real = [], trust.pin
+
+                def pin(*arguments, **options):
+                    seen.append(config.load(self.root).access.get(name))
+                    return real(*arguments, **options)
+
+                with mock.patch.object(trust, "pin", pin):
+                    if picked is None:
+                        text = tool.cli_run(self.root, plugin_action="install", name=path, yes=True)
+                        self.assertEqual(f"{name} is on here with" in text, recorded is not None and not before, text)
+                    else:
+                        patches = answer("y", picked)
+                        with patches[0], patches[1], patches[2], patches[3] as asked:
+                            tool.cli_run(self.root, plugin_action="install", name=path)
+                        self.assertIn("Grant which level here?", asked.call_args_list[1].args[0])
+                self.assertEqual((config.load(self.root).access.get(name), seen[0]), (recorded, recorded))
+                self.assertTrue(config.load(self.root).enabled[name])
+        with self.subTest("a person grants none: it is installed and off"):
+            path = source("look-none")
+            on("look-none")
+            patches = answer("y", "n")
+            with patches[0], patches[1], patches[2], patches[3]:
+                tool.cli_run(self.root, plugin_action="install", name=path)
+            self.assertEqual((self.entry("look-none").on, self.entry("look-none").state), (False, "off"))
+            self.assertNotIn("look-none", config.load(self.root).access)
+        with self.subTest("not turned on: nothing is recorded"):
+            path = source("look-off")
+            on("other")
+            self.assertIsNone(tool.run(self.root, plugin_action="install", name=path, yes=True)["result"]["granted"])
+            self.assertEqual(config.load(self.root).access, {})
+        with self.subTest("a level outside what it can work with installs nothing"):
+            path = source("look-bad", minimum="spend")
+            on("look-bad")
+            shown = plugins.install_preview(path, self.root)
+            with self.assertRaisesRegex(plugins.PluginError, "needs at least spend access"):
+                plugins.install_confirm(shown["key"], self.root, grant="observe")
+            self.assertEqual((self.entry("look-bad").state, config.load(self.root).access), ("missing", {}))
+        with self.subTest("nor one above what it asks for"):
+            path = source("look-high", request="spend")
+            on("look-high")
+            shown = plugins.install_preview(path, self.root)
+            with self.assertRaisesRegex(plugins.PluginError, "asks for at most spend access"):
+                plugins.install_confirm(shown["key"], self.root, grant="act")
+            self.assertEqual((self.entry("look-high").state, config.load(self.root).access), ("missing", {}))
+        with self.subTest("one of this checkout's own plugins"):
+            on("sub")
+            folder = self.write_plugin("sub", {"module": "plugin", "api": "1.13", "access": {
+                "request": "act", "minimum": "observe", "why": "it looks"}}, {"plugin.py": CODE})
+            with mock.patch.object(plugins, "submodules", return_value={"sub": folder}), \
+                    mock.patch.object(plugins, "install", return_value={"name": "sub", "path": str(folder),
+                                                                        "installed": True}):
+                text = tool.cli_run(self.root, plugin_action="install", name="sub")
+            self.assertEqual(config.load(self.root).access, {"sub": "observe"})
+            self.assertIn("sub is on here with observe access. For more: mv2 plugins grant sub LEVEL", text)
+
     def test_an_installed_plugin_never_runs_unpinned_or_loses_what_it_replaced(self):
         """Pinning survives a lost record, a failed save puts everything back, and update/remove act only on the folder they placed; else edits run unseen or a hand-placed plugin is deleted."""
         target = trust.user_directory() / "plugins" / "notes"
@@ -552,7 +716,7 @@ class InstallerTest(PluginTestCase):
         # Known by its pin alone: the record no longer names it and its marker is gone.
         installer.Place().save({})
         (target / installer.MARKER).unlink()
-        real, missed = installer.read, []
+        real, missed = installer.read_unblocked, []
 
         pin_map = trust.user_directory() / trust.FILE
         with self.subTest("trusted-plugins.json there but damaged, then read cleanly again"):
@@ -585,7 +749,7 @@ class InstallerTest(PluginTestCase):
                     missed.append(path)
                     raise FileNotFoundError(2, "No such file or directory", str(path))
                 return real(path)
-            with mock.patch.object(installer, "read", record_missing_once):
+            with mock.patch.object(installer, "read_unblocked", record_missing_once):
                 self.assertEqual(self.state(), "untrusted")  # the record is there: retried, so still verified
             self.assertTrue(missed)
             self.assertTrue(installer.Place().writes.exists())  # seen: from now on its lock says it was written

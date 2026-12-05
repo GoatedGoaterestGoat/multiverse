@@ -1,6 +1,7 @@
 """Neither the plugin system failing nor a plugin failing to load takes the agent list, a refresh or the Plugins screen
 down, a failed plugin repaired on disk loads without a restart, and Enter on a plugin says what it can do, or why not,
 whatever state the plugin is in."""
+import contextlib
 import json
 from pathlib import Path
 import sys
@@ -14,6 +15,8 @@ from multiverse import plugins
 from multiverse.plugins import loader, trust
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.ui.plugins_screen import PluginSettingsScreen, PluginsScreen
+
+PATIENCE = 60.0  # how long a wait may take on a busy machine: each ends as soon as what it waits for is there
 
 BROKEN = '''
 from multiverse.plugins import api
@@ -114,15 +117,21 @@ class RepairTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     headers, rows = d.table()
                     self.assertTrue(any(row[0].strip().endswith("worker") for row in rows), rows)
                     screen = await d.open_plugins()
-                    states = {item["name"]: item["state"] for item in screen.items}
-                    self.assertEqual(states, {"badfield": "failed", "broken": "failed", "healthy": "loaded"})
+                    states = lambda: {item["name"]: item["state"] for item in screen.items}
+                    # The screen's first list can come before every load has ended (pinning a plugin loads it
+                    # again), or begun: it says loading, or on, and reads the list again once one ends.
+                    with contextlib.suppress(AssertionError):  # what they read says more than a timeout does
+                        await d.until(lambda: not {"loading", "on"} & set(states().values()), "the loads to end",
+                                      timeout=PATIENCE)
+                    self.assertEqual(states(), {"badfield": "failed", "broken": "failed", "healthy": "loaded"})
                     await d.close_screen()
             with self.subTest("configured while failed, then repaired"):
                 self.assertNotIn("badfield: Repaired", d.palette())
                 screen = await d.open_settings("badfield")  # the generic screen, from the schema, though it failed
                 screen.widgets["count"].value = "4"
                 await d.press("ctrl+enter")
-                await d.until(lambda: isinstance(d.screen, PluginsScreen), "the Plugins screen after saving")
+                await d.until(lambda: isinstance(d.screen, PluginsScreen), "the Plugins screen after saving",
+                              timeout=PATIENCE)
                 self.assertEqual(plugins.settings_of(self.root, "badfield")[0]["count"], 4)
                 await d.close_screen()
                 (self.broken / "plugin.py").write_text(BROKEN.replace("KIND", "int"))
@@ -132,8 +141,10 @@ class RepairTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                         trust.trust(folder)
                 await d.press("f5")  # what a person does after fixing a plugin
                 self.assertNotIn("Could not refresh", d.status)
-                await d.until(lambda: "badfield: Repaired" in d.palette(), "the repaired plugin's palette entry")
-                await d.until(lambda: "broken: Recovered" in d.palette(), "the other repaired plugin's palette entry")
+                await d.until(lambda: "badfield: Repaired" in d.palette(), "the repaired plugin's palette entry",
+                              timeout=PATIENCE)
+                await d.until(lambda: "broken: Recovered" in d.palette(), "the other repaired plugin's palette entry",
+                              timeout=PATIENCE)
                 screen = await d.open_plugins()
                 states = {item["name"]: item["state"] for item in screen.items}
                 self.assertEqual(set(states), {"badfield", "broken", "healthy"})
@@ -195,29 +206,31 @@ class RepairTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 select("cold")
                 for _ in range(3):  # what a held key does: all before the first worker has loaded anything
                     shown.action_settings()
-                await d.until(lambda: "Settings" in names(d), "its settings screen")
+                await d.until(lambda: "Settings" in names(d), "its settings screen", timeout=PATIENCE)
                 self.assertEqual(names(d).count("Settings"), 1, names(d))
                 while d.app.screen is not shown:
                     await d.close_screen()
             with self.subTest("Enter twice, one after the other, on an enabled plugin whose screen the listing knows"):
                 shown.load()
-                await d.until(lambda: next(i for i in shown.items if i["name"] == "warm")["settings"].get("screen"), "its listing")
+                await d.until(lambda: next(i for i in shown.items if i["name"] == "warm")["settings"].get("screen"),
+                              "its listing", timeout=PATIENCE)
                 select("warm")
                 for _ in range(2):
                     shown.action_settings()
-                    await d.until(lambda: "Settings" in names(d), "its settings screen")
+                    await d.until(lambda: "Settings" in names(d), "its settings screen", timeout=PATIENCE)
                     self.assertEqual(names(d).count("Settings"), 1, names(d))
                     await d.close_screen()  # Enter must work again once the screen is up and gone
             with self.subTest("Enter on a plugin with its own screen and a schema, while it is still loading"):
                 select("slowboth")
                 shown.action_settings()
                 await d.until(lambda: d.app.screen is not shown or "still loading" in str(shown.query_one(".cerror", Static).render()),
-                              "an answer")
+                              "an answer", timeout=PATIENCE)
                 self.assertIs(d.app.screen, shown, names(d))  # not the form its schema generates
                 self.assertIn("again", str(shown.query_one(".cerror", Static).render()))
-                await d.until(lambda: not loader.loading(plugins.entry(self.root, "slowboth")), "slowboth to finish loading")
+                await d.until(lambda: not loader.loading(plugins.entry(self.root, "slowboth")),
+                              "slowboth to finish loading", timeout=PATIENCE)
                 shown.action_settings()
-                await d.until(lambda: d.app.screen is not shown, "its settings screen")
+                await d.until(lambda: d.app.screen is not shown, "its settings screen", timeout=PATIENCE)
                 self.assertEqual(names(d)[-1], "Settings", names(d))  # its own screen, not PluginSettingsScreen
                 self.assertEqual(names(d).count("Settings"), 1, names(d))
 

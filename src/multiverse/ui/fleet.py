@@ -146,7 +146,7 @@ class FleetView:
         draft = self.draft
         field = draft.active if draft else None
         options = draft.options() if field in ("harness", "model", "effort") else None
-        menu.display = bool(options and not self.operating)
+        menu.display = bool(options and not self.operating and not draft.failed)
         if not menu.display:
             return
         labels = tuple(name if field == "harness" else draft.option_label(field, name) for name in options)

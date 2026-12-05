@@ -77,16 +77,99 @@ Unreadable or malformed metadata, unavailable Zstandard support, damaged compres
 
 | Type | Fields you use |
 | --- | --- |
-| `LaunchContext` | `mode`, `values` (the [placeholders](../reference/files.md#schema-1)), `model`, `effort`, `environment`, `endpoint`, `executor`, `resume_prompt`, `storage_keys` |
+| `LaunchContext` | `mode`, `values` (the [placeholders](../reference/files.md#schema-1)), `model`, `effort`, `environment`, `endpoint`, `executor`, `resume_prompt`, `storage_keys`, `check`, `plain_environment`, `bootstrap_parts`, `plugin_answers` |
+| `LaunchCheck` | `operation` (`spawn`, `resume`, `wake`, `queue-wake`), `mode` (the actual spawn or resume recipe), `definition` (the harness.json path), `workspace`, `environment`, `storage_keys`, `has_task`, `session`, `model`, `effort`, `values` (known placeholders), `cache`. |
 | `SessionHandle` | `agent_id`, `harness`, `workspace`, `launch_id`, `native_id`, `session_file`, `state`, `endpoint`, `bridge`, `native_mode` |
-| `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `attachment`, `launch_files`, `cleanup_files`, `shell_callback`, `mouse`, `runner_listen` |
+| `CommandSpec` | `argv`, `unset_env`, `environment`, `control_endpoint`, `shared_service`, `rpc_proxy`, `native_mode`, `fallback`, `fallback_refusal`, `attachment`, `launch_files`, `cleanup_files`, `private_flag`, `startup_retry`, `startup_failure`, `shell_callback`, `mouse`, `runner_listen` |
 | `ShellCallbackResult` | `native_id`, `bridge`, `launch_files` (subset of `CommandSpec.cleanup_files`) |
 | `NativeResult` | `state` (`ok`, `native_queued`, `pending`, `unavailable`, `error`, `unknown`), `reason`, `value`, and for `ask` a refusal's `code` |
 | `Capability` | `state` (`supported`, `unavailable`, `error`), `reason`, `mechanism`, `required` |
 
 For legacy storage adoption, `LaunchContext.storage_keys` lists proven harness storage variables, never `HOME`. A default-storage adoption can retain `HOME` in the launch environment without adding it to this mask. `None` keeps the complete selection used by existing callers; an empty tuple proves none. A listed key absent from `environment` is known unset; an omitted key is unknown and retains native inheritance. Adapters still enforce their own conversation's identity requirements.
 
+`LaunchCheck.storage_keys` uses the same selection. For a saved target,
+doctor includes only storage variables proved by its records, including
+explicit unsets. An unbound resume or wake check has an empty selection.
+
 ### Rules
+
+A configured adapter can read `launch_arguments(mode)` to get the unexpanded recipe,
+`args` and the operation's argument array separately. Classify the native grammar
+before formatting placeholders. A managed value can look like another option once
+rendered. Pass a separate recipe to `_launch_command(context, recipe=...)` after
+classifying the person's arguments. Use `supports_native_settings = True` for an adapter that reads the literal
+`native_settings` object. When merging objects, name the paths where lists can be joined.
+
+An optional `validate_launch(check)` hook checks explicit launch inputs without
+starting a session, invoking plugin launch handlers or changing records. Raise
+`LaunchRefused` with the source, setting and how to fix it. Use
+`check.definition` for inputs from the harness definition. Launch and
+`mv2 doctor` use this check. Doctor checks both kinds of spawn and checks resume
+and supported wakes. An unbound check has no saved session. Its cache can reuse
+native settings validation across equivalent inputs. Report a context-dependent
+conflict when the recorded target and workspace prove it.
+
+Set `CommandSpec.proved_plugins` only for plugins whose full applicable
+launch contributions the adapter can verify in that exact command. The
+primary command and fallback each need their own proof. An argv
+finalizer must preserve the proved contributions. A plugin record for
+the inspector is only a description of the plan.
+
+Use `CommandSpec.plugin_proof_problems` for reasons keyed by plugin name.
+Core shows them when the selected command lacks required proof. They are
+diagnostics only. With requirements set, doctor can also call the optional
+`required_plugin_problem(check)` hook. Return a known blocker with its
+source and a fix, or `None` when the check found no blocker. This check
+must read only and should never start the harness or run plugin code.
+
+Set `CommandSpec.weakened_limits` to `WeakenedLimit` rows when effective
+native settings weaken a plugin's limits at launch. Name the plugin,
+the effect (`what`), the source (`by`), and how to keep the limit (`keep`).
+Keep raw values out of those fields. The `fingerprint` is a SHA-256 of the
+relevant facts, including the value. Core confirms or warns only for
+required plugins, and still requires proof from the selected command.
+
+An optional `finalize_launch_argv(command, *, tmux_socket)` hook inserts the
+owned pane's reported socket into an already prepared argument tuple. Core
+calls it before releasing the runner, including for prepared fallback and
+retry arguments.
+Keep the executable and launch plan. Perform no native checks, plugin planning
+or file writes in this hook.
+
+`CommandSpec.private_flag` names a flag whose value must not be on the command line.
+After the last check, core writes that value to
+`run/FAMILY-settings/LAUNCH.json` (`0600`) and passes the path. The runner refuses to
+start if the file was changed, and removes it when the launch ends. Use it only for a
+program that accepts a file there, in a command without a `startup_retry` or `fallback`.
+
+An optional `select_launch_options(check, *, explicit_model, explicit_effort)`
+hook returns the `(model, effort)` pair to validate, render and record.
+Each value is a string or `None`. Resolve native options and aliases here.
+`check.model` includes the harness default. The explicit values contain only
+a CLI choice or a saved choice. `explicit_effort` can be `"default"` when
+the caller clears the recorded effort. Return `None` for native default
+effort and raise `LaunchRefused` for conflicting choices. Core calls the
+hook before launch preparation. When testing whether a changed model can
+drop a saved effort, it calls again without that saved choice.
+
+Doctor calls the hook too. A generic check knows the workspace and model
+default. A saved check also knows the agent's name, ID, and session ID and
+file. Use `check.values` for resolved placeholders and defer a
+target-dependent check when its value is missing.
+
+An adapter that plans bootstrap per mode sets `plans_bootstrap = True`. After
+selecting that mode's contributions, use `context.with_bootstrap(omitted)` to
+get the startup text with those plugins' lines removed. For a file-based recipe,
+write the selected text through `CommandSpec.launch_files`. A runner fallback
+can reference its own file names if the primary stages the same files and
+contents. The `plugin_answers` dictionary belongs to this launch and survives the
+second preparation when a service endpoint is ready.
+
+Each command candidate supplies its own environment, unsets and plugin record.
+Use `context.plain_environment` when preparing plain alongside a bridge so service
+variables stay on the bridge. An automatic fallback carries the plain plan's
+environment under core's shared identity and storage. Required bridge and queued
+wake cannot take it.
 
 Listing uses the full `ModelProvider` catalog's names and aliases, independently of a configured subset. An optional `ModelNameProvider.model_names(environment=...)` observe hook adds labels for other known spellings, such as IDs used by another provider. It reads table metadata only, never account or session state. Core first checks exact `settings.model_names` overrides, then trims whitespace for table lookup only. It caches both maps per universe and harness for one listing, and returns `model_name: null` when metadata is unavailable. A table label describes the recorded choice; it does not verify the model serving a session.
 
@@ -192,7 +275,22 @@ Set `CommandSpec.runner_listen = True` when tool shells can read and write launc
 
 Core can also meet failures later: starting the shared service, a `BridgeUnavailable` from the adapter once the service is up, or the relay. For those, put the plain spec in `CommandSpec.fallback`. The choice is saved in `runtime.json` as `native_mode`, with `policy`, `mode` and `fallback_reason`.
 
-`CommandSpec.startup_retry` describes a separate, single retry after an exited native process fails before startup. Its `StartupRetrySpec` carries only replacement argv and conditional notices. The adapter's `startup_retryable(snapshot)` must return exactly `True` for its specific native diagnostic; core checks exit, readiness and launch ownership before using it. The snapshot includes the exact agent directory and owned-pane text with only the runner's actually printed leading notices removed. Native screen chrome stays in the text; the adapter can recognize a complete diagnostic naming that exact directory without parsing the screen layout. Other command fields stay unchanged. This is not a general retry of native work.
+`CommandSpec.startup_retry` describes one retry after a native process exits
+before startup. For an argv-only retry, `startup_retryable(snapshot)` must
+return exactly `True` for the native diagnostic. Core checks exit, readiness
+and launch ownership. The snapshot includes the agent directory and text from
+its owned pane. Core removes leading notices only if it printed them.
+
+A local adapter can save evidence in `CommandSpec.startup_failure` and
+return a reason from `startup_failure(snapshot, data)` when it can prove
+the child exited without taking startup input. Pi uses it to name a failed
+plugin extension. The runner checks launch ownership, complete output,
+and that the child did not bind or accept any delivery. It records the
+failure and keeps a waking message unread.
+
+When a plain candidate is refused, keep its reason in
+`CommandSpec.fallback_refusal` on the connected command. Core reports
+that reason if the connection fails and the plain candidate is needed.
 
 An optional relay view's `primary_event(direction, value)` describes exact-primary turn events after protocol validation: `interrupt`, `started`, or `completed`, with `native_session_id` and `turn_id`; completed events also have `status` (`interrupted` or `finished`). Side traffic and stale turn completions must return nothing. Core records an outgoing interrupt before forwarding it. `SessionHandle.queue_state` carries core's exact-conversation pause and explicit restart context to receipt and continuation operations; it grants no additional authority.
 
@@ -258,7 +356,27 @@ Listing rows keep recorded `model`, `model_name` and `effort` separate. `default
 
 ## Plugin launch contributions
 
-Plugins can add to a launch: extra plugin directories for Claude Code, extensions for Pi, and allowlisted config, instructions and MCP servers for Codex. Before calling `spawn` or `resume`, lifecycle builds a plan from the plugins that are on (`plugins/harness.py`). The adapter applies the parts it supports, gated by the harness version. `runtime.json` records what was applied, skipped or refused under `plugins`. See [plugins](plugins.md#extension-points).
+Plugins can add to a launch: extra plugin directories for Claude Code, extensions for Pi, and allowlisted config, instructions and MCP servers for Codex. While it prepares a launch, in `spawn` or `resume`, the adapter builds a plan from the plugins that are on (`plugins/harness.py`), before it renders its startup text. It applies the parts it supports, gated by the harness version. It can build the plan again, for a fallback or a retry: each plugin's saved answers are used, and planning changes no file. `runtime.json` records what was applied, skipped or refused under `plugins`. See [plugins](plugins.md#extension-points).
+
+Call `plugins.harness.plan_for(context, family, harness, version, bridge, base_settings, base_environment, checks=, native_settings=)` once per mode you prepare. The base is everything mv2 and the harness definition set, and it never changes. Pass:
+
+- `checks`: your own `LaunchChecks`. Each method has a working default.
+  - `additive`: the native settings paths whose lists may be joined, such as `("hooks", "*")`. Other lists must be equal.
+  - `reserved`: the variables the definition's `unset_env` names, or this mode owns.
+  - `connection_lost`: why this plain launch has no live connection, when nobody turned it off. A plugin that a person turned on, or requires, and that needs it then refuses the launch. Leave it `None` when the person chose plain.
+  - `connection_fixes`: what a person can do about that, each as a command without a full stop, such as `update Claude Code`. The refusal then says the reason once and one list, with turning the plugin off last. Empty by default, with the older wording.
+  - `connection_off`: what of the person's turned the connection off, such as `--safe-mode in harness.json's args`. The note about a plugin that misses the connection names it.
+  - `connection_usual`: `False` for a harness that runs plain unless the person turns its connection on. mv2 then doesn't report what plugins would add to a connected launch.
+  - `connected_version()`: the harness's version for a plain launch, when you have it. mv2 asks plugins what they would add to a connected launch, and tells them this version. The default is `None`, which counts as fitting.
+  - `check(offer)`: raise `Omit(reason)` when a plugin can't be in this launch, which is then refused, or `Omit(reason, failure=False)` when it only doesn't fit. Return a copy without an item the base overrides, and list it in `overridden`.
+  - `compare(one, other)`: the keys two plugins disagree on, beyond variables and Claude settings.
+  - `limits(offer)`: whether this offer limits what the agent may do, such as with a sandbox. If it raises, the launch is refused, naming that plugin.
+  - `protects(offer)`: whether this offer sets anything that must not be lost when planning the plugins fails. Then no plugin takes part, so the launch is refused if a plugin that had answered protects something. An error here counts as yes. The default is `limits(offer)`.
+  - `loosens(limiting, other)`: the keys `other` sets that would loosen those limits, over what mv2 and the person set. Any refuses the launch, and so does an error here. It is asked only when `limits(limiting)`.
+  - `validate(offers)`: why the native program wouldn't take the base with these offers, or `None`. It is called first with no offers. A reason refuses the launch, naming the plugins it is about: mv2 asks about each alone to find them. So does `OutOfTime`, for when the launch's time for checks is used up. Raise `Unproved` when the check can't finish and starting anyway could lose limits that were set: the launch is refused with your words. To keep the plugins instead, return `None` and add a sentence to `self.problems`, which become the launch's problems. Cache what you proved.
+- `native_settings`: the definition's own object, recorded by hash.
+
+The plan holds the merged `environment` and `claude_settings`, the files to pass, and `record()` for `CommandSpec.plugins`. `offers` has each accepted plugin's `Offer`, and its `whole` says whether that is everything the plugin wanted: compare it with the finished command to prove a required plugin. `omitted` names the plugins the launch goes on without though something holds them back (their access): pass it to `context.with_bootstrap()`. `plan_for` raises `LaunchRefused` when an enabled plugin that should be in the launch can't be (`BrokenPlugins`, with `broken`, `{name: why}`, and `clashes`, `[(names, why)]`), for a base that your checks refuse, when one plugin would loosen another's limits or that can't be checked, when the plugins together add too much to start a program with, and when all Claude settings are too long for one argument.
 
 ## Capabilities
 

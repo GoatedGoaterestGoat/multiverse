@@ -49,6 +49,7 @@ function world(on: On, options: { run?: (ran: Ran) => Promise<{ text?: string }>
     { name: 'review', description: 'Review the change', source: 'user' },
     { name: 'other', description: 'Another prompt', source: 'user' },
     { name: 'effort', description: 'Set effort level', source: 'builtin' },
+    { name: 'model', description: 'Set the model', source: 'builtin' },
   ] } })
   const ran: Ran[] = []
   on('command.run', async ($, e) => {
@@ -337,11 +338,20 @@ describe('commands for mv2', () => {
     stores.set('compact ', () => rows.push(user(named('compact')), user(COMPACTED)))
     await run('7a1b2c3d-1111-4222-8333-944455556691', 'compact')
     expect(record(w.files, '7a1b2c3d-1111-4222-8333-944455556691')).toMatchObject({ state: 'ran', text: 'Compacted (ctrl+o to see full summary)', prompted: false })
+    // Claude 2.1.333 and newer show the mod the /compact's own rows again just after it resolves, its name row
+    // unclassified: still this run's.
+    stores.set('compact ', () => {})
+    await run('7a1b2c3d-1111-4222-8333-944455556721', 'compact')
+    rows.push(user(named('compact')), user(COMPACTED))
+    await append($, named('compact'), { kind: 'unclassified' })
+    await done()
+    expect(record(w.files, '7a1b2c3d-1111-4222-8333-944455556721')).toMatchObject({ state: 'ran', text: 'Compacted (ctrl+o to see full summary)' })
     // The same command again, resolving without storing anything: the line at the end is the earlier run's.
     stores.delete('compact ')
     await run('7a1b2c3d-1111-4222-8333-944455556697', 'compact')
     await done()
     expect(record(w.files, '7a1b2c3d-1111-4222-8333-944455556697')).toMatchObject({ state: 'ran', text: null })
+    expect('unclear' in record(w.files, '7a1b2c3d-1111-4222-8333-944455556697')).toBe(false)  // nobody else ran it
     // Stored just after the run resolves: read again once the wait for a prompt's turn is over. /effort's own row is
     // its <command-name> row, under the multiverse plugin's name.
     starts.set('effort low', () => append($, named('effort', 'low'), OURS))
@@ -371,7 +381,7 @@ describe('commands for mv2', () => {
     await run('7a1b2c3d-1111-4222-8333-944455556699', 'compact', 'second')
     release()
     await done()
-    expect(record(w.files, '7a1b2c3d-1111-4222-8333-944455556698')).toMatchObject({ state: 'ran', text: null })
+    expect(record(w.files, '7a1b2c3d-1111-4222-8333-944455556698')).toMatchObject({ state: 'ran', text: null, unclear: true })
     expect(record(w.files, '7a1b2c3d-1111-4222-8333-944455556699')).toMatchObject({ state: 'ran', text: 'second' })
     // Not credited either: a line at the end while this run's own row never came, and the person's own run of the
     // same command during the wait (Claude files the person's row as the engine's), its output or its error.
@@ -388,7 +398,19 @@ describe('commands for mv2', () => {
       await append($, '/compact', ENGINE)
       rows.push(user(named('compact')), user(line))
       await done()
-      expect(record(w.files, id)).toMatchObject({ state: 'ran', text: null })
+      expect(record(w.files, id)).toMatchObject({ state: 'ran', text: null, unclear: true })
+    }
+    // The person's own /effort or /model while mv2's run of it waits, its rows unclassified: its line isn't mv2's.
+    for (const [id, command, args, line] of [
+      ['7a1b2c3d-1111-4222-8333-944455556731', 'effort', 'low', 'Set effort level to high'],
+      ['7a1b2c3d-1111-4222-8333-944455556732', 'model', 'haiku', 'Set model to Sonnet 5.5']] as const) {
+      starts.set(`${command} ${args}`, () => append($, named(command, args), OURS))
+      stores.delete(`${command} ${args}`)
+      await run(id, command, args)  // resolves storing nothing; the person's run comes during the wait
+      await append($, named(command, 'theirs'), { kind: 'unclassified' })
+      rows.push(user(named(command, 'theirs')), user(`<local-command-stdout>${line}</local-command-stdout>`))
+      await done()
+      expect(record(w.files, id)).toMatchObject({ state: 'ran', text: null, unclear: true })
     }
     // Claude's own text wins over any stored line.
     await run('7a1b2c3d-1111-4222-8333-944455556695', 'review')
