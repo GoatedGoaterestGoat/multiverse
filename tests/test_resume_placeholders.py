@@ -16,6 +16,12 @@ from multiverse.universe import mailbox
 from test_multiverse import TerminalBase, until
 
 
+def placement_environment():
+    """Keep the test timings while clearing the caller's mv2 identity and placement."""
+    return {key: value for key, value in os.environ.items()
+            if key == 'MV2_TEST_TIMINGS' or not key.startswith('MV2_')}
+
+
 class ResumePlaceholderTest(TerminalBase):
     def recorder(self):
         """A declared harness that writes the {task} and {task_file} it was launched with, and launched(), which
@@ -167,7 +173,7 @@ class ResumePlaceholderTest(TerminalBase):
                    else run_root / 'tmux.sock' if case == 'default operator' else self.work / 'custom' / 'tmux.sock')
             old.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.socket, self.backend = str(old), type(self.backend)(str(old))
-            environment = {key: value for key, value in os.environ.items() if not key.startswith('MV2_')}
+            environment = placement_environment()
             environment.update(MV2_RUN_DIR=str(run_root), TMUX_TMPDIR=str(legacy_root), MV2_TMUX_SOCKET=str(old))
             with patch.dict(os.environ, environment, clear=True), patch.object(harnesses, 'load', return_value=adapter):
                 first, _, _ = launched(name='socket-' + case.replace(' ', '-'), task='ORIGINAL', harness='recorder')
@@ -344,7 +350,7 @@ class ResumePlaceholderTest(TerminalBase):
         for caller in ('operator default', 'operator custom', 'operator legacy', 'same tree', 'cross tree', 'unprovable',
                        'legacy sender HOME', 'legacy sender override'):
             with self.subTest(recordless_wake=caller):
-                environment = {key: value for key, value in os.environ.items() if not key.startswith('MV2_')}
+                environment = placement_environment()
                 environment['MV2_RUN_DIR'] = str(self.work / 'recordless-run')
                 environment['TMUX_TMPDIR'] = str(self.work / 'recordless-tmp')
                 default = str(Path(environment['MV2_RUN_DIR']) / 'tmux.sock')
@@ -415,7 +421,7 @@ class ResumePlaceholderTest(TerminalBase):
         # Its retained native reply must still block migration after a sweep.
         old_root, next_root = self.work / 'reply-run', self.work / 'reply-next'
         self.socket, self.backend = str(old_root / 'tmux.sock'), type(self.backend)(str(old_root / 'tmux.sock'))
-        environment = {key: value for key, value in os.environ.items() if not key.startswith('MV2_')}
+        environment = placement_environment()
         environment['MV2_RUN_DIR'] = str(old_root)
         cleanup_facts = None
         with patch.dict(os.environ, environment, clear=True), patch.object(harnesses, 'load', return_value=adapter):

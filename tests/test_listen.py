@@ -630,8 +630,9 @@ output(listen.run,render=listen.format_output,root=sys.argv[2],timeout=sys.argv[
                     with held.open('r+') as handle:
                         if case != 'replacement':
                             fcntl.flock(handle, fcntl.LOCK_EX)
-                        # Each poll's process check may take up to ps's 2 s timeout on a loaded machine.
-                        with self.listener(held, timeout='3' if case == 'timeout' else None) as (child, attempted, polled):
+                        # A deadline far shorter than the 0.5 s below, so a busy focus lock is seen holding back an
+                        # expired timeout. A slow ps only delays the exit, well within communicate's 10 s.
+                        with self.listener(held, timeout='0.2' if case == 'timeout' else None) as (child, attempted, polled):
                             def reached(path):
                                 if path.exists():
                                     return True
