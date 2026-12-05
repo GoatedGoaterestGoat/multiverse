@@ -35,7 +35,8 @@ class KillTest(TerminalBase):
         for owner in ('service', None):
             with self.subTest(owner=owner):
                 launched, directory = self.start('attachment-' + str(owner))
-                facts = agents.runtime(directory)
+                # The child can write seen.json before the runner registers its PID.
+                facts = until(lambda: (current := agents.runtime(directory)).get('pid') and current)
                 agents.update_runtime(directory, facts['launch_id'],
                                       attachment={'work_owner': owner} if owner else None)
                 with patch.object(native, 'stop', side_effect=AssertionError('must not request cancellation')):

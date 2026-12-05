@@ -132,6 +132,29 @@ class PrivateProcessGroupTest(unittest.TestCase):
                     supervisor.stdin.close()
                     supervisor.wait(timeout=5)  # Its own parent reaps it, independent of PID 1.
 
+    def test_killed_group_can_drain_after_the_term_grace(self):
+        """A late post-KILL exit can otherwise fail cleanup while reporting an empty group."""
+        pgid = 1234
+        with patch('native_processes.os.getpgid', return_value=pgid), \
+                patch('native_processes.os.getpgrp', return_value=pgid + 1), patch('native_processes.track'):
+            group = PrivateProcessGroup(pgid)
+
+        clock = [0.0]
+        samples = iter(([pgid], [pgid], [pgid], [pgid], []))
+        def members(*, deadline):
+            self.assertEqual(deadline, 30)
+            clock[0] += .11
+            return next(samples)
+
+        with patch.object(group, '_members', side_effect=members), \
+                patch('native_processes.time', SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None)), \
+                patch('native_processes.os.killpg') as signal_group:
+            group.close(timeout=.1)
+
+        self.assertTrue(group.closed)
+        self.assertEqual([call.args for call in signal_group.call_args_list],
+                         [(pgid, signal.SIGTERM), (pgid, signal.SIGKILL)])
+
     def test_stopped_server_leaves_writer_until_its_private_group_is_drained(self):
         """A TERM-ignoring orphaned helper is killed before its temp home is removed, and an unrelated group is
         untouched; a break goes unnoticed because leaked helpers show only as stray processes writing into deleted homes
