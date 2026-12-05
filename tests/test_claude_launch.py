@@ -1,6 +1,8 @@
 """What a Claude launch keeps of mv2's, the person's and plugins' flags and settings, with a stand-in for Claude."""
 import contextlib
 from dataclasses import replace
+import functools
+import io
 import json
 import os
 from pathlib import Path
@@ -32,39 +34,83 @@ from test_plugins import PluginTestCase
 FIXTURE = Path(__file__).parent / 'fixtures/claude/secondbrain-settings.json'
 
 # Loads --settings the way Claude 2.1.334 answers an initialize request: it drops all of them for a bad mode, skips a
-# bad hooks value, and refuses to start with a bad sandbox. It writes down each call.
-CLAUDE = '''#!{python}
-import json, os, sys, time
-words = sys.argv[1:]
-if '--version' in words:
-    print('{version} (Claude Code)'); sys.exit()
-def value(flag): return words[words.index(flag) + 1]
-given = value('--settings')
-settings = json.load(open(given))
-with open({calls!r}, 'a') as calls:
-    calls.write(json.dumps({{'words': words, 'settings': settings, 'env': dict(os.environ), 'cwd': os.getcwd(),
-                            'modes': [oct(os.stat(path).st_mode & 0o777) for path in (given, os.path.dirname(given))]}}) + '\\n')
-time.sleep({sleep})
-if {unknown}: print('error: unknown option --safe-mode', file=sys.stderr); sys.exit(1)
-if {broken} or settings.get('statusLine', {{}}).get('crash') or "'crash'" in str(settings.get('hooks')): sys.exit(126)
-if settings.get('hooks') and settings.get('statusLine', {{}}).get('crash beside hooks'): sys.exit(126)
-once = settings.get('statusLine', {{}}).get('crash once')
-if once and not os.path.exists(once): open(once, 'w').close(); sys.exit(126)
-style, log = settings['outputStyle'], ''
-skipped = 'now [ERROR] Invalid setting skipped without dialog (automated session): ' + given + ': '
-if settings.get('permissions', {{}}).get('defaultMode', 'plan') not in ('default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'):
-    style, log = 'default', skipped + 'permissions.defaultMode: Invalid value "zzz"'
-if settings.get('quiet drop'): style = 'default'
-if settings.get('both a') and (settings.get('both b') or settings.get('statusLine', {{}}).get('both b')): style = 'default'
-if settings.get('hooks') and settings.get('statusLine', {{}}).get('no hooks'): style = 'default'
-if settings.get('statusLine', {{}}).get('refused') or 'refused' in str(settings.get('hooks')): style = 'default'
-if settings.get('part'): log = skipped + 'part: This field was ignored.'
-open(value('--debug-file'), 'w').write(log)
-if settings.get('sandbox', {{}}).get('enabled') == 'yes':
-    print('Error: sandbox required', file=sys.stderr); sys.exit(1)
-print(json.dumps({{'type': 'control_response', 'response': {{'response': {{
-    **({{}} if {silent} else {{'output_style': style}}), 'sandbox_enabled': settings.get('sandbox', {{}}).get('enabled') is True and not settings.get('no sandbox')}}}}}}))
+# bad hooks value, and refuses to start with a bad sandbox. It writes down each call. run() gives one run's exit code,
+# output and errors: the file runs it as `claude`, and in_process() runs it inside the test.
+STAND_IN = '''import json, os, sys, time, traceback
+
+
+def answer(words, environ, cwd):
+    if '--version' in words:
+        return 0, '{version} (Claude Code)\\n', ''
+    def value(flag): return words[words.index(flag) + 1]
+    given = value('--settings')
+    with open(given) as stream:
+        settings = json.load(stream)
+    with open({calls!r}, 'a') as calls:
+        calls.write(json.dumps({{'words': words, 'settings': settings, 'env': environ, 'cwd': cwd,
+                                'modes': [oct(os.stat(path).st_mode & 0o777) for path in (given, os.path.dirname(given))]}}) + '\\n')
+    time.sleep({sleep})
+    if {unknown}: return 1, '', 'error: unknown option --safe-mode\\n'
+    if {broken} or settings.get('statusLine', {{}}).get('crash') or "'crash'" in str(settings.get('hooks')): return 126, '', ''
+    if settings.get('hooks') and settings.get('statusLine', {{}}).get('crash beside hooks'): return 126, '', ''
+    once = settings.get('statusLine', {{}}).get('crash once')
+    if once and not os.path.exists(once):
+        open(once, 'w').close()
+        return 126, '', ''
+    style, log = settings['outputStyle'], ''
+    skipped = 'now [ERROR] Invalid setting skipped without dialog (automated session): ' + given + ': '
+    if settings.get('permissions', {{}}).get('defaultMode', 'plan') not in ('default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'):
+        style, log = 'default', skipped + 'permissions.defaultMode: Invalid value "zzz"'
+    if settings.get('quiet drop'): style = 'default'
+    if settings.get('both a') and (settings.get('both b') or settings.get('statusLine', {{}}).get('both b')): style = 'default'
+    if settings.get('hooks') and settings.get('statusLine', {{}}).get('no hooks'): style = 'default'
+    if settings.get('statusLine', {{}}).get('refused') or 'refused' in str(settings.get('hooks')): style = 'default'
+    if settings.get('part'): log = skipped + 'part: This field was ignored.'
+    with open(value('--debug-file'), 'w') as stream:
+        stream.write(log)
+    if settings.get('sandbox', {{}}).get('enabled') == 'yes':
+        return 1, '', 'Error: sandbox required\\n'
+    return 0, json.dumps({{'type': 'control_response', 'response': {{'response': {{
+        **({{}} if {silent} else {{'output_style': style}}), 'sandbox_enabled': settings.get('sandbox', {{}}).get('enabled') is True and not settings.get('no sandbox')}}}}}}) + '\\n', ''
+
+
+def run(words, environ, cwd):
+    try:
+        return answer(words, environ, cwd)
+    except Exception:  # as Python itself ends on one
+        return 1, '', traceback.format_exc()
 '''
+CLAUDE = '#!{python}\n' + STAND_IN + '''
+code, output, errors = run(sys.argv[1:], dict(os.environ), os.getcwd())
+sys.stdout.write(output)
+sys.stderr.write(errors)
+sys.exit(code)
+'''
+
+
+class InProcess:
+    """One run of the stand-in for the settings check, inside the test: what native_settings._ask uses of a Popen."""
+    PID = 2 ** 31 - 2  # in_process() keeps this from os.killpg, so it can never stand for a real process group
+
+    def __init__(self, run, argv, cwd, env):
+        self.pid, self.returncode, self._run = self.PID, None, lambda: run(list(argv[1:]), dict(env), str(cwd))
+        self.stdin, self.stdout, self.stderr = io.StringIO(), io.StringIO(), io.StringIO()
+
+    def communicate(self, input=None, timeout=None):
+        self.returncode, output, errors = self._run()
+        return output, errors
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def run_in_process(test):
+    """Runs the test with the settings check's stand-in inside the test process (see ClaudeLaunchTest.in_process)."""
+    @functools.wraps(test)
+    def run(self):
+        with self.in_process():
+            return test(self)
+    return run
 
 
 class ClaudeLaunchTest(PluginTestCase):
@@ -80,11 +126,40 @@ class ClaudeLaunchTest(PluginTestCase):
         self.workspace.mkdir()
 
     def stand_in(self, version='2.1.334', sleep=0, broken=False, silent=False, unknown=False):
-        self.claude.write_text(CLAUDE.format(python=sys.executable, version=version, calls=str(self.calls), sleep=sleep,
-                                             broken=broken, silent=silent, unknown=unknown))
+        values = dict(version=version, calls=str(self.calls), sleep=sleep, broken=broken, silent=silent, unknown=unknown)
+        self.claude.write_text(CLAUDE.format(python=sys.executable, **values))
         self.claude.chmod(0o755)
+        self.source, self.sleep = STAND_IN.format(**values), sleep
         from multiverse.harnesses import claude as module
         module._versions.clear()
+
+    @contextlib.contextmanager
+    def in_process(self):
+        """Runs the stand-in inside this process for the settings check's command: the three tests that use it start
+        that check hundreds of times, at about 16 ms each, nearly all of it Python's own start. All of
+        native_settings._ask but the exec still runs: the private file, the command line, the environment, the debug
+        log and reading the reply. The tests about the process itself (its folder, environment, time limit, file
+        modes) start the real stand-in."""
+        self.assertEqual(self.sleep, 0, 'a stand-in that sleeps needs a real process and its time limit')
+        real_popen, real_killpg, compiled, runs = subprocess.Popen, os.killpg, {}, []
+
+        def popen(argv, *args, **kwargs):
+            if argv[0] != str(self.claude) or '--safe-mode' not in argv or not os.access(argv[0], os.X_OK):
+                return real_popen(argv, *args, **kwargs)
+            if self.source not in compiled:  # the stand-in as stand_in() last wrote it
+                exec(self.source, namespace := {})
+                compiled[self.source] = namespace['run']
+            runs.append(argv)
+            return InProcess(compiled[self.source], argv, kwargs['cwd'], kwargs['env'])
+
+        def killpg(pid, signal):
+            if pid == InProcess.PID:
+                raise ProcessLookupError(pid)  # never the test runner's own group
+            return real_killpg(pid, signal)
+
+        with patch.object(subprocess, 'Popen', popen), patch.object(os, 'killpg', killpg):
+            yield
+        self.assertTrue(runs, 'the settings check never ran in this process')
 
     def configure(self, **settings):
         write(self.definition, {'schema': 2, 'adapter': 'claude', 'settings': {'executable': str(self.claude), **settings}})
@@ -619,6 +694,7 @@ class ClaudeLaunchTest(PluginTestCase):
                     self.assertIn(str(place), item.keep)
                     self.assertNotIn('TOKEN', f'{item.what}{item.by}{item.keep}')
 
+    @run_in_process
     def test_what_weakens_a_plugins_limits_is_named_with_its_source(self):
         """A person requires a plugin for its limits; a flag or a settings file can open them while the plugin is still
         proved, and nothing else shows it. A warning for what doesn't weaken them would be asked at every start."""
@@ -944,6 +1020,7 @@ class ClaudeLaunchTest(PluginTestCase):
                 link.unlink()
                 link.with_name(link.name + '-real').rename(link)
 
+    @run_in_process
     def test_a_check_that_cannot_finish_keeps_a_plugin_and_refuses_where_limits_could_be_lost(self):
         """A busy machine, or a script that needs the person's home, can stop the check though Claude runs. Refusing
         there would stop every agent, and going on beside a sandbox could lose it, which looks like a normal start."""
@@ -1329,6 +1406,7 @@ class ClaudeLaunchTest(PluginTestCase):
         self.enable(name)
         loader.reset()
 
+    @run_in_process
     def test_a_plugin_never_loosens_the_persons_sandbox_or_the_connection(self):
         """A plugin could open a socket, allow a tool, or turn the mod off through Claude settings; the person would
         see a running agent and no sandbox they set. Their own settings files count as well as the definition. One that
