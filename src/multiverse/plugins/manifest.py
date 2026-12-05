@@ -56,7 +56,7 @@ PERMISSIONS = {
     "messages.read": "read agents' messages",
     "prompts.answer": "answer agents' permission prompts and questions, with your authority",
     "transcripts.read": "read agents' transcripts: their conversations, tool calls and results",
-    "universe.write": "change this universe's definition files (refresh)",
+    "universe.write": "change this universe's definition files (refresh) and create subverses",
     "network.listen": "listen for network connections",
     "process.spawn": "start other programs",
     "harness.claude": "add to Claude Code launches",

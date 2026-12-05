@@ -4,3 +4,6 @@
 [submodule "plugins/compaction"]
 	path = plugins/compaction
 	url = https://github.com/GoatedGoaterestGoat/GOAT.git
+[submodule "plugins/redteam"]
+	path = plugins/redteam
+	url = https://github.com/GoatedGoaterestGoat/redteam.git
