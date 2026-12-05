@@ -191,6 +191,28 @@ class PackagesTest(PluginTestCase):
                                                                         "Version: 3.0\n")
             sys.path.insert(0, str(own))
             self.assertIn("mv2 itself now uses mv2fixture 3.0", problem())
+        with self.subTest("the Plugins screen's one read of them all says what asking for each says"):
+            self.write_plugin("plain", {"module": "plugin"}, {"plugin.py": "def register(mv): pass\n"})
+            (self.plugins_dir / "broken").mkdir()
+            (self.plugins_dir / "broken" / "plugin.json").write_text("{")
+            names, each = ["relay", "plain", "broken", "gone"], {}
+            for name in names:
+                try:
+                    each[name] = plugins.packages_state(self.root, name)
+                except loader.PluginError as error:
+                    each[name] = {"packages": [], "installed": False, "folder": None, "problem": str(error)}
+            self.assertEqual(plugins.packages_states(self.root, names), each)
+            self.assertEqual([each[name] is None for name in names], [False, True, False, False])
+            real = packages.state  # one plugin's packages that can't be read never cost the others theirs
+
+            def state(manifest, home=None):
+                if manifest.name == "plain":
+                    raise OSError("disk")
+                return real(manifest, home)
+            with mock.patch.object(packages, "state", state):
+                found = plugins.packages_states(self.root, names)
+            failed = {"packages": [], "installed": False, "folder": None, "problem": "disk"}
+            self.assertEqual(found, {**each, "plain": failed})
 
     def test_a_plugin_failing_on_its_packages_reads_failed_until_they_change(self):
         """A plugin that failed to load for its packages reads as failed on every listing, not as loading again,

@@ -949,6 +949,24 @@ def packages_state(root, name):
     return packages.state(found.manifest)
 
 
+def packages_states(root, names):
+    """packages_state for each of `names`, from one listing of the plugins: {name: state, None when it declares
+    none}. The Plugins screen asks for every plugin at once, and a listing for each was most of its refresh. One that
+    can't be read, or isn't here, gets the shape packages.state gives a problem, saying why."""
+    from . import packages
+    listed = {found.name: found for found in entries(Path(root))}
+    result = {}
+    for name in names:
+        try:
+            found = listed[name] if name in listed else entry(Path(root), name)  # raises, saying it isn't here
+            if found.manifest is None:
+                raise PluginError(found.problem or f"{name} has no readable manifest")
+            result[name] = packages.state(found.manifest)
+        except Exception as error:  # one plugin's never costs the others theirs
+            result[name] = {"packages": [], "installed": False, "folder": None, "problem": str(error)}
+    return result
+
+
 def install_packages(root, name, approved=None):
     """Install plugin `name`'s Python packages, once the person has said yes to the list (packages.install).
     `approved`: the folder name of the list they were shown (packages_state's `folder`), so a changed list never

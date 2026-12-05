@@ -62,6 +62,7 @@ class FakeService:
         self.host = {"needed": False, "running": False, "stopped": {}, "pid": None, "workers": []}
         self.host_start_error = None
         self.packages = {}  # name -> packages_state's answer
+        self.state_reads = self.states_reads = 0  # calls of packages_state and of packages_states
         self.secrets = {}  # name -> secrets_view's answer
         self.secret_error, self.secret_gate = None, None
         self.listing_gate, self.listing_held = None, False
@@ -201,8 +202,13 @@ class FakeService:
         return preview_text(action, shown)
 
     def packages_state(self, root, name):
+        self.state_reads += 1
         found = self.packages.get(name)
         return dict(found) if found else None
+
+    def packages_states(self, root, names):
+        self.states_reads += 1
+        return {name: dict(self.packages[name]) if self.packages.get(name) else None for name in names}
 
     def install_packages(self, root, name, approved=None):
         self.calls.append(("install", Path(root), name, approved))
@@ -319,6 +325,17 @@ class PackagesTests(DashboardCase):
     async def asked(self, pilot):
         await self.until(pilot, lambda: isinstance(self.app.screen, ChoiceScreen), "the packages question")
         return str(self.app.screen.query_one("#dialog-description", Static).render())
+
+    async def test_a_read_asks_for_every_plugin_s_packages_at_once(self):
+        """Each read of the Plugins screen's list gets every plugin's packages in one call; a break goes unnoticed,
+        because only the screen gets slower: a call for each plugin listed all the plugins again for each."""
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            await self.start(pilot)
+            screen = await self.open_screen(pilot, "beta")
+            await self.until(pilot, lambda: "Python packages: 1, not installed" in str(
+                screen.query_one("#plugin-details").render()), "beta's packages")
+            await self.app.workers.wait_for_complete()
+            self.assertEqual((self.service.states_reads, self.service.state_reads), (screen.reads, 0))
 
     async def test_a_plugin_with_python_packages_is_asked_about_before_they_install(self):
         """Turning on a plugin whose Python packages aren't installed, or Enter on one that is on without them, shows

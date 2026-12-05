@@ -161,6 +161,10 @@ class PluginService:
         """What a plugin declares of Python packages and whether they're installed here, or None (1.20)."""
         return plugins.packages_state(Path(root), name)
 
+    def packages_states(self, root, names):
+        """packages_state for each of `names`, from one listing of the plugins: {name: state or None}."""
+        return plugins.packages_states(Path(root), names)
+
     def install_packages(self, root, name, approved=None):
         """Install a plugin's Python packages; only after the person has said yes to the list. `approved`: the
         folder name of the list they were shown, so a list changed since installs nothing."""

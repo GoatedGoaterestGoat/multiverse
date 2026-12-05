@@ -384,7 +384,7 @@ def managed_personal(candidates=None):
     folder: then nothing there can be an install."""
     place = Place()
     base = place.plugins.resolve()
-    personal = [directory for directory in (candidates or ()) if in_personal(directory)]
+    personal = [directory for directory in (candidates or ()) if in_personal(directory, base)]
     if candidates is not None and not personal:
         return set(), True
     certain = True
@@ -416,9 +416,15 @@ def entry_path(directory):
     return directory.parent.resolve() / directory.name
 
 
-def in_personal(directory):
-    """Whether a folder sits in the personal plugins, as an entry there or once resolved."""
-    base = Place().plugins.resolve()
+def personal_base():
+    """The personal plugins folder, resolved."""
+    return Place().plugins.resolve()
+
+
+def in_personal(directory, base=None):
+    """Whether a folder sits in the personal plugins, as an entry there or once resolved. A caller asking about many
+    folders gives `base` (personal_base()), found once."""
+    base = personal_base() if base is None else base
     return entry_path(directory).parent == base or Path(directory).resolve().parent == base
 
 
