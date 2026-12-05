@@ -275,7 +275,7 @@ def recorded_process_problem(directory, facts):
     before_boot = _before_boot(facts)
     for key, started_key, label in (('runner_pid', 'runner_started', 'recorded runner'),
                                      ('pid', 'pid_started', 'recorded child process')):
-        if key not in facts:
+        if key not in facts or (key == 'pid' and facts[key] is None):
             continue
         pid, started = facts[key], facts.get(started_key)
         if type(pid) is not int or pid <= 0:

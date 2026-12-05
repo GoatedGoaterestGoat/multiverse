@@ -372,8 +372,8 @@ class Tmux:
             arguments.extend(command)
         self.run(*arguments)
 
-    def signal_child(self, properties, runtime, signum):
-        """Signal only the recorded child of this launch's currently owned runner."""
+    def signal_child(self, properties, runtime, signum, *, runner=False):
+        """Signal the recorded native child, or its owned runner if no child could have started."""
         panes, error = self.snapshot()
         if error:
             raise RuntimeError(error)
@@ -386,6 +386,12 @@ class Tmux:
         if runtime.get('runner_pid', runner_pid) != runner_pid:
             raise ValueError('Pane runner changed; refusing to signal a process')
         child_pid = runtime.get('pid')
+        expected_parent = runner_pid
+        if runner:
+            if (not self.identity or not runtime.get('ending_at') or child_pid is not None
+                    or runtime.get('child_start_claimed') is not False):
+                raise ValueError('Cannot prove the owned runner was stopped before native startup')
+            child_pid, expected_parent = runner_pid, self.identity['pid']
         if not isinstance(child_pid, int) or child_pid <= 0 or runner_pid <= 0:
             raise ValueError('Native process has not registered yet; retry after startup')
         try:
@@ -394,8 +400,10 @@ class Tmux:
         except subprocess.TimeoutExpired as error:
             raise ChildInspectionTimeout('Native process ownership lookup timed out') from error
         if parent.returncode == 1 and not parent.stdout.strip():
-            return  # The native child exited; its runner is finishing cleanup.
-        if parent.returncode or parent.stdout.strip() != str(runner_pid):
+            return  # The process exited before the signal.
+        if parent.returncode or parent.stdout.strip() != str(expected_parent):
+            if runner:
+                raise ValueError('Cannot verify that the pane runner belongs to the owned tmux server')
             raise ValueError('Native process no longer belongs to the owned runner; refusing to signal it')
         try:
             os.kill(child_pid, signum)

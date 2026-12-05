@@ -1730,11 +1730,13 @@ Core learns `MV2_TMUX_SOCKET` only when the terminal exists, after the command i
 built, so `finalize_launch_argv` adds it then. Its longest form is counted in the
 size of the settings.
 
-Other users can read a command line. So when the person's own settings could hold a
-secret, the launch sets `CommandSpec.private_flag`, by the user's decision of
-2026-12-03. `native_settings.PUBLIC` lists the keys known to hold none, so an unknown
-key means a file. So does a list item that isn't text, or a site that is more than
-`DOMAIN`, a name or `*.name`, since a user, an `@` or a query can hold a password. Proof and checks use the inline payload. Core then moves it to
+Other users can read a command line. So when the settings could hold a secret, the
+launch sets `CommandSpec.private_flag`, by the user's decisions of 2026-12-03 and
+2026-12-05. That counts the definition's settings and each plugin's, never mv2's own, which
+hold no secret. `native_settings.PUBLIC` lists the keys known to hold none, so an unknown
+key means a file. So does a list item that isn't text. Sites, in the sandbox's lists
+and in `WebFetch(domain:...)` rules, count as public whatever they hold: keeping them
+private isn't mv2's job (user, 2026-12-05). Proof and checks use the inline payload. Core then moves it to
 `run/claude-settings/LAUNCH.json`, the runner compares its hash just before Claude
 starts, and the launch records keep the path. Everyone else's command is unchanged.
 
@@ -1829,7 +1831,10 @@ planner's accepted offers, never the display record. A plugin is proved when:
 - it adds something, reports no problem, and no part of it was left out
 - every key of its settings is in the one `--settings`, and every entry of its lists
 - each of its folders is passed by mv2 and holds a Claude plugin. Claude runs only
-  the first of two plugins with one name, so the second isn't proved
+  the first of two plugins with one name, so the second isn't proved. The launch's
+  checks refuse such a pair before that, for any enabled plugin, also two folders of one
+  plugin, and a folder with the name of mv2's own mod (`plugin_checks`); the proof reads the finished command, so it
+  looks again
 - each of its variables has its value, and the settings' `env` doesn't change it
 - Claude's own settings files don't switch it off. A user, project or local file can:
   `disableAllHooks` stops its hooks and `enabledPlugins` its folder (run on 2.1.334).

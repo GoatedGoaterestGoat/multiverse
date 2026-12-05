@@ -102,8 +102,11 @@ mv2 resume worker --effort default
 `kill` (alias `stop`) cancels the agent's current work, ends its process and closes its pane, then prints `Stopped NAME.` If mv2 couldn't confirm the work was cancelled, the line says so and why; `--json` prints the record. Its record, inbox and native conversation are kept, so `resume` continues the same conversation. You can resume an agent that is `stopped` or `dormant`. If a caller storage override is ignored to preserve the saved conversation, the resume summary explains it on a separate line (also with `--wait`); `--json` includes it in `notices`. A message that wakes the agent returns the same notice.
 
 If a process ownership check times out twice, mv2 keeps the pane and tells
-you to run `mv2 stop NAME` again. A live agent can still receive messages
-after the failed stop.
+you to run `mv2 stop NAME` again. A running native process can still receive
+messages after the failed stop. If the stop reached the runner before it
+could start a native process, startup stays blocked.
+
+When mv2 can prove that native startup has yet to begin, `kill` stops the runner and prevents it from starting the native process. A runner that has yet to start a child gets one second to exit before mv2 forces it to stop. A registered native process keeps its ten-second grace. If a process may have started but has yet to register, `kill` waits up to 2 seconds. If registration times out, retry after startup. The refused stop leaves the agent and its queued messages alone. This also applies to `--attachment-only`.
 
 `kill --attachment-only` closes mv2's terminal and connection without requesting native cancellation. Work owned by a separate native service, such as a Codex bridge conversation, keeps running. Work owned by the terminal process ends when that process closes; the flag does not preserve it. You can also close a refused Codex terminal this way before a new `mv2 resume`, leaving the other client's conversation alone.
 

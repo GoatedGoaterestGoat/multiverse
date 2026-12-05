@@ -187,7 +187,7 @@ class PromptEventsTest(BaseTest):
     def test_stopping_session_closes_its_prompts_before_its_wait_status_ends(self):
         """A stop must close the prompt before leaving waiting without closing one whose cancellation failed."""
         facts = self.agent / 'runtime.json'
-        write(facts, {**read(facts), 'status': 'waiting'})
+        write(facts, {**read(facts), 'status': 'waiting', 'pid': 1234})
         prompt_events.stage(self.agent, 'launch', 'first', (
             PromptOpened(id='fallback', kind='permission', requires_waiting=True),
             PromptOpened(id='known', kind='permission', requires_waiting=True),
