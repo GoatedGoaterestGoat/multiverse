@@ -207,6 +207,7 @@ class RecordObservationsTest(BaseTest):
         self.assertEqual(backend.unread_counts(rows), [2])
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, MV2_TEST_TIMINGS='real'))  # these tests check the retry windows
         super().setUp()
         # A real configured adapter with no executable/native queries; no session is launched.
         shutil.rmtree(self.root / 'harnesses')
@@ -256,6 +257,31 @@ class RecordObservationsTest(BaseTest):
                 self.assertEqual(store.missing_records(paths + paths), frozenset(paths))
             self.assertEqual(sleeps, [store.MISSING_DELAY] * (store.MISSING_ATTEMPTS - 1))
             self.assertEqual(set(calls.values()), {store.MISSING_ATTEMPTS})
+
+    def test_fast_timings_keep_missing_attempts_without_sleeping(self):
+        """Tests can skip sleeps without removing individual or batched replacement retries; unset keeps them."""
+        path = self.work / 'absent.json'
+        calls = []
+        original = Path.stat
+
+        def stat(candidate, *args, **kwargs):
+            if candidate == path:
+                calls.append(candidate)
+            return original(candidate, *args, **kwargs)
+
+        for mode in ('fast', None):  # unset: every person's mv2, which keeps the sleeps
+            with self.subTest(mode=mode), patch.dict(os.environ), self.clock() as (_, sleeps), \
+                    patch.object(Path, 'stat', stat):
+                os.environ.pop('MV2_TEST_TIMINGS', None)
+                if mode:
+                    os.environ['MV2_TEST_TIMINGS'] = mode
+                calls.clear()
+                self.assertFalse(store.exists_replaced(path))
+                self.assertEqual(len(calls), store.MISSING_ATTEMPTS)
+                calls.clear()
+                self.assertEqual(store.missing_records([path]), frozenset({path}))
+                self.assertEqual(len(calls), store.MISSING_ATTEMPTS)
+                self.assertEqual(bool(sleeps), mode is None)
 
     def test_batch_retries_only_missing_paths_and_preserves_unreadable_evidence(self):
         """A transient gap must recover, while permissions and other stat errors must reach the normal reader instead of becoming absence."""

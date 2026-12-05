@@ -9,7 +9,6 @@ import signal
 import subprocess
 import sys
 import time
-import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -22,9 +21,10 @@ from multiverse.harnesses.types import LaunchContext, NativeEndpoint, NativeResu
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.store import read, write
 from multiverse.tools import inbox, report
+from live import live
 
 
-@unittest.skipUnless(shutil.which('codex'), 'Codex CLI is not installed')
+@live('codex')
 class NativeSharedIdentityTest(PluginTestCase):
     def test_one_agent_coordinates_with_another_client_across_attachment_resume(self):
         """On live Codex, mv2 calls from tool shells act as one agent across attachments and from the user's own

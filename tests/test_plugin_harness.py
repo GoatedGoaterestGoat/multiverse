@@ -695,6 +695,7 @@ class ResolveTest(PluginTestCase):
         late = "its load ended too late for this launch; try again"
 
         def ended(found):
+            (self.work / f"{found.name}.release").touch()  # its load ends now
             until = time.monotonic() + 20
             while real(found) and time.monotonic() < until:
                 time.sleep(0.01)
@@ -719,8 +720,11 @@ class ResolveTest(PluginTestCase):
             for extends, told in ((["launch"], reason), (["dashboard.action"], None)):
                 with self.subTest(label, extends=extends):
                     name = label.replace(" ", "-") + "-" + extends[0].split(".")[0]
+                    release = self.work / f"{name}.release"  # its load goes on until the test ends it
+                    held = (f"until = time.monotonic() + 30\nwhile time.monotonic() < until and "
+                            f"not os.path.exists({str(release)!r}):\n    time.sleep(0.01)\n")
                     self.write_plugin(name, {"module": "plugin", "extends": extends, "permissions": ["harness.claude"]},
-                                      {"plugin.py": "import time\ntime.sleep(0.7)\n" + ending + "\n"})
+                                      {"plugin.py": "import os, time\n" + held + ending + "\n"})
                     self.enable(name)
                     with mock.patch.object(loader, "active", stops), mock.patch.object(loader, "loading", asked):
                         self.assertEqual(self.wrong(), {name: told} if told else {})

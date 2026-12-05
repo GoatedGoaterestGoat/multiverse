@@ -644,7 +644,10 @@ def register(mv):
 
     def service(context):
         context.stopping.wait()
-        time.sleep(6)  # finishing a request: longer than a person's stop gives a service
+        # Finishing a request: longer than a person's stop gives a service, until the test lets it go at its end.
+        release, deadline = os.environ.get("SLOW_RELEASE"), time.monotonic() + 6
+        while time.monotonic() < deadline and not (release and Path(release).exists()):
+            time.sleep(0.05)
         write("service done")
     mv.service(service)
 """
@@ -817,8 +820,8 @@ class RefreshTest(PluginTestCase):
             self.write_plugin("slow", {"module": "plugin", "extends": ["events", "service"], "events": ["agent.reported"]},
                               {"plugin.py": SLOW_HANDLER})
             plugins.set_enabled(self.root, "slow", True)  # its cursor starts now, as `mv2 plugins enable` does
-            log, supervisors, created = self.work / "slow.log", [], []
-            environment = {**os.environ, "SLOW_LOG": str(log), "PYTHONPATH": str(SOURCE)}
+            log, release, supervisors, created = self.work / "slow.log", self.work / "slow.release", [], []
+            environment = {**os.environ, "SLOW_LOG": str(log), "SLOW_RELEASE": str(release), "PYTHONPATH": str(SOURCE)}
 
             def create(backend, name, cwd, command, *arguments, **options):  # a plain process: no tmux
                 supervisors.append(subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
@@ -828,6 +831,7 @@ class RefreshTest(PluginTestCase):
                 return {"socket": "s", "session": name, "pane": "%1", "server_identity": None}
 
             def cleanup():
+                release.touch()  # what is checked is done: its service may finish now, not a stop's 5 s later
                 for supervisor in supervisors:
                     if supervisor.poll() is None:
                         supervisor.terminate()

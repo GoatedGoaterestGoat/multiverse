@@ -42,7 +42,8 @@ jobs:
       - name: Install mv2
         run: uv sync --frozen --python ${{ matrix.python }}
       - name: Run the tests
-        run: .venv/bin/python tests/run.py -v  # -v: each test by name, skipped ones with their reason
+        # -j: every core, as the runner does nothing else; -v: each test by name, skipped ones with their reason
+        run: .venv/bin/python tests/run.py -j "$(nproc)" -v
 
   changed:
     # A nightly tests main only when it has moved since the last nightly; the same commit again proves nothing new.
@@ -89,11 +90,12 @@ jobs:
         run: |
           # Several modules at once, as many as the runner has cores, each alone in its own process with its own tmux
           # and run folders, and each with its own time limit. Their output is shown in order once all have ended.
+          # MV2_TEST_TIMINGS=real: the real retry and startup waits, which the suite job's tests/run.py shortens.
           modules=$(../.venv/bin/python run.py --list)  # the suite job's modules, as unittest discover finds them
           logs=$(mktemp -d)
           printf '%s\n' $modules | xargs -P "$(nproc)" -I{} sh -c '
             private=$(mktemp -d /tmp/mv2-alone-XXXXXX)
-            TMUX_TMPDIR=$private MV2_RUN_DIR=$private/run timeout 300 ../.venv/bin/python -m unittest "$1" > "$2/$1.log" 2>&1
+            TMUX_TMPDIR=$private MV2_RUN_DIR=$private/run MV2_TEST_TIMINGS=real timeout 300 ../.venv/bin/python -m unittest "$1" > "$2/$1.log" 2>&1
             echo $? > "$2/$1.code"
             rm -rf "$private"' sh {} "$logs"
           failed=()

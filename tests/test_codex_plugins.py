@@ -23,6 +23,7 @@ from multiverse.harnesses.types import LaunchCheck, LaunchContext, LaunchRefused
 from multiverse.plugins import loader
 from multiverse.plugins.harness import BrokenPlugins
 from multiverse.plugins.testing import PluginTestCase
+from live import live
 
 
 class CodexPluginsTest(PluginTestCase):
@@ -896,7 +897,7 @@ def register(mv):
                         self.assertEqual(set(servers), {'mv2_optional_tools'})
                         self.assertFalse(servers['mv2_optional_tools']['required'])
 
-    @unittest.skipUnless(shutil.which('codex'), 'Codex CLI is not installed')
+    @live('codex')
     def test_generated_config_is_honoured_by_a_private_codex(self):
         """On private app-servers the generated MCP server connects with only its declared env, and plain argv and
         shell_environment_policy.set bring harness env to shell commands, also across a bridge resume; fragile because

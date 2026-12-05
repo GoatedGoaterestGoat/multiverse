@@ -31,6 +31,7 @@ from native_safety import require_checked_codex, isolated_home
 from native_processes import PrivateDaemonGroups
 from test_multiverse import TerminalBase, until
 from isolation import isolate
+from live import live
 
 
 class RecoveryProtocolTest(unittest.TestCase):
@@ -467,7 +468,7 @@ class RecoveryWorkerTest(unittest.TestCase):
             command.assert_called_once_with('respawn-pane', '-t', '%1', '-c', str(self.root), 'runner')
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class RecoveryLiveTest(TerminalBase):
     def setUp(self):
         super().setUp()

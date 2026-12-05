@@ -178,8 +178,8 @@ class LegacyAttachmentTest(TerminalBase):
                 if route == 'waitpid-lock':
                     recipe = self.root / 'harnesses/fake/harness.json'
                     write(recipe, {**read(recipe), 'session': 'assigned'})
-                def wrapper(backend, name, workdir, argv):
-                    return create(backend, name, workdir, [sys.executable, str(script), argv[-1], route])
+                def wrapper(backend, name, workdir, argv):  # [python, runner.py, LAUNCH, options...]
+                    return create(backend, name, workdir, [sys.executable, str(script), argv[2], route])
                 with patch.object(Tmux, 'create', wrapper):
                     launched = lifecycle.start(self.root, route, '', 'fake', socket_path=self.socket)
                 directory = self.root / 'state' / 'agents' / launched['id']
@@ -213,8 +213,8 @@ class LegacyAttachmentTest(TerminalBase):
         legacy = self.work / 'legacy-runner.py'
         legacy.write_text(LEGACY_RUNNER)
         original = Tmux.create
-        def create(backend, name, workdir, argv):
-            return original(backend, name, workdir, [sys.executable, str(legacy), argv[-1]])
+        def create(backend, name, workdir, argv):  # [python, runner.py, LAUNCH, options...]
+            return original(backend, name, workdir, [sys.executable, str(legacy), argv[2]])
         with patch.object(Tmux, 'create', create):
             result, directory = self.spawn()
         until(lambda: read(directory / 'runtime.json').get('runner_pid'))

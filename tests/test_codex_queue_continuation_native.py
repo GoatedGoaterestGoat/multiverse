@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import threading
 import time
-import unittest
 from uuid import uuid4
 from unittest.mock import patch
 
@@ -23,11 +22,12 @@ from multiverse.tools import deliver, send
 from multiverse.universe import agents
 from multiverse.universe.mailbox import inbox
 from test_multiverse import TerminalBase, until
+from live import live
 
 install()
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class NativeQueueContinuationTest(TerminalBase):
     def test_native_interrupt_pauses_across_resume_until_new_input_then_drains_fifo(self):
         """Native interrupt pause must survive attachment resume and restart FIFO exactly once for typed or mv2 input; queue-state races otherwise lose or reorder accepted messages silently."""

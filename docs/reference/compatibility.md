@@ -34,14 +34,14 @@ retained for 0.163.0, 0.164.0, 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0,
 When checking a new Codex release, also regenerate the adapter's bundled model
 catalog from that release's source and review changes to the rollout format.
 
-Codex `ask` and one-shot runs support **0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0 and 0.174.0**. They require a separate release check; leave them unavailable on releases that have not passed it. In a private process, home and workspace, capture empty tool inventories with the trimmed same-model catalog and explicit feature settings, and verify that MCP, hooks, plugins and new instruction discovery stay off. Check copied same-model history and encrypted reasoning, validate the `auth.json` and `auth.lock` link targets without reading or logging credential contents, and prove cleanup after success, timeout, cancellation and startup failure. Regenerate the private catalogue with `scripts/gen_codex_run_models.py SOURCE --version VERSION` and run `test_codex_run_native` alongside the replay, ask and cleanup tests. This checks the recipe's tool declarations without adding a per-request gate.
+Codex `ask` and one-shot runs support **0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0 and 0.174.0**. They require a separate release check; leave them unavailable on releases that have not passed it. In a private process, home and workspace, capture empty tool inventories with the trimmed same-model catalog and explicit feature settings, and verify that MCP, hooks, plugins and new instruction discovery stay off. Check copied same-model history and encrypted reasoning, validate the `auth.json` and `auth.lock` link targets without reading or logging credential contents, and prove cleanup after success, timeout, cancellation and startup failure. Regenerate the private catalogue with `scripts/gen_codex_run_models.py SOURCE --version VERSION` and run `tests/run.py --live test_codex_run_native` alongside the replay, ask and cleanup tests. This checks the recipe's tool declarations without adding a per-request gate.
 
 Following in-terminal Codex `/new`, `/clear` and `/resume` requires **matching CLI
 and daemon releases on 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0 or 0.174.0**. This has its own version gate: expanding startup-screen or
 `/btw` support does not enable navigation. Before qualifying another release,
 recheck the explicit request shapes and correlated replies, unchanged workspace
 and grants, idle and empty-queue refusal, callback identity, lineage and original
-receipt targets. Run `test_codex_navigation_native` in a private home with a
+receipt targets. Run `tests/run.py --live test_codex_navigation_native` in a private home with a
 private daemon and local provider, alongside the relay and lineage tests. Include
 `/clear`'s early view reset, the resume picker with concurrent input, and history
 loading failure after RPC success. The [selection boundary](../design/session-lineage.md#codex-conversation-switches)

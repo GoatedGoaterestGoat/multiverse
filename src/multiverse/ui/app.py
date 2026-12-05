@@ -26,6 +26,7 @@ from textual.widgets import DataTable, Footer, Input, OptionList, Static, TextAr
 from textual.css.query import NoMatches
 from textual.worker import WorkerFailed
 
+from .. import store
 from ..display import clean, launch_refusal, model_label, phase_label, summary_label, weakened_limit_lines
 from ..plugins import loader
 from . import columns, theme
@@ -50,6 +51,10 @@ CHANGE_CHECK = 0.25  # seconds between checks of the agents' record stamps; a ch
 # Seconds a change-triggered listing waits after the last listing ended, so busy agents can't keep one running
 # back to back. In a working universe a record changes about once a second.
 CHANGE_GAP = 0.1
+INSPECT_DELAY = 0.12  # seconds after the selection settles before an open inspector shows the new agent
+def inspect_delay():
+    """INSPECT_DELAY, or 0.01 under the test suite's shorter waits (store.fast_test_timings)."""
+    return 0.01 if store.fast_test_timings() else INSPECT_DELAY
 
 
 # How long the refresh timer waits for the dashboard's first usage read, which parses every Claude transcript
@@ -901,7 +906,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
         """Retarget an already open inspector after the selection settles."""
         if self.ready():
             self.cancel_inspector_timer()
-            self.inspector_timer = self.set_timer(0.12, lambda: self.open_inspector(key))
+            self.inspector_timer = self.set_timer(inspect_delay(), lambda: self.open_inspector(key))
 
     def open_inspector(self, key):
         self.inspector_timer = None

@@ -3,10 +3,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import threading
-import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -16,12 +14,13 @@ from multiverse.store import read, write
 from multiverse.universe.mailbox import inbox
 from multiverse.tools import send
 from test_multiverse import TerminalBase, until
+from live import live
 
 # Another agent's sender, as mv2 names one: a name alone, with no agent behind it, reads as the person's.
 REVIEWER = {'name': 'reviewer', 'agent_id': str(uuid4())}
 
 
-@unittest.skipUnless(shutil.which('pi') and shutil.which('tmux'), 'Pi and tmux required')
+@live('pi', 'tmux')
 class PiWakePromptTest(TerminalBase):
     def test_plain_pi_resume_submits_literal_prompt_and_stays_interactive(self):
         """A woken real Pi resumes the same session interactively with the prompt as a user turn, and a bridged wake
@@ -74,7 +73,7 @@ class PiWakePromptTest(TerminalBase):
         self.assertEqual(lifecycle.listing(self.root)[0]['live'], 'alive')
 
 
-@unittest.skipUnless(shutil.which('claude') and shutil.which('tmux'), 'Claude and tmux required')
+@live('claude', 'tmux')
 class ClaudeWakePromptTest(TerminalBase):
     def test_plain_claude_resume_submits_prompt_and_stays_interactive(self):
         """A real Claude resumed with -- prompt against a local provider gets past startup dialogs, submits the prompt

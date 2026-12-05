@@ -208,6 +208,38 @@ class RunnerTest(unittest.TestCase):
                 if not names:  # as discovery itself counts them
                     self.assertEqual(self.discovered().stderr.splitlines()[-1], "FAILED (errors=1, skipped=1)")
 
+    def test_live_tests_run_only_with_live_and_where_their_program_is(self):
+        """A live test, which starts a real Codex, Claude or Pi, runs only with --live, never because of an inherited
+        variable, and only where its program is installed; otherwise every run loads the machine with real harnesses,
+        or a broken switch skips them for good, and a skipped test looks the same either way."""
+        self.module("recording", RECORDING)
+        self.module("test_harnesses", """
+            from live import live
+            from recording import Recorded
+            @live("sh")
+            class Installed(Recorded):
+                def test_installed(self): self.record()
+            class Mixed(Recorded):
+                @live("no-such-harness-program")
+                def test_missing(self): self.record()
+                def test_offline(self): self.record()
+            """)
+        offline, installed = "test_harnesses.Mixed.test_offline", "test_harnesses.Installed.test_installed"
+        for case, args, inherited, ran, reason in (
+                ("by default, even with the variable inherited", (), "1", [offline],
+                 "live test: run with tests/run.py --live"),
+                ("with --live", ("--live",), None, [installed, offline], "no-such-harness-program not installed")):
+            with self.subTest(case), mock.patch.dict(os.environ):
+                os.environ.pop("MV2_LIVE_TESTS", None)
+                if inherited:
+                    os.environ["MV2_LIVE_TESTS"] = inherited
+                self.record.unlink(missing_ok=True)
+                result = self.run_tests("-v", *args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.recorded(), ran)
+                self.assertIn(reason, result.stdout)
+                self.assertEqual(result.stdout.splitlines()[-1], f"OK (skipped={3 - len(ran)})")
+
     def test_a_failure_an_error_or_a_hang_fails_the_run_and_shows_the_tests_own_lines(self):
         """A failing test, an error, an import error or a hang fails the run, and the report shows each failing test's
         own file and line; a run that exits 0, or a report that loses the line (as the runner's own wrapper once made
@@ -325,11 +357,13 @@ class RunnerTest(unittest.TestCase):
         self.assertIn(f"{guarded / 'cache.json'} in test_writes.Writes.test_swallowed", result.stdout)
         self.assertFalse((guarded / "cache.json").exists())
 
-    def test_no_credential_or_other_checkouts_mv2_reaches_a_module_test_or_child_process(self):
+    def test_a_test_and_its_children_get_no_credential_nor_another_mv2_but_short_waits_and_low_priority(self):
         """Before it imports or starts anything, the runner drops every variable that may hold a credential (tokens,
         secrets, keys, passwords, auth sockets, askpass helpers) and points MV2_CLI and MV2_PYTHON at the mv2 under
-        test, not the running agent's; otherwise a failing assertion that prints an environment leaks a token, and a
-        worktree's tests run the live checkout's mv2, and nothing shows either."""
+        test, not the running agent's, and runs every test and child at low priority with short waits; otherwise a
+        failing assertion that prints an environment leaks a token, a worktree's tests run the live checkout's mv2,
+        and a full run slows the person's own work or waits out the real retry and startup windows, and nothing
+        shows any of them."""
         planted = {"FAKE_SERVICE_TOKEN": "planted-token-value", "GITHUB_PERSONAL_ACCESS_TOKEN": "planted-gh-value",
                    "DEPLOY_KEY": "planted-key", "NPM_AUTH": "planted-auth", "MYSQL_PWD": "planted-pwd",
                    "GIT_ASKPASS": "/planted/askpass", "VSCODE_GIT_ASKPASS_MAIN": "/planted/vscode-askpass",
@@ -365,12 +399,25 @@ class RunnerTest(unittest.TestCase):
                     # As written: the same interpreter may be named through "..", as plain unittest from tests/ does.
                     self.assertEqual([os.path.normpath(path) for path in json.loads(mv2.stdout)],
                                      {[own["MV2_CLI"], own["MV2_PYTHON"]]!r})
+                    nice = subprocess.run([sys.executable, "-c",
+                                           "import os; print(os.getpriority(os.PRIO_PROCESS, 0))"],
+                                          capture_output=True, text=True, check=True)
+                    self.assertGreaterEqual(min(os.getpriority(os.PRIO_PROCESS, 0), int(nice.stdout)), 10)
+                    timings = subprocess.run([sys.executable, "-c", "import os; print(os.environ['MV2_TEST_TIMINGS'])"],
+                                             capture_output=True, text=True, check=True)
+                    self.assertEqual([os.environ.get("MV2_TEST_TIMINGS"), timings.stdout.strip()], ["fast", "fast"])
+            class Isolated(unittest.TestCase):
+                def test_short_waits_after_isolate(self):
+                    from isolation import isolate
+                    isolate(self)
+                    self.assertEqual(os.environ.get("MV2_TEST_TIMINGS"), "fast")
             """)
-        result = subprocess.run(self.command("-v", "test_secrets"), env={**os.environ, **planted, **kept, **elsewhere},
-                                text=True,
-                                capture_output=True, timeout=120)
+        environment = {**os.environ, **planted, **kept, **elsewhere}
+        environment.pop("MV2_TEST_TIMINGS", None)  # as an agent's shell has it: the runner chooses
+        result = subprocess.run(self.command("-v", "test_secrets"), env=environment, text=True, capture_output=True,
+                                timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Ran 1 tests", result.stdout)
+        self.assertIn("Ran 2 tests", result.stdout)
         for value in planted.values():
             self.assertNotIn(value, result.stdout + result.stderr)
 
