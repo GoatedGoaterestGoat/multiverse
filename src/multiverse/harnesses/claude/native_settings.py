@@ -127,8 +127,8 @@ PUBLIC = frozenset("""model effortLevel outputStyle language theme verbose tui v
     sandbox.filesystem.allowRead sandbox.filesystem.allowWrite sandbox.filesystem.denyRead sandbox.filesystem.denyWrite
     sandbox.network.allowedDomains sandbox.network.deniedDomains sandbox.network.allowUnixSockets
     sandbox.network.allowAllUnixSockets sandbox.network.allowLocalBinding sandbox.network.strictAllowlist""".split())
-DOMAIN = r'(\*\.)?[\w-]+(\.[\w-]+)*'  # a site's name alone, where no password can hide
-PUBLIC_RULE = re.compile(rf'[\w*-]+|(Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep)\(.*\)|WebFetch\(domain:{DOMAIN}\)')
+# A rule that names a site counts as public, whatever the site: keeping them private isn't mv2's job (user, 2026-12-05).
+PUBLIC_RULE = re.compile(r'[\w*-]+|(Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep)\(.*\)|WebFetch\(domain:[^)]*\)')
 
 
 def may_hold_secret(settings, inside=''):
@@ -138,8 +138,6 @@ def may_hold_secret(settings, inside=''):
             return may_hold_secret(value, f'{name}.')
         if name in ('permissions.allow', 'permissions.ask', 'permissions.deny'):
             return not all(isinstance(rule, str) and PUBLIC_RULE.fullmatch(rule) for rule in value)
-        if name in ('sandbox.network.allowedDomains', 'sandbox.network.deniedDomains'):
-            return not (isinstance(value, list) and all(isinstance(item, str) and re.fullmatch(DOMAIN, item) for item in value))
         return name not in PUBLIC or isinstance(value, dict) or isinstance(value, list) and not all(isinstance(item, str) for item in value)
     return any(secret(inside + key, value) for key, value in settings.items())
 

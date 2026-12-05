@@ -543,11 +543,11 @@ class ClaudeLaunchTest(PluginTestCase):
             *((f'sandbox: {key}', native(sandbox={'enabled': True, key: value}), True) for key, value in (
                 ('excludedCommands', ['x']), ('newKey', True), ('network', {'newKey': 1}), ('filesystem', {'newKey': []}))),
             ('an object where none belongs', native(model={'apiKey': 'x'}), True),
-            *((f'sites: {site}', native(sandbox={'network': {key: [site]}}), private) for key in ('allowedDomains', 'deniedDomains') for site, private in (
-                ('example.com', False), ('*.example.com', False), ('a-b.example.co.uk', False), ('http://user:pass@example.com', True), ('user:pass@example.com', True),
-                ('user@example.com', True), ('https://example.com', True), ('example.com?token=x', True), ('example.com/path', True), ('', True))),
-            ('sites that are not a list', native(sandbox={'network': {'allowedDomains': 'user:pass@example.com'}}), True),
-            *((f'a rule: {text}', rule(text), private) for text, private in (('WebFetch(domain:*.example.com)', False), ('WebFetch(domain:user:pass)', True), ('WebFetch(domain:u@example.com)', True))),
+            # Whatever is in the list of sites, keeping it private isn't mv2's job (the user, 2026-12-05).
+            *((f'sites: {site}', native(sandbox={'network': {key: [site]}}), False) for key in ('allowedDomains', 'deniedDomains') for site in (
+                'example.com', '*.example.com', 'http://user:pass@example.com', 'user@example.com', 'example.com?token=x', 'example.com/path', '')),
+            *((f'a rule: {text}', rule(text), False) for text in ('WebFetch(domain:*.example.com)', 'WebFetch(domain:user:pass)', 'WebFetch(domain:u@example.com)')),
+            ('a site that is not text', native(sandbox={'network': {'allowedDomains': [{'site': 'x'}]}}), True),
             *((f'a list with {label}', native(**{key: value}), True) for key, label, value in (
                 ('availableModels', 'objects', [{'model': 'x', 'apiKey': 'y'}]), ('availableModels', 'a list', [['x']]),
                 ('sandbox', 'an object', {'filesystem': {'allowWrite': [{'path': 'x'}]}}),
