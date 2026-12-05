@@ -9,7 +9,9 @@ start longest first, by the times the last run recorded in .run/test-durations.j
 has not run yet, by tests/durations.json, the baseline committed with the tests; one neither knows counts as long.
 Every process guards the real ~/.multiverse (home_safety) and fails if a test wrote there.
 
-Runs started at once share the machine: a unit starts only when it holds one of the CPU count's slots in
+A run uses half the CPU count's processes unless -j says otherwise, and each unit runs at low priority (nice
+NICE, or the runner's own if lower), which everything its tests start inherits, so the machine stays usable while
+the suite runs. Runs started at once share the machine: a unit starts only when it holds one of the CPU count's slots in
 /tmp/mv2-test-slots-<uid> (a directory only this user may change), so two agents' full runs take turns instead of
 overloading it. Each run writes who it is into the slots it holds, so a run waiting for one says which agents' runs
 hold them. A unit still running after --timeout seconds, or when the run is interrupted (Ctrl-C or SIGTERM),
@@ -51,6 +53,7 @@ SHARD_SECONDS = 20  # a module the record says takes longer is split into shards
 UNKNOWN_SECONDS = 30  # a module the record does not know starts early, unsplit
 TIMEOUT = 1200
 GRACE = 30  # seconds a unit the runner stops gets to finish its test's cleanups before it is killed
+NICE = 10  # each unit's priority, and so of everything its tests start: the person's own work comes first
 PATTERN = "test*.py"  # what unittest discover loads
 OBSERVE_SECONDS = 0.5  # how often a worker records who is in the process groups its tests tracked
 _monotonic = time.monotonic  # the real clock, whatever a test patches into the time module while it runs
@@ -203,6 +206,7 @@ def inventory(start):
 
 
 def worker(start, target, shard, shards, report, verbosity, watch, grace):
+    os.setpriority(os.PRIO_PROCESS, 0, max(NICE, os.getpriority(os.PRIO_PROCESS, 0)))  # never higher than started
     tracked, worker_pid = os.environ.get("MV2_TEST_TRACKED"), os.getpid()
     worker_alive, alive = os.pipe()  # the watchdog reads EOF from `worker_alive` once this process is gone
     if os.fork() == 0:  # before anything starts a thread
@@ -727,8 +731,8 @@ def _main(argv):
     parser = argparse.ArgumentParser(prog="tests/run.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("names", nargs="*", metavar="NAME",
                         help="test modules (test_tui, tests/test_tui.py) or dotted classes and tests; default: all")
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4,
-                        help="units at once (default: the CPU count)")
+    parser.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2),
+                        help="units at once (default: half the CPU count)")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="show each unit's tests as it ends")
     parser.add_argument("--list", action="store_true", help="print the modules a run would run, one a line, and stop")
     parser.add_argument("--durations", type=_count, default=0, metavar="N",

@@ -9,7 +9,7 @@ This page explains how to run mv2's tests, what each kind needs, and which fixtu
 "$MV2_PYTHON" tests/run.py test_refresh test_tui.DashboardTests
 ```
 
-`tests/run.py` runs the same tests as `unittest discover -s tests`. It runs each module, or a shard of a slow one, in its own process, as many at once as the machine has CPUs. The whole suite takes about four minutes on an 8-core Mac, and two and a half in the Linux container. It splits slow modules by the times this checkout's runs recorded in `.run/test-durations.json`, or, for a module this checkout hasn't run yet, by `tests/durations.json`, the baseline committed with the tests, so a fresh worktree or CI checkout splits them too. When the suite's shape changes a lot, refresh the baseline from a full run: copy `.run/test-durations.json` over `tests/durations.json`. It finds the modules as discovery does, through package directories such as `tests/qa/`, and `--list` prints them. Name modules, packages (`qa`), classes or tests for a focused run, add `-v` to see each test, and `--durations N` to list the run's N slowest tests (setUp and cleanups included), which `scripts/linux-tests.sh` passes on too.
+`tests/run.py` runs the same tests as `unittest discover -s tests`. It runs each module, or a shard of a slow one, in its own process, by default half as many at once as the machine has CPUs, each at low priority (`nice 10`), which everything a test starts inherits, so the machine stays usable while it runs. The one full run before a push passes `-j` with the CPU count. With `-j` at the CPU count, the whole suite takes about four minutes on an 8-core Mac, and two and a half in the Linux container. It splits slow modules by the times this checkout's runs recorded in `.run/test-durations.json`, or, for a module this checkout hasn't run yet, by `tests/durations.json`, the baseline committed with the tests, so a fresh worktree or CI checkout splits them too. When the suite's shape changes a lot, refresh the baseline from a full run: copy `.run/test-durations.json` over `tests/durations.json`. It finds the modules as discovery does, through package directories such as `tests/qa/`, and `--list` prints them. Name modules, packages (`qa`), classes or tests for a focused run, add `-v` to see each test, and `--durations N` to list the run's N slowest tests (setUp and cleanups included), which `scripts/linux-tests.sh` passes on too.
 
 - **Concurrent runs share the machine.** Runs started at the same time take turns for its CPU slots instead of overloading it. A waiting run says which runs hold the slots, and again every 30 seconds while it waits: each run's agent, or `not an agent`, with its PID and directory, as in `Waiting for a slot: held by plugins (4 slots, pid 85884, /tmp/…)`. Ask that agent rather than stopping its run.
 - **Stopping is clean.** A unit past `--timeout` (20 minutes), or a run stopped with Ctrl-C or SIGTERM, fails the running test and still runs its cleanups: the stop interrupts setUp or the test itself, never a tearDown or cleanup already running. A unit still running 30 seconds after the stop is killed. If the runner itself dies, each unit's watchdog process stops the unit the same way, with the same 30 seconds. Either way, what the unit's tests named with `track` (below) is ended afterwards. Never stop a run by pattern-killing processes.
@@ -21,6 +21,17 @@ This page explains how to run mv2's tests, what each kind needs, and which fixtu
 - **Pin `PYTHONPATH` in a worktree.** `uv sync` installs mv2 into `.venv` in editable mode, pointing at the checkout that created it. Run `PYTHONPATH="$(git rev-parse --show-toplevel)/src" "$MV2_PYTHON" tests/run.py` so the tests, and the runners and helpers they start, import your worktree's code.
 
 The live Codex and Pi modules depend on the installed versions and on timing. They can fail on a machine for reasons unrelated to your change. Before blaming a change, run the same module on `main` in another worktree and compare.
+
+### On a shared machine
+
+Many agents share one machine with the person, so every run takes from everyone's work.
+
+- **Run the modules your change touches,** by name. The whole suite runs once before a push, by the lead; don't run it unless asked.
+- **For a deliberate break,** run only the test that should fail, by its full name, once per break.
+- **For a flake,** rerun that one module at most five times. Add CPU load only when the lead asks; load you start must end by itself within ten minutes.
+- **As an owner or a reviewer,** rerun only the tests the change touches, and rely on the implementer's logged results for the rest.
+- **Use the Linux container** only for Linux-specific changes, with module names.
+- **Check the load before a run** (`uptime`). Above half the CPU count, wait.
 
 ## Run them on Linux
 
@@ -38,7 +49,7 @@ scripts/linux-tests.sh --commit HEAD --python 3.11      # a commit, as committed
 
 Run it:
 - before landing a change to anything that differs on Linux: reading `/proc`, boot IDs, `sys.platform` branches, process identity, or the runner's process tracking;
-- once for the whole suite before a branch is pushed, next to the full `tests/run.py` run on macOS.
+- once for the whole suite before a branch is pushed, next to the full `tests/run.py` run on macOS, with `-j` at the container's CPU count.
 
 It can't run native Claude, Codex or Pi: none is installed there, so their live tests skip, as on CI. `test_pi_bridge` skips too, without Node. On a Mac, Docker runs aarch64 Linux, while CI runs x86-64.
 
@@ -96,7 +107,7 @@ Live native tests use local scripted providers and isolated homes. They need no 
 
 `.github/workflows/tests.yml` runs on Ubuntu 24.04 with tmux 3.4 and Node 22. Codex, Claude and Pi aren't installed there, so their live tests skip.
 
-- **suite** runs `tests/run.py` on Python 3.11, the oldest version mv2 supports, on 3.13 and on 3.14, for pull requests, for pushes to `main` and `ci/*` branches, and on demand from the Actions tab. Each takes about five minutes. The nightly run doesn't repeat it: the push to `main` already ran it for the same commit.
+- **suite** runs `tests/run.py -j "$(nproc)"`, on every core, on Python 3.11, the oldest version mv2 supports, on 3.13 and on 3.14, for pull requests, for pushes to `main` and `ci/*` branches, and on demand from the Actions tab. Each takes about five minutes. The nightly run doesn't repeat it: the push to `main` already ran it for the same commit.
 - **each module alone** runs nightly when `main` has changed since the last nightly run, and on demand from the Actions tab: every module `tests/run.py --list` prints, by itself with plain `unittest`, each in its own process with its own tmux and run folders, as many at once as the runner has cores. A module can pass beside the others and fail alone, when nothing else imports or sets up what it relies on. It takes about six minutes.
 
 The plugin submodules are private and aren't fetched, so CI runs mv2's own tests only: not the GOAT and remote-control plugins' own tests, and not a submodule pin bump. Run `tests/run.py test_plugin_checkouts` locally, with the submodules checked out, before bumping a pin.

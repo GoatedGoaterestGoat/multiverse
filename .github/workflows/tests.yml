@@ -42,7 +42,8 @@ jobs:
       - name: Install mv2
         run: uv sync --frozen --python ${{ matrix.python }}
       - name: Run the tests
-        run: .venv/bin/python tests/run.py -v  # -v: each test by name, skipped ones with their reason
+        # -j: every core, as the runner does nothing else; -v: each test by name, skipped ones with their reason
+        run: .venv/bin/python tests/run.py -j "$(nproc)" -v
 
   changed:
     # A nightly tests main only when it has moved since the last nightly; the same commit again proves nothing new.
