@@ -208,6 +208,38 @@ class RunnerTest(unittest.TestCase):
                 if not names:  # as discovery itself counts them
                     self.assertEqual(self.discovered().stderr.splitlines()[-1], "FAILED (errors=1, skipped=1)")
 
+    def test_live_tests_run_only_with_live_and_where_their_program_is(self):
+        """A live test, which starts a real Codex, Claude or Pi, runs only with --live, never because of an inherited
+        variable, and only where its program is installed; otherwise every run loads the machine with real harnesses,
+        or a broken switch skips them for good, and a skipped test looks the same either way."""
+        self.module("recording", RECORDING)
+        self.module("test_harnesses", """
+            from live import live
+            from recording import Recorded
+            @live("sh")
+            class Installed(Recorded):
+                def test_installed(self): self.record()
+            class Mixed(Recorded):
+                @live("no-such-harness-program")
+                def test_missing(self): self.record()
+                def test_offline(self): self.record()
+            """)
+        offline, installed = "test_harnesses.Mixed.test_offline", "test_harnesses.Installed.test_installed"
+        for case, args, inherited, ran, reason in (
+                ("by default, even with the variable inherited", (), "1", [offline],
+                 "live test: run with tests/run.py --live"),
+                ("with --live", ("--live",), None, [installed, offline], "no-such-harness-program not installed")):
+            with self.subTest(case), mock.patch.dict(os.environ):
+                os.environ.pop("MV2_LIVE_TESTS", None)
+                if inherited:
+                    os.environ["MV2_LIVE_TESTS"] = inherited
+                self.record.unlink(missing_ok=True)
+                result = self.run_tests("-v", *args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.recorded(), ran)
+                self.assertIn(reason, result.stdout)
+                self.assertEqual(result.stdout.splitlines()[-1], f"OK (skipped={3 - len(ran)})")
+
     def test_a_failure_an_error_or_a_hang_fails_the_run_and_shows_the_tests_own_lines(self):
         """A failing test, an error, an import error or a hang fails the run, and the report shows each failing test's
         own file and line; a run that exits 0, or a report that loses the line (as the runner's own wrapper once made
