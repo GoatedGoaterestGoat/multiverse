@@ -1831,7 +1831,10 @@ planner's accepted offers, never the display record. A plugin is proved when:
 - it adds something, reports no problem, and no part of it was left out
 - every key of its settings is in the one `--settings`, and every entry of its lists
 - each of its folders is passed by mv2 and holds a Claude plugin. Claude runs only
-  the first of two plugins with one name, so the second isn't proved
+  the first of two plugins with one name, so the second isn't proved. The launch's
+  checks refuse such a pair before that, for any enabled plugin, also two folders of one
+  plugin, and a folder with the name of mv2's own mod (`plugin_checks`); the proof reads the finished command, so it
+  looks again
 - each of its variables has its value, and the settings' `env` doesn't change it
 - Claude's own settings files don't switch it off. A user, project or local file can:
   `disableAllHooks` stops its hooks and `enabledPlugins` its folder (run on 2.1.334).

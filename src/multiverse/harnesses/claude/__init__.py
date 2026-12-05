@@ -1770,6 +1770,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             connection_lost=problem if not found.chosen else None, connection_fixes=fixes,
             connection_off='; '.join(found.chosen) or None if policy != 'plain' else f'{definition}: settings.inbox_bridge is false',
             version=claude_version(executable) if policy != 'plain' else known_version(executable),
+            mod=MOD if bridge else None,  # mv2's own mod, whose name in Claude a plugin's folder may not have
             candidate=self._merged(own_settings(context, bridge, stand_in=True), found, definition),
             prove=self._prove(context.check, context.environment, workspace), model=context.model or found.model,
             environment={**context.environment, **self.environment, **provider_of(settings)})

@@ -15,12 +15,24 @@ def _few(found):
     return names[:3] + ([f'and {len(names) - 3} more'] if len(names) > 3 else [])
 
 
+def _shared(name, directory, other):
+    """Why a plugin's Claude folder can't be in a launch beside another with its name: Claude runs only one of them.
+    `other` has it already: mv2's mod (None), another plugin (its name) or another folder of this plugin (a Path)."""
+    beside = ("mv2's own mod" if other is None else f'its folder {other}' if isinstance(other, Path)
+              else f"plugin {other}'s")
+    how = 'Rename it' if other is None else 'Rename one'
+    rest = ', or turn one of them off' if isinstance(other, str) else ''
+    return (f'its Claude folder {directory} has the name {name} in Claude, as {beside} does, and Claude runs only one '
+            f"of them. {how} (the name in its .claude-plugin/plugin.json, or its folder's when it has none){rest}")
+
+
 class LaunchChecks(plugins.LaunchChecks):
     """What a plugin may add to a Claude launch. One per prepared mode."""
     additive = native_settings.PLUGIN_LISTS
 
     def __init__(self, *, reserved, policy, definition, where, candidate, prove, environment, model, unreadable=lambda: None,
-                 connection_lost=None, connection_fixes=(), connection_off=None, version=None):
+                 connection_lost=None, connection_fixes=(), connection_off=None, version=None,
+                 mod=None):
         self.unreadable, self.connection_lost, self.version = unreadable, connection_lost, version
         self.connection_fixes = tuple(connection_fixes)
         self.connection_off = connection_off  # what the person turned it off with
@@ -29,6 +41,8 @@ class LaunchChecks(plugins.LaunchChecks):
         self.environment, self.model = environment, model
         self.where, self.candidate, self.prove = where, candidate, prove
         self.seen, self.unchecked = {}, {}  # offers by name; why Claude could not check some (None: the person's)
+        # The plugin each name in Claude belongs to, so far: None for mv2's mod, which a connected launch passes first.
+        self.names = {proof._plugin_name(Path(mod)): None} if mod else {}
 
     def connected_version(self):
         return self.version
@@ -44,6 +58,12 @@ class LaunchChecks(plugins.LaunchChecks):
                 raise plugins.Omit(f'its Claude folder {directory} is missing, or is not a folder')
             if proof._plugin_name(directory) is None:
                 raise plugins.Omit(f'{directory / ".claude-plugin/plugin.json"} cannot be read, or names no plugin')
+        names = {}  # check() sees each plugin once, so a name taken already is another's, or the mod's
+        for directory in map(Path, offer.claude_plugin_dirs):
+            name = proof._plugin_name(directory)
+            if name in names or name in self.names:
+                raise plugins.Omit(_shared(name, directory, names[name] if name in names else self.names[name]))
+            names[name] = directory
         for reason in native_settings.no_connection(settings, where):
             raise plugins.Omit(reason)
         for key in native_settings.SWITCHES:
@@ -63,6 +83,7 @@ class LaunchChecks(plugins.LaunchChecks):
             if policy and policy['supplied'] and (found := native_settings.opening(settings, policy)):
                 raise plugins.Omit(f'it may open the sandbox set here ({", ".join(_few(found))}). mv2 accepts beside a sandbox only what is '
                                    'known to keep it closed')
+        self.names.update(dict.fromkeys(names, offer.name))  # only an accepted offer's names count against later ones
         return offer
 
     def _with(self, offer):

@@ -65,8 +65,11 @@ def _missing(offer, settings, environment, running, off, named=()):
     if any(_differs(content, offer.claude_settings) for content in off.get('managed', ())):
         return 'the managed settings change one of its settings'
     names = {_plugin_name(Path(directory)) for directory in offer.claude_plugin_dirs}
+    # The launch's checks refuse such plugins already; the proof reads the finished command, so it looks again.
     if shared := sorted({other for name, other in named if name in names - {None} and other != offer.name}):
-        return f'it shares its name in Claude with {" and ".join(shared)}, which may run only one. Rename one, or ' + ' and '.join('mv2 plugins disable ' + n for n in shared)
+        commands = ' and '.join(f'mv2 plugins disable {name}' for name in shared)
+        return (f'it shares its name in Claude with {" and ".join(shared)}, which may run only one. '
+                f'Rename one, or {commands}')
     for key, value in off.get('plugins', {}).items():
         if value is False and key.partition('@')[0] in names:
             return f"enabledPlugins in {by.get(('plugins', key))} turns off {key}. Remove it there"
