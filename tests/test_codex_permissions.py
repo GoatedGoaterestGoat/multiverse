@@ -23,12 +23,13 @@ from native_safety import require_checked_codex, isolated_home
 from native_cli import forbidden_python, mv2_launcher
 from native_processes import PrivateDaemonGroups
 from test_multiverse import TerminalBase, until
+from live import live
 
 # Another agent's sender, as mv2 names one: a name alone, with no agent behind it, reads as the person's.
 REVIEWER = {'name': 'reviewer', 'agent_id': str(uuid4())}
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class CodexPermissionTest(TerminalBase):
     def test_plain_full_access_survives_repeated_explicit_bridge_resume(self):
         """On live Codex one thread keeps full access across plain spawn, plain wake, bridge wake and two bridge

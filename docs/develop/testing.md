@@ -20,7 +20,7 @@ This page explains how to run mv2's tests, what each kind needs, and which fixtu
 - **Use `$MV2_PYTHON`**, the checkout's `.venv/bin/python` (`scripts/dev-env.sh` sets it). System Python lacks Textual, and the environment has no pytest.
 - **Pin `PYTHONPATH` in a worktree.** `uv sync` installs mv2 into `.venv` in editable mode, pointing at the checkout that created it. Run `PYTHONPATH="$(git rev-parse --show-toplevel)/src" "$MV2_PYTHON" tests/run.py` so the tests, and the runners and helpers they start, import your worktree's code.
 
-The live Codex and Pi modules depend on the installed versions and on timing. They can fail on a machine for reasons unrelated to your change. Before blaming a change, run the same module on `main` in another worktree and compare.
+The live tests start a real Codex, Claude or Pi session. They are slow and check nothing new unless that program or its adapter changed, so they run only with `--live` (`MV2_LIVE_TESTS=1` for plain `unittest`): run `tests/run.py --live` with their modules on each version check of the program, and when a change touches its adapter, the launch code or delivery. They depend on the installed versions and on timing, and can fail on a machine for reasons unrelated to your change. Before blaming a change, run the same module on `main` in another worktree and compare. One test runs the real `claude` in every run where it is installed: `test_claude_bridge`'s check that the bundled Claude plugins pass `claude plugin validate` and `claude plugin test`. It starts no session, and it is the only check before live agents fail to register.
 
 ### On a shared machine
 
@@ -81,6 +81,7 @@ def test_runs_at_once_share_the_machines_slots(self):
 | `run.py`, `tracking.py`, `test_run.py`, `durations.json` | The parallel runner, and what it records to end after a unit (not test modules); the runner's tests; the module times a fresh checkout plans by |
 | `isolation.py`, `home_safety.py`, `credentials.py` | Each test's own HOME and environment, the guard on the real `~/.multiverse`, `~/.claude`, `~/.claude.json` and `~/.codex`, and which variables count as credentials (not test modules) |
 | `native_safety.py` | The Codex daemon guard (not a test module) |
+| `live.py` | `live(...)`, which skips a test that starts a real Codex, Claude or Pi unless the run passes `--live` and the program is installed (not a test module) |
 | `native_processes.py` | Ends the processes of a private Codex server before its test removes the home (not a test module) |
 | `native_cli.py` | An `mv2` launcher pinned to this checkout's source and interpreter, and a `python3` that fails if called, for native callback fixtures (not a test module) |
 | `fixtures/` | Data recorded from the real thing: Codex screens, labelled upstream renderer snapshots and private native rollouts from the [checked releases](../reference/compatibility.md), Claude 2.1.314 screens, Claude session files and `/proc` lines, a delivery ledger written by main@52b9df4, and runtime records from older writers |
@@ -90,14 +91,14 @@ The Claude mod and typeahead keep their TypeScript tests next to them, in `src/m
 
 ## What needs what
 
-Most modules need only Python, with no tmux, sockets or model. The rest skip when a tool is missing.
+Most modules need only Python, with no tmux, sockets or model. The rest skip when a tool is missing, and the live tests also skip unless the run passes `--live`.
 
 | Needs | Modules | Without it |
 | --- | --- | --- |
 | tmux | Tests on `TerminalBase`: terminal tests in `test_multiverse`, `test_harnesses`, `test_kill`, `test_auto_exit`, `test_attach_return`, `test_attachment_teardown`, `test_launch_diagnostics`, `test_launch_display_followups`, `test_launch_notices`, `test_launch_registration`, `test_native_service`, `test_resume_placeholders`, `test_spawn_socket`, `test_tmux_statusline`, `test_claude_boundary`, `test_claude_resume`, `test_codex_auto`, `qa.test_lifecycle_spec`; the shared live group in `test_runtime_authority`; also `test_helper_stdin` and one test in `test_run` | Skipped |
-| `codex`, and tmux for most | `test_codex_daemon`, `test_codex_permissions`, `test_codex_timing`, `test_codex_refusal_native`, `test_codex_shared_identity`, `test_codex_side_native`, `test_codex_queue_continuation_native`, the native tests in `test_codex_plugins`, and the live part of `test_codex_recovery` | Skipped |
-| `pi` and tmux | `test_pi_timing`, Pi tests in `test_multiverse` and `test_wake_prompt` | Skipped |
-| `claude` | The mod and typeahead plugin tests in `test_claude_bridge`; with tmux, the Claude test in `test_wake_prompt` | Skipped |
+| `codex` and `--live`, and tmux for most | `test_codex_daemon`, `test_codex_permissions`, `test_codex_timing`, `test_codex_refusal_native`, `test_codex_plain_permissions_native`, `test_codex_shared_identity`, `test_codex_side_native`, `test_codex_queue_continuation_native`, the native test in `test_codex_run_native`, the private-Codex test in `test_codex_plugins`, and the live classes in `test_codex_navigation_native` and `test_codex_recovery` | Skipped |
+| `pi`, tmux and `--live` | `test_pi_timing`, the Pi tests in `test_multiverse` and `test_wake_prompt` | Skipped |
+| `claude` | The mod and typeahead plugin tests in `test_claude_bridge` (in every run); with tmux and `--live`, the Claude test in `test_wake_prompt` | Skipped |
 | Node 22+ | `test_pi_bridge` | Skipped |
 | Unix sockets | Terminal and native tests | A sandbox that blocks Unix sockets must allow them |
 

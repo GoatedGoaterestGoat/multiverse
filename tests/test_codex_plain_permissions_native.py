@@ -3,10 +3,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import threading
-import unittest
 from unittest.mock import patch
 
 from multiverse.harnesses.codex.plugins import CHECKED_VERSION, version_text
@@ -19,9 +17,10 @@ from native_cli import mv2_launcher
 from native_processes import PrivateDaemonGroups
 from native_safety import isolated_home
 from test_multiverse import TerminalBase, until
+from live import live
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class NativePlainPermissionsTest(TerminalBase):
     def test_native_policy_keeps_writable_agent_roots_and_retries_only_readonly(self):
         """Native permissions and inline rendering can silently defeat an outside agent root or its one-shot retry; real tool writes must survive spawn and resume."""

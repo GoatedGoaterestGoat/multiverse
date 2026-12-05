@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import time
 import unittest
 from unittest.mock import patch
@@ -14,9 +13,10 @@ from multiverse.tools import send
 from multiverse.universe.mailbox import append_message, inbox
 from multiverse.store import read, write
 from test_multiverse import TerminalBase, until
+from live import live
 
 
-@unittest.skipUnless(shutil.which('pi') and shutil.which('tmux'), 'Pi and tmux required')
+@live('pi', 'tmux')
 class PiTimingTest(TerminalBase):
     def test_steering_arrives_after_tool_before_followup_without_aborting(self):
         """In a real Pi with an offline provider a steer lands at the next tool boundary and a follow-up after the turn,

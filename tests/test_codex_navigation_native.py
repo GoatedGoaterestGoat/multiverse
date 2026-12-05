@@ -35,6 +35,7 @@ from multiverse.universe import agents, sessions
 from multiverse.universe.mailbox import inbox
 from test_multiverse import TerminalBase, until
 from test_message_delivery import DeliveryFixture
+from live import live
 
 install()
 
@@ -377,7 +378,7 @@ class PrivateWire:
             raise AssertionError(f'Private wire cleanup failed: {self.error}')
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class NativeNavigationTest(TerminalBase):
     def test_native_new_clear_and_owned_resume_follow_exact_conversation(self):
         """Real navigation can succeed while records, callbacks or queued receipts silently stay on the old thread; fake frames cannot prove the checked TUI's selection sequence."""

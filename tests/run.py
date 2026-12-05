@@ -7,7 +7,8 @@
 A module runs through its own load_tests, as discovery runs it; a shard runs every Nth of its tests. Modules
 start longest first, by the times the last run recorded in .run/test-durations.json, or for a module this checkout
 has not run yet, by tests/durations.json, the baseline committed with the tests; one neither knows counts as long.
-Every process guards the real ~/.multiverse (home_safety) and fails if a test wrote there.
+Every process guards the real ~/.multiverse (home_safety) and fails if a test wrote there. Live tests, which
+start a real Codex, Claude or Pi session (tests/live.py), run only with --live.
 
 A run uses half the CPU count's processes unless -j says otherwise, and each unit runs at low priority (nice
 NICE, or the runner's own if lower), which everything its tests start inherits, so the machine stays usable while
@@ -735,6 +736,8 @@ def _main(argv):
                         help="units at once (default: half the CPU count)")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="show each unit's tests as it ends")
     parser.add_argument("--list", action="store_true", help="print the modules a run would run, one a line, and stop")
+    parser.add_argument("--live", action="store_true",
+                        help="also run the live tests, which start a real Codex, Claude or Pi session where installed")
     parser.add_argument("--durations", type=_count, default=0, metavar="N",
                         help="after the run, list its N slowest tests, setUp and cleanups included")
     parser.add_argument("--timeout", type=float, default=TIMEOUT,
@@ -744,6 +747,10 @@ def _main(argv):
     parser.add_argument("--budget", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--grace", type=float, default=GRACE, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.live:  # the live tests read it as they load (tests/live.py); only --live turns them on
+        os.environ["MV2_LIVE_TESTS"] = "1"
+    else:
+        os.environ.pop("MV2_LIVE_TESTS", None)
     if args.list:
         run = Run(args.start_directory, 1, args.timeout, False, args.slots_directory, args.budget, args.grace)
         print("\n".join(run.targets(args.names)))
