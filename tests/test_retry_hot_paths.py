@@ -1,5 +1,6 @@
 """Hot-path shortcuts must save waits without lending an optimistic read to authority."""
 from contextlib import contextmanager
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +16,10 @@ from test_network_records import missing_once
 
 
 class RetryHotPathsTest(BaseTest):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, MV2_TEST_TIMINGS='real'))  # these tests check the retry windows
+        super().setUp()
+
     @contextmanager
     def clock(self):
         elapsed, sleeps = [0.0], []

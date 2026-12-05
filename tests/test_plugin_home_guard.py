@@ -90,7 +90,8 @@ class InheritedIdentityTest(unittest.TestCase):
         tests/isolation.py uses: MV2_*, CODEX_*, CLAUDE_CODE_* and Claude's and tmux's own), only its own run
         folder and this mv2's Python; fragile because a test run from a Codex agent's shell kept MV2_IDENTITY_MODE
         and CODEX_THREAD_ID, so the API refused universe.spawn there (qa-plugins API116-PLUGIN-FIXTURE-1), and any
-        marker kept makes the test act as that agent without anything showing."""
+        marker kept makes the test act as that agent without anything showing. MV2_TEST_TIMINGS alone is kept as the
+        run set it, or plugin tests and what they start would wait mv2's full retries."""
         class Probe(PluginTestCase):
             def test_nothing(self):
                 pass
@@ -99,16 +100,21 @@ class InheritedIdentityTest(unittest.TestCase):
                    "CODEX_SANDBOX": "seatbelt", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
                    "CLAUDE_PID": "1", "ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
                    "AGY_ACCOUNT": "a", "TMUX": "/tmp/tmux-1/default,1,0", "TMUX_PANE": "%1"}
-        with mock.patch.dict(os.environ, planted):
-            probe = Probe("test_nothing")
-            probe.setUp()
-            try:
-                seen = {name: os.environ.get(name) for name in planted}
-                python = os.environ.get("MV2_PYTHON")
-            finally:
-                probe.doCleanups()
-        self.assertEqual({name: value for name, value in seen.items() if value is not None}, {})
-        self.assertEqual(python, sys.executable)  # what a launch from this mv2 would give a callback
+        for timings in (None, "fast"):
+            with self.subTest(timings=timings), mock.patch.dict(os.environ, planted):
+                os.environ.pop("MV2_TEST_TIMINGS", None)
+                if timings:
+                    os.environ["MV2_TEST_TIMINGS"] = timings
+                probe = Probe("test_nothing")
+                probe.setUp()
+                try:
+                    seen = {name: os.environ.get(name) for name in planted}
+                    python, kept = os.environ.get("MV2_PYTHON"), os.environ.get("MV2_TEST_TIMINGS")
+                finally:
+                    probe.doCleanups()
+                self.assertEqual({name: value for name, value in seen.items() if value is not None}, {})
+                self.assertEqual(python, sys.executable)  # what a launch from this mv2 would give a callback
+                self.assertEqual(kept, timings)  # as the run set it, and nothing when it didn't
 
 
 class GuardTest(StandInHome):

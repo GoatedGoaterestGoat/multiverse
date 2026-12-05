@@ -702,6 +702,10 @@ def main(argv=None):
     # MV2_RUN_DIR only once the home guard has recorded the real one (worker). The folder is in the temporary folder
     # unless a native socket's path would pass the system's limit there.
     os.environ.pop("MV2_TMUX_SOCKET", None)
+    # Missing-record retries without their sleeps and a 0.2 s runner startup check (store.fast_test_timings), in
+    # every test and what it starts, unless the run asked for the real ones; tests of those windows set real.
+    if os.environ.get("MV2_TEST_TIMINGS") != "real":
+        os.environ["MV2_TEST_TIMINGS"] = "fast"
     private = tempfile.mkdtemp(prefix="mv2-run-")
     if not _native_sockets_fit(private):
         os.rmdir(private)

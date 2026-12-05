@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from multiverse.universe.agents import update_runtime, mutate_runtime, bind_session, runtime, stage_before_boundary
-from multiverse.store import exists_replaced, lock, now, read, retry_missing, write
+from multiverse.store import exists_replaced, fast_test_timings, lock, now, read, retry_missing, write
 from multiverse.runtime.listen_proof import pid_namespace
 from multiverse.runtime.process import process_started
 
@@ -22,6 +22,10 @@ from multiverse.runtime.process import process_started
 STARTUP_SECONDS = 2
 OUTPUT_LINES = 40
 OUTPUT_BYTES = 8192
+
+
+def _startup_seconds():
+    return .2 if fast_test_timings() else STARTUP_SECONDS
 
 
 def _read_record(path):
@@ -548,7 +552,7 @@ def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_i
                 and facts.get('state') in ('starting', 'running') and not facts.get('ending_at')
                 and (not facts.get('startup_checked') or pending)
                 and observed in (None, 'pending', 'unsupported')
-                and elapsed <= (STARTUP_WINDOW_SECONDS if pending else STARTUP_SECONDS)
+                and elapsed <= (STARTUP_WINDOW_SECONDS if pending else _startup_seconds())
                 and not facts.get('startup_retry') and not facts.get('native_refusal')
                 and facts.get('startup_delivery') != 'ready'
                 and (diagnosing or facts.get('startup_delivery') != 'waiting')
@@ -620,7 +624,7 @@ def wait_startup_candidate(directory, launch_id, process, child_at, *, check_sto
             return False
         if bridge_ready and facts.get('native_bridge'):
             return process.poll() is None
-        if elapsed >= STARTUP_SECONDS:
+        if elapsed >= _startup_seconds():
             pending = (facts.get('native_startup_observation') or {}).get('state') == 'pending'
             if not pending or facts.get('native_refusal') or elapsed >= STARTUP_WINDOW_SECONDS:
                 return process.poll() is None
@@ -1055,10 +1059,11 @@ def main():
             recovery_monitor = RecoveryMonitor(agent_dir, launch.name, Path(env['MV2_UNIVERSE']))
             roles['recovery monitor'] = attachments.Role(launch, 'recovery monitor', started=runner_started)
             recovery_monitor.start()
+        startup_seconds = _startup_seconds()
         try:
             if survived_startup:
-                raise subprocess.TimeoutExpired(request['argv'], STARTUP_SECONDS)
-            code = wait_child(STARTUP_SECONDS)
+                raise subprocess.TimeoutExpired(request['argv'], startup_seconds)
+            code = wait_child(startup_seconds)
         except subprocess.TimeoutExpired:
             startup_checked = True
             native_refusal = runtime(agent_dir).get('native_refusal')
@@ -1192,4 +1197,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ['--cleanup-wrapper']:
         cleanup_wrapper(Path(sys.argv[2]))
     else:
+        # An existing tmux server may have inherited a different choice.
+        if sys.argv[2:] == ['--fast-test-timings']:
+            os.environ['MV2_TEST_TIMINGS'] = 'fast'
+        else:
+            os.environ.pop('MV2_TEST_TIMINGS', None)
         sys.exit(main())

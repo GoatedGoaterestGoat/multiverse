@@ -62,6 +62,9 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
         """A native launch failure keeps its terminal output as the reason by exit code, signal, timing and kill, for
         list, inspect and doctor; fragile because the output is captured through tmux after the pane died, and a
         break shows only when a real failure has no reason."""
+        # The real startup check: its stand-ins must fail during startup, and with interpreter startup they can
+        # take more than the fast check's 0.2 s. The real check ends as soon as they exit.
+        self.enterContext(patch.dict(os.environ, {'MV2_TEST_TIMINGS': 'real'}))
         # This checks exit evidence, not startup speed. Leave scheduling room under suite load;
         # the release file still guarantees that the later exits happen only after readiness.
         readiness_timeout = 25
@@ -194,6 +197,9 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
         reason, never replays an uncertain prompt, turns queued bridge messages into failed ones, and deliver
         --check exits non-zero while it waits; a break goes unnoticed because messages sit in submitting or
         pending forever (qa-claude e75b3b1)."""
+        # The real startup check: its stand-ins must fail during startup, and with interpreter startup they can
+        # take more than the fast check's 0.2 s. The real check ends as soon as they exit.
+        self.enterContext(patch.dict(os.environ, {'MV2_TEST_TIMINGS': 'real'}))
         self.failing_claude('fake-claude')
         with self.subTest(wake='uncertain'):
             first = lifecycle.start(self.root, 'wake-error', harness='claude', socket_path=self.socket,

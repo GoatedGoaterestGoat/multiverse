@@ -54,6 +54,11 @@ MISSING_BUDGET = .05
 MISSING_DELAY = .005
 
 
+def fast_test_timings():
+    """Whether the test caller requested shorter waits for its own processes."""
+    return os.environ.get('MV2_TEST_TIMINGS') == 'fast'
+
+
 _observed_absence = ContextVar('observed_absence', default=frozenset())
 
 
@@ -94,7 +99,8 @@ def retry_missing(operation, *, deadline=None, path=None, observed=False):
             remaining = retry_deadline - time.monotonic()
             if attempt + 1 == MISSING_ATTEMPTS or remaining <= 0:
                 raise
-            time.sleep(min(MISSING_DELAY, remaining))
+            if not fast_test_timings():
+                time.sleep(min(MISSING_DELAY, remaining))
 
 
 def _missing_parent(path):
@@ -132,7 +138,8 @@ def missing_records(paths, *, observed=False, follow_symlinks=True):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(MISSING_DELAY, remaining))
+        if not fast_test_timings():
+            time.sleep(min(MISSING_DELAY, remaining))
         pending = missing(pending)
         if not pending:
             break

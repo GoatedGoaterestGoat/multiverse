@@ -156,6 +156,7 @@ class NetworkEdgeRecordsTest(BaseTest):
 
     def test_render_absence_delay_does_not_grow_with_plugin_item_count(self):
         """Unpublished optional files must share one wait or every new plugin item slows every status refresh."""
+        self.enterContext(patch.dict(os.environ, MV2_TEST_TIMINGS='real'))  # it measures the retry window
         (self.root / 'statusline.json').unlink(missing_ok=True)
         for count in (0, 1, 32):
             with self.subTest(plugins=count):

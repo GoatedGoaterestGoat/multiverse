@@ -66,6 +66,25 @@ class RegistrationTest(BaseTest):
                 self.assertEqual(popen.call_count, int(not stopping))
                 self.assertIs(read(facts).get('child_start_claimed'), not stopping)
 
+    def test_runner_uses_the_selected_startup_wait(self):
+        """An explicit production-timing test, and every person's mv2 (unset), still gets the full startup window."""
+        for mode, seconds in (('fast', .2), ('real', 2), (None, 2)):
+            with self.subTest(mode=mode):
+                self.fresh()
+                write(self.launch / 'request.json', self.request)
+                child = Mock(pid=os.getpid())
+                child.poll.return_value = child.wait.return_value = 0
+                with patch.dict(os.environ), \
+                        patch.object(registration, 'wait_for_release'), \
+                        patch.object(runner.sys, 'argv', ['runner', str(self.launch)]), \
+                        patch.object(runner, 'process_started', return_value=None), \
+                        patch.object(runner.subprocess, 'Popen', return_value=child):
+                    os.environ.pop('MV2_TEST_TIMINGS', None)
+                    if mode:
+                        os.environ['MV2_TEST_TIMINGS'] = mode
+                    self.assertEqual(runner.main(), 0)
+                child.wait.assert_called_once_with(timeout=seconds)
+
     def test_stop_during_registration_never_starts_the_child(self):
         """A cooperative stop must leave pending registration promptly, including a ready marker arriving with the signal, without starting a child."""
         for signum in (signal.SIGHUP, signal.SIGTERM):
