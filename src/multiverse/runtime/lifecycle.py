@@ -1133,6 +1133,13 @@ def _prepare_command(adapter, session, context):
         command = effects.call(adapter, 'resume', session, context)
     else:
         command = effects.call(adapter, 'spawn', context)
+    if command.private_flag is not None and (command.fallback is not None or command.startup_retry is not None):
+        raise LaunchRefused('The harness adapter uses private_flag with a fallback or startup retry. Use a standalone command.')
+    fallback = command.fallback
+    while fallback is not None:
+        if fallback.private_flag is not None:
+            raise LaunchRefused('The harness adapter uses private_flag on a fallback. Use a standalone command.')
+        fallback = fallback.fallback
     return launch_config.select_command(adapter, command, queue_wake=context.check.operation == 'queue-wake')
 
 
