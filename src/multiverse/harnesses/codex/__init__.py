@@ -9,7 +9,7 @@ from collections.abc import Mapping
 
 from ..types import (SessionHandle, Message, Executor, Capability, CommandSpec, NativeResult,
                      StartupRetrySpec, RpcSpec, SharedServiceSpec, RpcProxySpec, NativeEndpoint, ServiceIdentity, AttachmentSpec)
-from .launch import launch_settings, tui_arguments, plain_arguments
+from .launch import launch_settings, tui_arguments, plain_arguments, name_session
 from .protocol import (check_connection, send_message, get_delivery, stop_session, recovery_check,
                        RECOVERY_MAX_REQUESTS, continue_queued, CONTINUATION_MAX_REQUESTS)
 from ..types import BridgeUnavailable, LaunchRefused
@@ -519,7 +519,7 @@ class CodexAdapter(ConfiguredAdapter):
                                 'turn_task_digest': task_digest(context.values.get('task')),
                                 'navigation_home': storage['CODEX_HOME'],
                                 'native_id': context.values.get('session_id') if context.mode == 'resume' else None},
-                               binds_session=True),
+                               binds_session=True, post_bind_notice=True),
                            shared_service=SharedServiceSpec(
                                (self.spec['spawn'][0], 'app-server', 'daemon', 'start'), 'socketPath', ('cliVersion', 'appServerVersion'),
                                storage,
@@ -562,6 +562,26 @@ class CodexAdapter(ConfiguredAdapter):
             return NativeResult('unavailable', 'Bind the exact native session ID before stopping shared-server work')
         return executor.rpc(RpcSpec(session.endpoint.address, partial(stop_session, session), max_requests=140))
 
+    def _rename_capability(self, session):
+        relay = session.native_relay or {}
+        if (not self._uses_bridge(session) or session.state != 'running' or not session.launch_id
+                or not session.native_id or not session.endpoint or session.endpoint.transport != 'unix-websocket'
+                or relay.get('state') != 'ready'):
+            return Capability('unavailable', 'Live Codex renaming requires a running, bound bridge.')
+        if relay.get('post_bind_done') is not True:
+            return Capability('unavailable', 'The Codex launch has no confirmed initial naming result.')
+        return Capability('supported', mechanism='thread/name/set')
+
+    def rename_session(self, session: SessionHandle, name: str, executor: Executor) -> NativeResult:
+        support = self._rename_capability(session)
+        if support.state != 'supported':
+            return NativeResult('unavailable', support.reason)
+        try:
+            return executor.rpc(RpcSpec(session.endpoint.address, partial(name_session, session.native_id, name),
+                                        max_requests=2), timeout=3)
+        except (OSError, RuntimeError, ValueError) as error:
+            return NativeResult('error', str(error))
+
     def capabilities(self, session: SessionHandle, executor: Executor | None = None) -> dict[str, Capability]:
         result = super().capabilities(session, executor)
         from .prompts import supported
@@ -592,6 +612,7 @@ class CodexAdapter(ConfiguredAdapter):
         result['session_name'] = (Capability('supported', mechanism='thread/name/set')
             if self._uses_bridge(session) else Capability(
                 'unavailable', 'Codex CLI has no name flag. ' + reason))
+        result['rename'] = self._rename_capability(session)
         available = (session.state == 'running' and session.native_id and session.endpoint
                      and session.endpoint.transport == 'unix-websocket')
         support = Capability('unavailable', 'No running Codex app-server session. ' + reason, required=True)

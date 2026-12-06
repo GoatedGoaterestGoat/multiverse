@@ -1130,9 +1130,11 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                                f"Failed record preserved. {recovery}.") from error
     if wait:
         with agent_policy.handoff_attempt(root, agent_dir, launch_id, enabled=successor):
-            result = wait_ready(root, agent_dir, launch_id, adapter, wait_timeout)
+            result = wait_ready(root, agent_dir, launch_id, adapter, wait_timeout, wait_for_notices=True)
         if handoff:
             result = agent_policy.handoff_result(root, agent_dir, launch_id, handoff, result)
+    elif screen and resume and command.rpc_proxy and command.rpc_proxy.post_bind_notice:
+        result = screen_wait(root, agent_dir, launch_id, POST_BIND_NOTICE_WAIT_SECONDS, wait_for_post_bind=True)
     elif screen and native.adapter_hook(adapter, 'launch_prompt') is not None:
         result = screen_wait(root, agent_dir, launch_id)
     else:
@@ -1750,6 +1752,12 @@ def _record_ready(agent_dir, launch_id, properties):
 
 
 SCREEN_WAIT_SECONDS = 10
+POST_BIND_NOTICE_WAIT_SECONDS = 5
+
+
+def _naming_pending(result):
+    return {**result, 'notices': [*result.get('notices', []),
+        'Native session naming is still pending. Check mv2 inspect for the result.']}
 
 
 def _ended(facts, live):
@@ -1764,9 +1772,10 @@ def _ended(facts, live):
     return None
 
 
-def screen_wait(root, agent_dir, launch_id, timeout=SCREEN_WAIT_SECONDS):
+def screen_wait(root, agent_dir, launch_id, timeout=SCREEN_WAIT_SECONDS, *, wait_for_post_bind=False):
     """A launch's result once its screen shows the harness started or a prompt the person must answer first, or its
-    plugin has reported, within `timeout` seconds. Readiness stays `--wait`'s: this only says what the screen shows.
+    plugin has reported, within `timeout` seconds. An adapter with a post-bind notice can use this budget to
+    collect the notice before printing the launch result. Readiness stays `--wait`'s.
 
     Each pass checks the pane read-only (never tmux recovery) within the time left, at most CHECK_SECONDS a check: a
     pane gone or dead ends it as a launch that didn't start, and a prompt counts only from a record read after a check
@@ -1787,7 +1796,15 @@ def screen_wait(root, agent_dir, launch_id, timeout=SCREEN_WAIT_SECONDS):
             return {**result, 'ok': False, 'ready': False, 'error': error}
         if facts.get('startup_prompt') and not facts.get('native_bridge') and live == 'alive':
             return {**result, 'startup_prompt': facts['startup_prompt']}
-        if facts.get('startup_screen') == 'started' or facts.get('native_bridge') or time.monotonic() >= polling:
+        started = facts.get('startup_screen') == 'started' or facts.get('native_bridge')
+        if wait_for_post_bind and (facts.get('native_mode') or {}).get('mode') != 'plain':
+            relay = facts.get('native_relay') or {}
+            bound = relay.get('state') == 'ready'
+            if bound and relay.get('post_bind_pending') is not True:
+                return result
+            if time.monotonic() >= polling:
+                return _naming_pending(result) if bound else result
+        elif wait_for_post_bind or started or time.monotonic() >= polling:
             return result
         time.sleep(min(.1, max(0, polling - time.monotonic())))
 
@@ -1847,7 +1864,7 @@ def _read_only_snapshot(socket, facts, seconds):
 
 
 def wait_ready(root, agent_dir, launch_id, adapter, timeout, *, include_delivery=True, settle_on_timeout=True,
-               stop_at_prompt=True):
+               stop_at_prompt=True, wait_for_notices=False):
     """Observe one launch without holding the lock needed by native binding."""
     request = retry_missing(lambda: read(agent_dir / 'launches' / launch_id / 'request.json'))
     deadline = time.monotonic() + timeout
@@ -1890,6 +1907,12 @@ def wait_ready(root, agent_dir, launch_id, adapter, timeout, *, include_delivery
                       and (facts.get('attachment') or {}).get('readiness') == 'process')
         ready_facts = {**facts, 'native_startup_observation': None} if unverified else facts
         if launch_ready(adapter, result, ready_facts, agent_dir, request, live, include_delivery=include_delivery):
+            if wait_for_notices and (facts.get('native_relay') or {}).get('post_bind_pending') is True:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(.05, remaining))
+                    continue
+                result = _naming_pending(result)
             if screen_expired and launch_ready(adapter, result, facts, agent_dir, request, live):
                 try:
                     from ..plugins import events

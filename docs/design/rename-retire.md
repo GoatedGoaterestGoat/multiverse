@@ -162,8 +162,11 @@ supports:
 - **Codex**: the bridge already calls `thread/name/set` at spawn, resume and
   wake. A live rename calls it once more, for the exact thread, through the
   recorded service, inside core's launch and navigation fence. A plain or
-  unreachable launch takes the name at its next bind. No keys are typed into the
-  pane, no old conversation is opened and no service is started just to rename.
+  unreachable launch takes the name at its next bind. If naming at bind fails,
+  the launch output and Inspect show a warning. Resume waits briefly for that
+  result and points to Inspect if it is still pending. The saved name still
+  applies to mv2. No keys are typed into the pane, no old conversation is opened and no
+  service is started just to rename.
 - **agy**: its local service's `UpdateConversation` sets the conversation's
   title, live, through the address and token mv2 already saves for the launch.
   agy has no name flag, so spawn, resume and a rename while stopped are synced

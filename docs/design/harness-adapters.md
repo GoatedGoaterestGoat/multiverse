@@ -492,9 +492,13 @@ when idle, or once its current turn ends. The adapter waits 3 s for the mod's re
 of the run: ran is `ok`, refused or failed gives its reason, and none yet is
 `unknown`. It removes a record it read; one written after that, which nobody reads,
 the mod removes when the session ends (the frame marks the run `transient`). One a
-crash leaves goes with the mod's usual pruning of its records. A launch whose mod runs no commands for mv2 renames at its next resume. Codex bridge calls `thread/name/set` after validating and
-binding the launch reply; plain Codex has no CLI naming flag. Legacy manifests
-remain unchanged and report naming unverified. Capabilities describe adapter
+crash leaves goes with the mod's usual pruning of its records. A launch whose mod runs no commands for mv2 renames at its next resume.
+Codex bridge calls `thread/name/set` after validating and
+binding the launch reply. Its separate `rename` capability uses the same
+method on the running, bound bridge's exact thread once the launch's initial
+naming request has settled. When live naming is unavailable, the next bridged
+launch uses the saved name. Plain Codex has no CLI naming flag.
+Legacy manifests report naming unverified. Capabilities describe adapter
 support, not confirmation of an individual launch's display name. Support may
 depend on configuration and a registered, running native session. Discovery returns supported/unavailable/error plus a reason.
 

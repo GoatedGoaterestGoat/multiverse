@@ -150,11 +150,13 @@ class RpcProxySpec:
 
     binds_session promises incoming() returns an ID only after validating the
     exact native binding, workspace and effective requested permissions.
+    post_bind_notice lets a CLI resume briefly collect a naming notice.
     """
     socket_path: str
     upstream_path: str
     settings: Mapping[str, Any]
     binds_session: bool = False
+    post_bind_notice: bool = False
 
 
 @dataclass(frozen=True)
