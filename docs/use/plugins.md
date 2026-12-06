@@ -285,7 +285,7 @@ A broken plugin loses only its own part of mv2:
 - Its inspector line shows `unavailable`.
 - Its command fails with `mv2: plugin NAME: …`. An error the command gives on purpose (a `ValueError`, `OSError`, `KeyError` or `RuntimeError`) prints `mv2: MESSAGE`, as a built-in command's does.
 
-**If an agent should have the plugin, it doesn't start.** A plugin that is on is expected to be there, so mv2 refuses the launch. The message names each such plugin, what is wrong, and what to do: fix it, or run `mv2 plugins disable NAME`. A message that would have woken the agent is kept. The agents that don't start are those of the harnesses the plugin is for. That covers a plugin that:
+**If an agent should have the plugin, it doesn't start.** A plugin that is on is expected to be there, so mv2 refuses the launch. The message names each such plugin, what is wrong, and what to do: fix it, or run `mv2 plugins disable NAME`. A message that would have woken the agent is kept. The agents that don't start are those of the harnesses the plugin is for, and every agent, custom ones too, when it adds startup text, which every agent gets. That covers a plugin that:
 
 - isn't installed, isn't trusted, or changed since you trusted it
 - fails to load, or is still loading (try again)
@@ -297,7 +297,7 @@ A broken plugin loses only its own part of mv2:
 
 **The agent starts without the plugin** when the plugin isn't for that harness or version, when you turned the live connection off, when a plugin that is on only by default misses the connection or can't be checked against the harness's version, and when a plugin works with the access you gave it but that isn't enough for launches. If finding the plugins fails in some other way, agents start without them, with a warning. With `MV2_PLUGINS=off`, they start without plugins.
 
-`mv2 inspect` and the inspector say which plugins stayed out and why, also a plugin you turned on that adds only to other harnesses. Spawn, resume and a send that wakes the agent also say it, in `notices` with `--json`, for a plugin you turned on that is for another version of the harness (whether or not the connection is off), that misses the connection you turned off, or that you gave too little access, and for one that is on only by default when the harness's version can't be read. With `MV2_PLUGINS=off`, all of them say only that no plugin is in the launch, for Claude, Codex, Pi and Antigravity CLI agents. Plugins add no settings, variables or folders to a custom harness, only status-line items and capabilities, so nothing is said there.
+`mv2 inspect` and the inspector say which plugins stayed out and why, also a plugin you turned on that adds only to other harnesses. Spawn, resume and a send that wakes the agent also say it, in `notices` with `--json`, for a plugin you turned on that is for another version of the harness (whether or not the connection is off), that misses the connection you turned off, or that you gave too little access, and for one that is on only by default when the harness's version can't be read. With `MV2_PLUGINS=off`, all of them say only that no plugin is in the launch. A custom harness gets no settings, variables or folders from plugins, only status-line items and startup text, so there it is said only when a plugin that is on adds one of them.
 
 | Where | What you see |
 | --- | --- |

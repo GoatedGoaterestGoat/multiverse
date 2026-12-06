@@ -465,6 +465,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
     try:
         from ..plugins import harness as plugin_harness
         plugin_harness.check_switches(root)  # before anything of a launch is loaded or prepared, for every harness
+        plugin_harness.check_startup(root)  # a plugin whose startup text every agent takes, for every harness too
         adapter = harnesses.load(root, harness)
     except LaunchRefused as error:
         if not resume and task:

@@ -412,6 +412,34 @@ def check_switches(root):
         raise BrokenPlugins(why)
 
 
+def check_startup(root):
+    """Refuse a launch in universe `root` when an enabled plugin that adds startup text to every agent (bootstrap)
+    can't be used: the user's decision of 2026-12-06, for every harness, custom ones too, since startup text goes to
+    all. Each load is waited for in full first. Nothing under MV2_PLUGINS=off. Raises BrokenPlugins."""
+    if root is None or loader.safe_mode():
+        return
+    adds = [entry for entry in loader.entries(root) if entry.on and _adds_startup(entry)]
+    if not adds:
+        return  # no plugin's startup text to miss: nothing loaded for it
+    try:
+        loaded = {found.name for found in loader.active(root, patient=True)}
+    except Exception:
+        return  # finding the plugins failed: the launch's plan says so, as for every launch
+    plan = LaunchPlan()
+    for name, found in _unusable(root, None, loaded, startup=True).items():
+        if found is not None:
+            plan.broken[name] = f"it adds startup text to every agent, and {found[1]}"
+    refuse_broken(plan, root)
+
+
+def _adds_startup(entry):
+    """Whether this plugin adds startup text to every agent: told by the manifest a person trusted, so an edit can't
+    take it out, or else its own; with neither, counted, unless mv2 knows the plugin."""
+    from . import KNOWN
+    manifest = entry.as_trusted[0] if entry.as_trusted else entry.manifest
+    return "bootstrap" in manifest.extends if manifest is not None else entry.name not in KNOWN
+
+
 def refuse_broken(plan, root, *, also=None):
     """Refuse a launch that an enabled plugin should be in and can't be, naming every one, why, and the way out. `also`:
     another refusal of this launch. Raises BrokenPlugins."""
@@ -508,12 +536,12 @@ def loaded_for_launch(root, family):
         loader.in_launch.reset(token)
 
 
-def _unusable(root, family, taking_part):
+def _unusable(root, family, taking_part, *, startup=False):
     """{name: (version, why) or None} of the plugins on here that cannot take part: not installed, not trusted as they
     are, settings that cannot be used, code that failed to load, or that had not loaded when the launch stopped waiting
-    (`taking_part` names those that had). (version, why) for those that would have added to a `family` launch, None for
-    the rest. One with no code loaded is told by its manifest; one with no manifest counts for every harness, unless
-    mv2 knows which it is for."""
+    (`taking_part` names those that had). (version, why) for those that would have added to a `family` launch, or with
+    `startup`, those that add startup text to every agent; None for the rest. One with no code loaded is told by its
+    manifest; one with no manifest counts for every harness, unless mv2 knows which it is for."""
     from . import KNOWN
     found = {}
     for entry in loader.entries(root):
@@ -521,7 +549,9 @@ def _unusable(root, family, taking_part):
         manifest, problem = entry.as_trusted[0] if entry.as_trusted else entry.manifest, entry.problem or ""
         if not entry.on or entry.state == "safe-mode" or (entry.usable and entry.name in taking_part):
             continue
-        if manifest is None:
+        if startup:
+            contributes = _adds_startup(entry)
+        elif manifest is None:
             contributes = family in KNOWN[entry.name]["families"] if entry.name in KNOWN else True
         elif entry.state == "unusable" and entry.loaded is not None:
             contributes = manifest.harnesses.get(family) or entry.loaded.registrations.launch.get(family)
@@ -540,7 +570,7 @@ def _unusable(root, family, taking_part):
                 f"; run mv2 plugins install {entry.name}" if entry.name in KNOWN else "")
         else:
             why = problem or f"it is {entry.state}"
-        if contributes and manifest is not None and manifest.named and family not in manifest.named and (
+        if contributes and not startup and manifest is not None and manifest.named and family not in manifest.named and (
                 entry.loaded is None):
             api, since = (".".join(map(str, version)) for version in (manifest.api, NAMED_LAUNCHES))
             why = (f"{why.rstrip('.')}. It names only {', '.join(sorted(manifest.named))}, but it is written for plugin "
@@ -1184,12 +1214,15 @@ def capabilities(info, taken):
                 answer = ("error", f"plugin {loaded.name} could not answer", None)
             result[name] = answer
     for entry in loader.entries(info.universe):
-        if (entry.on and entry.state == "unusable" and "capabilities" in entry.manifest.extends
-                and (not entry.manifest.named or info.family in entry.manifest.named)):
-            # One that isn't loaded can't say what its capabilities are called: it answers by its own name.
+        if entry.on and entry.state == "unusable" and "capabilities" in entry.manifest.extends:
+            # One that isn't loaded can't say what its capabilities are called: it answers by its own name. Its error
+            # is for the harnesses it names; the rest are told it isn't for them, as it would say itself.
+            ours = not entry.manifest.named or info.family in entry.manifest.named
+            answer = (("error", entry.problem.removeprefix(f"{entry.name}: "), None) if ours
+                      else ("unavailable", f"{entry.name} is not for this harness", None))
             for name in entry.loaded.registrations.capabilities if entry.loaded is not None else (entry.name,):
                 if name not in taken:
-                    result.setdefault(name, ("error", entry.problem.removeprefix(f"{entry.name}: "), None))
+                    result.setdefault(name, answer)
     return result
 
 
@@ -1231,9 +1264,14 @@ def item_conflicts(root):
 
 
 def status_items(root):
-    """The runtime.json `plugins` record of a launch whose adapter applies no plugins: its status-line items only."""
-    items = [] if loader.safe_mode() else declared_items(root, loader.active(root))
-    return {"plugins": {}, "status_items": items}
+    """The runtime.json `plugins` record of a launch whose adapter applies no plugins: its status-line items only. Under
+    MV2_PLUGINS=off, its problems say so where a plugin on here would add status items or startup text."""
+    if not loader.safe_mode():
+        return {"plugins": {}, "status_items": declared_items(root, loader.active(root))}
+    adds = root is not None and any(found.on and (found.manifest.statusline or "bootstrap" in found.manifest.extends)
+                                    for found in loader.declared(root) if found.manifest is not None)
+    return {"plugins": {}, "status_items": [],
+            **({"problems": [f"{loader.SAFE_MODE}=off: no plugin is in this launch"]} if adds else {})}
 
 
 def adjust_usage(info, value):

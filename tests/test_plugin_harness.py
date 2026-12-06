@@ -734,8 +734,9 @@ class ResolveTest(PluginTestCase):
 
     def test_an_enabled_plugin_that_never_got_to_load_refuses_the_launches_it_may_be_in(self):
         """A plugin that is on but not installed, edited since it was trusted, not trusted, invalid, too new or broken
-        is in no launch and no code of it runs, so only its manifest says which launches miss it; a break starts an
-        agent without it and nothing says so, or stops agents of a harness it never touches."""
+        is in no launch and no code of it runs, so only its manifest says which launches miss it, and whether it adds
+        startup text to every agent (check_startup, 1.25); a break starts an agent without it and nothing says so, or
+        stops agents of a harness it never touches."""
         launches = {"api": "1.23", "module": "plugin", "extends": ["launch"], "permissions": ["harness.claude"]}
         body = {"plugin.py": "def register(mv): pass\n"}
 
@@ -747,8 +748,8 @@ class ResolveTest(PluginTestCase):
                 plugins.entries(self.root)
             (path / "plugin.py").write_text("def register(mv): print('edited')\n")
 
-        def untrusted():  # as a cloned project brings it
-            self.write_plugin("guard", launches, body, where=self.root / "plugins")
+        def untrusted(manifest=launches):  # as a cloned project brings it
+            self.write_plugin("guard", manifest, body, where=self.root / "plugins")
             config.set_enabled(self.root, "guard", True)
 
         def invalid():
@@ -766,6 +767,10 @@ class ResolveTest(PluginTestCase):
 
         broken, failed = {"plugin.py": "raise RuntimeError('x')\n"}, "it failed to load: RuntimeError: x"
         both = ("claude", "codex")
+        texts = {"module": "plugin", "extends": ["bootstrap"]}
+        # Those whose startup text every agent here would miss: told by the manifest, or not told, so counted.
+        startup = {"not installed, mv2 doesn't know it", "edited, and mv2 has no copy of what was trusted", "invalid",
+                   "broken, adds startup text", "not trusted, adds startup text"}
         for label, make, name, why, families, *more in (
                 ("not installed, mv2 doesn't know it", on_only("guard"), "guard",
                  "it is on here but isn't installed", both),
@@ -787,7 +792,9 @@ class ResolveTest(PluginTestCase):
                 ("broken, names no harness", made({"module": "plugin", "extends": ["launch"]}, broken), "guard",
                  failed, both),
                 ("broken, adds to no launch", made({"module": "plugin", "extends": ["dashboard.action"]}, broken),
-                 "guard", None, ())):
+                 "guard", None, ()),
+                ("broken, adds startup text", made(texts, broken), "guard", failed, ()),
+                ("not trusted, adds startup text", lambda: untrusted(texts), "guard", "run mv2 plugins trust guard", ())):
             more_family, more = more or (None, None)
             with self.subTest(label):
                 make()
@@ -800,6 +807,11 @@ class ResolveTest(PluginTestCase):
                         self.assertIn(why, found[name])
                         self.assertEqual(bool(more) and more in found[name], family == more_family)
                         self.assertEqual("counts it for every one" in found[name], family == more_family)
+                found = wrong(lambda: harness.check_startup(self.root))
+                self.assertEqual(set(found), {name} if label in startup else set(), "startup text")
+                if found and why:
+                    self.assertIn(why, found[name])
+                    self.assertTrue(found[name].startswith("it adds startup text to every agent"), found[name])
                 config.set_enabled(self.root, name, False)
                 for folder in (self.plugins_dir, self.root / "plugins"):
                     trust.forget(folder / "guard")
@@ -1742,16 +1754,39 @@ class ResolveTest(PluginTestCase):
                     for state, said in found.values():
                         self.assertEqual((state, "settings" in said, why in said), ("error", True, True), said)
                     self.assertNotIn("guard", answers(taken={"guard"}))  # core's names stay core's
-        with self.subTest("only for the harnesses it names"):
+        with self.subTest("an error only for the harnesses it names; unavailable for the rest"):
             self.write_plugin("guard", {"module": "plugin", "extends": ["capabilities"], "settings": {"version": 1},
                                         "permissions": ["harness.claude"]}, {"plugin.py": "def register(mv): pass\n"})
-            for family, named in (("claude", True), ("codex", False)):
+            for family, state in (("claude", "error"), ("codex", "unavailable")):
                 loader.reset()
                 other = harness.SessionInfo(self.root, "a", family, family)
-                self.assertEqual("guard" in harness.capabilities(other, ()), named, family)
+                said = harness.capabilities(other, ())["guard"]
+                self.assertEqual(said[0], state, family)
+                self.assertEqual(said[1] == "guard is not for this harness", state == "unavailable", said)
         self.enable("guard", False)
         loader.reset()
         self.assertNotIn("guard", answers())  # off: it answers nothing, as when its settings are fine
+
+    def test_plugins_off_is_said_where_plugins_would_add_to_a_custom_harness(self):
+        """Under MV2_PLUGINS=off a custom harness's launch loses the plugins' status items and startup text, and only
+        its record's problems reach spawn, resume and inspect: a break drops them with no word."""
+        self.write_plugin("lined", {"module": "plugin", "extends": ["statusline"],
+                                    "statusline": {"lined": {"claude": True, "tmux": True}}},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.write_plugin("texter", {"module": "plugin", "extends": ["bootstrap"]},
+                          {"plugin.py": "def register(mv):\n    mv.bootstrap.line('hi')\n"})
+        self.write_plugin("quiet", {"module": "plugin", "extends": ["dashboard.action"]},
+                          {"plugin.py": "def register(mv): pass\n"})
+        note = "MV2_PLUGINS=off: no plugin is in this launch"
+        for on, said in ((("lined",), True), (("texter",), True), (("quiet",), False), ((), False)):
+            with self.subTest(on=on):
+                for name in ("lined", "texter", "quiet"):
+                    self.enable(name, name in on)
+                with mock.patch.dict(os.environ, {"MV2_PLUGINS": "off"}):
+                    record = harness.status_items(self.root)
+                self.assertEqual(record.get("problems", []), [note] if said else [])
+                self.assertEqual(record["status_items"], [])
+                self.assertNotIn("problems", harness.status_items(self.root))  # plugins on: nothing to say
 
     def test_a_launch_says_which_plugins_do_not_fit_the_version(self):
         """A plugin a person turned on that is for another version, and typeahead where the version can't be read, are

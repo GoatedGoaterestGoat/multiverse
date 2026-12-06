@@ -1065,7 +1065,9 @@ class Contribution:          # what it may return
   for a harness, or code that extends `launch`, for the harnesses it names, or
   every one when it names none. From 1.23 `contribute()` refuses a harness the
   manifest doesn't name; a plugin written for an older API may add to any, so it
-  counts for every one. One with no manifest at all counts for every harness. If finding or planning the plugins itself fails, the launch goes on
+  counts for every one. One with no manifest at all counts for every harness. A plugin that adds startup text
+  (bootstrap) counts for every launch, custom harnesses' too, so `check_startup` refuses it in `lifecycle.start`,
+  beside `check_switches`, after waiting for its load in full: the user's decision of 2026-12-06. If finding or planning the plugins itself fails, the launch goes on
   exactly as the adapter made it, with a warning (`error`, and a problem of the
   launch), unless a plugin is already known to be broken or had answered with
   limits that would be lost (`LaunchChecks.protects()`). A plugin that merely does
