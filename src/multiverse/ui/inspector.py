@@ -475,10 +475,49 @@ def versions(state, row):
                      + (' (different)' if mismatch else ''), style=theme.YELLOW if mismatch else theme.SUBTEXT0)
 
 
+def retirement(state, row):
+    """Retired, how long ago and to whom its work went; or whose successor it is. From the listing, which names
+    the successor and the predecessors by their current names."""
+    if row.get("retired"):
+        found = row["retired"] if isinstance(row["retired"], dict) else {}
+        ago = age(found.get("at"))
+        line = "Retired" + (f" {ago} ago." if ago else ".")
+        if successor := successor_name(row):
+            line += f" Its work has been handed over to {clean(successor)}."
+        state.append("\n" + line, style=theme.OVERLAY1)
+    for name in predecessors(row):
+        state.append(f"\nSuccessor of {clean(name)}.", style=theme.SUBTEXT0)
+
+
+def successor_name(row):
+    """A retired agent's successor by its current name (the listing's `successor`, {id, name}), or None."""
+    link = row.get("successor") if row.get("retired") else None
+    return (link.get("name") or link.get("id")) if isinstance(link, dict) else None
+
+
+def predecessors(row):
+    """The names of the agents whose successor this one is: the listing's `succeeds`, [{id, name}]."""
+    return [entry["name"] for entry in row.get("succeeds") or () if isinstance(entry, dict)
+            and isinstance(entry.get("name"), str) and entry["name"]]
+
+
+def retirement_fields(row):
+    """v's RETIRED, SUCCESSOR OF and FORMER NAMES, each empty where it doesn't apply."""
+    found = row.get("retired") if isinstance(row.get("retired"), dict) else None
+    text = ""
+    if row.get("retired"):
+        text = f"Since {clean((found or {}).get('at') or 'an unknown time')}." + (
+            f" Its work has been handed over to {clean(successor_name(row))}." if successor_name(row) else "")
+    former = [entry.get("name") if isinstance(entry, dict) else entry for entry in row.get("renamed_from") or ()
+              if isinstance(entry, (dict, str))]
+    return {"retirement": text, "predecessors": ", ".join(clean(name) for name in predecessors(row)),
+            "former_names": ", ".join(clean(name) for name in former if isinstance(name, str) and name)}
+
+
 # What is wrong comes right after who the agent is: the block is short, and a cut must take the routine lines.
 WRONG_FACTS = (identity, damage, launch_error, launch_refused, weaker_limits, relay_loss, restart_required, paused,
                fallback, plugins_line)
-AGENT_FACTS = (*WRONG_FACTS, progress, focused, context, native_mode, versions)
+AGENT_FACTS = (*WRONG_FACTS, retirement, progress, focused, context, native_mode, versions)
 CUT = " … v shows the rest"
 
 

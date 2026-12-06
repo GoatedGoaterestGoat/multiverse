@@ -378,6 +378,11 @@ class ModelDraft(AgentDraft):
         core keeps a saved effort the model still takes, as `resume --model` does, and says when it drops one."""
         return values.get("effort", "") if "effort" in self.fields else None
 
+    untouched = "its model wasn't changed"  # when its agent leaves the list mid-edit
+
+    def unchanged(self, values):
+        return f"{clean(values['name'])}'s model and effort are unchanged."
+
     def changed(self, values):
         effort = self.effort(values)
         same = values["model"] in (self.saved[0], self.saved_as)  # a saved alias, picked as its listed ID
@@ -400,6 +405,47 @@ class ModelDraft(AgentDraft):
     def describe(self, result):
         notes = [clean(note) for note in (result or {}).get("notices") or ()]
         return " ".join([f"Saved {clean(self.row['name'])}'s model for its next resume.", *notes]), False
+
+    def created_key(self, _result):
+        return self.key
+
+
+class RenameDraft(Draft):
+    """An existing agent's name, edited in its own row (R). Core checks the new name; a refusal keeps the field."""
+    labels = {"name": "New name"}
+    operation, verb, saves = "rename", "Rename agent", "rename"
+    untouched = "it wasn't renamed"  # when its agent leaves the list mid-edit
+
+    def __init__(self, scope, previous_key, row):
+        super().__init__(scope, previous_key, {"name": row["name"]})
+        self.row = row
+
+    @property
+    def key(self):
+        return agent_key(self.row)
+
+    def column_cell(self, _column):
+        return Text("Rename · Enter renames · Esc cancels", style=HINT)
+
+    def add_to(self, snapshot):
+        return snapshot  # its row is the agent's own
+
+    def changed(self, values):
+        return values["name"] != self.row["name"]
+
+    def unchanged(self, values):
+        return f"{clean(values['name'])} keeps its name."
+
+    def problem(self, values, snapshot):
+        return ("name", "Type the new name.") if not values["name"] else None
+
+    def arguments(self, values):
+        return self.scope, self.row["id"], values["name"]
+
+    def describe(self, result):
+        """What mv2 rename says, in one line: the new name, and what became of the harness's own session name."""
+        from ..tools import rename
+        return " ".join(rename.describe(result).split("\n")), False
 
     def created_key(self, _result):
         return self.key

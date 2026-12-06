@@ -97,7 +97,7 @@ mv2 subverse [--template TEMPLATE] [--workspace WORKSPACE] [--json] name
 Read properties and observe matching tmux panes.
 
 ```sh
-mv2 list [--recursive] [--wide] [--columns COLUMNS] [--json]
+mv2 list [--recursive] [--wide] [--columns COLUMNS] [--json] [--retired]
 ```
 
 | Argument | Value | Description | Default |
@@ -106,6 +106,7 @@ mv2 list [--recursive] [--wide] [--columns COLUMNS] [--json]
 | `--wide` |  | Show full summaries and errors |  |
 | `--columns` | `COLUMNS` | Show these columns, comma-separated, in this order: name, status, phase, summary, harness, model, universe, id. One column prints one value per line and nothing else. With --json, name fields of each entry instead, such as id,name,live,status; usage is read only for usage, tokens, usage_detail, observed_model_name |  |
 | `--json` |  |  |  |
+| `--retired` |  | Show retired agents too; they are left out otherwise |  |
 
 ## catalog
 

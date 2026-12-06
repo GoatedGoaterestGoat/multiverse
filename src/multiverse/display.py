@@ -126,6 +126,10 @@ def _target(value):
     return name, bool(value.get("gone"))
 
 
+def _retired(value):
+    return isinstance(value, dict) and value.get("kind") == "agent" and value.get("retired") is True
+
+
 def blocked_label(value):
     """What a blocked agent waits on: `lifecycle`, `qa-claude in qa`, `user`, `self`.
 
@@ -137,10 +141,11 @@ def blocked_label(value):
 
 def summary_parts(row):
     """What a blocked agent waits on, where the row carries it (`Waiting for user`, `Waiting for ada (gone)` for
-    one the listing can no longer find), else None; and its summary on one line."""
+    one the listing can no longer find, `(retired)` for a retired one), else None; and its summary on one line."""
     summary = " ".join(str(row.get("summary") or "").split())
     name, gone = _target(row.get("blocked_on")) if row.get("phase") == "blocked" else (None, False)
-    return (f"Waiting for {name}" + (" (gone)" if gone else "") if name else None), summary
+    mark = " (gone)" if gone else " (retired)" if _retired(row.get("blocked_on")) else ""
+    return (f"Waiting for {name}" + mark if name else None), summary
 
 
 def summary_label(row):

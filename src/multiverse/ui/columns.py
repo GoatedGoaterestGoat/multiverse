@@ -83,8 +83,8 @@ class NameColumn(Column):
     name is its whole ID, and a clipped cell would hide the only sign that it needs attention. `extra` adds marks
     of the dashboard's own, such as one for the row being moved."""
     def render(self, row, width=None, extra=()):
-        color = row["accent"]
         group = row["kind"] == "group"
+        color = theme.OVERLAY1 if not group and row.get("retired") else row["accent"]  # a retired agent is dimmed
         label = Text(style=f"bold {color} on {theme.BASE}" if group else color)
         for guide, accent in row["guides"]:
             label.append(guide, style=f"not bold {accent}")

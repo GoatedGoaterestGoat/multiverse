@@ -14,6 +14,7 @@ import threading
 import time
 import weakref
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult, SystemCommand
@@ -34,7 +35,7 @@ from .backend import LocalBackend, usage_identity, usage_key
 from .commands import AgentCommands
 from .editing import TreeEditing
 from .fleet import FleetView
-from .inspector import Inspector, attention, plugin_outcomes
+from .inspector import Inspector, attention, plugin_outcomes, retirement_fields
 from .panels import LocalView
 from .stale import CodeWatch
 from .plugin_service import PluginService, error_text, in_daemon, plugin_of, universe_name
@@ -120,6 +121,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
         Binding("d", "remove", "Delete", show=False), Binding("s", "stop", "Kill", show=False),
         Binding("r", "resume", "Resume", show=False), Binding("P", "plugins", "Plugins", show=False),
         Binding("C", "columns", "Columns", show=False), Binding("e", "set_model", "Model", show=False),
+        Binding("H", "toggle_retired", "Retired", show=False), Binding("R", "rename", "Rename", show=False),
         Binding("f5", "refresh", "Refresh", show=False),
     ]
 
@@ -144,6 +146,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
         self.visible_rows = {}
         self.visible_agents = {}
         self.collapsed = set()
+        self.retired_shown = False  # H; not remembered: retired agents are hidden each time the dashboard opens
         self.scanning = self.operating = self.operating_plugin = False
         self.inspector_timer = None
         self.inspector = None
@@ -206,6 +209,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
 
     def on_resize(self, event):
         self.apply_size(event.size.width, event.size.height)
+        self.call_after_refresh(self.show_totals)  # its counts fit the new width
 
     def set_status(self, message, error=False):
         status = self.query_one("#status", Static)
@@ -365,14 +369,16 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
             return
         totals = self.snapshot["counts"]
         failures = self.plugin_service.error_count() + len((self.host or {}).get("stopped") or ())
-        parts = [(header_counts(totals), None),
-                 (f'{failures} plugin error{"s" if failures != 1 else ""}' if failures else '', None)]
+        parts = [(f'{failures} plugin error{"s" if failures != 1 else ""}' if failures else '', None)]
         if self.host and self.host.get("needed") and not self.host.get("running"):
             parts.append(("host off", theme.PEACH))
         if self.snapshot.get("plugin_trouble"):  # the plugin system itself failed while reading; the agents are unaffected
             parts.append(("plugins unreadable", theme.PEACH))
         if self.code_watch.stale:  # what is running is no longer what is on disk
             parts.append(("mv2 changed: reopen", theme.PEACH))
+        notes = sum(cell_len(text) + 3 for text, _ in parts if text)
+        # the masthead's padding and the brand's ◈ take 3 cells; the notes after the counts keep theirs
+        parts.insert(0, (header_counts(totals, self.retired_shown, room=self.size.width - 3 - notes), None))
         line = Text()
         for text, style in (part for part in parts if part[0]):
             line.append((" · " if line else "") + text)
@@ -789,6 +795,20 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
         yield SystemCommand("Columns", "Choose and order the agent list's columns", self.action_columns)
         yield SystemCommand("Model", "Choose the selected agent's model and effort for its next resume",
                             self.action_set_model)
+        yield SystemCommand("Rename", "Rename the selected agent in its row", self.action_rename)
+        yield SystemCommand("Retired agents", "Show or hide retired agents until the dashboard quits",
+                            self.action_toggle_retired)
+
+    def action_toggle_retired(self):
+        """H: retired agents are listed or not; the choice lasts until the dashboard quits."""
+        if not self.navigable():
+            return
+        self.retired_shown = not self.retired_shown
+        count = ((self.snapshot or {}).get("counts") or {}).get("retired", 0)
+        self.set_status(f"Retired agents {'shown' if self.retired_shown else 'hidden'} ({count} here)."
+                        if count else f"Retired agents {'shown' if self.retired_shown else 'hidden'}: none here.")
+        self.populate_table()
+        self.show_totals()
 
     def plugin_palette(self):
         """[(title, help, callback)] of what plugins add to the command palette, in a stable order.
@@ -870,6 +890,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
         if self.ready() and (row := self.visible_rows.get(self.selected_key)):
             fields = (("summary", "CURRENT WORK"), ("task", "INITIAL PROMPT"), ("phase", "REPORTED PHASE"),
                       ("live", "TERMINAL"), ("status", "HARNESS STATUS"), ("focus_line", "FOCUS"),
+                      ("retirement", "RETIRED"), ("predecessors", "SUCCESSOR OF"), ("former_names", "FORMER NAMES"),
                       ("attention", "NEEDS ATTENTION"), ("launch_refused", "LAUNCH REFUSED"),
                       ("weaker_limits", "WEAKER LIMITS"), ("launch_mode", "LAUNCH MODE"),
                       ("fallback_reason", "FALLBACK"), ("plugin_outcomes", "PLUGINS"),
@@ -882,6 +903,7 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
                    **({"phase": phase_label(row) or "—", "summary": summary_label(row) or "—"} if self.selected else {}),
                    "fallback_reason": (mode or {}).get("fallback_reason") or "",
                    "attention": attention(row) if self.selected else "",
+                   **(retirement_fields(row) if self.selected else {}),
                    "launch_refused": f"{refused['at']}: {refused['reason']}" if refused else "",
                    "weaker_limits": "\n".join(weakened_limit_lines((row.get("runtime") or {}).get("weakened_limits")))
                    if self.selected else "",
@@ -889,7 +911,8 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
                    # the whole outcome of the last answer sent from here, which the inspector may cut short
                    "last_answer": (self.prompt_outcomes.get(row.get("id")) or ("",))[0] if self.selected else ""}
             content = "\n\n".join(f"{label}\n{row.get(key, '—')}" for key, label in fields
-                                    if key not in ("task", "attention", "launch_refused", "weaker_limits",
+                                    if key not in ("task", "attention", "launch_refused", "weaker_limits", "retirement",
+                                                   "predecessors", "former_names",
                                                    "launch_mode", "fallback_reason", "plugin_outcomes", "last_answer")
                                     or row.get(key))
             self.push_screen(Details(row["name"], content))

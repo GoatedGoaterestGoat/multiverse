@@ -364,6 +364,11 @@ class LocalBackend:
         from ..tools import set_model
         return set_model.run(root, agent=reference, model=model, effort=effort)
 
+    def rename(self, root, reference, name):
+        """mv2 rename: the agent's new name, and whether the harness's own session name followed."""
+        from ..tools import rename
+        return rename.run(root, agent=reference, name=name)
+
     def stop(self, root, reference):
         return stop.run(root, agent=reference)
 

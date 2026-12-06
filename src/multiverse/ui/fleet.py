@@ -9,7 +9,7 @@ from textual.widgets import DataTable, Input, Static
 from ..display import clean, phase_label
 from . import theme
 from .columns import COLUMNS, COMPACT_WIDTH, MARKS, MODEL_WIDE, PHASE_WIDE, STATUS_WIDE, PluginColumn, lookup
-from .drafts import HINT, ModelDraft
+from .drafts import HINT, ModelDraft, RenameDraft
 from .tree import group_key, hierarchy
 from .widgets import DraftMenu
 
@@ -24,13 +24,13 @@ class FleetView:
         data = self.snapshot
         if self.draft:
             data = self.draft.add_to(data)
-        projected = hierarchy(data, self.collapsed, search)
-        if (isinstance(self.draft, ModelDraft) and not self.operating
+        projected = hierarchy(data, self.collapsed, search, self.retired_shown)
+        if (isinstance(self.draft, (ModelDraft, RenameDraft)) and not self.operating
                 and all(row["key"] != self.draft.key for row in projected)):
-            # The agent left the list (removed, or moved elsewhere) while its model was being chosen.
-            name, self.draft = clean(self.draft.values["name"]), None
+            # The agent left the list (removed, moved elsewhere, or retired and hidden) while it was being edited.
+            name, untouched, self.draft = clean(self.draft.row["name"]), self.draft.untouched, None
             self.set_class(False, "drafting")
-            self.set_status(f"{name} is no longer listed here, so its model wasn't changed.", error=True)
+            self.set_status(f"{name} is no longer listed here, so {untouched}.", error=True)
         for row in projected:
             if self.draft and row["key"] == self.draft.key:
                 row["kind"] = "draft"
@@ -132,7 +132,7 @@ class FleetView:
             return COLUMNS["name"].render(row)
         if field == "name":
             label = COLUMNS["name"].render(row)[:sum(len(guide) for guide, _color in row["guides"])]
-            label.append("+ ", style=theme.TEAL)
+            label.append("  " if isinstance(self.draft, RenameDraft) else "+ ", style=theme.TEAL)
             label.append_text(self.draft.cell("name"))
             return label
         return self.draft.column_cell(field)

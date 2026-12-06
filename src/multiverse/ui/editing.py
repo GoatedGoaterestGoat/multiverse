@@ -4,7 +4,7 @@ from pathlib import Path
 from textual.widgets import DataTable, Input
 
 from ..display import clean
-from .drafts import AgentDraft, ModelDraft, SubverseDraft
+from .drafts import AgentDraft, ModelDraft, RenameDraft, SubverseDraft
 from .screens import Form
 from .tree import agent_key, group_key
 
@@ -38,6 +38,14 @@ class TreeEditing:
         running = " · its session keeps its model until it's stopped and resumed" if row.get("live") == "alive" else ""
         self.start_draft(ModelDraft(Path(row["universe"]), self.selected_key, row),
                          f"Model for {clean(row['name'])} · Tab field · Enter save · Esc cancel{running}")
+
+    def action_rename(self):
+        """R: the selected agent's name, edited in its row."""
+        if not self.ready() or not self.selected or self.damaged_selection():
+            return
+        row = dict(self.selected)
+        self.start_draft(RenameDraft(Path(row["universe"]), self.selected_key, row),
+                         f"Rename {clean(row['name'])} · Enter rename · Esc cancel")
 
     @staticmethod
     def unused(base, names):
@@ -102,7 +110,7 @@ class TreeEditing:
             return
         if hasattr(draft, "changed") and not draft.changed(values):
             self.cancel_draft()
-            self.set_status(f"{clean(values['name'])}'s model and effort are unchanged.")
+            self.set_status(draft.unchanged(values))
             return
         self.submit_operation(draft.verb, getattr(self.backend, draft.operation), *draft.arguments(values),
                               after=self.created, describe=draft.describe, starts=values["name"])

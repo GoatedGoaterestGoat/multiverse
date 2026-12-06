@@ -1,6 +1,8 @@
 """The dashboard's rows: a snapshot projected to folder rows, their keys and counts."""
 from pathlib import Path
 
+from rich.cells import cell_len
+
 from .. import display
 from ..display import clean
 from ..universe import focus
@@ -20,11 +22,21 @@ def with_usage(agent):
             if held else "Not focused"}
 
 
-def header_counts(totals):
-    """The header's counts, each only when there are some: '2 live · 1 blocked · 4 agents', or '' for none."""
-    return " · ".join(f"{totals[key]} {word}" for key, word in
-                      (("alive", "live"), ("waiting", "waiting"), ("focused", "focused"), ("blocked", "blocked"),
-                       ("total", "agents")) if totals.get(key))
+def header_counts(totals, retired_shown=False, room=None):
+    """The header's counts, each only when there are some: '2 live · 1 blocked · 4 agents', or '' for none. Retired
+    agents are counted as agents, and named apart: '2 retired hidden' until H shows them, then '2 retired'. Where they
+    don't fit in `room` cells, the total goes first, then the focused and live counts, so what needs the person (the
+    waiting, the blocked, retired agents hidden or shown) isn't the part a narrow window cuts."""
+    parts = [(key, f"{totals[key]} {word}") for key, word in
+             (("alive", "live"), ("waiting", "waiting"), ("focused", "focused"), ("blocked", "blocked"),
+              ("total", "agents")) if totals.get(key)]
+    if totals.get("retired"):
+        parts.append(("retired", f"{totals['retired']} retired" + ("" if retired_shown else " hidden")))
+    for key in ("total", "focused", "alive"):
+        if room is None or cell_len(" · ".join(text for _, text in parts)) <= room:
+            break
+        parts = [part for part in parts if part[0] != key]
+    return " · ".join(text for _, text in parts)
 
 
 def within(item, root):
@@ -35,7 +47,7 @@ def counts(items):
     return {"total": len(items), "alive": sum(a.get("live") in ('alive', 'ending') for a in items),
             "blocked": sum(a.get("phase") == "blocked" for a in items),
             "waiting": sum(a.get("status") == "waiting" for a in items),
-            "focused": sum(bool(a.get("focus")) for a in items),
+            "focused": sum(bool(a.get("focus")) for a in items), "retired": sum(bool(a.get("retired")) for a in items),
             "unknown": sum(a.get("live") == "unknown" for a in items)}
 
 
@@ -47,11 +59,12 @@ def agent_key(agent):
     return str(Path(agent["universe"])) + ":" + agent["id"]
 
 
-def hierarchy(data, collapsed=(), search=""):
+def hierarchy(data, collapsed=(), search="", retired=False):
     """Project one snapshot to folder rows; search reveals matches and ancestors.
 
     Folding is presentation only: the snapshot always contains the whole tree.
     A group-name match includes its descendants. Searching never changes folds.
+    Retired agents are left out unless `retired` (H): a search doesn't find them either.
     """
     groups = {g["path"]: g for g in data["groups"]}
     children = {path: [] for path in groups}
@@ -60,7 +73,8 @@ def hierarchy(data, collapsed=(), search=""):
         if group["parent"] in children:
             children[group["parent"]].append(group["path"])
     for agent in data["agents"]:
-        members[agent["universe"]].append(agent)
+        if retired or not agent.get("retired"):
+            members[agent["universe"]].append(agent)
     query = search.strip().casefold()
 
     def visit(path, depth, ancestor_match=False):

@@ -374,6 +374,67 @@ class SetModelTests(PickerCase):
                 self.assertEqual(len(calls), before)
 
 
+class RenameTests(PickerCase):
+    async def test_r_renames_the_agent_in_its_own_row(self):
+        """R edits the selected agent's name in its row and sends exactly the new name; fragile because it reuses n's
+        draft machinery, where a slip would rename the wrong agent, add a row, or call core for an unchanged name, and
+        a refusal that dropped the field would lose what the person typed."""
+        reviewer = next(a for a in self.backend.agents if a["name"] == "reviewer")  # running, in pr-review
+        verifier = next(a for a in self.backend.agents if a["name"] == "verifier")  # stopped
+        calls = []
+        real = self.backend.rename
+        self.backend.rename = lambda *args: calls.append(args) or real(*args)
+        status = lambda: str(self.app.query_one("#status").render())
+        async with self.app.run_test(size=(140, 36)) as pilot:
+            await self.settle(pilot)
+
+            async def edit(agent, *keys):
+                self.app.select_key(agent_key(agent))
+                await self.settle(pilot)
+                await pilot.press("R")
+                await self.until(pilot, lambda: self.app.draft is not None, "the name field")
+                await pilot.press(*keys)
+                await self.settle(pilot)
+
+            with self.subTest("Enter sends the typed name, and the selection follows the agent"):
+                await edit(reviewer, *"critic", "enter")
+                await self.until(pilot, lambda: self.app.draft is None and "critic" in status(), "the rename")
+                self.assertEqual(calls, [(Path(reviewer["universe"]), reviewer["id"], "critic")])
+                self.assertEqual(status(), "Renamed reviewer to critic. Renamed the harness session too.")
+                self.assertEqual(self.app.selected_key, agent_key(reviewer))
+                self.assertEqual(len(self.app.visible_agents), len(self.backend.agents))  # no row added
+            with self.subTest("a stopped agent's session takes the name at its next resume"):
+                await edit(verifier, *"checker", "enter")
+                await self.until(pilot, lambda: "checker" in status(), "the rename")
+                self.assertIn("takes the new name at its next resume", status())
+            for case, keys, said in (("an unchanged Enter calls nothing", ("enter",), "critic keeps its name."),
+                                     ("Esc calls nothing", ("x", "escape"), ""),
+                                     ("an empty name is refused here", ("ctrl+u", "enter"), "Type the new name.")):
+                with self.subTest(case):
+                    before = len(calls)
+                    await edit(reviewer, *keys)
+                    self.assertEqual(len(calls), before)
+                    self.assertEqual(status(), said)
+                    await pilot.press("escape")
+                    await self.settle(pilot)
+            with self.subTest("core's refusal keeps the field and what was typed"):
+                await edit(reviewer, *"pr-writer", "enter")
+                await self.until(pilot, lambda: "is taken" in status(), "the refusal")
+                self.assertEqual(self.app.draft.values["name"], "pr-writer")
+                self.assertEqual(reviewer["name"], "critic")
+                await pilot.press("escape")
+                await self.settle(pilot)
+            with self.subTest("the agent leaving the list ends the edit, renaming nothing"):
+                before = len(calls)
+                await edit(reviewer, *"gone")
+                self.backend.agents.remove(reviewer)
+                self.app.refresh_snapshot()
+                await self.settle(pilot)
+                self.assertIsNone(self.app.draft)
+                self.assertEqual(status(), "critic is no longer listed here, so it wasn't renamed.")
+                self.assertEqual(len(calls), before)
+
+
 class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_n_offers_what_the_universes_harness_settings_allow(self):
         """On a real universe, n's model list is exactly the harness settings' subset, in table order, with no
