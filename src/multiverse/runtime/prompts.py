@@ -26,6 +26,7 @@ INPUT_LIMIT = 128 * 1024
 REQUEST_LIMIT = 256 * 1024
 REQUEST_TEXT = frozenset(('command', 'cwd', 'url', 'server', 'tool'))
 CHANGE_TEXT = frozenset(('path', 'content', 'old', 'new', 'diff', 'to'))
+PROMPT_URL = re.compile(r"""(?<![\w+.-])([a-z][a-z0-9+.-]*://)([^\s<>"`…]+)""", re.IGNORECASE)
 POLL = .5
 FINAL = frozenset(('answered', 'sent_first', 'person', 'gone', 'refused'))
 STATES = FINAL | {'submitted', 'unknown'}
@@ -111,7 +112,38 @@ def _choice_meaning(choice):
     return replace(choice, short=PROMPT_CHOICE_LABELS[meaning])
 
 
-def _prompt_display(value):
+def _command_previews(detail, request):
+    """Recognize command text rendered by current and older prompt producers."""
+    command = (request or {}).get('command', detail.get('command'))
+    if not isinstance(command, str) and isinstance(input_data := detail.get('input'), dict):
+        command = input_data.get('command')
+    if not isinstance(command, str):
+        return ()
+    printable = lambda text: ''.join(char if char.isprintable() else ' ' for char in text).strip()
+    return command, ' '.join(command.split()), *(printable(line) for line in (command, *command.splitlines()))
+
+
+def _public_prompt_text(value, commands=()):
+    if value is None:
+        return None
+    kept = value.removesuffix('…').rstrip()
+    clipped = value.endswith('…') or len(value) == 500
+    if kept and any(kept == command or clipped and command.startswith(kept) for command in commands):
+        return value
+
+    def public_url(match):
+        scheme, body = match.groups()
+        url = body.rstrip(".,;)]}'")
+        path = url.split('?', 1)[0].split('#', 1)[0]
+        authority, slash, rest = path.partition('/')
+        if clipped and match.end() == len(kept) and path == url and not slash and '@' not in authority:
+            return scheme  # The cut could be inside the sign-in part, before the @.
+        return scheme + authority.rsplit('@', 1)[-1] + slash + rest + body[len(url):]
+
+    return PROMPT_URL.sub(public_url, value)
+
+
+def _prompt_display(value, commands=()):
     if value is None:
         return None
     display = value if isinstance(value, PromptDisplay) else PromptDisplay(**value)
@@ -124,7 +156,9 @@ def _prompt_display(value):
         raise ValueError('Invalid waiting prompt display text')
     if not display.title.strip():
         raise ValueError('Missing waiting prompt display title')
-    return replace(display, lines=tuple(display.lines))
+    return replace(display, title=_public_prompt_text(display.title),
+                   subject=_public_prompt_text(display.subject, commands),
+                   lines=tuple(_public_prompt_text(line, commands) for line in display.lines))
 
 
 def _request_json(value, path, cuts):
@@ -236,8 +270,10 @@ def _prompt(value):
     encoded = json.dumps(item.detail, ensure_ascii=False, allow_nan=False).encode()
     detail = (dict(item.detail) if len(encoded) <= LIMIT else
               {'truncated': True, 'text': encoded[:(LIMIT - 128) // 2].decode('utf-8', errors='ignore')})
-    return replace(item, choices=tuple(choices), questions=tuple(questions), detail=detail,
-                   display=_prompt_display(item.display), request=_prompt_request(item.request, item.kind))
+    request = _prompt_request(item.request, item.kind)
+    commands = _command_previews(item.detail, request) if item.kind == 'permission' else ()
+    return replace(item, choices=tuple(choices), questions=tuple(questions), detail=detail, request=request,
+                   summary=_public_prompt_text(item.summary, commands), display=_prompt_display(item.display, commands))
 
 
 def _catalog(adapter, session, executor):

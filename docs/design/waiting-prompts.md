@@ -117,6 +117,8 @@ everything else and `request` is only `{"cut": {"$": N}}`: `$` stands for the wh
 characters, or null when unknown. Core never repeats what it refused. Questions, plans and forms keep their content
 in `questions` and `display`; a `request` on one is dropped.
 
+In every harness, the summary and display omit the sign-in part, query and fragment of a URL. Command text keeps its URLs as typed. A command can therefore still show sensitive text in its preview.
+
 `request` and the harness's own `detail` both need `transcripts.read` (the user, 2026-12-06), as an answer's text
 does. Without it a plugin still gets the kind, tool, summary, `display`, choices and questions; `request` is `None`
 and `detail` is empty. Plugins read `detail` with `agents.read` alone before API 1.25, so taking it away is the user's

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from multiverse import harnesses, store
-from multiverse.harnesses.types import NativeResult, PromptAnswer, PromptChoice, PromptQuestion, WaitingPrompt
+from multiverse.harnesses.types import NativeResult, PromptAnswer, PromptChoice, PromptDisplay, PromptQuestion, WaitingPrompt
 from multiverse.plugins import access
 from multiverse.runtime import native, prompts
 from multiverse.universe import agents
@@ -126,6 +126,27 @@ class PromptTest(BaseTest):
                 self.assertEqual(found.prompts[0].request, {'cut': {'$': None}} if kind == 'permission' else None)
                 self.assertEqual(found.prompts[0].summary, self.prompt.summary)
                 self.assertEqual(found.prompts[1].request, sibling.request)
+
+    def test_public_prompt_text_removes_url_credentials_but_keeps_command_text(self):
+        """A summary and display can reach plugins without transcript access."""
+        url = "https://test:it's-secret@[::1]:8080/path?token=secret#private"
+        public = 'https://[::1]:8080/path'
+        command = f'curl "{url}"'
+        for tool, summary, subject, detail, request, expected_summary, expected_subject in (
+            ('WebFetch', f'Fetch ({url}).', url, {'input': {'url': url}}, {'url': url}, f'Fetch ({public}).', public),
+            ('WebFetch', f'Fetch {public}#private', None, {}, None, f'Fetch {public}', None),
+            ('command', command, command, {'command': command}, {'command': command}, command, command),
+            ('Bash', command, command, {'input': {'command': command}}, None, command, command),
+            ('MCP', 'Open https://person:long-secret…', None, {}, {'cut': {'$': None}}, 'Open https://…', None),
+        ):
+            with self.subTest(tool=tool):
+                self.fresh(tool=tool, summary=summary, detail=detail, request=request,
+                           display=PromptDisplay(title=f'Open {url}', subject=subject, lines=(f'Details at <{url}>',)))
+                [prompt] = prompts.waiting(self.root, self.agent).prompts
+                self.assertEqual(prompt.summary, expected_summary)
+                self.assertEqual(prompt.display, PromptDisplay(title=f'Open {public}', subject=expected_subject,
+                                                               lines=(f'Details at <{public}>',)))
+                self.assertEqual((prompt.detail, prompt.request), (detail, request))
 
     def test_refusals_precede_any_answer_and_focus_does_not_change_authority(self):
         """Permission choices and stale caller identity must be refused before a private answer can exist."""
