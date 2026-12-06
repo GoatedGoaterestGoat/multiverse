@@ -152,6 +152,12 @@ Run `mv2 retire NAME` to retire an agent, or give `--successor AGENT` to name an
 
 Use `mv2 spawn --name NAME --successor` from the predecessor's session to hand off work. The predecessor retires once the successor is verified ready. A failed start leaves it as it was.
 
+### Use the hand-off skill
+
+Ask the predecessor to load `"$MV2_CLI" command skills/handoff` and tell it which harness and model the successor should use. The agent writes `handoff.md` in its state folder and passes it to `spawn --successor --task-file`. The successor receives the handoff as its first prompt.
+
+The base and Silicon23 templates include this skill. In an existing universe installed from either template, run `mv2 refresh` to preview the addition, then `mv2 refresh --apply` to install it.
+
 ## Save a model without resuming
 
 ```sh

@@ -89,6 +89,7 @@ class BaseTemplateTest(unittest.TestCase):
                 self.assertIn("REVIEW_BODY_SENTINEL", catalog.command(root, "review"))
                 self.assertIn("SENTINEL_LONG_CAPABILITY", catalog.command(root, "coordination"))
                 self.assertIn("review", [entry["name"] for entry in catalog.catalog(root)])
+                self.assertTrue(catalog.command(root, "skills/handoff").strip())
 
     def test_silicon23_display_names_name_models_mv2_knows(self):
         """Silicon23 names its models briefly; a key that's misspelled or no longer in mv2's tables silently stops

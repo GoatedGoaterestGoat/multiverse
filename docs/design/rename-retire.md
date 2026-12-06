@@ -255,14 +255,18 @@ The skill, in the base and Silicon23 templates:
 2. Write the handoff doc at `$MV2_AGENT_DIR/handoff.md`: scope and limits,
    finished work and evidence, work in progress and next steps, the workspace
    or worktree, and unresolved messages or decisions. It stays with the retired
-   agent's record and survives a rename.
+   agent's record and survives a rename. Start it with the predecessor's name
+   and ID, and ask the successor to check the workspace before continuing.
+   Keep it to at most 16 KiB, point to workspace files for detail and leave out
+   credentials.
 3. Spawn the successor with `mv2 spawn --name NAME --harness H --model M
-   --successor --task "..."`, the task naming the doc's absolute path and the
-   predecessor's ID. Tell the person the successor's name and the doc's path.
-   On a refusal or timeout, keep the doc and look before retrying.
-4. The successor reads the handoff doc first, checks the workspace, and follows
-   the unresolved messages the doc summarizes. An agent can't read another
-   agent's inbox, so the predecessor summarizes its own.
+   --successor --task-file "$MV2_AGENT_DIR/handoff.md"`. Finish the doc before
+   spawning because mv2 reads it once at spawn. Tell the person the successor's
+   name and the doc's path. On a refusal or timeout, keep the doc and look
+   before retrying.
+4. The handoff is the successor's first prompt. The successor checks the
+   workspace and follows the unresolved messages in the handoff. The
+   predecessor summarizes its inbox because only it can read it as an agent.
 
 ## Not in this PR
 
