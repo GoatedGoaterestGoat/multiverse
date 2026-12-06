@@ -25,6 +25,7 @@ from multiverse.tools import send
 from multiverse.universe.mailbox import append_message, inbox
 from multiverse.store import read, write
 from multiverse.terminal.tmux import Tmux, UnboundTarget
+from live import live
 
 
 class FixtureTmux(Tmux):
@@ -246,7 +247,7 @@ class TerminalTest(TerminalBase):
             agents.update_runtime(agent_dir, row["runtime"]["launch_id"], status="idle")
 
 
-@unittest.skipUnless(shutil.which("pi") and shutil.which("tmux"), "Pi and tmux required")
+@live("pi", "tmux")
 class PiTest(TerminalBase):
     def test_real_pi_native_inbox_and_resume(self):
         """With a real Pi a native send is queued, its message id lands in session.jsonl, and the extension reconnects

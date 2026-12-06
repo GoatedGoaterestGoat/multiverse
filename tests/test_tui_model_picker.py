@@ -248,14 +248,19 @@ class ModelPickerTests(PickerCase):
                     await self.start(pilot, "claude")
                     await pilot.press(*presses)
                     await self.until(pilot, lambda: not self.app.draft.reading() and self.menu(), "the menu")
+
+                    def shown():  # what the toast draws; read while it shows, since it goes after 5 seconds
+                        found = self.app.screen.query("Toast")
+                        if not found:
+                            return ""
+                        toast = found.first().region
+                        strips = self.app.screen._compositor.render_strips()[max(0, toast.y):toast.bottom]
+                        drawn = [strip.crop(toast.x + 1, toast.right).text for strip in strips]
+                        return " ".join(" ".join(drawn).split())
+
                     with patch.object(self.backend, "spawn", side_effect=OSError(reason)):
                         await pilot.press("enter")
-                        await self.until(pilot, lambda: self.app.screen.query("Toast"), "the reason")
-                        await self.settle(pilot)
-                    toast = self.app.screen.query("Toast").first().region
-                    drawn = [strip.crop(toast.x + 1, toast.right).text
-                             for strip in self.app.screen._compositor.render_strips()[max(0, toast.y):toast.bottom]]
-                    self.assertIn(reason, " ".join(" ".join(drawn).split()))
+                        await self.until(pilot, lambda: reason in shown(), "the whole reason drawn")
                     self.assertEqual(self.app.draft.active, field)
                     self.assertEqual(self.menu(), [])
                     if reopen == "key":

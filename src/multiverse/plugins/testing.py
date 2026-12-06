@@ -337,10 +337,12 @@ CLEARED = ("MV2_UNIVERSE", "MV2_AGENT_ID", "MV2_AGENT_DIR", "MV2_LAUNCH_ID", "MV
 # cap), the harnesses' session markers (CODEX_*, CLAUDE_CODE_*, Claude's own), and tmux's.
 INHERITED_PREFIXES = ("MV2_", "CODEX_", "CLAUDE_CODE_", "ANTIGRAVITY_", "AGY_")
 INHERITED = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "TMUX", "TMUX_PANE")
+# Kept as the run set it: tests/run.py's shorter waits for mv2's own retries. A suite run without it is unchanged.
+KEPT = ("MV2_TEST_TIMINGS",)
 
 
 def _inherited(key):
-    return key in CLEARED or key in INHERITED or key.startswith(INHERITED_PREFIXES)
+    return key not in KEPT and (key in CLEARED or key in INHERITED or key.startswith(INHERITED_PREFIXES))
 
 
 _ABSENT = object()  # a ClaudeRows field left out of the row, as distinct from one written as null

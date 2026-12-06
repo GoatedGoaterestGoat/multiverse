@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import unittest
 from unittest.mock import patch
 
 from websockets.sync.client import unix_connect
@@ -19,9 +18,10 @@ from multiverse.tools import inspect
 from multiverse.universe import agents
 from multiverse.universe.mailbox import append_message, message_record
 from test_multiverse import TerminalBase, until
+from live import live
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class NativeRefusalTest(TerminalBase):
     def test_separate_writer_refuses_plain_and_bridge_until_new_resume(self):
         """On live Codex the real active-writer and open-in-another-app refusals reach resume --wait, list, inspect,

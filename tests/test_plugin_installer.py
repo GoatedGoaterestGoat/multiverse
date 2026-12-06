@@ -298,8 +298,12 @@ class InstallerTest(PluginTestCase):
     def test_an_install_gives_other_universes_only_the_least_access(self):
         """A personal install is found in every universe, and one may turn the name on already, with no grant, which meant
         all it asks for. It is the least until a person picks there; a break hands access to a universe nobody looked at,
-        or lets an agent raise it, or takes away what an older install has."""
+        or lets an agent raise it, or takes away what an older install has. ~/.multiverse is a link here, as synced
+        dotfiles make it: the personal plugins folder is still known through it."""
         from multiverse.plugins import config
+        dot, real = trust.user_directory(), self.work / "dot-multiverse"
+        dot.rename(real) if dot.exists() else real.mkdir()
+        dot.symlink_to(real)
         folder = self.work / "sources" / "wide"
         folder.mkdir(parents=True)
 
@@ -363,6 +367,27 @@ class InstallerTest(PluginTestCase):
             release("3.0.0")  # and through its updates
             plugins.install_confirm(plugins.update_preview("wide")["key"], self.root)
             self.assertEqual((plugins.entry(other, "wide").manifest.version, level(other)), ("3.0.0", "act"))
+        with self.subTest("an edit is seen by a process that listed it before"):
+            # Known by its marker alone, pinned, and with no record of its folder in that universe: then only the marker
+            # tells the cheap check of whether the listing changed to follow its files. A long-running process, such as
+            # the dashboard, keeps the listing it read until that check says otherwise.
+            code = trust.user_directory() / "plugins" / "wide" / "plugin.py"
+            kept = code.read_bytes()
+            with mock.patch.object(installer, "managed_personal", return_value=(set(), True)):
+                loader.reset()
+                self.assertEqual(plugins.entry(other, "wide").state, "on")
+                code.write_bytes(kept + b"# edited\n")
+                self.assertEqual(plugins.entry(other, "wide").state, "changed")  # no reset: the same process asks again
+            code.write_bytes(kept)
+            loader.reset()
+        with self.subTest("known by its marker alone, through the link"):
+            pins = trust.user_directory() / trust.FILE
+            kept = pins.read_bytes()
+            trust.forget(trust.user_directory() / "plugins" / "wide")
+            with mock.patch.object(installer, "managed_personal", return_value=(set(), True)):
+                loader.reset()
+                self.assertEqual(plugins.entry(other, "wide").state, "untrusted")  # never a hand-placed one, unpinned
+            pins.write_bytes(kept)
         with self.subTest("gone with the install"):
             plugins.remove_installed("wide")
             hand = self.home / ".multiverse" / "plugins" / "wide"
@@ -568,6 +593,9 @@ class InstallerTest(PluginTestCase):
                 self.assertEqual(self.state(), "changed")  # its own marker says so
             with mock.patch.dict(os.environ, {"MV2_PLUGIN_PATH": str(target)}):
                 self.assertEqual(self.state(), "changed")  # found first as a path plugin: still the installed one
+            trust.forget(target)  # and its pin lost too: only the marker, read as the folder is found, says what it is
+            with mock.patch.object(installer, "managed_personal", return_value=(set(), True)):
+                self.assertEqual(self.state(), "untrusted")  # never a hand-placed folder that runs unpinned
             tool.run(self.root, plugin_action="trust", name="notes")
         with self.subTest("an edited install has no baseline: its update asks"):
             self.commit({"plugins/notes/plugin.py": CODE + "# upstream\n"}, "code")

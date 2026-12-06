@@ -46,6 +46,8 @@ def isolated_environment(home):
     environment = {key: value for key, value in os.environ.items() if not _inherited(key, value)}
     for key, value in OWN.items():
         environment.setdefault(key, value)  # unless the test set its own
+    # Short waits (store.fast_test_timings) unless the test, or the run, asked for the real ones.
+    environment["MV2_TEST_TIMINGS"] = "real" if os.environ.get("MV2_TEST_TIMINGS") == "real" else "fast"
     # TMUX_TMPDIR and MV2_RUN_DIR: where the live agents' default tmux servers and native sockets are. The run folder
     # is short, for the native sockets' paths.
     for key, value in (("HOME", home), ("TMUX_TMPDIR", home), ("MV2_RUN_DIR", home / "run")):

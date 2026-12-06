@@ -39,6 +39,8 @@ class HangMarkTest(PluginTestCase):
         self.delay, self.release = self.work / "delay", self.work / "release"
         os.environ.update(STEADY_DELAY=str(self.delay), STEADY_RELEASE=str(self.release))
         self.addCleanup(self.release.touch)
+        # The brief wait for a plugin that hung before, shorter here so that the loads below can be too.
+        self.enterContext(mock.patch.object(loader, "KNOWN_SLOW_WAIT", 0.2))
         self.write_plugin("steady", {"module": "plugin", "extends": ["launch"]}, {"plugin.py": STEADY})
         self.enable("steady")
 
@@ -73,7 +75,7 @@ class HangMarkTest(PluginTestCase):
             loader.reset()
             self.assertTrue(loader._known_slow(self.entry("steady")))
         with self.subTest("an expired record is waited for in full, and its load clears it"):
-            self.delay.write_text("1.0")  # from now on it loads in 1 s, longer than the short wait
+            self.delay.write_text("0.6")  # from now on it loads in 0.6 s, longer than the short wait
             data = json.loads(record.read_text())
             for item in data["plugins"].values():
                 item["until"] = time.time() - 1  # the record is past its time
@@ -101,23 +103,23 @@ class HangMarkTest(PluginTestCase):
             finally:
                 self.took = time.monotonic() - started
         for mode in ("spawn", "resume"):  # a wake is planned as a resume
-            with self.subTest("it loads in 1 s now", mode=mode):
+            with self.subTest("it loads in 0.6 s now", mode=mode):
                 self.delay.write_text("hang")
                 loader.reset()
                 with mock.patch.object(loader, "LOAD_SECONDS", 0.3), self.assertRaises(loader.PluginError):
                     loader.load(self.entry("steady"))
                 self.assertTrue(loader._known_slow(self.entry("steady")))
-                self.delay.write_text("1.0")
+                self.delay.write_text("0.6")
                 self.assertEqual(plan(mode), "loaded")
                 self.assertEqual(json.loads(record.read_text())["plugins"], {})
             with self.subTest("it stays too slow", mode=mode):
                 self.delay.write_text("hang")
-                with mock.patch.object(loader, "LOAD_SECONDS", 0.7):
+                with mock.patch.object(loader, "LOAD_SECONDS", 0.4):
                     for _ in range(2):  # recorded by the first
-                        self.assertIn("took longer than 0.7 s", plan(mode))
+                        self.assertIn("took longer than 0.4 s", plan(mode))
                         self.assertLess(self.took, 5)
         with self.subTest("what a launch does before it takes its lock waits in full too, and never fails it"):
-            self.delay.write_text("1.0")
+            self.delay.write_text("0.6")
             loader.reset()
             self.assertTrue(loader._known_slow(self.entry("steady")))
             with harness.loaded_for_launch(self.root, "claude"):
@@ -126,28 +128,40 @@ class HangMarkTest(PluginTestCase):
             with broken, harness.loaded_for_launch(self.root, "claude"):
                 pass
         with self.subTest("one that isn't for this harness, or any on a custom harness, is waited for briefly as before"):
+            codexer = self.work / "codexer-delay"  # steady's code, with a delay file of its own
+            os.environ["CODEXER_DELAY"] = str(codexer)
             self.write_plugin("codexer", {"api": "1.23", "module": "plugin", "extends": ["launch"],
                                           "permissions": ["harness.codex"]},
-                              {"plugin.py": "import time\n\ndef register(mv):\n    time.sleep(2)\n"})
+                              {"plugin.py": STEADY.replace("STEADY_DELAY", "CODEXER_DELAY").replace(
+                                  'mv.launch.contribute("claude", lambda info: None)', "pass")})
             self.enable("codexer")
             for name, family, whole in (("codexer", "claude", False), ("codexer", "codex", True),
                                         ("steady", "custom", False), ("steady", None, False)):
+                own = self.delay if name == "steady" else codexer
                 self.delay.write_text("hang" if name == "steady" else "0")
+                codexer.write_text("hang")
                 loader.reset()
                 with mock.patch.object(loader, "LOAD_SECONDS", 0.3), self.assertRaises(loader.PluginError):
                     loader.load(self.entry(name))
                 loader.reset()
-                self.delay.write_text("2" if name == "steady" else "0")
+                own.write_text("0.3" if whole else "hang")  # a load the whole wait sees end, or one never ending here
+                started = time.monotonic()
                 with harness.loaded_for_launch(self.root, family):
                     self.assertEqual(self.entry(name).state == "loaded", whole, (name, family))
+                if not whole:  # waited for briefly, not the whole 10 s
+                    self.assertLess(time.monotonic() - started, 1.5, (name, family))
                 if name == "codexer" and whole:
                     self.enable("codexer", False)
             self.delay.write_text("0")
             loader.reset()
             self.assertIn("steady", [found.name for found in loader.active(self.root, patient="claude")])
         with self.subTest("one that appears once the lock is taken is never waited for there"):
-            self.write_plugin("later", {"module": "plugin", "extends": ["launch", "bootstrap"]},
-                              {"plugin.py": "import time\n\ndef register(mv):\n    time.sleep(4)\n"})
+            later = self.work / "later.release"  # its load ends once the test lets it
+            self.addCleanup(later.touch)
+            self.write_plugin("later", {"module": "plugin", "extends": ["launch", "bootstrap"]}, {"plugin.py": (
+                "import os, time\n\ndef register(mv):\n    until = time.monotonic() + 30\n"
+                f"    while time.monotonic() < until and not os.path.exists({str(later)!r}):\n"
+                "        time.sleep(0.02)\n")})
             with harness.loaded_for_launch(self.root, "claude"):
                 self.enable("later")
                 for ask in (lambda: asked(), lambda: plugins.bootstrap_lines(self.root),
@@ -158,15 +172,25 @@ class HangMarkTest(PluginTestCase):
                     except harness.BrokenPlugins as refused:
                         self.assertIn("still loading", refused.broken["later"])
                     self.assertLess(time.monotonic() - started, 1.5)
+            later.touch()
             self.assertIn("later", [found.name for found in loader.active(self.root)])  # waited for again afterwards
             self.enable("later", False)
-        with self.subTest("two slow plugins load side by side, each with its own time"):
-            self.write_plugin("early", {"module": "plugin", "extends": ["launch"]},
-                              {"plugin.py": "import time\n\ndef register(mv):\n    time.sleep(2.6)\n"})
-            self.enable("early")
-            self.delay.write_text("2.9")
-            with mock.patch.object(loader, "LOAD_SECONDS", 4.0):
-                self.assertEqual(plan(), "loaded")
+        with self.subTest("two slow plugins load side by side, so neither waits behind the other"):
+            # Each register() goes on only once the other's has begun: side by side both load at once, while one
+            # queued behind the other never sees it begin and runs past its limit. No timing to lose on a busy machine.
+            for name, other in (("early", "late"), ("late", "early")):
+                self.write_plugin(name, {"module": "plugin", "extends": ["launch"]}, {"plugin.py": (
+                    f"import os, time\n\ndef register(mv):\n    open({str(self.work / name)!r}, 'w').close()\n"
+                    f"    until = time.monotonic() + 30\n"
+                    f"    while time.monotonic() < until and not os.path.exists({str(self.work / other)!r}):\n"
+                    "        time.sleep(0.01)\n    mv.launch.contribute('claude', lambda info: None)\n")})
+                self.enable(name)
+            self.delay.write_text("0")
+            loader.reset()
+            with harness.loaded_for_launch(self.root, "claude"):
+                found = asked().plugins
+            self.assertEqual({name: found[name]["state"] for name in ("early", "late")},
+                             {"early": "loaded", "late": "loaded"})
 
 
 STALE_V1 = """

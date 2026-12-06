@@ -23,8 +23,8 @@ from textual.widgets import DataTable, OptionList, Static
 from multiverse import plugins
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.plugins.settings import DELETE
-from multiverse.ui.app import MultiverseApp
-from multiverse.ui.plugins_screen import PluginSettingsScreen, PluginsScreen, describe, schema_fields
+from multiverse.ui.app import MultiverseApp, inspect_delay
+from multiverse.ui.plugins_screen import PluginSettingsScreen, PluginsScreen, describe, follow_seconds, schema_fields
 from multiverse.ui.screens import ChoiceScreen, Details, Form
 from multiverse.ui.secrets_screen import SecretsScreen
 from tui_demo import DemoBackend
@@ -62,6 +62,7 @@ class FakeService:
         self.host = {"needed": False, "running": False, "stopped": {}, "pid": None, "workers": []}
         self.host_start_error = None
         self.packages = {}  # name -> packages_state's answer
+        self.state_reads = self.states_reads = 0  # calls of packages_state and of packages_states
         self.secrets = {}  # name -> secrets_view's answer
         self.secret_error, self.secret_gate = None, None
         self.listing_gate, self.listing_held = None, False
@@ -201,8 +202,13 @@ class FakeService:
         return preview_text(action, shown)
 
     def packages_state(self, root, name):
+        self.state_reads += 1
         found = self.packages.get(name)
         return dict(found) if found else None
+
+    def packages_states(self, root, names):
+        self.states_reads += 1
+        return {name: dict(self.packages[name]) if self.packages.get(name) else None for name in names}
 
     def install_packages(self, root, name, approved=None):
         self.calls.append(("install", Path(root), name, approved))
@@ -319,6 +325,17 @@ class PackagesTests(DashboardCase):
     async def asked(self, pilot):
         await self.until(pilot, lambda: isinstance(self.app.screen, ChoiceScreen), "the packages question")
         return str(self.app.screen.query_one("#dialog-description", Static).render())
+
+    async def test_a_read_asks_for_every_plugin_s_packages_at_once(self):
+        """Each read of the Plugins screen's list gets every plugin's packages in one call; a break goes unnoticed,
+        because only the screen gets slower: a call for each plugin listed all the plugins again for each."""
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            await self.start(pilot)
+            screen = await self.open_screen(pilot, "beta")
+            await self.until(pilot, lambda: "Python packages: 1, not installed" in str(
+                screen.query_one("#plugin-details").render()), "beta's packages")
+            await self.app.workers.wait_for_complete()
+            self.assertEqual((self.service.states_reads, self.service.state_reads), (screen.reads, 0))
 
     async def test_a_plugin_with_python_packages_is_asked_about_before_they_install(self):
         """Turning on a plugin whose Python packages aren't installed, or Enter on one that is on without them, shows
@@ -1561,7 +1578,17 @@ class FollowingTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_an_open_plugins_screen_follows_plugins_json_changed_elsewhere(self):
         """An open Plugins screen shows a grant or an access_ceiling changed from outside (mv2 plugins grant, an edit)
         on its next tick, without being closed, and never while a chooser is open on top of it; fragile because the
-        screen read plugins.json once, so it kept saying a level the plugin no longer has until it was reopened."""
+        screen read plugins.json once, so it kept saying a level the plugin no longer has until it was reopened. The
+        tick is a second, and the inspector's delay the product's, except under the suite's fast timings: every test
+        runs fast, so a short value leaking into normal use would go unnoticed."""
+        with self.subTest("normal use keeps the product's waits"):
+            for value, short in ((None, False), ("real", False), ("fasts", False), ("fast", True)):
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("MV2_TEST_TIMINGS", None)
+                    if value is not None:
+                        os.environ["MV2_TEST_TIMINGS"] = value
+                    self.assertEqual((follow_seconds(), inspect_delay()), (0.1, 0.01) if short else (1.0, 0.12),
+                                     value)
         for name in ("watcher", "chooser"):
             self.write_plugin(name, {"module": "plugin", "api": "1.13", "access": {"request": "act", "minimum": "observe"}},
                               {"plugin.py": GRANTED})
@@ -1595,7 +1622,7 @@ class FollowingTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: isinstance(d.screen, ChoiceScreen) and d.screen.query("#choices"), "the chooser")
                 chooser = d.screen
                 plugins.set_grant(self.root, "watcher", "act")
-                await asyncio.sleep(1.5)  # more than one tick of the screen's follow
+                await asyncio.sleep(1.5 * follow_seconds())  # more than one tick of the screen's follow
                 await d.settle()
                 self.assertIs(d.screen, chooser)
                 self.assertTrue(shown.busy)  # the toggle it opened for still waits for the person's answer

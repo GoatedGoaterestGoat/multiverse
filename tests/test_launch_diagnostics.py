@@ -62,11 +62,13 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
         """A native launch failure keeps its terminal output as the reason by exit code, signal, timing and kill, for
         list, inspect and doctor; fragile because the output is captured through tmux after the pane died, and a
         break shows only when a real failure has no reason."""
+        # The early-exit rows need the real startup check. The later exits wait for a release file.
+        real_startup = {'MV2_TEST_TIMINGS': 'real'}
         # This checks exit evidence, not startup speed. Leave scheduling room under suite load;
         # the release file still guarantees that the later exits happen only after readiness.
         readiness_timeout = 25
         self.failing_harness()
-        with self.subTest(exit='failure during startup'):
+        with self.subTest(exit='failure during startup'), patch.dict(os.environ, real_startup):
             result = lifecycle.start(self.root, 'bad-session', harness='fake', socket_path=self.socket,
                                      wait=True, wait_timeout=readiness_timeout)
             self.assertFalse(result['ready'], result)
@@ -89,7 +91,7 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
                 self.assertIn(ERROR, '\n'.join(doctor.run(self.root)['problems']))
 
         self.failing_harness(code=0)
-        with self.subTest(exit='clean exit during startup'):
+        with self.subTest(exit='clean exit during startup'), patch.dict(os.environ, real_startup):
             ended = lifecycle.start(self.root, 'early', harness='fake', socket_path=self.socket,
                                     wait=True, wait_timeout=readiness_timeout)
             self.assertFalse(ended['ready'])
@@ -99,7 +101,7 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
 
         for code in (143, -15):
             self.failing_harness(code=code)
-            with self.subTest(exit='SIGTERM during startup', code=code):
+            with self.subTest(exit='SIGTERM during startup', code=code), patch.dict(os.environ, real_startup):
                 stopped = lifecycle.start(self.root, f'terminated-early-{code}', harness='fake', socket_path=self.socket,
                                           wait=True, wait_timeout=readiness_timeout)
                 directory = agents.directory(self.root, stopped['id'])
@@ -194,6 +196,9 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
         reason, never replays an uncertain prompt, turns queued bridge messages into failed ones, and deliver
         --check exits non-zero while it waits; a break goes unnoticed because messages sit in submitting or
         pending forever (qa-claude e75b3b1)."""
+        # The real startup check: its stand-ins must fail during startup, and with interpreter startup they can
+        # take more than the fast check's 0.2 s. The real check ends as soon as they exit.
+        self.enterContext(patch.dict(os.environ, {'MV2_TEST_TIMINGS': 'real'}))
         self.failing_claude('fake-claude')
         with self.subTest(wake='uncertain'):
             first = lifecycle.start(self.root, 'wake-error', harness='claude', socket_path=self.socket,

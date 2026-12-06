@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
-import unittest
 from unittest.mock import patch
 
 from native_safety import install, isolated_home
@@ -21,11 +20,12 @@ from multiverse.tools import deliver, send
 from multiverse.universe import agents
 from multiverse.universe.mailbox import inbox
 from test_multiverse import TerminalBase, until
+from live import live
 
 install()
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class NativeSideTest(TerminalBase):
     def test_btw_open_and_close_keep_delivery_and_usage_on_primary(self):
         """On live Codex, steer and follow-up messages sent while a real /btw side turn runs, and after it closes, are

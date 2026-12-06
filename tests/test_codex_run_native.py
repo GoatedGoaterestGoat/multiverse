@@ -17,11 +17,13 @@ from multiverse.harnesses.codex.plugins import codex_version
 from multiverse.harnesses.types import RunRequest, RunRow
 from multiverse.runtime import runs
 from test_multiverse import BaseTest
+from live import live
 
 native_safety.install()
 
 
 class CodexPrivateNativeTest(BaseTest):
+    @live('codex')
     def test_native_fresh_and_real_tool_history_requests_declare_zero_tools(self):
         """Configuration and copied native history can restore hidden tools even when the public settings look disabled."""
         binary = shutil.which('codex')

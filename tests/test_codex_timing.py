@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import threading
 import time
-import unittest
 from unittest.mock import patch
 
 from multiverse.tools import send
@@ -21,9 +20,10 @@ from native_safety import require_checked_codex, isolated_home
 from native_cli import mv2_launcher
 from native_processes import PrivateDaemonGroups
 from test_multiverse import TerminalBase, until
+from live import live
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class CodexTimingTest(TerminalBase):
     def test_native_tui_steering_and_after_turn_queue(self):
         """On live Codex a steer reaches the next model request, a follow-up waits for the turn's end, receipts become

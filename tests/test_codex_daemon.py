@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import unittest
 from unittest.mock import patch
 
 from multiverse.universe import agents
@@ -32,9 +31,10 @@ from native_safety import require_checked_codex, check_spawn, isolated_home
 from native_cli import mv2_launcher
 from native_processes import PrivateDaemonGroups
 from test_multiverse import TerminalBase, until
+from live import live
 
 
-@unittest.skipUnless(shutil.which('codex') and shutil.which('tmux'), 'Codex and tmux required')
+@live('codex', 'tmux')
 class CodexDaemonTest(TerminalBase):
     def test_concurrent_universes_share_daemon_and_keep_native_identity(self):
         """One live shared daemon serves two universes with the right identity in Codex's shell, no cross-universe

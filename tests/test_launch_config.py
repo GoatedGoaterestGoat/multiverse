@@ -863,6 +863,19 @@ class LaunchConfigTest(BaseTest):
                 self.backend.create.assert_not_called()
                 self.assertFalse(any(self.root.rglob('request.json')))
 
+    def test_runner_gets_the_callers_timing_choice(self):
+        """A reused tmux server can have a different timing choice from the caller."""
+        for mode, args in (('fast', ['--fast-test-timings']), ('real', []), (None, [])):
+            with self.subTest(mode=mode), patch.dict(os.environ):
+                os.environ.pop('MV2_TEST_TIMINGS', None)
+                if mode:
+                    os.environ['MV2_TEST_TIMINGS'] = mode
+                launched = self.start(name=mode or 'unset')
+            self.assertEqual(self.backend.create.call_args.args[-1][3:], args)
+            directory = agents.directory(self.root, launched['id'])
+            request = read(directory / 'launches' / launched['runtime']['launch_id'] / 'request.json')
+            self.assertNotIn('MV2_TEST_TIMINGS', request['env'])
+
     def test_final_launch_arguments_use_the_owned_socket(self):
         """The socket tmux reports can differ from the planned path, including for fallback or retry."""
         actual = str(self.work / 'actual.sock')

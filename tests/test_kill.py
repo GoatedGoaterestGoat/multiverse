@@ -525,8 +525,15 @@ runpy.run_path(runner, run_name='__main__')
                             write(directory / 'runtime.json', {**saved, 'launch_id': str(uuid4())})
                         return {'live': 'unknown', 'reason': 'Process inspection unavailable'}
                     return observe(properties, facts, *args, **kwargs)
+                elapsed = 0.
+                def advance(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+                clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+                simulated_wait = (patch.object(lifecycle, 'time', clock)
+                                  if case == 'persistent inspection failure' else nullcontext())
                 try:
-                    with patch.object(Tmux, 'signal_child', signal_native), \
+                    with simulated_wait, patch.object(Tmux, 'signal_child', signal_native), \
                             patch.object(native, 'stop', side_effect=stop_native), \
                             patch.object(lifecycle, 'observe', side_effect=inspect):
                         if case == 'transient inspection failure':
@@ -539,6 +546,7 @@ runpy.run_path(runner, run_name='__main__')
                                      'Unknown proof must never permit a signal or escalation to SIGKILL')
                     if case == 'persistent inspection failure':
                         self.assertGreater(len(failures), 1, 'Unknown proof must be retried within the existing deadline')
+                        self.assertGreaterEqual(elapsed, lifecycle.STOP_GRACE)
                     if case != 'transient inspection failure':
                         self.assertIn(saved['tmux']['pane'], self.backend.snapshot()[0])
                 finally:

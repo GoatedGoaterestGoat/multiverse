@@ -147,8 +147,8 @@ child_mode = 'hold'
 hold_binding = False
 
 
-def create(backend, name, cwd, argv):
-    directory = Path(argv[-1]).parent.parent
+def create(backend, name, cwd, argv):  # [python, runner.py, LAUNCH, options...]
+    directory = Path(argv[2]).parent.parent
     if child_mode != 'hold':
         (directory / 'child-mode').write_text(child_mode)
     if hold_binding:
@@ -156,7 +156,7 @@ def create(backend, name, cwd, argv):
     snapshot(profile, 'terminal-free-preparing', directory)
     if failure == 'before-terminal':
         raise RuntimeError('matrix injected terminal creation failure')
-    return original_create(backend, name, cwd, [sys.executable, str(runner_path), argv[-1]])
+    return original_create(backend, name, cwd, [sys.executable, str(runner_path), argv[2]])
 
 
 original_status = Tmux.configure_status
