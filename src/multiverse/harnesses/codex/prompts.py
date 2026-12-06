@@ -149,7 +149,9 @@ def catalog(session):
                     or record.get('connection_id') != index.get('connection_id')
                     or not isinstance(record.get('prompt'), dict) or record['prompt'].get('id') != id):
                 raise ValueError('The relay prompt belongs to a different connection')
-            prompts.append(recorded_prompt(record))
+            prompt = recorded_prompt(record)
+            request = codec.permission_request(record.get('method'), prompt)
+            prompts.append({**prompt, 'request': request} if request is not None else prompt)
         after = files.read('index.json')
         if after != index:
             raise ValueError('The relay prompt inventory changed while being read')

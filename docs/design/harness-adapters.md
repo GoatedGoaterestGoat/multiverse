@@ -1584,6 +1584,16 @@ The callback detail can include routing fields such as `threadId`, `turnId`,
 The bounded display fields and choice meanings use a separate presentation
 budget from the native prompt and answer.
 
+The portable permission `request` uses the same scoped snapshot and keeps
+the full command and cwd, each exact file diff and known action or move
+destination, and the native permission profile. An MCP tool approval
+includes the server, tool name and `_meta.tool_params` when supplied.
+A network approval's host stays in the Codex detail. The catalog derives
+the request from the saved offer at read time, with a separate budget.
+An answerable permission whose request cannot be projected carries the
+whole-request marker.
+Requests outside the native detail limit stay terminal-only.
+
 The owning terminal can stop a command even when the offered choices omit stop.
 Codex reports a known terminal decision with its meaning when the listing has
 no matching choice. Strict review, external setup, user verification and
