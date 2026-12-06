@@ -65,7 +65,7 @@ Plugins can add columns. Name one in `columns` by its key, or as `PLUGIN:KEY`. A
 | `a` | Answer the prompt a waiting agent is stopped at (a permission prompt, a question or a plan), or a retained asynchronous question of a Codex agent |
 | `x` | Move the selected agent or subverse |
 | `d` | Send the selected agent or subverse to the trash, after confirming |
-| `P` | Open the selected universe's plugins: turn each on or off (choosing its access when it can work with less than it asks for; `Esc` there leaves it off and says why; where `access_ceiling` or `MV2_EFFECTS` leaves less than it needs, it stays off too, except that one that needs all it asks for still turns on under `MV2_EFFECTS`, which caps only this dashboard), see what it adds and its access, and Configure it; see [plugins](../use/plugins.md) |
+| `P` | Open the selected universe's plugins: turn each on or off (choosing its access when it can work with less than it asks for; `Esc` there leaves it off and says why; where `access_ceiling` or `MV2_EFFECTS` leaves less than it needs, it stays off too, except that one that needs all it asks for still turns on under `MV2_EFFECTS`, which caps only this dashboard), see what it adds and its access (`a` allows a plugin's `act` to answer agents' waiting prompts where it doesn't yet, after a question with Cancel first), and Configure it; see [plugins](../use/plugins.md) |
 | `C` | Choose the agent list's columns: turn each on or off and order them; see [the Columns screen](#the-columns-screen) |
 | `Tab` | Move between the list, a local view and its links |
 | `F5` | Refresh now |

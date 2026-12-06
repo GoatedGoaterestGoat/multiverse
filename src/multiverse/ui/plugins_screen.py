@@ -130,6 +130,13 @@ def permission_lines(item):
     return lines
 
 
+def answering_unconfirmed(item):
+    """An on plugin whose act access doesn't yet cover answering agents' prompts here: act carries that from API 1.25,
+    but only once a person allows it (a)."""
+    found = item.get("access") if isinstance(item.get("access"), dict) else {}
+    return bool(item.get("on")) and found.get("answering") is False
+
+
 def describe(item):
     """The selected plugin in a few lines: what it is, why it is not working and what it last did wrong."""
     lines = [f"{clean(item['name'])} {clean(item.get('version') or '')} · {clean(item.get('source') or '')}".rstrip()]
@@ -153,6 +160,9 @@ def describe(item):
     access = access_line(item)
     if access:
         lines.append(access)
+    if answering_unconfirmed(item):
+        lines.append("Answering agents' waiting prompts: not yet. Its act access covers that only once you allow it "
+                     "(a allows it)")
     lines += permission_lines(item)
     for shadow in item.get("shadowed") or ():
         if str(shadow.get("directory")) in overridden:
@@ -182,7 +192,8 @@ class PluginsScreen(ModalScreen):
     """
     BINDINGS = [Binding("escape", "close", "Close"), Binding("space", "toggle", "On / off"),
                 Binding("enter", "settings", "Configure"), Binding("i", "install", "Install"),
-                Binding("u", "update", "Update"), Binding("d", "remove", "Remove"), Binding("h", "host", "Host")]
+                Binding("u", "update", "Update"), Binding("d", "remove", "Remove"), Binding("h", "host", "Host"),
+                Binding("a", "allow_answering", "Allow answering", show=False)]
 
     def __init__(self, root, name="", service=None):
         super().__init__()
@@ -538,6 +549,44 @@ class PluginsScreen(ModalScreen):
         self.busy = False
         self.changed = True
         self.error("")
+        self.load()
+
+    def action_allow_answering(self):
+        """Ask before a plugin whose act access doesn't cover answering agents' prompts yet may answer them; Cancel
+        comes first and changes nothing."""
+        item = self.selected()
+        if item is None or self.busy or self.held_back(item) or not answering_unconfirmed(item):
+            return
+        self.busy = True
+        name = item["name"]
+
+        def chosen(choice):
+            if choice != "allow":
+                self.busy = False
+                return
+            self.allow_answering(name)
+
+        self.app.push_screen(ChoiceScreen(f"Let {name} answer agents' waiting prompts?", [
+            ("cancel", "Cancel"), ("allow", "Allow")], description=clean(
+            f"{name} has act access here. act now also covers answering agents' permission prompts and questions, "
+            "with your authority, once you allow it.")), chosen)
+
+    @work(group="plugins-toggle", exit_on_error=False)
+    async def allow_answering(self, name):
+        """Record the person's act, then say what the listing shows: from an agent's terminal core records nothing."""
+        try:
+            await asyncio.to_thread(self.service.set_grant, self.root, name, "act")
+            listed = await asyncio.to_thread(self.service.listing, self.root)
+        except Exception as error:
+            self.busy = False
+            self.error(str(error))
+            return
+        found = next((item for item in listed if item["name"] == name), None)
+        self.busy = False
+        self.changed = True
+        self.error(f"{name} may answer agents' waiting prompts here now." if found and not answering_unconfirmed(found)
+                   else f"{name}'s act still doesn't cover answering agents' prompts here: only a person can allow it, "
+                        f"from their own terminal (mv2 plugins grant {name} act).")
         self.load()
 
     def installed(self, name):

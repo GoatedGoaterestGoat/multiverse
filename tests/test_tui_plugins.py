@@ -1362,6 +1362,8 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         self.write_plugin("plain", {"module": "plugin"}, {"plugin.py": GRANTED})  # no access: act, nothing to choose
         self.write_plugin("needy", {"module": "plugin", "api": "1.13",
                                     "access": {"request": "act", "minimum": "spend"}}, {"plugin.py": GRANTED})
+        self.write_plugin("answerer", {"module": "plugin", "api": "1.13",
+                                       "access": {"request": "act", "minimum": "act"}}, {"plugin.py": GRANTED})
 
         def found(name):
             return next(item for item in plugins.listing(self.root) if item["name"] == name)
@@ -1432,6 +1434,47 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: "needy is on but held back below its minimum" in str(
                     shown.query_one("#plugin-details").render()), "needy's problem in the details")
                 self.assertIn("mv2 plugins grant needy spend", str(shown.query_one("#plugin-details").render()))
+            with self.subTest("act that doesn't cover answering prompts yet says so, and a asks first (API 1.25)"):
+                details = lambda: str(shown.query_one("#plugin-details").render())
+                await select("plain")
+                await d.press("a")  # nothing to allow: no question
+                await d.settle()
+                self.assertIs(d.screen, shown)
+                await select("answerer")
+                await d.press("space")  # all it asks for is all it needs: no question, so nobody allowed answering
+                await d.until(lambda: found("answerer")["on"] and not shown.busy, "answerer to be on")
+                self.assertIs(found("answerer")["access"]["answering"], False)
+                await d.until(lambda: "Answering agents' waiting prompts: not yet" in details(), "the note")
+                off = [{**item, "on": False} if item["name"] == "answerer" else item for item in shown.items]
+                with mock.patch.object(shown.service, "listing", return_value=off):  # off: answering False, no note
+                    shown.load()
+                    await d.until(lambda: "Answering agents' waiting prompts" not in details(), "no note while off")
+                    await d.press("a")
+                    await d.settle()
+                    self.assertIs(d.screen, shown)
+                shown.load()
+                await d.until(lambda: "Answering agents' waiting prompts: not yet" in details(), "the note again")
+                for answer in ("escape", "agent", "allow"):
+                    await d.press("a")
+                    await d.until(lambda: isinstance(d.screen, ChoiceScreen) and d.screen.query("#choices"),
+                                  "the question")
+                    choices = d.screen.query_one("#choices", OptionList)
+                    self.assertEqual([choices.get_option_at_index(index).id for index in range(choices.option_count)],
+                                     ["cancel", "allow"])
+                    self.assertEqual(choices.highlighted, 0)
+                    with mock.patch.object(plugins, "from_agent", return_value=answer == "agent"):
+                        await d.press(*(("escape",) if answer == "escape" else ("down", "enter")))
+                        await d.until(lambda: d.screen is shown and not shown.busy, "the Plugins screen again")
+                    if answer != "allow":  # an agent's terminal records nothing, and the screen says so
+                        self.assertIs(found("answerer")["access"]["answering"], False)
+                        self.assertNotIn("answerer", (json.loads(config.read_text()).get("answering") or {})
+                                         .get("plugins", []))
+                    if answer == "agent":
+                        self.assertIn("only a person can allow it", status())
+                await d.until(lambda: "answerer may answer agents' waiting prompts here now" in status(), "the result")
+                self.assertIs(found("answerer")["access"]["answering"], True)
+                self.assertIn("answerer", json.loads(config.read_text())["answering"]["plugins"])
+                await d.until(lambda: "Answering agents' waiting prompts" not in details(), "the note gone")
 
 
 class CappedGrantTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
