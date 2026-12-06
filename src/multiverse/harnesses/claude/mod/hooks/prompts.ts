@@ -19,6 +19,10 @@ const SCHEMA = 1
 const WAIT_LIMIT_MS = 75000
 const WAITER = 'i=0; while [ $i -lt 300 ]; do [ -f "$1" ] && exit 0; [ -f "$2" ] || exit 2; sleep 0.2; i=$((i+1)); done; exit 1'
 const DETAIL_LIMIT = 65536
+// A text of the call's input keeps its first TEXT_LIMIT characters (mv2 cuts it to 64 KiB of UTF-8), and the whole
+// input, once its texts are cut, INPUT_LIMIT; past that only a preview is kept. mv2 reads a record up to 1 MiB.
+const TEXT_LIMIT = 65536
+const INPUT_LIMIT = 512 * 1024
 // End records answer outcomes, a late answer's "already answered" included: they are kept as prune.ts keeps the
 // mod's records (core keeps its own record of every outcome it settled).
 const END_RECORD = /^[0-9a-f-]{36}\.end\.json$/
@@ -113,9 +117,38 @@ function newId(): string {
   return `${part()}-${part().slice(0, 4)}-4${part().slice(0, 3)}-a${part().slice(0, 3)}-${part()}${part().slice(0, 4)}`
 }
 
-function bounded(value: unknown): unknown {
+function preview(value: unknown): unknown {
   const text = JSON.stringify(value ?? null)
   return text.length <= DETAIL_LIMIT ? value : { truncated: true, preview: text.slice(0, DETAIL_LIMIT) }
+}
+
+// The call's input with each text cut to TEXT_LIMIT characters, and each cut's place (`content`, `edits[1].old_string`)
+// with its whole length in characters, so mv2 can show what a permission would allow and say what was cut.
+function bounded(value: unknown): { input: unknown; cut: Record<string, number> | null } {
+  const cut: Record<string, number> = {}
+  const walk = (item: unknown, path: string): unknown => {
+    if (typeof item === 'string') {
+      if (item.length <= TEXT_LIMIT) return item  // UTF-16 units: never fewer than its characters
+      let points = 0, offset = 0, at = -1
+      for (const char of item) {
+        if (points === TEXT_LIMIT) at = offset
+        points += 1
+        offset += char.length
+      }
+      if (at < 0) return item
+      cut[path] = points
+      return item.slice(0, at)
+    }
+    if (Array.isArray(item)) return item.map((child, index) => walk(child, `${path}[${index}]`))
+    if (item !== null && typeof item === 'object') {
+      return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, walk(child, path ? `${path}.${key}` : key)]))
+    }
+    return item
+  }
+  const input = walk(value ?? null, '')
+  const text = JSON.stringify(input)
+  // A preview is no input: without a cut, mv2 builds no request from it.
+  return text.length <= INPUT_LIMIT ? { input, cut } : { input: { truncated: true, preview: text.slice(0, DETAIL_LIMIT) }, cut: null }
 }
 
 function line(text: unknown, limit = 200): string {
@@ -401,7 +434,7 @@ type Link = { toolUseId?: string; key: string; reason?: string }
 
 // classic.PermissionRequest: publish the prompt and hold it until mv2 answers or it closes.
 export async function hold<R extends object>($: EngineInterface, e: { tool_name: string; tool_input: unknown;
-  permission_suggestions?: unknown; permission_mode?: string; agent_id?: string; session_id?: string; transcript_path?: string },
+  permission_suggestions?: unknown; permission_mode?: string; agent_id?: string; session_id?: string; transcript_path?: string; cwd?: string },
   below: R, link: Link, signal: AbortSignal | undefined, published: () => void): Promise<R> {
   const agentFolder = await $.env.get('MV2_AGENT_DIR')
   if (!agentFolder) return below
@@ -437,7 +470,7 @@ export async function hold<R extends object>($: EngineInterface, e: { tool_name:
       schema: SCHEMA, id: prompt.id, instance, launch: launch ?? null, session: e.session_id ?? null,
       claude: version ?? null, tool_use_id: link.toolUseId ?? null, kind, tool: e.tool_name, asked_at: await now($),
       summary: kind === 'question' ? line(asked[0]?.question) || 'A question' : kind === 'plan' ? 'Approve the plan' : summary(e.tool_name, input),
-      detail: { input: bounded(input), reason: link.reason ?? null, permission_mode: e.permission_mode ?? null },
+      detail: { ...bounded(input), cwd: e.cwd ?? null, reason: link.reason ?? null, permission_mode: e.permission_mode ?? null },
       choices, questions: asked, answerable: reason === undefined, reason: reason ?? null, subagent: e.agent_id ?? null,
       transcript: prompt.transcript ?? null,
     }))
@@ -469,7 +502,7 @@ export async function form($: EngineInterface, key: string, e: { mcp_server_name
       claude: version ?? null, tool_use_id: null, kind: 'form', tool: null, asked_at: await now($),
       summary: `${e.mcp_server_name}: ${line(e.message)}`.replace(/: $/, ''),
       detail: { server: e.mcp_server_name, message: typeof e.message === 'string' ? e.message.slice(0, 4096) : null, mode: e.mode ?? null,
-        schema: bounded(e.requested_schema) },
+        schema: preview(e.requested_schema) },
       choices: [], questions: [], answerable: false,
       reason: "An MCP server's form: answer it in the terminal (Claude asks plugins before it draws the form)",
       subagent: null, transcript: null,

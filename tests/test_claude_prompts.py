@@ -534,6 +534,67 @@ class ClaudePromptsTest(BaseTest):
                 self.assertEqual(next(p for p in listed if p['id'] == id)['display'], expected)
                 (self.agent_dir / 'claude-prompts' / f'{id}.json').unlink()
 
+    def test_a_permissions_request_says_what_it_would_allow_within_cores_bounds(self):
+        """A plugin that answers for the person, or shows them what to approve, reads the request: a Write's whole text, an
+        edit's old and new, a command's whole line. Core refuses a listing whose request breaks its bounds or names a
+        cut it doesn't hold, so one wrong path would hide every prompt of the agent."""
+        from multiverse.runtime import prompts as core
+        url = 'https://me:s3cret@docs.example.com/x?token=abc'
+        wide = 'é' * 40000  # under 64K characters, over 64 KiB of UTF-8
+        many = [{'old_string': 'y' * 60000, 'new_string': 'z'} for _ in range(6)]
+        permission = lambda tool, data, cut=None, **more: {'tool': tool, 'detail': {'input': data, 'cut': cut or {}, **more}}
+        WHOLE = {'cut': {'$': None}}  # core's mark for a request that can't be given whole
+        for label, fields, expected in (
+                ('a command and where it runs', permission('Bash', {'command': 'npm test', 'description': 'Run it'}, cwd='/w'),
+                 {'command': 'npm test', 'cwd': '/w'}),
+                ('a new file', permission('Write', {'file_path': '/w/a.txt', 'content': 'hi'}),
+                 {'changes': [{'path': '/w/a.txt', 'action': 'write', 'content': 'hi'}]}),
+                ('an edit of every match', permission('Edit', {'file_path': '/w/a', 'old_string': 'x', 'new_string': 'y', 'replace_all': True}),
+                 {'changes': [{'path': '/w/a', 'action': 'edit', 'old': 'x', 'new': 'y', 'all': True}]}),
+                ('one change per edit, in order', permission('MultiEdit', {'file_path': '/w/a', 'edits': [
+                    {'old_string': 'a', 'new_string': 'b'}, {'old_string': 'c', 'new_string': 'd', 'replace_all': False}]}),
+                 {'changes': [{'path': '/w/a', 'action': 'edit', 'old': 'a', 'new': 'b'}, {'path': '/w/a', 'action': 'edit', 'old': 'c', 'new': 'd'}]}),
+                ('a fetched address, whole', permission('WebFetch', {'url': url, 'prompt': 'Summarise'}), {'url': url}),
+                ('an MCP tool', permission('mcp__github__create_issue', {'title': 't', 'labels': ['a']}),
+                 {'server': 'github', 'tool': 'create_issue', 'input': {'title': 't', 'labels': ['a']}}),
+                ('a notebook edit', permission('NotebookEdit', {'notebook_path': '/w/n.ipynb', 'new_source': 's', 'edit_mode': 'insert'}),
+                 {'input': {'notebook_path': '/w/n.ipynb', 'new_source': 's', 'edit_mode': 'insert'}}),
+                ('a text the mod cut keeps its whole length', permission('Write', {'file_path': '/w/a', 'content': 'x' * 65536}, {'content': 100000}),
+                 {'changes': [{'path': '/w/a', 'action': 'write', 'content': 'x' * 65536}], 'cut': {'changes[0].content': 100000}}),
+                ("an edit's text the mod cut", permission('MultiEdit', {'file_path': '/w/a', 'edits': [{'old_string': 'a', 'new_string': 'b'},
+                    {'old_string': 'x' * 65536, 'new_string': 'y'}]}, {'edits[1].old_string': 70000}),
+                 {'changes': [{'path': '/w/a', 'action': 'edit', 'old': 'a', 'new': 'b'}, {'path': '/w/a', 'action': 'edit', 'old': 'x' * 65536, 'new': 'y'}],
+                  'cut': {'changes[1].old': 70000}}),
+                ('a text the mod cut deep in an input', permission('Grep', {'patterns': [{'body': 'x' * 65536}]}, {'patterns[0].body': 70000}),
+                 {'input': {'patterns': [{'body': 'x' * 65536}]}, 'cut': {'input.patterns[0].body': 70000}}),
+                ('cut to 64 KiB of UTF-8', permission('Bash', {'command': wide}), {'command': 'é' * 32768, 'cut': {'command': 40000}}),
+                ('a key no path could name: marked whole', permission('mcp__x__y', {'a.b': 'c'}), WHOLE),
+                ('an older mod kept only a preview: marked whole', {'tool': 'Write', 'detail': {'input': {'truncated': True, 'preview': '{'}}}, WHOLE),
+                ("an older mod's whole input", {'tool': 'Bash', 'detail': {'input': {'command': 'ls'}}}, {'command': 'ls'}),
+                ('the mod kept only a preview, with no cut: marked whole', {'tool': 'mcp__x__y', 'detail': {'input': {'truncated': True, 'preview': '{'}, 'cut': None}},
+                 WHOLE),
+                ('many short texts past 256 KiB: marked whole', permission('mcp__x__y', {'items': ['x'] * 70000}), WHOLE),
+                ('a key longer than core takes: marked whole', permission('mcp__x__y', {'k' * 70000: 'v'}), WHOLE),
+                ("a cut's path longer than core takes: marked whole", permission('Grep', {'k' * 40000: {'j' * 30000: 'x' * 65536}},
+                                                                              {f"{'k' * 40000}.{'j' * 30000}": 70000}), WHOLE),
+                ('an input that is not an object: marked whole', {'tool': 'Bash', 'detail': {'input': 'ls', 'cut': {}}}, WHOLE),
+                ('a detail that is not an object: still listed, marked whole', {'tool': 'Bash', 'detail': 'lost'}, WHOLE),
+                ('a question has none', {'kind': 'question', 'tool': 'AskUserQuestion', 'choices': [], 'questions': QUESTIONS}, None),
+                ('over 256 KiB in all: the longest are cut again', permission('MultiEdit', {'file_path': '/w/a', 'edits': many}), 'bounded')):
+            with self.subTest(label):
+                id = self.publish(**fields)
+                listed = next(p for p in self.adapter.waiting_prompts(self.session()).value['prompts'] if p['id'] == id)
+                (self.agent_dir / 'claude-prompts' / f'{id}.json').unlink()
+                found = listed['request']
+                if expected == 'bounded':
+                    self.assertLessEqual(len(json.dumps(found, ensure_ascii=False, separators=(',', ':')).encode()), core.REQUEST_LIMIT)
+                    self.assertEqual(len(found['changes']), 6)
+                    self.assertTrue(all(found['cut'][f'changes[{n}].old'] == 60000 for n in range(6) if f'changes[{n}].old' in found['cut']))
+                else:
+                    self.assertEqual(found, expected)
+                if found is not None:
+                    self.assertEqual(core._prompt_request(found, 'permission'), found)  # core takes it as it is
+
     def test_a_prompts_end_event_gives_the_outcome_its_end_record_alone_gives(self):
         """The mod's prompt.closed event carries a state and cause it maps from its end record (hooks/prompts.ts
         closedOutcome, the same table in mod/tests/prompts.test.ts), with nothing Claude stored yet: they must be what

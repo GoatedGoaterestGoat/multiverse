@@ -2165,10 +2165,22 @@ host and port, never the URL's credentials, path, query or fragment, or the sear
 query) and its other lines (a command's description, its further lines); a
 question's count and, for one, its header; a plan's first lines; a form's server
 and message. Text is cut to core's bounds. `detail` is Claude's own: `input` (the
-call's whole input, bounded; `display` repeats its main parts), `reason` (the
-reason Claude's permission check gave) and `permission_mode` (Claude's mode at the
-time; internal) for a permission, question or plan; `server`, `message`, `mode`
-and `schema` (the form's requested schema) for an MCP form.
+call's whole input, each text cut to 64K characters; `display` repeats its main
+parts), `cut` (each cut text's place in `input`, such as `edits[1].old_string`, with
+its whole length in characters), `cwd` (the folder Claude was in when it asked),
+`reason` (the reason Claude's permission check gave) and `permission_mode` (Claude's
+mode at the time; internal) for a permission, question or plan; `server`, `message`,
+`mode` and `schema` (the form's requested schema) for an MCP form. A permission's
+`request` (waiting-prompts, "What a permission would allow") is built from `input`,
+`cut` and `cwd` by `prompt_request`: each text is cut to 64 KiB of UTF-8 and the
+longest again until the whole fits in 256 KiB, each cut named with its whole length.
+Past 512 KiB once its texts are cut, the mod keeps only a preview of `input`, with no
+`cut`, as an older mod did for anything past 64 KiB. Such a prompt's `request` is core's
+whole-request mark, `{"cut": {"$": null}}`, and so is one whose tool input has a key
+that holds `.`, `[` or `]` (a cut's path would name two places) or is longer than core
+takes, or that won't fit even with every text cut, or a damaged record with no input:
+never a part of the request, which a plugin would read as all of it. Such a record is
+still listed, with an empty `detail`. An older mod's input that wasn't cut is given whole.
 
 A person who answers in Claude's own dialog first can make choices no published
 choice describes, and Claude stores some different answers alike. So the adapter
