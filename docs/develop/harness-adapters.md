@@ -389,7 +389,7 @@ The plan holds the merged `environment` and `claude_settings`, the files to pass
 | --- | --- | --- | --- | --- | --- |
 | `spawn`, `resume` | Yes | Yes | Yes | Yes | Yes (`resume` if defined) |
 | `wake` | Yes | Yes | Yes | Yes | No |
-| `session_name` | `--name` | Bridge: `thread/name/set` | No | `--name` | No |
+| `session_name` | `--name` | Bridge: `thread/name/set` | Bridge: `ConversationService/UpdateConversation` (live `rename` once `agy-ls.json` is registered; hooks sync spawn/resume once) | `--name` | No |
 | `stop` | Terminal | Bridge: cancels app-server work, then terminal | Terminal | Terminal | Terminal |
 | `send_steer`, `send_follow_up` | Bridge: peer inbox and mod | Bridge: app-server | Bridge: hook-injected user messages (`PreInvocation` for steers, `PostInvocation` for follow-ups), woken by an `agentapi` ping when idle | Bridge: extension socket | No |
 | `get_delivery` | Bridge: mod receipt | Bridge: app-server queue and turns | Bridge: `agy-receipts/` and transcript cohort confirmation | Bridge: extension | No |

@@ -1,5 +1,6 @@
 """Antigravity CLI adapter, local bridge, hooks/statusLine and real tmux handoff contracts."""
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -20,9 +21,9 @@ from multiverse.harnesses.agy import AgyAdapter, BRIDGE
 from multiverse.harnesses.agy import bridge as agy_bridge
 from multiverse.harnesses.agy import storage as agy_storage
 from multiverse.harnesses.base import PARENT_AGY
-from multiverse.harnesses.types import (CommandSpec, LaunchContext, LaunchRefused, Message, NativeEndpoint,
+from multiverse.harnesses.types import (Capability, CommandSpec, LaunchContext, LaunchRefused, Message, NativeEndpoint,
                                         RestartRequired, SessionHandle, ShellCallbackResult)
-from multiverse.runtime import launch_files, lifecycle, native, runner
+from multiverse.runtime import agent_policy, launch_files, lifecycle, native, runner
 from multiverse.store import now, read, write
 from multiverse.tools import _messaging
 from multiverse.universe import agents
@@ -1062,9 +1063,17 @@ class AgyAdapterUnitTest(BaseTest):
         adapter = AgyAdapter.configured('agy', {})
         session = SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir)
         self.assertTrue(adapter.attachment_ready(session))
-        # Antigravity CLI has no non-interactive conversation rename API (ConversationService removed in 1.5.16).
-        self.assertEqual(adapter.capabilities(session)['session_name'].state, 'unavailable')
-        self.assertEqual(adapter.capabilities(SessionHandle('', 'agy', str(self.work)))['session_name'].state, 'unavailable')
+        # Connected Antigravity sessions support live rename and session naming via ConversationService/UpdateConversation.
+        self.assertEqual(
+            adapter.capabilities(session)['session_name'],
+            Capability('supported', mechanism='ConversationService/UpdateConversation'),
+        )
+        self.assertEqual(
+            adapter.capabilities(session)['rename'],
+            Capability('supported', mechanism='ConversationService/UpdateConversation'),
+        )
+        self.assertEqual(adapter.capabilities(SessionHandle('', 'agy', str(self.work)))['session_name'].state, 'supported')
+        self.assertEqual(adapter.capabilities(SessionHandle('', 'agy', str(self.work)))['rename'].state, 'supported')
 
         executor = Mock()
         executor.command.return_value = subprocess.CompletedProcess(
@@ -5749,6 +5758,252 @@ class AgyAdapterUnitTest(BaseTest):
                 'args': ['--model', 'my-custom-model'],
             }).spawn(LaunchContext('spawn', values, environment=env))
             self.assertIn('my-custom-model', cmd_custom.argv)
+
+    def test_conversation_rename_hook_sync_and_retired_statusline(self):
+        """Live rename, one-shot hook title sync, and retired status-line display use ConversationService/UpdateConversation
+        without clobbering manual /rename or leaking credentials."""
+        requests = []
+        reply_spec = {'status': 200, 'body': {'id': 'ok'}}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                raw = self.rfile.read(length) if length else b''
+                requests.append({
+                    'path': self.path,
+                    'host': self.headers.get('Host'),
+                    'content_type': self.headers.get('Content-Type'),
+                    'connect_version': self.headers.get('Connect-Protocol-Version'),
+                    'csrf': self.headers.get('x-antigravity-csrf-token'),
+                    'body': json.loads(raw.decode('utf-8')) if raw else None,
+                })
+                payload = json.dumps(reply_spec['body']).encode('utf-8')
+                self.send_response(reply_spec['status'])
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=5)))
+        ls_addr = f'127.0.0.1:{server.server_port}'
+        csrf_secret = 'csrf-secret-xyz-987'
+
+        agent_id = str(uuid4())
+        launch1 = str(uuid4())
+        conv1, conv2, conv_other = str(uuid4()), str(uuid4()), str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        home = agy_storage.agy_home()
+        write(agent_dir / 'properties.json', {
+            'id': agent_id, 'name': 'alpha', 'harness': 'agy',
+            'universe_id': read(self.root / 'universe.json')['id'],
+            'workspace': str(self.work), 'phase': 'working',
+            'native_session_id': conv1, 'native_session_home': str(home),
+        })
+        write(agent_dir / 'runtime.json', {
+            'state': 'running', 'status': 'idle', 'launch_id': launch1, 'pid': os.getpid(),
+            'tmux_session': 'mv2-test', 'tmux_pane': '%1',
+            'control_endpoint': {'transport': 'unix-json', 'address': str(self.work / 'rpc.sock')},
+            'native_mode': {'policy': 'auto', 'mode': 'bridge', 'fallback_reason': None, 'bridge': BRIDGE},
+            'native_bridge': BRIDGE,
+        })
+        (agent_dir / 'launches' / launch1).mkdir(parents=True, exist_ok=True)
+        launch_files.write_request(agent_dir, launch1, {'expected_native_id': None})
+        cb_env = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch1}
+
+        adapter = AgyAdapter.configured('agy', {})
+        plain_adapter = AgyAdapter.configured('agy', {'inbox_bridge': False})
+
+        # 1. Capabilities matrix across pre-handshake, mismatched LS, registered, stopped, plain and harness-level.
+        session = SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir)
+        caps_pre = adapter.capabilities(session)
+        self.assertEqual(caps_pre['session_name'].state, 'supported')
+        self.assertEqual(caps_pre['rename'].state, 'unavailable')
+        self.assertEqual(caps_pre['rename'].reason, agy.NOT_REGISTERED)
+
+        agy_bridge.write_ls_info(agent_dir, launch1, ls_addr, csrf_secret, conv_other)
+        caps_mismatch = adapter.capabilities(session)
+        self.assertEqual(caps_mismatch['rename'].state, 'unavailable')
+        self.assertIn('another conversation', caps_mismatch['rename'].reason)
+
+        agy_bridge.write_ls_info(agent_dir, launch1, ls_addr, csrf_secret, conv1)
+        caps_ready = adapter.capabilities(session)
+        self.assertEqual(caps_ready['session_name'], Capability('supported', mechanism='ConversationService/UpdateConversation'))
+        self.assertEqual(caps_ready['rename'], Capability('supported', mechanism='ConversationService/UpdateConversation'))
+
+        stopped_session = replace(session, state='stopped')
+        caps_stopped = adapter.capabilities(stopped_session)
+        self.assertEqual(caps_stopped['session_name'].state, 'supported')
+        self.assertEqual(caps_stopped['rename'].state, 'unavailable')
+
+        caps_plain = plain_adapter.capabilities(session)
+        self.assertEqual(caps_plain['session_name'].state, 'unavailable')
+        self.assertEqual(caps_plain['rename'].state, 'unavailable')
+        self.assertEqual(plain_adapter.capabilities(SessionHandle('', 'agy', str(self.work)))['rename'].state, 'unavailable')
+
+        # 2. Unsandboxed hook sync: before agy-ls.json makes zero HTTP calls; once present, syncs once and never
+        # clobbers a later manual /rename; statusLine never calls UpdateConversation; /clear syncs the new conversation.
+        agy_bridge.clear_ls_info(agent_dir / 'launches' / launch1)
+        agy_bridge.handle_hook('PreInvocation', {'conversationId': conv1, 'invocationNum': 1}, env=cb_env)
+        self.assertEqual(requests, [])
+
+        agy_bridge.write_ls_info(agent_dir, launch1, ls_addr, csrf_secret, conv1)
+        # statusLine must stay fast and never invoke UpdateConversation.
+        sl_alpha = agy_bridge.handle_statusline({'conversation_id': conv1, 'agent_state': 'idle'}, env=cb_env)
+        self.assertIn('mv2:alpha', sl_alpha)
+        self.assertIn('phase working', sl_alpha)
+        self.assertEqual(requests, [])
+
+        post_invocation(agent_dir, conv1, cb_env)
+        self.assertEqual(len(requests), 1)
+        req0 = requests[0]
+        self.assertEqual(req0['path'], agy_bridge.CONVERSATION_UPDATE_PATH)
+        self.assertEqual(req0['host'], ls_addr)
+        self.assertEqual(req0['content_type'], 'application/json')
+        self.assertEqual(req0['connect_version'], '1')
+        self.assertEqual(req0['csrf'], csrf_secret)
+        self.assertEqual(req0['body'], {'conversationId': conv1, 'annotations': {'title': 'alpha'}})
+        sync_file = agent_dir / agy_bridge.NAME_SYNC_FILE
+        self.assertEqual(stat.S_IMODE(sync_file.stat().st_mode), 0o600)
+        self.assertEqual(agy_bridge.read_name_sync(agent_dir)['synced_name'], 'alpha')
+
+        # Subsequent PreInvocation, PostInvocation and Stop hooks are no-ops (leaving manual /rename untouched).
+        agy_bridge.handle_hook('PreInvocation', {'conversationId': conv1, 'invocationNum': 2}, env=cb_env)
+        post_invocation(agent_dir, conv1, cb_env)
+        agy_bridge.handle_hook('Stop', {'conversationId': conv1}, env=cb_env)
+        self.assertEqual(len(requests), 1)
+
+        # /clear rebinds properties + agy-ls.json to conv2 and SessionStart immediately names conv2.
+        agy_bridge.handle_hook('SessionStart', {'conversationId': conv2}, env=cb_env)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[-1]['body'], {'conversationId': conv2, 'annotations': {'title': 'alpha'}})
+        self.assertEqual(agy_bridge.read_name_sync(agent_dir)['native_id'], conv2)
+
+        # 3. End-to-end live agent_policy.rename updates conversation title, sync file and status line;
+        # retiring overrides the shown phase to `retired` while keeping the agent's own report.
+        fake_backend = Mock()
+        fake_executor = Mock()
+        with patch.object(agent_policy, 'observe', return_value={'live': 'alive'}), \
+             patch.object(agent_policy, 'owned', return_value=(fake_backend, '%1')), \
+             patch.object(native, 'context', side_effect=lambda root, ref, reconcile=False: (
+                 agent_dir, adapter,
+                 SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir),
+                 fake_executor,
+             )):
+            res_live = agent_policy.rename(self.root, 'alpha', 'beta')
+        self.assertEqual(res_live['session_name'], 'renamed')
+        self.assertNotIn('session_reason', res_live)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[-1]['body'], {'conversationId': conv2, 'annotations': {'title': 'beta'}})
+        self.assertEqual(agy_bridge.read_name_sync(agent_dir)['synced_name'], 'beta')
+        agy_bridge.handle_hook('Stop', {'conversationId': conv2}, env=cb_env)
+        self.assertEqual(len(requests), 3)
+
+        sl_beta = agy_bridge.handle_statusline({'conversation_id': conv2, 'agent_state': 'idle'}, env=cb_env)
+        self.assertIn('mv2:beta', sl_beta)
+        self.assertIn('phase working', sl_beta)
+        agent_policy.retire(self.root, 'beta')
+        sl_retired = agy_bridge.handle_statusline({'conversation_id': conv2, 'agent_state': 'idle'}, env=cb_env)
+        self.assertIn('mv2:beta', sl_retired)
+        self.assertIn('phase retired', sl_retired)
+        self.assertNotIn('phase working', sl_retired)
+        self.assertEqual(read(agent_dir / 'properties.json')['phase'], 'working')
+        agent_policy.retire(self.root, 'beta', undo=True)
+        sl_unretired = agy_bridge.handle_statusline({'conversation_id': conv2, 'agent_state': 'idle'}, env=cb_env)
+        self.assertIn('phase working', sl_unretired)
+
+        # 4. Security & error paths: bad title, conflict, mismatched/world-readable agy-ls.json, non-loopback,
+        # 401/403 secret redaction, 500 preserving saved rename, and 404/unimplemented launch backoff.
+        session2 = SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir)
+        self.assertEqual(adapter.rename_session(session2, 'bad\nname', fake_executor).state, 'error')
+        self.assertEqual(adapter.rename_session(session2, '   ', fake_executor).state, 'error')
+        self.assertEqual(agy_bridge.update_conversation_title('198.51.100.1:443', csrf_secret, conv2, 'beta')[0], 'error')
+
+        rt_saved = read(agent_dir / 'runtime.json')
+        write(agent_dir / 'runtime.json', {**rt_saved, 'binding_conflict': 'conflict test'})
+        self.assertEqual(adapter.rename_session(session2, 'gamma', fake_executor).state, 'unavailable')
+        write(agent_dir / 'runtime.json', rt_saved)
+
+        ls_file = agy_bridge.ls_path(agent_dir, launch1)
+        ls_file.chmod(0o644)
+        self.assertEqual(adapter.rename_session(session2, 'gamma', fake_executor).reason, agy.NOT_REGISTERED)
+        ls_file.chmod(0o600)
+
+        agy_bridge.write_ls_info(agent_dir, launch1, ls_addr, csrf_secret, conv_other)
+        self.assertIn('another conversation', adapter.rename_session(session2, 'gamma', fake_executor).reason)
+        agy_bridge.write_ls_info(agent_dir, launch1, ls_addr, csrf_secret, conv2)
+        self.assertEqual(len(requests), 3)
+
+        reply_spec.update({'status': 403, 'body': {'code': 'permission_denied', 'message': f'bad {csrf_secret}'}})
+        err_403 = adapter.rename_session(session2, 'gamma', fake_executor)
+        self.assertEqual(err_403.state, 'error')
+        self.assertNotIn(csrf_secret, err_403.reason)
+
+        # HTTP 500 during live mv2 rename never undoes the saved rename and keeps synced_name unchanged.
+        reply_spec.update({'status': 500, 'body': {'code': 'internal', 'message': 'server busy'}})
+        with patch.object(agent_policy, 'observe', return_value={'live': 'alive'}), \
+             patch.object(agent_policy, 'owned', return_value=(fake_backend, '%1')), \
+             patch.object(native, 'context', side_effect=lambda root, ref, reconcile=False: (
+                 agent_dir, adapter,
+                 SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir),
+                 fake_executor,
+             )):
+            res_err = agent_policy.rename(self.root, 'beta', 'gamma')
+        self.assertEqual(res_err['name'], 'gamma')
+        self.assertEqual(res_err['session_name'], 'next_resume')
+        self.assertIn('HTTP 500', res_err['session_reason'])
+        self.assertEqual(agy_bridge.read_name_sync(agent_dir)['synced_name'], 'beta')
+
+        # Hook retry on HTTP 500 records failure and backs off so repeated hooks do not spam the server.
+        before_hook_500 = len(requests)
+        agy_bridge.handle_hook('Stop', {'conversationId': conv2}, env=cb_env)
+        agy_bridge.handle_hook('Stop', {'conversationId': conv2}, env=cb_env)
+        self.assertEqual(len(requests), before_hook_500 + 1)
+
+        # 404/unimplemented in live rename_session marks this launch unsupported so later hooks skip HTTP calls
+        # even with no prior error backoff.
+        agy_bridge.record_name_sync(agent_dir, clear_failure=True)
+        reply_spec.update({'status': 404, 'body': {'code': 'unimplemented', 'message': 'not found'}})
+        before_404 = len(requests)
+        unavail = adapter.rename_session(
+            SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir),
+            'gamma', fake_executor,
+        )
+        self.assertEqual(unavail.state, 'unavailable')
+        self.assertEqual(agy_bridge.read_name_sync(agent_dir).get('unsupported_launch_id'), launch1)
+        self.assertEqual(len(requests), before_404 + 1)
+        agy_bridge.handle_hook('Stop', {'conversationId': conv2}, env=cb_env)
+        self.assertEqual(len(requests), before_404 + 1)
+
+        # 5. Stopped bridged agent renames with `next_resume` and syncs once on its resumed launch;
+        # launch-only (`inbox_bridge: false`) reports `unavailable`.
+        write(agent_dir / 'runtime.json', {**rt_saved, 'state': 'stopped', 'pid': None})
+        res_stopped = agent_policy.rename(self.root, 'gamma', 'delta')
+        self.assertEqual(res_stopped['session_name'], 'next_resume')
+        self.assertEqual(len(requests), before_404 + 1)
+
+        reply_spec.update({'status': 200, 'body': {'id': conv2}})
+        launch2 = str(uuid4())
+        write(agent_dir / 'runtime.json', {**rt_saved, 'launch_id': launch2, 'state': 'running'})
+        (agent_dir / 'launches' / launch2).mkdir(parents=True, exist_ok=True)
+        launch_files.write_request(agent_dir, launch2, {'expected_native_id': conv2})
+        agy_bridge.write_ls_info(agent_dir, launch2, ls_addr, csrf_secret, conv2)
+        cb_env2 = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch2}
+        agy_bridge.handle_hook('PreInvocation', {'conversationId': conv2, 'invocationNum': 1}, env=cb_env2)
+        self.assertEqual(len(requests), before_404 + 2)
+        self.assertEqual(requests[-1]['body'], {'conversationId': conv2, 'annotations': {'title': 'delta'}})
+
+        h_spec = read(self.root / 'harnesses' / 'agy' / 'harness.json')
+        h_spec.setdefault('settings', {})['inbox_bridge'] = False
+        write(self.root / 'harnesses' / 'agy' / 'harness.json', h_spec)
+        write(agent_dir / 'runtime.json', {**rt_saved, 'state': 'stopped', 'pid': None})
+        res_plain = agent_policy.rename(self.root, 'delta', 'epsilon')
+        self.assertEqual(res_plain['session_name'], 'unavailable')
 
 
 class AgyPluginLaunchTest(BaseTest):
