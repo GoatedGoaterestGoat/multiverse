@@ -62,7 +62,7 @@ The [updating](../use/updating.md) page covers `mv2 update` and `mv2 refresh`.
 mv2 doctor
 ```
 
-`doctor` checks the following in each universe and subverse:
+Doctor bases launch advice on the required plugins of the universe it is checking. It checks the following in each universe and subverse:
 
 - Its workspace exists.
 - Its prompts load.

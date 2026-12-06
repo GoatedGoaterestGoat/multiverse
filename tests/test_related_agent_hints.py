@@ -184,8 +184,16 @@ class RelatedAgentHintsTest(BaseTest):
                          lambda: deliver.run(self.root, agent='remote', check=True)):
                 with self.subTest(command=call), self.assertRaisesRegex(agents.AgentNotFound, '-u .multiverse/subverses/qa'):
                     call()
-            with self.assertRaisesRegex(ValueError, '^Could not find one matching agent. Run mv2 list and use its name.$'):
+            hint = 'Run mv2 list --recursive to find it, then use mv2 -u PATH send NAME.'
+            with self.assertRaisesRegex(ValueError, 'Could not find one matching agent') as missing:
                 send.run(self.root, agent='absent', text='PRIVATE', delivery='inbox-only')
+            self.assertIn(hint, str(missing.exception))
+            output.clear()
+            result = send.run(self.root, agent='absent,local', text='PRIVATE', delivery='inbox-only',
+                              _present=output.append)
+            self.assertIn(hint, result['recipients'][0]['reason'])
+            self.assertIn(hint, output[0])
+            self.assertTrue(output[0].startswith('Not sent to absent: could not find one matching agent.'))
             result = report.run(self.root, agent='local', phase='blocked', blocked_on='remote', blocked_on_universe='qa')
             self.assertEqual(result['blocked_on']['id'], remote.name)
 

@@ -12,6 +12,10 @@ from ..universe.mailbox import append_message, message_record, update_message
 from ._common import delivery_summary
 from ._messaging import delivery_advice_state, delivery_line, failure_reason, inbox_reminder
 
+NO_MATCH = ('Could not find one matching agent. Run mv2 list --recursive to find it, '
+            'then use mv2 -u PATH send NAME.')
+
+
 def configure(parser):
     parser.add_argument("agent", help="Agent name, or comma-separated names")
     parser.add_argument("--json", action="store_true", help="Return the original delivery records as JSON")
@@ -96,12 +100,12 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
             if len(references) == 1:
                 if detailed:
                     raise error  # Preserve record errors, ambiguity and related-universe advice.
-                raise ValueError('Could not find one matching agent. Run mv2 list and use its name.') from None
+                raise ValueError(NO_MATCH) from None
             name = display.clean(reference) if detailed else failure_reason(reference)
-            reason = display.clean(str(error)) if detailed else 'Could not find one matching agent'
+            reason = display.clean(str(error)) if detailed else NO_MATCH
             result = {'ok': False, 'saved': False, 'reason': reason}
-            line = (f'Not sent to {name}: {reason.rstrip(".")}.' if detailed else
-                    f'Not sent to {name}: could not find one matching agent. Run mv2 list and use its name.')
+            wording = reason if detailed else reason[0].lower() + reason[1:]
+            line = f'Not sent to {name}: {wording.rstrip(".")}.'
         else:
             if directory in seen:
                 continue  # An alias of the same recipient must not duplicate a prompt.

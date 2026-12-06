@@ -2311,11 +2311,11 @@ class ClaudeLaunchTest(PluginTestCase):
             shared = Path(workspace) / '.claude' / 'settings.json'
             shared.parent.mkdir(exist_ok=True)
             shared.write_text('{"disableAllHooks": true}')
+            claude_module.requirements.change(below, 'helper', True)
             for settings in ({}, {'inbox_bridge': True}):
                 self.configure(**settings)
                 shutil.copy(self.definition, below / 'harnesses' / 'claude' / 'harness.json')
-                with patch.object(claude_module.requirements, 'required_by', side_effect=lambda root: {'helper': [root]} if Path(root) == below else {}):
-                    found = [text for _, text in doctor.check(self.root) if f'{shared}: disableAllHooks turns off' in text]
+                found = [text for _, text in doctor.check(self.root) if f'{shared}: disableAllHooks turns off' in text]
                 self.assertEqual({text.partition(': ')[0]: 'set settings.inbox_bridge to false' in text for text in found},
                                  {str(self.definition): True, str(below / 'harnesses' / 'claude' / 'harness.json'): False}, found)
             shared.unlink()
