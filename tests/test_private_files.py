@@ -3,6 +3,7 @@ import fcntl
 import os
 from pathlib import Path
 import shutil
+import socket
 import sys
 from unittest.mock import patch
 from uuid import uuid4
@@ -10,6 +11,9 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from multiverse.harnesses.types import CommandSpec, LaunchRefused
 from multiverse.runtime import launch_files, private_files
+from multiverse.store import read, write
+from multiverse.tools import remove as remove_tool
+from multiverse.universe import relocate
 from test_multiverse import BaseTest
 
 SECRET = '{"env": {"TOKEN": "sk-secret"}}'
@@ -155,7 +159,8 @@ class PrivateFilesTest(BaseTest):
                 self.home.mkdir(mode=0o700)
 
     def test_only_the_file_of_a_launch_that_ended_is_removed(self):
-        """A running agent needs its file at /restart, and nothing else in there may go."""
+        """A running agent needs its file at /restart, and nothing else in there may go. mv2 remove takes what a crashed
+        launch left, which would otherwise stay with its secret for good."""
         ended, live = str(uuid4()), str(uuid4())
         self.keep(launch=live)
         left = lambda: {path.name for path in self.home.iterdir()}
@@ -213,3 +218,56 @@ class PrivateFilesTest(BaseTest):
                 self.assertEqual((self.home / f'{launch}.json').read_text(), 'another')
                 if 'swapped' in label:
                     self.assertFalse((self.work / 'swapped' / f'{launch}.json').exists())  # the file it locked is gone
+
+        def agent(name, host, latest_env=None):
+            """A stopped agent with an older launch's file and its latest launch's, both left as by a crash."""
+            agent_id = str(uuid4())
+            directory = self.root / 'state' / 'agents' / agent_id
+            write(directory / 'properties.json', {'id': agent_id, 'name': name, 'harness': 'claude',
+                                                  'universe_id': read(self.root / 'universe.json')['id'], 'workspace': str(self.work)})
+            launches = [str(uuid4()), str(uuid4())]
+            for launch in launches:
+                _, held = self.keep(launch=launch)
+                env = {'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch, 'MV2_RUN_DIR': str(self.run_root)}
+                launch_files.ensure_launch_dir(directory, launch)
+                launch_files.write_request(directory, launch, {'private_file': held, 'env': {**env, **(latest_env or {})} if launch == launches[-1] else env})
+            write(directory / 'runtime.json', {'launch_id': launches[-1], 'state': 'stopped', 'host': host, 'run_directory': str(self.run_root)})
+            return [self.home / f'{launch}.json' for launch in launches]
+        stopped = patch.object(relocate, 'observe', lambda *args, **kwargs: {'live': 'stopped', 'reason': ''})
+        here = socket.gethostname()
+        # Only the latest launch's file goes, from this computer, with its request as runtime.json proves it; an older
+        # launch's is named, never removed.
+        for label, host, latest_env, hold, removed in (
+                ('here', here, None, False, True), ('on another computer', 'another', None, False, False),
+                ('no host recorded', None, None, False, False), ('held', here, None, True, False),
+                ("saved as another agent's", here, {'MV2_AGENT_ID': str(uuid4())}, False, False),
+                ("saved as another launch's", here, {'MV2_LAUNCH_ID': str(uuid4())}, False, False),
+                ('another run folder', here, {'MV2_RUN_DIR': str(self.work / 'elsewhere')}, False, False)):
+            with self.subTest(f'mv2 remove: {label}'), stopped:
+                name = label.replace(' ', '-').replace("'", '')
+                older, latest = agent(name, host, latest_env)
+                with latest.open('rb') as other:
+                    if hold:
+                        fcntl.flock(other, fcntl.LOCK_SH)
+                    reply = remove_tool.cli_run(self.root, target=name)
+                self.assertEqual((older.exists(), latest.exists()), (True, not removed))
+                self.assertEqual([f'Left {path}' in reply for path in (older, latest)], [True, not removed], reply)
+                for path in (older, latest):
+                    path.unlink(missing_ok=True)
+        with self.subTest('mv2 remove: another file now has the name'), stopped:
+            older, latest = agent('replaced', here)
+            swap = latest.with_name('swap')
+            swap.write_text('another')  # made while the original is there, so it never takes its inode
+            swap.replace(latest)
+            record = relocate.remove_agent(self.root, 'replaced')
+            self.assertEqual((latest.read_text(), record['left']), ('another', [str(path) for path in sorted((older, latest), key=lambda path: path.stem)]))
+            for path in (older, latest):
+                path.unlink()
+        with self.subTest('mv2 remove: a failure there never stops the removal, and is said'), stopped:
+            files = agent('failing', here)
+            with patch.object(private_files, 'remove_launches', side_effect=OSError('no')):
+                record = relocate.remove_agent(self.root, 'failing')
+            self.assertEqual(list((self.root / 'state' / 'agents').iterdir()), [])
+            self.assertEqual(record['left'], ["the private files of its launches, which could not be checked (OSError)"])
+            for path in files:
+                path.unlink()

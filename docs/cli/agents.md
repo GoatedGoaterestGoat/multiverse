@@ -170,7 +170,7 @@ mv2 trash                                  # list what's in the trash
 mv2 trash --empty                          # delete it permanently
 ```
 
-Stop agents before you move or remove them. A subverse can move only when all its agents are stopped. A moved agent keeps its inbox and conversation. `move` prints `Moved NAME to UNIVERSE (PATH).` or `Moved subverse NAME to PATH.`, with the commands that trust its plugins again for those you trusted that are still there, and `remove` prints `Moved NAME to the trash.`, and `trash` lists one entry per line, such as `agent worker, removed 2026-10-18 00:30 UTC`. All three take `--json` for the records.
+Stop agents before you move or remove them. A subverse can move only when all its agents are stopped. A moved agent keeps its inbox and conversation. `remove` also deletes the private Claude settings file its latest launch left after a crash, when that launch ran on this computer and nothing holds the file. It names any file it leaves, an older launch's included, with `Left PATH`. `move` prints `Moved NAME to UNIVERSE (PATH).` or `Moved subverse NAME to PATH.`, with the commands that trust its plugins again for those you trusted that are still there, and `remove` prints `Moved NAME to the trash.`, and `trash` lists one entry per line, such as `agent worker, removed 2026-10-18 00:30 UTC`. All three take `--json` for the records.
 
 Move and remove use the same ownership checks when `runtime.json` is missing or
 its launch identity is damaged. A tagged terminal, a live or unverified recorded

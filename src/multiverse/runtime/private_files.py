@@ -75,3 +75,31 @@ def remove(run_root, family, launch_id, *, file_identity=None):
                     os.unlink(name, dir_fd=directory)
         finally:
             os.close(directory)
+
+
+def remove_launches(agent_dir, agent_id, facts, here):
+    """At mv2 remove, the files the agent's launches left (a crash, or mv2 stopped as it wrote one). Only the latest
+    launch's (`facts` is its runtime.json) is removed, by remove(), which leaves a file another process holds, and only
+    when it ran on this computer (`here`) and its saved request names this agent, that launch and the run folder
+    runtime.json records, as mv2 kill checks: the agent can write its own folder. Any other file is named, never removed,
+    since nothing proves where its launch ran or that it stopped. Returns the paths that are left."""
+    from ..universe import storage
+    left, latest, launches = [], facts.get('launch_id'), Path(agent_dir) / 'launches'
+    for launch in sorted(launches.iterdir()) if launches.is_dir() else ():
+        request = storage.launch_request(agent_dir, {'launch_id': launch.name})
+        held, environment = request.get('private_file'), request.get('env')
+        if not isinstance(held, dict) or not isinstance(held.get('family'), str) or not isinstance(environment, dict):
+            continue
+        proven = None
+        if launch.name == latest and here:
+            with suppress(ValueError):
+                proven = str(paths.recorded_directory(facts.get('run_directory')))
+        with suppress(ValueError):
+            run_root = paths.recorded_directory(proven or environment.get('MV2_RUN_DIR'))
+            path = folder(run_root, held['family']) / f'{launch.name}.json'
+            if (proven and environment.get('MV2_RUN_DIR') == proven and held.get('file') is not None
+                    and environment.get('MV2_AGENT_ID') == agent_id and environment.get('MV2_LAUNCH_ID') == launch.name):
+                remove(run_root, held['family'], launch.name, file_identity=held['file'])
+            if os.path.lexists(path):
+                left.append(str(path))
+    return left
