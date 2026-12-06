@@ -10,8 +10,8 @@ Like Codex, `inbox_bridge` unset is auto (the bridge unless this Claude Code can
 shown), true requires it and false launches plain. With the bridge, each launch binds Claude's peer inbox at the core-assigned
 socket and loads the multiverse mod (`mod/`). `send` writes one steering
 message to that inbox at `next` priority, its text tagged for the mod. The mod
-shows the model the text alone: mid-turn it removes Claude's peer wrapper from
-the queued message; otherwise it types the text in as a prompt. The mod
+types the text in as the person's own words: a steer into the running turn, a
+follow-up as a turn of its own (after an interruption, Claude's peer prompt). The mod
 registers the bridge (`BRIDGE`) for its launch and reports the session's
 status: working, waiting (a permission prompt or question) or idle.
 
@@ -180,8 +180,9 @@ def moment(text):
         return None
 
 
-# The oldest Claude Code the mod and the peer inbox were built and tested on.
-MIN_BRIDGE_VERSION = (2, 1, 280)
+# The oldest Claude Code the mod runs on: the first whose plugins can put a prompt into the running turn
+# ($.prompt.submit with `wait: false`), as the mod submits every steer.
+MIN_BRIDGE_VERSION = (2, 1, 333)
 # Resume passes `--system-prompt-snapshot off`, which Claude Code has had since this version. With the
 # snapshot on (its default) a resumed conversation keeps the system prompt recorded at its first request,
 # so a bootstrap changed since then (a plugin's line added or removed, a template update) never applies.
@@ -518,8 +519,8 @@ def prompt_evidence(native_id, prompt, since, environment, workspaces=()):
 
 
 def _delivery_row(row):
-    """What one transcript row says about mv2's deliveries: ('id', msg_id) for the queued_command a mid-turn steer
-    becomes or the peer prompt one runs as after an interruption (both carry Claude's stamp of the message ID),
+    """What one transcript row says about mv2's deliveries: ('id', msg_id) for the peer prompt a message runs as
+    after an interruption, or an older mod's mid-turn steer (both carry Claude's stamp of the message ID),
     ('text', text, timestamp) for a prompt, None for any other row, or False when a row of either kind is
     malformed (valid JSON in the wrong shape is damage, never an empty message)."""
     if not isinstance(row, dict):
@@ -712,14 +713,14 @@ def message_delivered(native_id, message_id, text, since, environment, workspace
                       directory=None, receipts=None, active=()):
     """(answer, why) for whether a message Claude accepted reached session `native_id`'s conversation.
 
-    Never confirms falsely: when in doubt the answer is None (can't tell). True for our receipt, or the
-    queued_command row a mid-turn steer becomes, which carries our message ID. Otherwise a stored copy of the
-    framed text (a follow-up or idle steer the mod typed in, equal to it once stripped) counts once, by its row
+    Never confirms falsely: when in doubt the answer is None (can't tell). True for our receipt, or a peer row
+    that carries our message ID. Otherwise a stored copy of the framed text (a message the mod typed in, equal to
+    it once stripped, a steer's queued_command row included) counts once, by its row
     uuid across transcript copies. `cohort` holds the session's other acceptances as (message_id, framed text,
     since). Among those with our text, an exact receipt (the mod's file in `directory`, else the ledger's in
     `receipts`) first takes its own copy: a prompt or peer-prompt receipt the one unused copy stored between its
     accept time and it, within a minute (none, or more than one, leaves this unknown; a peer prompt's row that
-    kept its msg_id is an ID row instead); a mid-turn receipt none, being a queued_command row. The remaining copies go to the others from their accept
+    kept its msg_id is an ID row instead); a mid-turn receipt, an older peer row with its ID, none. The remaining copies go to the others from their accept
     times on, oldest first. False only when every transcript that could hold it was read whole and no copy is
     left from our accept time on. With `framed` False, `text` is only the body (older records): a match is not
     proof, since another message can share it; its absence still is. An identical acceptance in `active` (accepted by
@@ -806,7 +807,7 @@ def message_delivered(native_id, message_id, text, since, environment, workspace
         elif not receipt and other in (active or ()):
             return None, ("An identical message the live launch accepted may still be stored and confirmed: check again "
                           "once it is confirmed or its launch has ended")
-        elif not receipt:  # a mid-turn receipt is a queued_command row: it takes no prompt copy
+        elif not receipt:  # a mid-turn receipt is an older peer row with its ID: it takes no prompt copy
             rivals.append((accepted, other, False))
     free = sorted(copies)
     for written, accepted in sorted(holders):

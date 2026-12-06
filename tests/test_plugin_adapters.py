@@ -22,8 +22,8 @@ def register(mv):
     def claude(info):
         return api.Contribution(environment={"MV2_GUARD": "1"},
                                 claude_settings={"hooks": {"PreCompact": [{"hooks": [{"type": "command", "command": "guard"}]}]}},
-                                problem=None if info.version >= (2, 1, 295) else "Launched without guard: Claude too old",
-                                mode=None if info.version >= (2, 1, 295) else "without guard")
+                                problem=None if info.version >= (2, 1, 335) else "Launched without guard: Claude too old",
+                                mode=None if info.version >= (2, 1, 335) else "without guard")
 """
 
 
@@ -71,7 +71,7 @@ class PluginLaunchTest(PluginTestCase):
                                 session_file=str(session_file))
         return harnesses.load(self.root, "pi").resume(session, LaunchContext("resume", values, resume_prompt=prompt))
 
-    def launch(self, bridge=None, version=(2, 1, 296)):
+    def launch(self, bridge=None, version=(2, 1, 336)):
         path = self.root / "harnesses" / "claude" / "harness.json"
         data = read(path)
         data["settings"].pop("inbox_bridge", None)
@@ -207,7 +207,7 @@ class PluginLaunchTest(PluginTestCase):
         with self.subTest("a plugin that can't do its job refuses the launch, in its words"):
             with self.assertRaisesRegex(LaunchRefused,
                                         "Plugin guard .*: Launched without guard: Claude too old. Fix it"):
-                self.launch(version=(2, 1, 292))
+                self.launch(version=(2, 1, 334))
         with self.subTest("plain"):
             command, probe = self.launch(bridge=False)
             probe.assert_not_called()

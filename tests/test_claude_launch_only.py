@@ -28,7 +28,7 @@ class ClaudeFreshResumeNoticeTest(BaseTest):
         super().setUp()
         self.storage = self.work / 'claude-config'
         self.environment = {'CLAUDE_CONFIG_DIR': str(self.storage)}
-        self.enterContext(patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 302)))
+        self.enterContext(patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 334)))
         self.agent_dir = self.work / 'agent'
         self.agent_dir.mkdir()
         self.adapter = harnesses.load(self.root, 'claude')

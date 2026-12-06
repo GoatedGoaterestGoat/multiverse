@@ -70,9 +70,10 @@ describe('queue file', () => {
     await w.clock.settle()
     expect(w.ids()).toEqual([[FOLLOW_UP, 'follow-up'], [STEER, 'steer']])
     expect(w.queue()?.entries[0]?.since).toBe('2026-11-10T12:00:00.000Z')
-    // The steer merges at a tool result; the follow-up runs once the turn ends.
+    // The steer enters the running turn at a tool result; the follow-up runs once the turn ends.
     await $.session.append({ message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
-      content: [{ type: 'text', text: wrapped('Message from b:\nRebase.') }] }, door: 'delivery', origin: { kind: 'peer' }, uuid: 'r1' } as never)
+      content: [{ type: 'text', text: `<system-reminder>\nThe user sent a new message while you were working:\nMessage from b:\nRebase.\n</system-reminder>` }] },
+      door: 'delivery', origin: { kind: 'plugin', name: 'multiverse', asUser: true }, uuid: 'r1' } as never)
     await w.clock.settle()
     expect(w.ids()).toEqual([[FOLLOW_UP, 'follow-up']])
     await $.turn.complete(complete('t1'))

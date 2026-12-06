@@ -20,17 +20,16 @@ import { dialogIn, watch } from './dialog'
 // Multiverse sends each message over this session's peer inbox at `next`
 // priority, its text between `<<MV2 steer id=UUID>>` (or `follow-up`) and
 // `<</MV2>>`. The model reads the text alone, without the tags or Claude's peer
-// wrapper:
-// - A steer arriving mid-turn is queued as its clean text, which is what Claude's
-//   queue line, the stored row and the screen show; it merges at the next tool
-//   result as a queued command, and session.append sends it to the model without
-//   Claude's peer wrapper. Claude stores queued text as given, so a tag left in it
-//   would show for good; the mod tells its stored row by that text instead.
-// - A steer arriving while idle, and every follow-up, is taken in
-//   session.receive and submitted as the person's own words, which runs as a
-//   turn of its own once the current turn has ended.
-// - A steer queued mid-turn with no tool result after it would start its own
-//   turn as a wrapped peer prompt, so prompt.submit drops it and submits it.
+// wrapper. session.receive takes each message and submits its clean text as the
+// person's own words:
+// - A steer with `wait: false`: it enters the running turn after the tool calls
+//   under way, stored as Claude's queued command, or starts a turn when idle.
+// - A follow-up as a turn of its own once the current turn has ended.
+// - After an interruption Claude refuses a plugin's prompt until the person types,
+//   so a message then joins Claude's queue as a peer prompt, and session.append
+//   stores it without Claude's peer wrapper. Claude stores queued text as given, so
+//   a tag left in it would show for good; the mod tells its stored row by that
+//   text instead.
 // When a message's row enters the conversation, the mod writes a receipt in the
 // agent's directory for `mv2 deliver --check`.
 // A question tagged `ask` never enters the conversation: the mod answers it
@@ -771,13 +770,18 @@ function inLane(step: () => Promise<void>) {
 // check against Claude's list, which Claude answers at once): bounded, so the hook it waits in never runs out of time.
 const ADMIT_WAIT_MS = 2000
 
-// Submit as the person's own words: a turn of its own once the session is idle.
+// What the mod submits for a message, as the person's own words: a steer with `wait: false`, into the running turn (or
+// a turn of its own when idle); a follow-up without, as a turn of its own once the session is idle.
+export function submission(message: { text: string; mode: string }): { text: string; asUser: true; wait?: false } {
+  return { text: message.text, asUser: true, ...(message.mode === "steer" ? { wait: false as const } : {}) }
+}
+
 function submit($: EngineInterface, message: Message) {
   const entry = hold($, message, "submitted")
   if (idle()) expireLater($, [entry])
   // A hook must not wait for its own submit, so leave the hook first.
   $.clock.after(0, () => inLane(async () => {
-    $.prompt.submit({ text: message.text, asUser: true }).then((result) => {
+    $.prompt.submit(submission(message)).then((result) => {
       if (result === undefined || result === null || typeof result !== "object" || !("drop" in result)) return
       // Refused, so it never enters the conversation: forget it, and send later messages the peer way.
       forget($, entry)
@@ -1332,15 +1336,12 @@ export const register: Register = (on) => {
       })
       return { consumed: "Multiverse question answered by the multiverse plugin" }
     }
-    if (!interrupted && (message.mode === "follow-up" || idle())) {
+    if (!interrupted) {
       submit($, message)
       return { consumed: "Multiverse message submitted by the multiverse plugin" }
     }
-    // Queued at `next` as its clean text: it merges at the next tool result, or after an interruption runs as the
-    // peer prompt of its own.
     const entry = hold($, message, "queued")
     if (idle()) expireLater($, [entry])
-    if (!interrupted) return next({ ...e, text: message.text })
     // After an interruption it joins Claude's queue as a peer prompt beside mv2's commands, and only this hook can put
     // it there: it goes in after the lane's earlier entries (a command still being checked against Claude's list,
     // never a command's run, which waits for the session), and later entries wait until it has gone in.
@@ -1452,7 +1453,10 @@ export const register: Register = (on) => {
       }
       const block = e.message.content[first]
       const before = block !== undefined && block.type === "text" ? strip(String(block.text), first) : undefined
-      const shown = before === undefined ? undefined : await aged($, before, sent)
+      // A steer stored mid-turn is Claude's queued command, its text inside Claude's own wrapper.
+      const aging = before?.includes(message.text) ? await aged($, message.text, sent) : undefined
+      const shown = before === undefined ? undefined : aging !== undefined ? before.replace(message.text, () => aging)
+        : await aged($, before, sent)
       const content = e.message.content.map((part, index) => part.type !== "text" ? part
         : index === first && shown !== undefined ? { ...part, text: shown } : { ...part, text: strip(String(part.text), index) })
       const result = await next({ ...e, message: { ...e.message, content } })
@@ -1476,18 +1480,5 @@ export const register: Register = (on) => {
   on("prompt.submit", { origin: { kind: "composer" } }, async ($, e, next) => {
     interrupted = false
     return next(e)
-  })
-
-  // A steer queued mid-turn that no tool result took would start its own turn.
-  on("prompt.submit", { origin: { kind: "peer" } }, async ($, e, next) => {
-    if (e.turnId !== undefined) return next(e)
-    const message = rowMessage(e.text, "queued")?.message  // as in session.append
-    if (message === undefined) return next(e)
-    // After an interruption Claude would refuse the submitted copy; the peer prompt itself runs.
-    if (interrupted) return next(e)
-    const known = waitingFor(message.id)
-    if (known !== undefined) forget($, known)
-    submit($, { ...message, mode: "steer" })
-    return { drop: "Multiverse message submitted by the multiverse plugin" }
   })
 }

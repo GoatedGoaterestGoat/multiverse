@@ -785,7 +785,12 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('mid-turn steer', {'type': 'attachment', 'uuid': 'q1', 'parentUuid': 'r1', 'attachment': {
                 'type': 'queued_command', 'commandMode': 'prompt', 'prompt': 'Message from lead:\nRebase.',
                 'origin': {'kind': 'peer'}}}, ('mid_turn', 'peer')),
-            ('merged background notice', {'type': 'attachment', 'uuid': 'q2', 'parentUuid': 'q1', 'attachment': {
+            # The mod's steer since Claude Code 2.1.333 ($.prompt.submit with wait: false): the same queued command, with
+            # the plugin's origin. It stays in the running turn, as GOAT reads it.
+            ('mid-turn steer typed in', {'type': 'attachment', 'uuid': 'q0', 'parentUuid': 'q1', 'attachment': {
+                'type': 'queued_command', 'commandMode': 'prompt', 'prompt': 'Message from lead:\nTest too.', 'sentAs': 'system',
+                'origin': {'kind': 'plugin', 'name': 'multiverse', 'asUser': True}}}, ('mid_turn', 'plugin')),
+            ('merged background notice', {'type': 'attachment', 'uuid': 'q2', 'parentUuid': 'q0', 'attachment': {
                 'type': 'queued_command', 'commandMode': 'task-notification', 'prompt': 'done'}}, ('injected', None)),
             ('reminder', {'type': 'attachment', 'uuid': 'x1', 'parentUuid': 'q2', 'attachment': {'type': 'date'}}, ('injected', None)),
             ('skill instructions', {'type': 'user', 'uuid': 'k1', 'parentUuid': 'x1', 'promptId': 'p1', 'isMeta': True,

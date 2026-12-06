@@ -60,15 +60,16 @@ without the command, which core adds. Claude keeps an accepted message only in i
 it reaches the conversation, so one still queued when the process dies is gone. Once
 that launch has exited and a later one on the same session has come up idle, core asks
 `accepted_message_evidence(session, message_id, text, since, home)`: delivered when the
-transcript holds the `queued_command` row carrying the message ID (a mid-turn steer) or
-a user row with the text from the accept time on (a follow-up or idle steer), lost only
+transcript holds a peer row carrying the message ID (a message sent after an interruption,
+or a mid-turn steer before Claude Code 2.1.333) or a copy of the text from the accept time on
+(a steer's `queued_command` row, a follow-up's or an idle steer's user row), lost only
 when every transcript that could hold it was read whole without either, else unknown.
 For an older record that kept only the body, a body match stays unknown. It never confirms
 falsely: each stored copy of a text counts once (by its row uuid, across copies of the
 transcript, and once however many paths reach a file), and among the session's acceptances of
 the same text (the cohort core passes), an exact receipt first takes its own copy: a prompt or
 peer-prompt receipt the copy stored just before it (a peer row that lost its `msg_id` is just text
-then), a mid-turn receipt none. The remaining copies go to the
+then), a mid-turn receipt, an older peer row that carries its ID, none. The remaining copies go to the
 others oldest first. A receipt that could match more than one copy, a copy without a row uuid, or
 a copy left to another identical message makes the answer unknown. So does an identical message the
 current live launch accepted that has no receipt yet, since it may still write one for a copy, and
@@ -1696,7 +1697,7 @@ or `true` the bridge, checked against the installed version only with `--probe`,
 since reading it runs `claude`.
 
 Claude bridge mode steers through the session's own peer inbox. `inbox_bridge` unset is auto: the bridge is used unless the installed
-Claude Code is older than 2.1.280 (the oldest the mod was built on; a version that cannot be read does not count), in which case the
+Claude Code is older than 2.1.333 (the first whose plugins can put a prompt into the running turn, as the mod submits every steer; a version that cannot be read does not count), in which case the
 launch is plain and `native_mode.fallback_reason` says why. `true` makes that case an error and `false` never loads the mod. Each launch
 passes `--messaging-socket-path` (the core-assigned private socket),
 `--plugin-dir` for the source-owned `multiverse` mod, `--settings` with
@@ -1937,18 +1938,17 @@ framed text sits between `<<MV2 steer id=UUID>>` (or `follow-up`) and `<</MV2>>`
 the mode, which the mod honors, and the message ID for its receipt. The mod acts
 only on tagged text and shows the model the text alone:
 
-- A steer arriving mid-turn is queued as its clean text in `session.receive`.
-  Claude keeps queued text as given, in its queue line, the stored row and the
-  screen, so a tag left in it would show for good. It merges at the next tool
-  result as a queued command, and `session.append` hands the model that row
-  without Claude's peer wrapper; the model, the transcript and later resumes read
-  the text alone.
-- A steer arriving while idle, and every follow-up, is taken in `session.receive`
-  and submitted with `$.prompt.submit({ text, asUser: true })`: the model reads it
-  bare, as the person's own words, in a turn of its own once the current turn has
-  ended. A steer queued mid-turn that no tool result took would start its own turn
-  as a wrapped peer prompt, so `prompt.submit` drops it and submits it this way.
-  The terminal shows these as ordinary prompts; the transcript names the plugin.
+- Every message is taken in `session.receive` and submitted as its clean text,
+  as the person's own words: `$.prompt.submit({ text, asUser: true })`. Claude
+  keeps a prompt's text as given, in its queue line, the stored row and the screen,
+  so a tag left in it would show for good.
+- A steer goes in with `wait: false` (Claude Code 2.1.333 and newer): it enters the
+  running turn after the tool calls under way, stored as a `queued_command`
+  attachment with the plugin's origin, in Claude's own wrapper ("The user sent a
+  new message while you were working"), in the same turn. Claude places one that
+  comes as the turn ends, or while idle, as a turn of its own.
+- A follow-up goes in without it: a turn of its own once the current turn has
+  ended. The terminal shows these as ordinary prompts; the transcript names the plugin.
 - After an interruption (a main-loop turn that ended aborted, such as Esc),
   Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
   input since") until the person types, but not a peer prompt. Until the person's
@@ -2022,9 +2022,9 @@ is waiting, a clean row is nobody's, and its message stays unconfirmed. `get_del
 requested ID in the shape the mod writes. It reads receipts (and `ask` answers) without waiting on
 the file and with a size bound: core holds the agent's launch and delivery locks
 while it reads, so a FIFO at a receipt's name, or anything too large to be one,
-reads as unknown at once. Claude also stamps a peer row (a
-mid-turn steer's queued command, or the peer prompt one runs as after an
-interruption) with the attempt's ID, so delivery evidence matches it exactly.
+reads as unknown at once. Claude also stamps a peer row (the peer prompt a
+message runs as after an interruption, or an older mod's mid-turn steer) with
+the attempt's ID, so delivery evidence matches it exactly.
 
 `mv2 ask` sends the question tagged `<<MV2 ask id=UUID>>` over the same inbox.
 The mod consumes it in `session.receive`, so nothing enters the conversation,
