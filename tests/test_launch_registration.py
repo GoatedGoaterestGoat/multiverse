@@ -1,4 +1,5 @@
 """A progressing launch parent must not lose its runner at a fixed 15-second boundary."""
+import errno
 import os
 from pathlib import Path
 import sys
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from multiverse.plugins import requirements
-from multiverse.runtime import runner, registration, lifecycle, listen_proof
+from multiverse.runtime import launch_size, runner, registration, lifecycle, listen_proof
 from multiverse.runtime.process import process_started, process_snapshot
 from multiverse.store import now, read, write
 from multiverse.universe import mailbox
@@ -84,6 +85,29 @@ class RegistrationTest(BaseTest):
                         os.environ['MV2_TEST_TIMINGS'] = mode
                     self.assertEqual(runner.main(), 0)
                 child.wait.assert_called_once_with(timeout=seconds)
+
+    def test_runner_reports_exec_limits_with_the_panes_environment(self):
+        """The pane can inherit variables that the launch caller could not check."""
+        for label, bounds, called in (('inherited entry', (1024, 100_000), False),
+                                       ('combined size', (None, 1024), False),
+                                       ('kernel refusal', (None, 100_000), True)):
+            with self.subTest(label=label):
+                self.fresh()
+                write(self.launch / 'request.json', self.request)
+                with patch.dict(os.environ, {'HOME': str(Path.home()), 'EXTRA_FIXTURE_VALUE': 'x' * 1024}, clear=True), \
+                        patch.object(registration, 'wait_for_release'), \
+                        patch.object(runner.sys, 'argv', ['runner', str(self.launch)]), \
+                        patch.object(runner, 'process_started', return_value=None), \
+                        patch.object(runner, 'launch_diagnostic', return_value={}), \
+                        patch.object(launch_size, 'limits', return_value=bounds), \
+                        patch.object(runner.subprocess, 'Popen', side_effect=OSError(errno.E2BIG, 'kernel')) as popen:
+                    self.assertEqual(runner.main(), 1)
+                self.assertEqual(popen.called, called)
+                facts = read(self.directory / 'runtime.json')
+                self.assertEqual(facts['state'], 'failed')
+                self.assertIn(f'{(bounds[0] or bounds[1]):,}-byte', facts['error'])
+                self.assertIn('give a short task pointing to it', facts['error'])
+                self.assertNotIn('EXTRA_FIXTURE_VALUE', facts['error'])
 
     def test_stop_during_registration_never_starts_the_child(self):
         """A cooperative stop must leave pending registration promptly, including a ready marker arriving with the signal, without starting a child."""

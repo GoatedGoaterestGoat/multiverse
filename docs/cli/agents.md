@@ -45,6 +45,8 @@ When a harness requires verified workspace trust before running an initial promp
 
 If a spawn refusal names a private saved task file, pass it with `--task-file` after fixing the problem. You can remove that copy once the task starts or you discard it.
 
+The operating system limits launch arguments and environment variables. If mv2 reports a size limit, put long task text in a file the agent can read and give it a short task pointing to the file. A harness can still put the contents of `--task-file` on its command line.
+
 If a message tried to wake the agent, use `mv2 deliver NAME --retry` after approval.
 
 To start an agent in a subverse, select the subverse with `-u`:

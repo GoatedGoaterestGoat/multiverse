@@ -26,7 +26,7 @@ from ..universe import agents, blocked, catalog, focus, mailbox, records, storag
 from ..universe.agents import check_available_name, directory, runtime, update_runtime
 from ..universe.mailbox import message_record, update_message
 from . import effects, launch_files, native, paths, attachments, agent_identity, registration, missing_runtime, storage_adoption
-from . import private_files, required_plugins
+from . import launch_size, private_files, required_plugins
 from . import model_choices as model_policy
 
 TEARDOWN_TIMEOUT = 10
@@ -815,6 +815,11 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             native.validate_recovery_command(command, session)
             command = replace(command, fallback=None)
         _validate_launch_files(command)
+        # Only identity and the selected storage are shared between modes.
+        env = {**{key: value for key, value in storage.items() if value is not None}, **target}
+        env["HOME"] = context.environment.get("HOME") or str(Path.home())
+        if not (command.shared_service or command.private_flag or native.adapter_hook(adapter, 'finalize_launch_argv')):
+            launch_size.require_fits(command.argv, _command_environment(command, env))
         executable = command.argv[0]
         # The runner uses the pane's cwd and this launch's PATH, including mv2's bin directory.
         if launch_config.launch_executable(executable, workspace=workdir, environment=target) is None:
@@ -847,9 +852,6 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             if command.launch_files:
                 _write_launch_files(launch, command.launch_files, agent_dir=agent_dir)
                 staged_files = dict(command.launch_files)
-            # Only identity and the selected storage are shared between modes.
-            env = {**{key: value for key, value in storage.items() if value is not None}, **target}
-            env["HOME"] = context.environment.get("HOME") or str(Path.home())
             # Persist adapter-selected service storage separately for subsequent resumes.
             if command.shared_service:
                 properties['native_environment'] = dict(command.shared_service.environment)
@@ -1049,6 +1051,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             argv, private = private_files.keep(run_root, launch_id, family, command) if command.private_flag else (command.argv, None)
             command = replace(command, argv=argv)
             argv = list(command.argv)
+            # The pane may inherit extra environment entries. The runner checks its effective environment.
+            launch_size.require_fits(argv, _command_environment(command, env))
             selected_notices = display.notice_lines(notices, command.notices)
             endpoint = asdict(shared_endpoint or command.control_endpoint) if shared_endpoint or command.control_endpoint else None
             if _queue_wake:

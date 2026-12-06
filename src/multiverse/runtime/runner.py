@@ -1,6 +1,7 @@
 """One terminal child per launch; no central supervisor or model loop."""
 import asyncio
 from contextlib import nullcontext, suppress
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +17,7 @@ if __package__ in (None, ""):
 from multiverse.universe.agents import update_runtime, mutate_runtime, bind_session, runtime, stage_before_boundary
 from multiverse.store import exists_replaced, fast_test_timings, lock, now, read, retry_missing, write
 from multiverse.runtime.listen_proof import pid_namespace
+from multiverse.runtime import launch_size
 from multiverse.runtime.process import process_started
 
 
@@ -503,6 +505,8 @@ def launch_environment(request):
     for key in request.get('unset_env', []):
         env.pop(key, None)
     env.update(request['env'])
+    if not isinstance(env.get('MV2_AGENT_ID'), str):
+        env.pop('MV2_AGENT_ID', None)  # Missing identity stays absent from the exec environment.
     env.pop('MV2_FIRST_TASK', None)
     if request.get('task_launch') is True or request.get('resume_message_id'):
         env['MV2_FIRST_TASK'] = '1'
@@ -981,6 +985,7 @@ def main():
             nonlocal process, child_started, env, held
             check_stop()
             env = launch_environment(selected)
+            launch_size.require_fits(selected['argv'], env)
             if selected.get('task_trust') is True:
                 from shlex import quote
                 from multiverse import harnesses
@@ -1018,7 +1023,12 @@ def main():
                     if process is None and current.get('child_start_claimed') is False:
                         update_runtime(agent_dir, launch.name, child_start_claimed=True)
             check_stop()
-            process = subprocess.Popen(selected['argv'], env=env, stdin=None)
+            try:
+                process = subprocess.Popen(selected['argv'], env=env, stdin=None)
+            except OSError as error:
+                if error.errno == errno.E2BIG:
+                    raise launch_size.refusal(launch_size.limits()[1], 'combined command-line and environment') from None
+                raise
             child_started = process_started(process.pid)
             try:
                 attachments.record_child(launch, process.pid, child_started)
