@@ -165,7 +165,15 @@ class PrivateFilesTest(BaseTest):
                 fcntl.flock(other, lock)
                 private_files.remove(self.run_root, 'claude', ended)
                 self.assertEqual(left(), {f'{ended}.json', f'{live}.json'})
-        private_files.remove(self.run_root, 'claude', ended)
+        with self.subTest('the recorded file was replaced before cleanup'):
+            path = self.home / f'{ended}.json'
+            original = path.with_suffix('.original')
+            path.rename(original)
+            path.write_text('replacement')
+            private_files.remove(self.run_root, 'claude', ended, file_identity=held['file'])
+            self.assertEqual(path.read_text(), 'replacement')
+            original.replace(path)
+        private_files.remove(self.run_root, 'claude', ended, file_identity=held['file'])
         self.assertEqual(left(), {f'{live}.json'})
         for label, launch, family in (('gone already', ended, 'claude'), ('no launch', None, 'claude'), ('another family', live, 'other'),
                                       ('a path', f'../claude-settings/{live}', 'claude')):

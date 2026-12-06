@@ -170,6 +170,8 @@ class WakeTest(BaseTest):
                     failure = OSError('Native service unavailable') if path == 'dormant kill' else None
                     if failure is not None:
                         agents.update_runtime(self.directory, ended, state='dormant')
+                    else:
+                        agents.update_runtime(self.directory, ended, pid=1234)  # The mock signals a registered child.
                     # A dormant agent has no pane, including after its ending intent is written.
                     view = (lambda *_: {'live': 'dormant'}) if failure is not None else observe
                     with patch.object(lifecycle, 'observe', side_effect=view), \

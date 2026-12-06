@@ -61,16 +61,18 @@ class PrivateProcessGroup:
                 # Only the process table establishes that the group is gone.
                 if self._members(deadline=deadline):
                     raise
-            phase_deadline = min(deadline, time.monotonic() + timeout)
+            # Give TERM a short grace, then use the remaining cleanup budget to observe KILL.
+            phase_deadline = min(deadline, time.monotonic() + timeout) if ending == signal.SIGTERM else deadline
             while True:
                 reap()
-                if not self._members(deadline=deadline):
+                members = self._members(deadline=deadline)
+                if not members:
                     self.closed = True
                     return
                 if time.monotonic() >= phase_deadline:
                     break
                 time.sleep(.02)
-        raise AssertionError(f'Private native helpers did not exit: {self._members(deadline=deadline)}')
+        raise AssertionError(f'Private native helpers did not exit: {members}')
 
 
 class PrivateDaemonGroups:

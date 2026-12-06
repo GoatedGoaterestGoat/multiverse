@@ -243,7 +243,7 @@ class PluginLaunchTest(NativeBackendTest):
                         proxy.start.side_effect = None
                     if connects == "replaced":
                         proxy.start.side_effect = lambda: write(self.directory / "runtime.json", {
-                            **self.facts, "launch_id": "replacement"})
+                            **self.facts, "launch_id": "replacement", "child_start_claimed": True})
                     return launch, proxy
 
                 started = []
@@ -253,10 +253,14 @@ class PluginLaunchTest(NativeBackendTest):
                     return process
 
                 with patch.object(self, "fallback_fixture", side_effect=prepared), \
-                        (self.assertRaisesRegex(ValueError, "Outdated launch") if connects == "replaced"
+                        (self.assertRaisesRegex(SystemExit, "^0$") if connects == "replaced"
                          else contextlib.nullcontext()):
                     self.run_once({"side_effect": popen})
-                self.assertEqual(started, [kept])
+                if connects == "replaced":
+                    self.assertEqual(started, [])
+                    self.assertEqual(left(), kept)
+                else:
+                    self.assertEqual(started, [kept])
         with self.subTest("damaged records clear nothing"):
             for damaged in (None, {}, [], {"status_items": 3}, {"status_items": None}, {"status_items": "damaged"},
                             {"status_items": {"name": "main"}}):

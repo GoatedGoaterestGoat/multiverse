@@ -766,11 +766,15 @@ def main():
             from dataclasses import asdict
             from multiverse.runtime.native import legacy_attachment
             attachment = asdict(legacy_attachment(request.get('shared_service')))
-        update_runtime(agent_dir, launch.name, state="starting" if attachment.get('readiness') in ('binding', 'legacy-binding') else "running", status="unknown",
-                       runner_pid=os.getpid(), runner_started=runner_started,
-                       startup_checked=False, attachment=attachment or None,
-                       runner_listen=request.get('runner_listen') is True,
-                       runner_pid_namespace=pid_namespace() if request.get('runner_listen') is True else None)
+        runner_record = dict(state='starting' if attachment.get('readiness') in ('binding', 'legacy-binding') else 'running',
+                             status='unknown', runner_pid=os.getpid(), runner_started=runner_started,
+                             startup_checked=False, attachment=attachment or None,
+                             runner_listen=request.get('runner_listen') is True,
+                             runner_pid_namespace=pid_namespace() if request.get('runner_listen') is True else None)
+        # Read the stop fence under the same runtime lock that publishes runner state.
+        if mutate_runtime(agent_dir, launch.name, lambda facts: None if facts.get('ending_at') else runner_record,
+                          create_parent=True) is None:
+            raise SystemExit(0)
         if request.get('rpc_proxy'):
             from multiverse import harnesses
             from multiverse.runtime import rpc
@@ -961,6 +965,16 @@ def main():
             check_stop()
             if selected.get('private_file'):
                 held = private_files.check(selected['private_file'], env['MV2_RUN_DIR'], launch.name, selected['argv'])
+            if process is None:
+                # A retry already holds the launch lock and has claimed its first child.
+                with lock(agent_dir / '.launch.lock', create_parent=False):
+                    current = runtime(agent_dir)
+                    if (current.get('launch_id') != launch.name or current.get('ending_at')
+                            or current.get('child_start_claimed') is True):
+                        raise SystemExit(0)
+                    if current.get('child_start_claimed') is False:
+                        update_runtime(agent_dir, launch.name, child_start_claimed=True)
+            check_stop()
             process = subprocess.Popen(selected['argv'], env=env, stdin=None)
             child_started = process_started(process.pid)
             try:

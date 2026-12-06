@@ -223,7 +223,8 @@ class CommandSpec:
     plugin_proof_problems: Mapping[str, str] = field(default_factory=dict)
     weakened_limits: tuple[WeakenedLimit, ...] = ()
     # A flag whose value core moves to a private file (runtime/private_files.py) once the launch is settled; the
-    # program gets the file's path. Only for a command without a startup_retry or fallback.
+    # program gets the file's path. Core refuses private_flag on a fallback or on a command with a fallback or
+    # startup_retry before it writes the launch request.
     private_flag: str | None = None
     # Why an unavailable fallback cannot start, for use only if fallback is needed.
     fallback_refusal: str | None = None

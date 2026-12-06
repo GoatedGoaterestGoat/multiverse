@@ -845,6 +845,24 @@ class LaunchConfigTest(BaseTest):
         self.assertEqual(request['native_mode']['mode'], 'plain')
         self.assertIn('Fake service unavailable', launched['notices'][0])
 
+    def test_private_flag_refuses_launch_alternatives_before_writing_a_request(self):
+        """An alternative could otherwise save the private value inline in request.json."""
+        argv = (sys.executable, '--settings', 'private test value')
+        private = CommandSpec(argv, private_flag='--settings')
+        plain = CommandSpec((sys.executable,), native_mode={'policy': 'auto', 'mode': 'plain'})
+        for name, command in (
+            ('private-primary', replace(private, fallback=plain)),
+            ('private-fallback', replace(plain, fallback=private)),
+            ('private-nested', replace(plain, fallback=replace(plain, fallback=private))),
+            ('private-retry', replace(private, startup_retry=StartupRetrySpec(argv))),
+        ):
+            with self.subTest(name=name), patch.object(PlanAdapter, '_launch_command', return_value=command):
+                with self.assertRaisesRegex(ValueError, 'private_flag.*(?:fallback|startup retry)') as refused:
+                    self.start(name=name)
+                self.assertNotIn(argv[-1], str(refused.exception))
+                self.backend.create.assert_not_called()
+                self.assertFalse(any(self.root.rglob('request.json')))
+
     def test_final_launch_arguments_use_the_owned_socket(self):
         """The socket tmux reports can differ from the planned path, including for fallback or retry."""
         actual = str(self.work / 'actual.sock')

@@ -1,7 +1,7 @@
 """An agent's process lifecycle: launch (spawn, resume, wake), readiness, listing and kill."""
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cache
 import inspect
 import json
@@ -30,10 +30,12 @@ from . import private_files, required_plugins
 from . import model_choices as model_policy
 
 TEARDOWN_TIMEOUT = 10
+STOP_REGISTRATION_TIMEOUT = 2
 # Seconds a stopped native process has to exit after SIGTERM before it gets SIGKILL. Claude takes about a second, more
 # on a loaded machine, and SIGKILL mid-shutdown can cut off its last transcript write. The wait polls, so a process
 # that exits sooner is not kept waiting.
 STOP_GRACE = 10
+PRE_CHILD_STOP_GRACE = 1
 KILL_GRACE = 5  # and after SIGKILL
 
 
@@ -855,14 +857,28 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                     write(agent_dir / "properties.json", properties)
                 _event(agent_dir, "agent.created", None, {"harness": harness, "model": model}, properties)
             if resume and not _recovery and resume_message_id is None:
-                # Settle before replacing the old runtime, so an interrupted resume
-                # cannot lose the switch fence while leaving its input unaccounted for.
+                # Settle unsent input before replacing the old runtime, so an
+                # interrupted resume cannot lose the fence that accounts for it.
                 from .navigation import end_waiting
                 reason = ('Conversation switch ended before delivery; run mv2 deliver '
                           + properties['name'] + ' --retry')
                 waiting = end_waiting(agent_dir, reason)
                 if waiting:
                     notices.append(f'{waiting} saved {"message was" if waiting == 1 else "messages were"} not submitted. {reason}.')
+                if resume_prompt is None:
+                    settled = mailbox.end_startup_messages(agent_dir, previous.get('launch_id'),
+                                                          'Previous launch ended before startup delivery')
+                    if failed := settled['failed_startup_messages']:
+                        name = properties['name']
+                        notice = (f'{failed} saved {"message was" if failed == 1 else "messages were"} '
+                                  'not submitted before the previous launch ended.')
+                        if waiting := settled.get('startup_messages_in_inbox'):
+                            notice += f" {waiting} {'was' if waiting == 1 else 'were'} left unread in {name}'s inbox."
+                        if not start_fresh and (retryable := settled['retryable_startup_messages']):
+                            notice += (f' {retryable} {"is" if retryable == 1 else "are"} eligible for retry. '
+                                       f'When messaging is available, run mv2 deliver {quote(name)} --retry '
+                                       'while the messages are unread.')
+                        notices.append(notice)
             with lock(agent_dir / '.runtime.lock', create_parent=False):
                 latest = agents.runtime(agent_dir)
                 initial = {**previous, **{key: latest.get(key) for key in _ORDERED_RUNTIME_FIELDS}}
@@ -1133,6 +1149,13 @@ def _prepare_command(adapter, session, context):
         command = effects.call(adapter, 'resume', session, context)
     else:
         command = effects.call(adapter, 'spawn', context)
+    if command.private_flag is not None and (command.fallback is not None or command.startup_retry is not None):
+        raise LaunchRefused('The harness adapter uses private_flag with a fallback or startup retry. Use a standalone command.')
+    fallback = command.fallback
+    while fallback is not None:
+        if fallback.private_flag is not None:
+            raise LaunchRefused('The harness adapter uses private_flag on a fallback. Use a standalone command.')
+        fallback = fallback.fallback
     return launch_config.select_command(adapter, command, queue_wake=context.check.operation == 'queue-wake')
 
 
@@ -1376,7 +1399,7 @@ _ORDERED_RUNTIME_FIELDS = ('journal_status', 'journal_status_spill', 'ordered_se
 
 def _initial_runtime(launch_id, command, adapter, session, previous, resume, recovery):
     runtime_record = {"launch_id": launch_id, "state": "starting", "host": socket.gethostname(),
-                      "started_at": now(), "native_mode": command.native_mode}
+                      "started_at": now(), "native_mode": command.native_mode, "child_start_claimed": False}
     for key in _ORDERED_RUNTIME_FIELDS:
         if previous.get(key) is not None:
             runtime_record[key] = previous[key]
@@ -1871,6 +1894,52 @@ def terminal_action(root, reference, action):
     return backend, pane
 
 
+@contextmanager
+def _stop_target(agent_dir, reference, initial, initial_observation):
+    """Wait without the launch lock, then yield the same owned launch under it."""
+    waiting_for = deadline = None
+    while True:
+        with lock(agent_dir / '.launch.lock'):
+            previous = runtime(agent_dir)
+            if waiting_for is not None and previous.get('launch_id') != waiting_for:
+                raise ValueError('Outdated launch; refusing to kill a replacement')
+            facts = agents.interrupted_preparation(previous, agent_dir)
+            if facts is not previous and facts.get('state') != 'failed':
+                raise records.RecordError(agent_dir / 'runtime.json',
+                    f'preparation record has native startup evidence; repair or remove this damaged runtime record, '
+                    f'then run mv2 kill {reference} to discover its tagged terminal')
+            if facts is not previous:
+                update_runtime(agent_dir, facts['launch_id'], state='failed', preparing=False,
+                               error=facts['error'], reason=facts['reason'])
+                facts = runtime(agent_dir)
+            if not facts:
+                raise records.RecordError(agent_dir / 'runtime.json',
+                    'disappeared during stop; retry to discover the tagged terminal')
+            properties = read(agent_dir / 'properties.json')
+            observation = initial_observation if waiting_for is None and facts == initial else None
+            if error := missing_runtime.damage(agent_dir, facts):
+                raise error  # Changed after the outer recovery check; retry with these facts.
+            observation = observation or observe(properties, facts)
+            if error := missing_runtime.mismatch(agent_dir, facts, observation):
+                raise error  # Recovery must recheck positive identity under its own lock.
+            live = observation['live']
+            backend, pane = (None, None) if live == 'dormant' else owned(
+                properties, facts, states=('alive', 'ending', 'stopped'))
+            if live not in ('alive', 'ending') or facts.get('pid') is not None or facts.get('child_start_claimed') is False:
+                yield facts, properties, live, backend, pane
+                return
+            if deadline is None:
+                waiting_for = facts['launch_id']
+                deadline = time.monotonic() + STOP_REGISTRATION_TIMEOUT
+            elif time.monotonic() >= deadline:
+                raise ValueError('Native process has not registered yet. Retry the stop after startup.')
+        while (remaining := deadline - time.monotonic()) > 0:
+            latest = runtime(agent_dir)
+            if latest.get('launch_id') != waiting_for or latest.get('pid') is not None or 'exit_code' in latest:
+                break
+            time.sleep(min(.05, remaining))
+
+
 def kill(root, reference, *, attachment_only=False):
     """End native work, await its process exit, then remove the owned wrapper."""
     effects.require('stop', reference)
@@ -1889,32 +1958,9 @@ def kill(root, reference, *, attachment_only=False):
         if recovered is not None:
             return recovered
         initial_observation = None  # Recovery found it healthy; the earlier pane snapshot is stale.
-    with lock(agent_dir / '.launch.lock'):
-        previous = runtime(agent_dir)
-        facts = agents.interrupted_preparation(previous, agent_dir)
-        if facts is not previous and facts.get('state') != 'failed':
-            raise records.RecordError(agent_dir / 'runtime.json',
-                f'preparation record has native startup evidence; repair or remove this damaged runtime record, '
-                f'then run mv2 kill {reference} to discover its tagged terminal')
-        if facts is not previous:
-            update_runtime(agent_dir, facts['launch_id'], state='failed', preparing=False,
-                           error=facts['error'], reason=facts['reason'])
-            facts = runtime(agent_dir)
-        if not facts:
-            raise records.RecordError(agent_dir / 'runtime.json', 'disappeared during stop; retry to discover the tagged terminal')
-        properties = read(agent_dir / 'properties.json')
-        observation = initial_observation if facts == initial else None
-        if error := missing_runtime.damage(agent_dir, facts):
-            raise error  # Changed after the outer recovery check; retry with these facts.
-        observation = observation or observe(properties, facts)
-        if error := missing_runtime.mismatch(agent_dir, facts, observation):
-            raise error  # Recovery must recheck positive identity under its own lock.
-        live = observation['live']
-        if live == 'dormant':
-            backend = pane = None
-        else:
-            backend, pane = owned(properties, facts, states=('alive', 'ending', 'stopped'))
+    with _stop_target(agent_dir, reference, initial, initial_observation) as (facts, properties, live, backend, pane):
         launch_id = facts['launch_id']
+        before_child = facts.get('pid') is None and facts.get('child_start_claimed') is False
         if (facts.get('auto_recovery') or {}).get('state') in ('checking', 'restarting', 'resuming'):
             update_runtime(agent_dir, launch_id, auto_recovery={**facts['auto_recovery'],
                            'state': 'cancelled', 'reason': 'Automatic reconnect cancelled by explicit stop'})
@@ -1951,7 +1997,7 @@ def kill(root, reference, *, attachment_only=False):
                     'Terminal attachment closed before delivery; saved for explicit retry')
                 cancellation = replace(cancellation, value=startup)
         except Exception as error:
-            if live not in ('stopped', 'dormant'):
+            if live not in ('stopped', 'dormant') and not before_child:
                 def cancel_stop(current):
                     if current.get('state') != 'ending':
                         return None  # The runner may already have recorded its exit.
@@ -1981,11 +2027,12 @@ def kill(root, reference, *, attachment_only=False):
         return latest
 
     def signal_child(signum):
+        target = {'runner': True} if before_child else {}
         try:
-            backend.signal_child(properties, current(), signum)
+            backend.signal_child(properties, current(), signum, **target)
         except ChildInspectionTimeout:
             # Retry the whole ownership check, including the launch and pane.
-            backend.signal_child(properties, current(), signum)
+            backend.signal_child(properties, current(), signum, **target)
 
     unknown_exit = ('Native exit not confirmed: process state unknown; terminal retained. '
                     f"Run mv2 kill {properties.get('name') or agent_dir.name} again")
@@ -2007,7 +2054,7 @@ def kill(root, reference, *, attachment_only=False):
         if observe(properties, current())['live'] in ('alive', 'ending'):
             signal_child(signal.SIGTERM)
             try:
-                wait_for_exit(STOP_GRACE)
+                wait_for_exit(PRE_CHILD_STOP_GRACE if before_child else STOP_GRACE)
             except TimeoutError:
                 signal_child(signal.SIGKILL)
                 wait_for_exit(KILL_GRACE)
@@ -2024,6 +2071,19 @@ def kill(root, reference, *, attachment_only=False):
             elif live != 'dormant':
                 raise RuntimeError(unknown_exit if live == 'unknown' else
                                    f'Native exit not confirmed ({live}); terminal retained')
+            request = storage_records.launch_request(agent_dir, latest)
+            held, environment = request.get('private_file'), request.get('env')
+            if (isinstance(held, dict) and isinstance(held.get('family'), str) and held.get('file') is not None
+                    and isinstance(environment, dict) and environment.get('MV2_AGENT_ID') == agent_dir.name
+                    and environment.get('MV2_LAUNCH_ID') == launch_id):
+                with suppress(ValueError):
+                    run_root = paths.recorded_directory(latest.get('run_directory'))
+                    if environment.get('MV2_RUN_DIR') == str(run_root):
+                        private_files.remove(run_root, held['family'], launch_id, file_identity=held['file'])
+            if before_child:
+                wake_id = request.get('resume_message_id')
+                if isinstance(wake_id, str):
+                    mailbox.finish_wake(agent_dir, launch_id, wake_id, False, 'Agent stopped before native startup')
             update_runtime(agent_dir, launch_id, state='dormant', status='unknown', dormant_at=now(),
                            error=cancellation.reason if cancellation and cancellation.state != 'ok' else None,
                            native_cancellation=cancellation.to_dict() if cancellation else None)
@@ -2040,14 +2100,17 @@ def kill(root, reference, *, attachment_only=False):
         retry = f'mv2 stop {name}' + (' --attachment-only' if attachment_only else '')
         problem = f'{error}. Run {retry} again to finish stopping the agent'
 
-        def leave_running(latest):
+        def record_incomplete_stop(latest):
             if latest.get('state') != 'ending' or latest.get('ending_at') != stop_at or 'exit_code' in latest:
                 return None  # The runner finished or a newer stop took over.
+            changes = {'error': f'Kill incomplete: {problem}'}
+            if before_child:
+                return changes  # Startup input was settled. Keep the Popen fence.
             state = facts.get('state', 'running')
             if state == 'ending':
                 # A retry may start from an earlier incomplete stop.
-                state = 'starting' if latest.get('startup_checked') is False else 'running'
-            changes = {'state': state, 'ending_at': None, 'error': f'Kill incomplete: {problem}'}
+                state = 'starting' if latest.get('pid') is None or latest.get('startup_checked') is False else 'running'
+            changes.update(state=state, ending_at=None)
             if latest.get('deferred_stop_status') in ('idle', 'working'):
                 changes['status'] = latest['deferred_stop_status']
             elif latest.get('status') == 'unknown' and previous_status is not None:
@@ -2056,7 +2119,7 @@ def kill(root, reference, *, attachment_only=False):
 
         with lock(agent_dir / '.launch.lock'):
             current()
-            agents.mutate_runtime(agent_dir, launch_id, leave_running)
+            agents.mutate_runtime(agent_dir, launch_id, record_incomplete_stop)
         raise RuntimeError(problem) from None
     except Exception as error:
         latest = runtime(agent_dir)

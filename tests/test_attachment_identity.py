@@ -20,6 +20,12 @@ class AttachmentIdentityTest(BaseTest):
         attachments.begin(self.launch, process_started(os.getpid()))
         attachments.finish(self.launch)
 
+    def test_null_child_pid_is_absent_process_evidence(self):
+        """A cleared child PID supplies no process evidence, but a damaged runner PID still blocks recovery."""
+        self.assertIsNone(attachments.recorded_process_problem(self.directory, {**self.facts, 'pid': None}))
+        problem = attachments.recorded_process_problem(self.directory, {**self.facts, 'pid': None, 'runner_pid': None})
+        self.assertIn('runner_pid is invalid', problem)
+
     def test_when_a_pending_role_expires(self):
         """An unclaimed pending attachment role expires, but one with an unknown or future date does not, and a claim
         is timed after the worker exists, not when it was scheduled; fragile because it is clock arithmetic on saved

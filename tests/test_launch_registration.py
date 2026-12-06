@@ -38,6 +38,34 @@ class RegistrationTest(BaseTest):
                       'stage': 'creating terminal', 'state': 'preparing', 'at': now()}
         write(self.launch / 'registration.json', self.owner)
 
+    def test_child_creation_claim_is_fenced_by_stop(self):
+        """The runner must claim its first child before Popen and honor a stop that got the lock first."""
+        for stopping in (False, True):
+            with self.subTest(stopping=stopping):
+                self.fresh()
+                facts = self.directory / 'runtime.json'
+                write(facts, {**read(facts), 'child_start_claimed': False, 'ending_at': now() if stopping else None})
+                write(self.launch / 'request.json', self.request)
+                child = Mock(pid=os.getpid())
+                child.poll.return_value = child.wait.return_value = 0
+
+                def spawn(*_args, **_kwargs):
+                    self.assertIs(read(facts).get('child_start_claimed'), True)
+                    return child
+
+                with patch.object(registration, 'wait_for_release'), \
+                        patch.object(runner.sys, 'argv', ['runner', str(self.launch)]), \
+                        patch.object(runner, 'process_started', return_value=None), \
+                        patch.object(runner, 'launch_diagnostic', return_value={}), \
+                        patch.object(runner.subprocess, 'Popen', side_effect=spawn) as popen:
+                    if stopping:
+                        with self.assertRaises(SystemExit):
+                            runner.main()
+                    else:
+                        self.assertEqual(runner.main(), 0)
+                self.assertEqual(popen.call_count, int(not stopping))
+                self.assertIs(read(facts).get('child_start_claimed'), not stopping)
+
     def test_stop_during_registration_never_starts_the_child(self):
         """A cooperative stop must leave pending registration promptly, including a ready marker arriving with the signal, without starting a child."""
         for signum in (signal.SIGHUP, signal.SIGTERM):

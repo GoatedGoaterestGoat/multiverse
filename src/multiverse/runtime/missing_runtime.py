@@ -141,6 +141,8 @@ def damage(directory, facts):
                 reason = 'tmux.server must name this socket and a valid server process identity'
     if reason is None:
         for key in ('pid', 'runner_pid'):
+            if key == 'pid' and facts.get(key) is None:
+                continue  # A startup retry clears the child PID before it creates the next child.
             if key in facts and (type(facts[key]) is not int or facts[key] <= 0):
                 reason = f'{key} must be a positive process ID'
                 break

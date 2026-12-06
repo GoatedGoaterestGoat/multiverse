@@ -127,6 +127,14 @@ while True:
 '''
 
 
+def running(directory):
+    """Waits until the stand-in Claude has started and its runner has recorded its pid. The stand-in writes seen.json at
+    once, but the runner records the pid only after reading the child's start time, so a test that stops or kills the
+    agent on seen.json alone can find no pid yet."""
+    until(lambda: (directory / 'seen.json').exists())
+    return until(lambda: (facts := read(directory / 'runtime.json')).get('pid') and facts)
+
+
 class ClaudeResumeLaunchTest(TerminalBase):
     """A stand-in `claude` that, like the real one, refuses --resume without a saved conversation."""
 
@@ -151,15 +159,15 @@ class ClaudeResumeLaunchTest(TerminalBase):
     def launch(self, name, task):
         agent = lifecycle.start(self.root, name, task, 'claude', socket_path=self.socket)
         directory = agents.directory(self.root, agent['id'])
-        until(lambda: (directory / 'seen.json').exists())
+        running(directory)
         return agent, directory
 
     def restart(self, agent, directory):
         self.stop_agent(agent)
         (directory / 'seen.json').unlink()
         lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
-        until(lambda: (directory / 'seen.json').exists())
-        return read(directory / 'seen.json')['argv'], read(directory / 'runtime.json')
+        facts = running(directory)
+        return read(directory / 'seen.json')['argv'], facts
 
     def test_a_token_in_the_persons_settings_is_on_no_command_line_and_in_no_record(self):
         """Other users of the computer can read a command line, and a record of it would keep the token for ever."""
@@ -210,15 +218,15 @@ class ClaudeResumeLaunchTest(TerminalBase):
                 options = {'resume_message_id': mailbox.append_message(directory, 'hello', {}, delivery='steer')['id']} if label == 'wake' else {}
                 (directory / 'seen.json').unlink()
                 lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket, **options)
-                until(lambda: (directory / 'seen.json').exists())
+                running(directory)
                 path = started(directory)
                 self.stop_agent(agent)
                 until(lambda: not path.exists())
         with self.subTest('a runner that was killed'):
             (directory / 'seen.json').unlink()
             lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
-            until(lambda: (directory / 'seen.json').exists())
-            path, facts = started(directory), read(directory / 'runtime.json')
+            facts = running(directory)
+            path = started(directory)
             for key in ('runner_pid', 'pid'):
                 os.kill(facts[key], 9)
             self.assertTrue(path.exists())
@@ -226,7 +234,7 @@ class ClaudeResumeLaunchTest(TerminalBase):
             ended()
             (directory / 'seen.json').unlink()
             lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
-            until(lambda: (directory / 'seen.json').exists())
+            running(directory)
             self.assertFalse(path.exists())
             started(directory)
             self.stop_agent(agent)
@@ -329,8 +337,7 @@ class ClaudeResumeLaunchTest(TerminalBase):
             shutil.rmtree(self.storage / 'projects')
             (directory / 'seen.json').unlink()
             lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
-            until(lambda: (directory / 'seen.json').exists())
-            self.assertEqual(read(directory / 'runtime.json')['launch_notices'], [CONVERSATION_MISSING])
+            self.assertEqual(running(directory)['launch_notices'], [CONVERSATION_MISSING])
             self.stop_agent(agent)
         with self.subTest('a used agent'):
             agent, directory = self.launch('used', 'do the work')

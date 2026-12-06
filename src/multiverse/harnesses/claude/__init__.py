@@ -1770,6 +1770,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             connection_lost=problem if not found.chosen else None, connection_fixes=fixes,
             connection_off='; '.join(found.chosen) or None if policy != 'plain' else f'{definition}: settings.inbox_bridge is false',
             version=claude_version(executable) if policy != 'plain' else known_version(executable),
+            mod=MOD if bridge else None,  # mv2's own mod, whose name in Claude a plugin's folder may not have
             candidate=self._merged(own_settings(context, bridge, stand_in=True), found, definition),
             prove=self._prove(context.check, context.environment, workspace), model=context.model or found.model,
             environment={**context.environment, **self.environment, **provider_of(settings)})
@@ -1785,7 +1786,9 @@ class ClaudeAdapter(ConfiguredAdapter):
             # The note itself is the resume's notice (`resume_notice`), which core shows and keeps with the launch.
             command = self._reserve_session(command, session.native_id) or command
         argv = self._with_definition(command.argv, context, found.arguments, bridge, found.model)
-        private = native_settings.may_hold_secret(found.settings)
+        # Whoever set them: the definition's settings and each plugin's. mv2's own hold no secret.
+        private = any(native_settings.may_hold_secret(settings) for settings in (
+            found.settings, *(offer.claude_settings for offer in plan.offers.values())))
         own = [argv[0]]
         if bridge:
             own += ['--plugin-dir', str(MOD), '--messaging-socket-path', socket]
