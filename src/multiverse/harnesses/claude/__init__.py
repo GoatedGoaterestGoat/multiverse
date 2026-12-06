@@ -1496,15 +1496,29 @@ def _remove(blockers):
     return 'remove those settings' if len(blockers) > 1 else 'remove that setting'
 
 
-def _may_be_plain(values, environment, definition):
-    """Whether an agent may start without the connection. Not where a plugin is required: that start is refused too."""
-    root = plugins.universe_of(values.get('agent_dir')) or next(
+def _universe(values, environment, definition):
+    """The universe a launch runs in, or None."""
+    return plugins.universe_of(values.get('agent_dir')) or next(
         (folder for folder in (environment.get('MV2_UNIVERSE'), *list(Path(definition).parents)[2:3])
          if folder and (Path(folder) / 'universe.json').is_file()), None)
+
+
+def _may_be_plain(values, environment, definition):
+    """Whether an agent may start without the connection. Not where a plugin is required: that start is refused too."""
+    root = _universe(values, environment, definition)
     try:
         return not (root and requirements.required_by(root))
     except (OSError, ValueError):  # which are required can't be told
         return False
+
+
+def _required(values, environment, definition):
+    """The plugins required where a launch runs: none when that can't be told (the launch is refused elsewhere then)."""
+    root = _universe(values, environment, definition)
+    try:
+        return frozenset(requirements.required_by(root)) if root else frozenset()
+    except (OSError, ValueError):
+        return frozenset()
 
 
 STAND_IN = '/mv2-stand-in'  # for mv2's own values in the copy Claude checks, so agents share one proof
@@ -1772,6 +1786,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             connection_off='; '.join(found.chosen) or None if policy != 'plain' else f'{definition}: settings.inbox_bridge is false',
             version=claude_version(executable) if policy != 'plain' else known_version(executable),
             mod=MOD if bridge else None,  # mv2's own mod, whose name in Claude a plugin's folder may not have
+            required=_required(context.values, context.environment, definition),
             candidate=self._merged(own_settings(context, bridge, stand_in=True), found, definition),
             prove=self._prove(context.check, context.environment, workspace), model=context.model or found.model,
             environment={**context.environment, **self.environment, **provider_of(settings)})

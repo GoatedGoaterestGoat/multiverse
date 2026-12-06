@@ -683,6 +683,8 @@ class ClaudeLaunchTest(PluginTestCase):
         place = run / 'claude-settings'
         place.mkdir(parents=True)
         box = lambda *paths, **more: {'sandbox': {'enabled': True, 'allowUnsandboxedCommands': False, 'filesystem': {'allowWrite': list(paths)}}, **more}
+        deep = self.workspace / 'a' / 'b'  # deep enough that only the workspace reaches the file's folder
+        deep.mkdir(parents=True)
         rows = [
             ('nothing', box(), self.workspace, [], secret, False), ('another folder', box('/elsewhere'), self.workspace, [], secret, False),
             ('a folder beside it', box(f'{place}-2'), self.workspace, [], secret, False),
@@ -692,6 +694,9 @@ class ClaudeLaunchTest(PluginTestCase):
             ('a folder above', box(str(run)), self.workspace, [], secret, True), ('one file in it', box(f'{place}/x'), self.workspace, [], secret, True),
             ('two slashes', box(f'/{run}'), self.workspace, [], secret, True), ('a pattern', box(f'{self.work}/private-*/x'), self.workspace, [], secret, True),
             ('a relative path', box('x'), self.workspace, [], secret, True),
+            # Claude's docs don't say where a relative path in a --settings file starts: each place counts.
+            ('a relative path from the workspace', box(os.path.relpath(place, deep)), deep, [], secret, True),
+            ("a relative path from Claude's home", box(os.path.relpath(place, self.work / 'claude-home')), deep, [], secret, True),
             ('a granted folder', box(permissions={'additionalDirectories': [str(run)]}), self.workspace, [], secret, True),
             ('--add-dir', box(), self.workspace, ['--add-dir', str(run)], secret, True),
             *((f'its own rule {rule}', box(permissions={'allow': [rule.format(run=run, work=self.work)]}), self.workspace, [], secret, asked) for rule, asked in (
@@ -897,6 +902,21 @@ class ClaudeLaunchTest(PluginTestCase):
             for mode, operation in (('resume', None), ('resume', 'wake')):
                 self.assertEqual(len(self.run_one(self.configure(), mode, operation).weakened_limits), 1)
             self.assertEqual(self.run_one(self.configure(inbox_bridge=False)).weakened_limits, ())
+            local.unlink()
+        with self.subTest("on Linux, a required plugin's sandbox without failIfUnavailable is noted"):
+            # Claude 2.1.337 runs commands without a sandbox it can't start there, and no check of mv2's sees that.
+            from multiverse.harnesses.claude import plugin_checks
+            sure = {'sandbox': {'failIfUnavailable': True}}
+            for platform, required, plugin, config, noted in (
+                    ('linux', True, box, {}, True), ('linux', True, {'sandbox': {**box['sandbox'], **sure['sandbox']}}, {}, False),
+                    ('linux', True, box, {'native_settings': sure}, False), ('linux', True, {'hooks': {}}, {}, False),
+                    ('linux', False, box, {}, False), ('darwin', True, box, {}, False)):
+                self.helper('helper', settings=plugin)
+                with self.subTest(platform=platform, required=required, plugin=plugin, config=config), \
+                        patch.object(plugin_checks.sys, 'platform', platform), \
+                        patch.object(claude_module.requirements, 'required_by', return_value={'helper': [str(self.root)]} if required else {}):
+                    problems = self.run_one(self.configure(**config)).plugins.get('problems', [])
+                    self.assertEqual(any('without failIfUnavailable' in problem for problem in problems), noted, problems)
 
     def test_claudes_check_touches_nothing_of_the_persons_and_is_remembered(self):
         """The check starts the real Claude, so it must run no hook, read no setting and write no file of the person's,

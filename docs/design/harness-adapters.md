@@ -1744,7 +1744,10 @@ starts, and the launch records keep the path. Everyone else's command is unchang
 The launch folder wouldn't do: the agent's folder is a working directory, so a
 sandboxed command may write there. `weaker.limits` asks when one may write in the run
 folder too: through the workspace, a granted folder, `--add-dir`, `allowWrite`, or an
-`Edit` or `Write` allow rule, which Claude's sandbox also takes. Run on 2.1.336, macOS, in a terminal, without mv2 and without a sandbox;
+`Edit` or `Write` allow rule, which Claude's sandbox also takes. A relative `allowWrite` path counts
+from the settings file's folder, where Claude reads it (below), and also from the workspace and
+Claude's home, where Claude's docs start one in a project's or the user's settings, in case a
+later Claude reads a `--settings` file the same way. Run on 2.1.336, macOS, in a terminal, without mv2 and without a sandbox;
 older versions and Linux weren't run:
 
 | The settings file | Claude |
@@ -1782,8 +1785,9 @@ Anthropic's side that is off by default, Claude saves where it first found 66 pr
 Linux it turns the sandbox off when `PATH` finds `bwrap` or `socat` somewhere else, until a
 person runs `claude accept-program` (read in 2.1.337, not run). The check has its own home
 with no saved paths, so it can't see that. Only `sandbox.failIfUnavailable: true` makes such
-a start refuse; the user page says so. On macOS and Windows that check leaves the sandbox
-alone. One launch has 30 s for all its
+a start refuse. So on Linux, a launch with a required plugin that turns a sandbox on without
+it, in the plugin's settings or the person's, carries a note saying so (`plugin_checks.check`).
+On macOS and Windows that check leaves the sandbox alone. One launch has 30 s for all its
 checks, the person's settings first.
 
 mv2 checks the program the agent's pane will start: found on the launch's `PATH`,

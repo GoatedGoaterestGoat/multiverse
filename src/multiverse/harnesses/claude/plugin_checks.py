@@ -3,6 +3,7 @@
 Loaded when a launch is prepared: the plugin planner imports the adapters, so it isn't complete while they load.
 """
 from pathlib import Path
+import sys
 from ...plugins import harness as plugins
 from ..launch_config import merge_native_settings
 from ..types import LaunchRefused
@@ -32,8 +33,10 @@ class LaunchChecks(plugins.LaunchChecks):
 
     def __init__(self, *, reserved, policy, definition, where, candidate, prove, environment, model, unreadable=lambda: None,
                  connection_lost=None, connection_fixes=(), connection_off=None, version=None,
-                 mod=None):
+                 mod=None, required=frozenset()):
         self.unreadable, self.connection_lost, self.version = unreadable, connection_lost, version
+        self.required = frozenset(required)  # the plugins required where this launch runs
+        self.notes = []  # what this launch is told of the plugins it takes
         self.connection_fixes = tuple(connection_fixes)
         self.connection_off = connection_off  # what the person turned it off with
         self.reserved, self.policy = frozenset(reserved), policy
@@ -84,6 +87,13 @@ class LaunchChecks(plugins.LaunchChecks):
                 raise plugins.Omit(f'it may open the sandbox set here ({", ".join(_few(found))}). mv2 accepts beside a sandbox only what is '
                                    'known to keep it closed')
         self.names.update(dict.fromkeys(names, offer.name))  # only an accepted offer's names count against later ones
+        # Claude 2.1.337 runs commands without a sandbox it can't start on Linux (bwrap or socat missing, or moved until
+        # `claude accept-program`), and mv2's check can't see it: only failIfUnavailable makes Claude refuse instead.
+        if (sys.platform.startswith('linux') and offer.name in self.required and (offer.claude_settings.get('sandbox') or {}).get('enabled') is True
+                and (self._with(offer).get('sandbox') or {}).get('failIfUnavailable') is not True):
+            self.notes.append(f'plugin {offer.name} turns on a sandbox without failIfUnavailable, so on Linux Claude runs '
+                              'commands outside it if bwrap or socat is missing or has moved. Set sandbox.failIfUnavailable '
+                              "to true, in the plugin's settings or this harness definition's native_settings")
         return offer
 
     def _with(self, offer):
@@ -132,9 +142,9 @@ class LaunchChecks(plugins.LaunchChecks):
 
     @property
     def problems(self):
-        """What could not be checked, for the launch's problems."""
+        """What could not be checked, and the notes on the plugins it takes, for the launch's problems."""
         groups = {}
         for name, why in sorted(self.unchecked.items(), key=lambda item: item[0] or ''):
             groups.setdefault((name is None, why), []).append(name)
         return [f'the Claude settings of {self.where if person else "plugin" + "s" * (len(names) > 1) + " " + ", ".join(names)} '
-                f'were not checked: {why}' for (person, why), names in groups.items()]
+                f'were not checked: {why}' for (person, why), names in groups.items()] + list(dict.fromkeys(self.notes))
