@@ -15,6 +15,22 @@ from multiverse.universe import inheritance, templates, shipped_harnesses
 
 
 class SubverseInheritanceTest(BaseTest):
+    def test_create_reports_the_damaged_plugin_switches_it_preserves(self):
+        """A copied settings error must be visible before the first child launch is refused."""
+        torn = b'{"enabled":'
+        parent = self.root / 'plugins.json'
+        parent.write_bytes(torn)
+        for name, machine in (('text-child', False), ('json-child', True)):
+            with self.subTest(name=name):
+                result = subverse.cli_run(self.root, name=name, json=machine)
+                notice = result['notices'][0] if machine else result
+                path = self.root / 'subverses' / name / 'plugins.json'
+                self.assertIn(str(path), notice)
+                self.assertIn('Repair the file before starting agents', notice)
+                self.assertEqual(path.read_bytes(), torn)
+        self.assertEqual(parent.read_bytes(), torn)
+        self.assertNotIn('notices', subverse.cli_run(self.root, name='clean', template='base', json=True))
+
     def test_default_copies_current_parent_definitions_without_private_state(self):
         """A clean-base fallback silently drops parent edits, while copying the whole parent leaks live state."""
         path = self.root / 'harnesses/claude/harness.json'

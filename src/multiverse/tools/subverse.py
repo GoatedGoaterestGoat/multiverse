@@ -28,8 +28,13 @@ def run(root=None, *, name, template=None, workspace=None, json=False):  # `json
     child = (inheritance.create(root, destination, name, workdir) if template is None else
              templates.create(destination, name, template, workdir))
     record = {"universe": str(child), **read(child / "universe.json")}
-    if template is None and (notice := _local_plugin_notice(root, child)):
-        record["notices"] = [notice]
+    if template is None:
+        from ..plugins.config import load
+        if notice := _local_plugin_notice(root, child):
+            record["notices"] = [notice]
+        if problem := load(child, observed=True).problem:
+            record.setdefault("notices", []).append(
+                f"Copied a damaged plugins.json. {problem}. Repair the file before starting agents in this subverse.")
     return record
 
 
