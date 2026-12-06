@@ -83,12 +83,15 @@ class PromptTest(BaseTest):
         self.assertEqual(found.prompts[0].request, request)
         self.assertEqual(found.prompts[0].detail, self.prompt.detail)
 
-        self.fresh(kind='question', request=None)
-        [question] = prompts.waiting(self.root, self.agent).prompts
-        self.assertIsNone(question.request)
+        for length in (None, 524289):
+            with self.subTest(whole_request_length=length):
+                cut = {'cut': {'$': length}}
+                self.fresh(request=cut)
+                [permission] = prompts.waiting(self.root, self.agent).prompts
+                self.assertEqual(permission.request, cut)
 
-    def test_waiting_permission_requests_refuse_bad_shapes_without_echoing_input(self):
-        """One malformed request must make the catalog unavailable without exposing its input."""
+    def test_bad_permission_requests_keep_the_prompt_and_its_siblings(self):
+        """An adapter's malformed request must stay private and must not hide any waiting prompt."""
         nested = {}
         for _ in range(2000):
             nested = {'nested': nested}
@@ -105,6 +108,9 @@ class PromptTest(BaseTest):
             ('non-JSON member', 'permission', {'input': {'internal': ('PRIVATE',)}}),
             ('nonfinite member', 'permission', {'input': {'number': float('inf')}}),
             ('nontext input key', 'permission', {'input': {1: 'PRIVATE'}}),
+            ('oversized input key', 'permission', {'input': {'é' * (prompts.LIMIT // 2 + 1): 'PRIVATE'}}),
+            ('whole cut with preview', 'permission', {'input': {'preview': 'PRIVATE'}, 'cut': {'$': 80}}),
+            ('invalid whole cut length', 'permission', {'cut': {'$': 0}}),
             ('unknown cut path', 'permission', {'command': 'PRIVATE', 'cut': {'input.foo': 10}}),
             ('ambiguous cut path', 'permission',
              {'input': {'a.b': 'PRIVATE', 'a': {'b': 'OTHER'}}, 'cut': {'input.a.b': 10}}),
@@ -112,9 +118,14 @@ class PromptTest(BaseTest):
         ):
             with self.subTest(label=label):
                 self.fresh(kind=kind, request=request)
+                sibling = replace(self.prompt, id=str(uuid4()), kind='permission', request={'command': 'OTHER'})
+                self.catalog.append(sibling)
                 found = prompts.waiting(self.root, self.agent)
-                self.assertEqual((found.state, found.reason, found.prompts),
-                                 ('unavailable', 'The harness returned an unreadable waiting-prompt list', ()))
+                self.assertEqual((found.state, found.coverage), ('ok', 'complete'))
+                self.assertEqual([row.id for row in found.prompts], [self.prompt.id, sibling.id])
+                self.assertEqual(found.prompts[0].request, {'cut': {'$': None}} if kind == 'permission' else None)
+                self.assertEqual(found.prompts[0].summary, self.prompt.summary)
+                self.assertEqual(found.prompts[1].request, sibling.request)
 
     def test_refusals_precede_any_answer_and_focus_does_not_change_authority(self):
         """Permission choices and stale caller identity must be refused before a private answer can exist."""

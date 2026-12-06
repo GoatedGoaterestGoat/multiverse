@@ -150,9 +150,16 @@ def _request_json(value, path, cuts):
 
 
 def _prompt_request(value, kind):
-    if value is None:
+    if value is None or kind != 'permission':
         return None
-    if kind != 'permission' or type(value) is not dict or value.keys() - REQUEST_TEXT - {'input', 'changes', 'cut'}:
+    try:
+        return _validated_request(value)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return {'cut': {'$': None}}
+
+
+def _validated_request(value):
+    if type(value) is not dict or value.keys() - REQUEST_TEXT - {'input', 'changes', 'cut'}:
         raise ValueError('Invalid permission request')
     if any(type(value[key]) is not str for key in value.keys() & REQUEST_TEXT):
         raise ValueError('Invalid permission request text')
@@ -169,14 +176,20 @@ def _prompt_request(value, kind):
                 or 'all' in change and type(change['all']) is not bool):
             raise ValueError('Invalid permission request change')
     cuts = value.get('cut', {})
-    if type(cuts) is not dict or any(type(length) is not int or length <= 0 for length in cuts.values()):
+    if type(cuts) is not dict:
         raise ValueError('Invalid shortened permission request fields')
-    remaining = cuts.copy()
-    payload = {key: item for key, item in value.items() if key != 'cut'}
-    _request_json(payload, '', remaining)
-    _request_json(cuts, '', {})
-    if any(length is not None for length in remaining.values()):
-        raise ValueError('Unknown shortened permission request field')
+    if cuts.keys() == {'$'} and value.keys() == {'cut'}:
+        length = cuts['$']
+        if length is not None and (type(length) is not int or length <= 0):
+            raise ValueError('Invalid original permission request length')
+    else:
+        if any(type(length) is not int or length <= 0 for length in cuts.values()):
+            raise ValueError('Invalid shortened permission request fields')
+        remaining = cuts.copy()
+        _request_json({key: item for key, item in value.items() if key != 'cut'}, '', remaining)
+        _request_json(cuts, '', {})
+        if any(length is not None for length in remaining.values()):
+            raise ValueError('Unknown shortened permission request field')
     encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
     if len(encoded) > REQUEST_LIMIT:
         raise ValueError('Permission request exceeds its limit')
@@ -185,7 +198,9 @@ def _prompt_request(value, kind):
 
 def _prompt(value):
     if isinstance(value, WaitingPrompt):
-        value = asdict(value)
+        request = value.request
+        value = asdict(replace(value, request=None))
+        value['request'] = request
     item = WaitingPrompt(**value)
     _id(item.id)
     if (not _text(item.kind, empty=False) or not _text(item.summary) or type(item.answerable) is not bool

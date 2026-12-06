@@ -566,7 +566,7 @@ class PromptRequest(TypedDict, total=False):
     server: str
     tool: str
     input: dict[str, Any]
-    cut: dict[str, int]
+    cut: dict[str, int | None]  # '$' marks the whole request. None means its original length is unknown.
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -109,10 +109,13 @@ harness, filled by the adapter and checked by core. Any field may be missing:
 | `cut` | Each field that was cut, by its path (`command`, `changes[0].old`, `input.items[2].body`), with its whole length in characters |
 
 Each text is at most 64 KiB and the whole field at most 256 KiB, both in UTF-8 bytes; `cut` gives lengths in
-characters. A cut field keeps its start, so a reader can say it was cut and by how much. Core refuses a listing whose
-`request` breaks the bounds or isn't plain JSON, without repeating what it held. It holds no prompt answer or secret
-response field, but a command or a tool's input can hold a credential. Questions, plans and forms keep their content
-in `questions` and `display`, and have no `request`.
+characters. A cut field keeps its start, so a reader can say it was cut and by how much. It holds no prompt answer or
+secret response field, but a command or a tool's input can hold a credential.
+
+When the adapter can't give the request whole enough to fit, or gives one that breaks these rules, the prompt keeps
+everything else and `request` is only `{"cut": {"$": N}}`: `$` stands for the whole request, and `N` is its length in
+characters, or null when unknown. Core never repeats what it refused. Questions, plans and forms keep their content
+in `questions` and `display`; a `request` on one is dropped.
 
 `request` and the harness's own `detail` both need `transcripts.read` (the user, 2026-12-06), as an answer's text
 does. Without it a plugin still gets the kind, tool, summary, `display`, choices and questions; `request` is `None`
@@ -122,8 +125,8 @@ deliberate exception to the API's promise that it only adds.
 - **Claude** fills it from the call's input: Bash gives `command` and `cwd` (its description stays in `display`);
   Write gives a change with `content`; Edit gives one with `old`, `new` and `all`; MultiEdit gives one change per
   edit, in order; WebFetch gives `url` (its prompt stays in `display`); an MCP tool gives `server`, `tool` and
-  `input`; NotebookEdit and any other tool give `input`. A prompt recorded by an older mod during a hot reload has no
-  `request`.
+  `input`; NotebookEdit and any other tool give `input`. A prompt recorded by an older mod during a hot reload, which
+  kept only a preview of a large input, gets the whole-request marker.
 - **Codex** fills it from the request's own fields, with no other native call: a command approval gives `command`
   and `cwd` (a network approval names only a host, so no `url`); a file change gives `changes` with each path's
   `diff`; a permission grant gives its profile as `input`; an MCP approval gives `server`, `tool` and its tool
