@@ -84,6 +84,7 @@ class AmbiguousAgent(ValueError):
 def directory(root, reference, *, allow_damaged=False, universe_option='-u'):
     matches, exact_names, exact_ids, damaged, names = [], [], [], [], {}
     addresses, prefix_addresses = {}, set()
+    renamed = []
     for path in record_paths(root):
         usable = True
         try:
@@ -101,6 +102,8 @@ def directory(root, reference, *, allow_damaged=False, universe_option='-u'):
                 prefix_addresses.add(address)
         if reference == name:
             exact_names.append(path.parent)
+        elif usable and isinstance(name, str):
+            renamed.extend((entry['at'], name) for entry in former_names(data) if entry['name'] == reference)
         if reference in (identity, path.parent.name):
             exact_ids.append(path.parent)
         if (reference in (identity, name, path.parent.name)
@@ -118,7 +121,8 @@ def directory(root, reference, *, allow_damaged=False, universe_option='-u'):
     if not matches:
         from ..display import clean
         from .agent_hints import hint
-        related = hint(root, reference, universe_option)
+        related = (f'It was renamed to {clean(max(renamed)[1])}.' if renamed
+                   else hint(root, reference, universe_option))
         detail = (" Unusable records: " + "; ".join(f"{error.file}: {error.reason}" for error in damaged)) if damaged else ""
         advice = related or "Run mv2 list to see this universe's agents."
         label = clean(reference) if related else reference
@@ -134,6 +138,20 @@ def directory(root, reference, *, allow_damaged=False, universe_option='-u'):
         records.properties(matches[0] / 'properties.json')
         records.runtime(matches[0] / 'runtime.json')
     return matches[0]
+
+
+def former_names(properties):
+    value = properties.get('renamed_from')
+    if not isinstance(value, list):
+        return []
+    fields = ('name', 'at')
+    return [{key: row[key] for key in fields} for row in value[-8:] if isinstance(row, dict)
+            and all(isinstance(row.get(key), str) and row[key] for key in fields)]
+
+
+def retired(properties):
+    entry = properties.get('retired')
+    return isinstance(entry, dict) and isinstance(entry.get('at'), str) and bool(entry['at'])
 
 
 def saved_by_id(root, identity):

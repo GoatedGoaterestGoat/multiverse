@@ -343,7 +343,7 @@ def _accepted_queued(identifier, state, native_id, launch_id, held):
 
 
 def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None, observed_missing=None,
-                        paused_native_id=None, paused_launch_id=None, paused_message_ids=None):
+                        retirement_advice=None, paused_native_id=None, paused_launch_id=None, paused_message_ids=None):
     """Count failures and accepted, unconfirmed receipts in the current paused queue in one inbox read.
 
     The caller supplies the scope only when the runtime snapshot says its queue is paused. A launch-scoped queue
@@ -367,7 +367,8 @@ def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None
         if not failed and not queued:
             return None, 0
         _, _, messages = _messages(agent_dir)
-        failures = inbox_failures = paused = 0
+        failures = inbox_failures = blocked_without_copy = paused = 0
+        retirement_notices = {}
         cannot_wake = bool(failed and wake_unavailable and wake_unavailable())
         retired = cache(lambda: _retired_targets(agent_dir))
         for _, message in messages:
@@ -378,9 +379,16 @@ def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None
                 failures += 1
                 state = states[identifier]
                 value = _last_receipt_value(state)
-                if ((cannot_wake or isinstance(value, dict) and value.get('read_inbox') is True)
+                previous_refusal = retirement_refusal(state)
+                restriction = retirement_advice(message.get('from'), previous_refusal) if retirement_advice else None
+                if restriction:
+                    retirement_notices[restriction] = None
+                manual_read = isinstance(value, dict) and value.get('read_inbox') is True and not previous_refusal
+                if ((restriction or cannot_wake or manual_read)
                         and _failed_inbox_status(message, state, retired) == 'waiting'):
                     inbox_failures += 1
+                elif restriction:
+                    blocked_without_copy += 1
             if identifier in queued:
                 target = states[identifier].get('target_session') or message.get('target_session')
                 if target == paused_native_id:
@@ -392,12 +400,16 @@ def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None
     retry = f'mv2 deliver {name} --retry or --dismiss'
     no_wake = (f'This harness cannot wake the agent with a message. '
                f'Run mv2 deliver {name} --dismiss to clear the delivery warnings.')
-    if not inbox_failures:
+    if not inbox_failures and not retirement_notices:
         return (f'{summary}. {no_wake}' if cannot_wake else f'{summary}: {retry}'), paused
-    saved = 'message' if inbox_failures == 1 else 'messages'
-    problem = f'{summary}. Have {name} run mv2 inbox to read {inbox_failures} saved {saved}.'
-    if failures > inbox_failures:
-        problem += ' ' + (no_wake if cannot_wake else f'For the other {failures - inbox_failures}, run {retry}.')
+    problem = f'{summary}.'
+    if retirement_notices:
+        problem += ' ' + ' '.join(retirement_notices)
+    if inbox_failures:
+        saved = 'message' if inbox_failures == 1 else 'messages'
+        problem += f' Have {name} run mv2 inbox to read {inbox_failures} saved {saved}.'
+    if other := failures - inbox_failures - blocked_without_copy:
+        problem += ' ' + (no_wake if cannot_wake else f'For the other {other}, run {retry}.')
     return problem, paused
 
 
@@ -564,6 +576,17 @@ def failed_inbox_status(directory, message, state):
 def _last_receipt_value(state):
     receipt = state.get('last_receipt') or (state.get('attempts') or [{}])[-1]
     return receipt.get('value') if isinstance(receipt, dict) else None
+
+
+def retirement_refusal(state):
+    """Recognize a retirement refusal saved as the last attempt, including pre-release records."""
+    receipt = (state.get('attempts') or [{}])[-1]
+    value = receipt.get('value') if isinstance(receipt, dict) else None
+    if not isinstance(value, dict):
+        return False
+    return (value.get('retirement_refused') is True
+            or (value == {'read_inbox': True} and receipt.get('state') == 'unavailable' and receipt.get('ok') is False
+                and receipt.keys() == {'state', 'ok', 'reason', 'message_id', 'at', 'value'}))
 
 
 def failed_copy_read(state):

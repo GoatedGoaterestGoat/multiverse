@@ -158,9 +158,12 @@ def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, 
                 if cannot_wake:
                     action = (f'Have {name} run mv2 inbox.' if failed_inbox == 'waiting' else
                               f'This harness cannot wake the agent with a message. Run mv2 deliver {name} --dismiss.')
+                elif restart_reported:
+                    action = f'After the restart, run mv2 deliver {name} --retry.'
+                elif value.get('retirement_refused') is True:
+                    action = f'Run mv2 deliver {name} --retry or --dismiss.'
                 else:
-                    action = (f'After the restart, run mv2 deliver {name} --retry.' if restart_reported else
-                              f'Fix the reason, then run mv2 deliver {name} --retry or --dismiss.')
+                    action = f'Fix the reason, then run mv2 deliver {name} --retry or --dismiss.'
                 return f'{name}: message not delivered: {why}. {action}'
             return (f"Not delivered to {name}: {why}. Saved; fix the reason, "
                     f"then mv2 deliver {name} --retry or --dismiss.")

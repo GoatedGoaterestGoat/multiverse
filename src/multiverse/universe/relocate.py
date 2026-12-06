@@ -130,6 +130,7 @@ def move_agent(root, reference, destination):
     with ExitStack() as stack:
         _hold(stack, [agent_dir])
         _session_namespaces(stack, root, destination)
+        properties = records.properties(agent_dir / "properties.json")
         moved = _session_claims(destination, agent_dir)
         # Spawn publishes names under the same namespace before agents.lock.
         stack.enter_context(lock(destination / 'state' / '.agents.lock'))

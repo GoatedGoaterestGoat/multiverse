@@ -169,6 +169,12 @@ copies in the inbox.
 `mv2 deliver NAME --check` gives the same inbox or dismiss advice for a
 recorded failure when the stopped agent's harness cannot wake it.
 
+When retirement blocks retrying a message to a retired agent, delivery advice
+names the retired agent and its successor, if any, and shows how to unretire the
+agent. Once retirement allows delivery again, eligible failures show retry
+advice. The earlier refusal stays in delivery history, and any unread copy
+stays in the inbox.
+
 An explicit resume settles messages that were still waiting for an ended launch
 to start. Its notice says how many went undelivered and how many are waiting in
 the inbox or eligible for retry. A message already submitted or with uncertain

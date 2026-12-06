@@ -332,7 +332,8 @@ def render(root, agent_id, launch_id, family=''):
     ])
     items, _ = config(read_object(root / 'statusline.json', observed_missing=observed_missing), family, declared)
     plugins = {name for name, _ in declared}
-    phase = clean(properties.get('phase'), 24)
+    retired = object_value(properties.get('retired'))
+    phase = 'retired' if isinstance(retired.get('at'), str) and retired['at'] else clean(properties.get('phase'), 24)
     summary = clean(properties.get('summary'), SUMMARY_LENGTH)
     status = runtime.get('status') if runtime.get('state') == 'running' and 'exit_code' not in runtime else None
     if (runtime.get('state') == 'running' and 'exit_code' not in runtime

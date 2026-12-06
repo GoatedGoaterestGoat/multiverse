@@ -1,6 +1,6 @@
 """One terminal child per launch; no central supervisor or model loop."""
 import asyncio
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import os
 from pathlib import Path
 import shutil
@@ -518,6 +518,10 @@ class StartupInputRefused(ValueError):
     """The adapter proved that the exited child did not take startup input."""
 
 
+class PolicyWakeRefused(StartupInputRefused):
+    """Retirement blocked the wake before its starting prompt could reach the child."""
+
+
 def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_id, prelude=()):
     """Diagnose an exit or select one proved retry while the child still owns this launch."""
     from multiverse.display import notice_lines
@@ -969,14 +973,22 @@ def main():
             check_stop()
             if selected.get('private_file'):
                 held = private_files.check(selected['private_file'], env['MV2_RUN_DIR'], launch.name, selected['argv'])
-            if process is None:
-                # A retry already holds the launch lock and has claimed its first child.
-                with lock(agent_dir / '.launch.lock', create_parent=False):
-                    current = runtime(agent_dir)
-                    if (current.get('launch_id') != launch.name or current.get('ending_at')
-                            or current.get('child_start_claimed') is True):
-                        raise SystemExit(0)
-                    if current.get('child_start_claimed') is False:
+            # A retry already holds the launch lock and has claimed its first child.
+            with lock(agent_dir / '.launch.lock', create_parent=False) if process is None else nullcontext():
+                current = runtime(agent_dir)
+                if (current.get('launch_id') != launch.name or current.get('ending_at')
+                        or process is None and current.get('child_start_claimed') is True):
+                    raise SystemExit(0)
+                admission = nullcontext()
+                if wake := selected.get('resume_message_id'):
+                    from multiverse.runtime.agent_policy import message_admission
+                    from multiverse.universe.mailbox import message_record
+                    message, _ = message_record(agent_dir, wake)
+                    admission = message_admission(Path(env['MV2_UNIVERSE']), agent_dir, message.get('from'))
+                with admission as reason:
+                    if reason:
+                        raise PolicyWakeRefused(reason)
+                    if process is None and current.get('child_start_claimed') is False:
                         update_runtime(agent_dir, launch.name, child_start_claimed=True)
             check_stop()
             process = subprocess.Popen(selected['argv'], env=env, stdin=None)
@@ -1107,6 +1119,21 @@ def main():
             roles['status observer'].close()
             watcher = None
         return code
+    except PolicyWakeRefused as error:
+        from multiverse.display import notice_lines
+        from multiverse.runtime.lifecycle import _event
+
+        reason = str(error)
+        diagnostic = {'reason': reason}  # The wake receipt keeps the refusal without a launch failure.
+        startup_input_refused = True
+        _finish_relay_events(agent_dir, launch.name, proxy, stopping=lambda: stop_signal is not None)
+        mutate_runtime(agent_dir, launch.name, lambda facts: {
+            'state': 'stopped', 'status': 'unknown', 'exit_code': 0, 'stopped_at': now(), 'error': reason,
+            'launch_notices': notice_lines(facts.get('launch_notices'), [reason]),
+        })
+        _event(agent_dir, 'agent.exited', launch.name, {'state': 'stopped', 'exit_code': 0, 'reason': reason})
+        remove_wrapper = True
+        return 0
     except Exception as error:
         startup_input_refused = isinstance(error, StartupInputRefused)
         reason = f'Multiverse launch failed: {error}'
@@ -1186,6 +1213,11 @@ def main():
         if service_dir:
             shutil.rmtree(service_dir, ignore_errors=True)
         attachments.finish(launch, cleanup_errors)
+        if request.get('successor_launch') is True:
+            from multiverse.runtime.agent_policy import finish_handoff
+            with suppress(OSError, ValueError, RuntimeError):
+                finish_handoff(Path(request['env']['MV2_UNIVERSE']), agent_dir, launch.name,
+                               ready=False, blocking=False)
         if remove_wrapper:
             schedule_wrapper_cleanup(launch)
         for signum, handler in previous_handlers.items():

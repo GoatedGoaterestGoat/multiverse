@@ -31,6 +31,9 @@ Put global options before the command, as in `mv2 -u /path/to/project list`. Eve
 | [`resume`](#resume) | Resume an agent, or explicitly recover its missing native conversation. |
 | [`stop`](#stop) | Alias for kill: end native work, then remove the owned tmux wrapper. |
 | [`kill`](#kill) | End native work and its process, then remove the agent's tmux wrapper. |
+| [`rename`](#rename) | Rename an agent and, where possible, its exact native session. |
+| [`retire`](#retire) | Retire an agent and optionally assign its successor. |
+| [`unretire`](#unretire) | Return a retired agent to normal messaging. |
 | [`set-model`](#set-model) | Save an agent's model and effort for its next resume, without restarting it. |
 | [`move`](#move) | Move a stopped agent, or a subverse whose agents are all stopped, to another universe. |
 | [`remove`](#remove) | Move a stopped agent, or a subverse whose agents are all stopped, to the trash. |
@@ -134,7 +137,7 @@ mv2 command name ...
 Launch an agent in a tagged tmux pane.
 
 ```sh
-mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] [--model MODEL] [--effort EFFORT] [--wait] [--wait-timeout WAIT_TIMEOUT] [--accept-weaker-limits] [--json]
+mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] [--model MODEL] [--effort EFFORT] [--successor] [--wait] [--wait-timeout WAIT_TIMEOUT] [--accept-weaker-limits] [--json]
 ```
 
 | Argument | Value | Description | Default |
@@ -145,6 +148,7 @@ mv2 spawn --name NAME [--harness HARNESS] [--task TASK | --task-file TASK_FILE] 
 | `--task-file` | `TASK_FILE` |  |  |
 | `--model` | `MODEL` | Model ID or alias; passed to the harness unless a subset or effort requires validation |  |
 | `--effort` | `EFFORT` | Effort for this agent only, from its model's allowed levels; default leaves it unset when permitted |  |
+| `--successor` |  | Spawn your successor in this universe, then retire yourself once it is ready |  |
 | `--wait` |  | Wait until the launch is ready or failed |  |
 | `--wait-timeout` | `WAIT_TIMEOUT` | Readiness limit with --wait, in seconds | `60` |
 | `--accept-weaker-limits` |  | Accept weaker required-plugin limits once. Has no effect on agent, plugin or message launches, including wakes |  |
@@ -198,6 +202,50 @@ mv2 kill [--attachment-only] [--json] agent
 | `agent` |  |  |  |
 | `--attachment-only` |  | Close mv2's terminal without requesting native cancellation; work owned by that process ends |  |
 | `--json` |  | Print the full record as JSON |  |
+
+## rename
+
+Rename an agent and, where possible, its exact native session.
+
+```sh
+mv2 rename [--json] OLD NEW
+```
+
+| Argument | Value | Description | Default |
+| --- | --- | --- | --- |
+| `OLD` |  | Current agent name or ID |  |
+| `NEW` |  | New name in the same universe |  |
+| `--json` |  | Print the rename result as JSON |  |
+
+## retire
+
+Retire an agent and optionally assign its successor.
+
+```sh
+mv2 retire [--successor AGENT | --no-successor] [--json] agent
+```
+
+| Argument | Value | Description | Default |
+| --- | --- | --- | --- |
+| `agent` |  | Agent name or ID |  |
+| `--successor` | `AGENT` | Assign an active agent in this universe as successor |  |
+| `--no-successor` |  | Clear any assigned successor |  |
+| `--json` |  | Print the retirement result as JSON |  |
+
+Use at most one of `--successor`, `--no-successor`.
+
+## unretire
+
+Return a retired agent to normal messaging.
+
+```sh
+mv2 unretire [--json] agent
+```
+
+| Argument | Value | Description | Default |
+| --- | --- | --- | --- |
+| `agent` |  | Agent name or ID |  |
+| `--json` |  | Print the retirement result as JSON |  |
 
 ## set-model
 

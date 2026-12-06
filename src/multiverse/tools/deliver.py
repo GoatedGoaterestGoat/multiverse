@@ -2,7 +2,7 @@
 import sys
 from ..plugins import access
 from .. import display, harnesses, store, universe
-from ..runtime import native
+from ..runtime import agent_policy, native
 from ..universe import agents, focus, mailbox
 from ._common import delivery_summary, delivery_waits_for_restart
 from ._messaging import delivery_advice_state, delivery_line
@@ -203,14 +203,20 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
             # delivery evidence, but count it with previously reported finals.
             finalized += 1
             summary['ok'] = True
-        notices = display.notice_lines(receipt.get('notices'))
+        category = _check_state(receipt, accepted=accepted) if check else None
+        retirement = None
+        previous_refusal = False
+        if (category == 'not delivered' and not dismiss and state == 'failed' and not uncheckable
+                and receipt.get('state') in ('error', 'unavailable')):
+            previous_refusal = mailbox.retirement_refusal(tracking)
+            retirement = agent_policy.retirement_delivery_advice(root, properties, message.get('from'), previous_refusal)
+        notices = display.notice_lines(receipt.get('notices'), [retirement])
         if notices:
             summary['notices'] = notices
         if accepted and not uncheckable and receipt.get('state') not in ('error', 'cancelled'):
             # Missing evidence for an accepted message is not a failure.
             summary['ok'] = True
         results.append({**{key: message[key] for key in ('at', 'text', 'delivery') if key in message}, **summary})
-        category = _check_state(receipt, accepted=accepted) if check else None
         if check:
             counts[category] = counts.get(category, 0) + 1
         historical = isinstance(receipt.get('value'), dict) and receipt['value'].get('historical_conversation') is True
@@ -220,13 +226,23 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
                             if receipt.get('state') in ('error', 'unavailable', 'cancelled') else None)
             present = _present_error if summary.get('ok') is False and _present_error else _present
             # A check can share one observation. A retry may have started a new launch before the next failure.
-            if not restart and receipt.get('state') in ('error', 'unavailable') and (retry or running is None):
-                running, cannot_wake, finishing = delivery_advice_state(directory, root=root if check else None)
-            line = display.with_notices(delivery_line(name, receipt, delivery=message['delivery'], check=check, retry=retry, accepted=accepted,
-                                  wake=current.get('delivery_method') == 'resume_prompt', text=message['text'],
-                                  failed_inbox=failed_inbox,
-                                  running=running, cannot_wake=cannot_wake, finishing=finishing,
-                                  restart_reported=bool(restart)), receipt)
+            if retirement:
+                line = f'{name}: message not delivered. {retirement}'
+                if failed_inbox == 'waiting':
+                    line += f" It is waiting in {name}'s inbox."
+            else:
+                if not restart and receipt.get('state') in ('error', 'unavailable') and (retry or running is None):
+                    running, cannot_wake, finishing = delivery_advice_state(directory, root=root if check else None)
+                shown = receipt
+                evidence = receipt.get('value')
+                if previous_refusal and isinstance(evidence, dict) and evidence.get('definite_failure'):
+                    shown = {**receipt, 'reason': 'A previous delivery was blocked by retirement',
+                             'value': {'definite_failure': True, 'retirement_refused': True}}
+                line = delivery_line(name, shown, delivery=message['delivery'], check=check, retry=retry, accepted=accepted,
+                                     wake=current.get('delivery_method') == 'resume_prompt', text=message['text'],
+                                     failed_inbox=failed_inbox, running=running, cannot_wake=cannot_wake,
+                                     finishing=finishing, restart_reported=bool(restart))
+            line = display.with_notices(line, receipt)
             if check:
                 details.append((present, line))
             else:

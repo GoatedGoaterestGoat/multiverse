@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from multiverse.runtime import attachments, lifecycle, native
 from multiverse.store import now, read, uid, write
-from multiverse.tools import deliver, doctor, inspect, list_agents, send
+from multiverse.tools import deliver, doctor, inspect, list_agents, retire, send, unretire
 from multiverse.tools._messaging import delivery_line
 from multiverse.universe import mailbox, templates
 from multiverse import harnesses
@@ -62,6 +62,75 @@ class DeliveryProblemTest(BaseTest):
         row = lifecycle.listing(self.root)[0]
         self.assertEqual(row['delivery_problem'], expected)
         self.assertNotIn('PRIVATE BODY', expected)
+
+    def test_failed_delivery_advice_tracks_current_retirement_and_the_successor(self):
+        """A saved failure remains readable without suggesting a retry retirement would refuse."""
+        sender = self.recipient(self.root, name='sender')
+        successor = self.recipient(self.root, name='next-agent')
+
+        def failed(source):
+            message = mailbox.append_message(self.directory, 'saved text', {
+                'agent_id': source.name, 'universe': str(self.root),
+            }, delivery='steer')
+            mailbox.update_message(self.directory, message['id'], submission_state='failed',
+                                   attempts=[{'state': 'error', 'ok': False, 'reason': 'Wake stopped',
+                                              'value': {'wake_refused': True}}])
+            return message['id']
+
+        waiting = failed(sender)
+        for successor_name, handoff in ((None, ''), (successor.name, 'handed over to next-agent.')):
+            with self.subTest(successor=successor_name):
+                retire.run(self.root, agent='recipient', successor=successor_name)
+                ledger = (self.directory / 'inbox-state.json').read_bytes()
+                lines = []
+                report = deliver.run(self.root, agent='recipient', check=True, _present=lines.append)
+                inspected = inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem']
+                for text in (inspected, list_agents.run(self.root, wide=True, retired=True),
+                             '\n'.join(doctor.run(self.root)['problems']), '\n'.join(lines),
+                             '\n'.join(report['messages'][0].get('notices', ()))):
+                    self.assertIn('recipient is retired.', text)
+                    self.assertIn('mv2 unretire recipient', text)
+                    self.assertNotIn('--retry', text)
+                    if handoff:
+                        self.assertIn(handoff, text)
+                self.assertIn('Have recipient run mv2 inbox', inspected)
+                self.assertEqual((self.directory / 'inbox-state.json').read_bytes(), ledger)
+
+        refused = deliver.run(self.root, agent='recipient', retry=True)
+        self.assertIn('recipient is retired.', refused['messages'][0]['reason'])
+        _, tracking = mailbox.message_record(self.directory, waiting)
+        attempt = tracking['attempts'][-1]
+        failed(successor)
+        for saved_copy in (True, False):
+            with self.subTest(saved_copy=saved_copy):
+                mailbox.update_message(self.directory, waiting, failed_inbox_copy=saved_copy)
+                mixed = inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem']
+                self.assertIn('For the other 1, run mv2 deliver recipient --retry or --dismiss.', mixed)
+                self.assertEqual('Have recipient run mv2 inbox' in mixed, saved_copy)
+        lines = []
+        deliver.run(self.root, agent='recipient', check=True, _present=lines.append)
+        self.assertEqual(sum('--retry' in line for line in lines), 1)
+        unretire.run(self.root, agent='recipient')
+        mailbox.update_message(self.directory, waiting, failed_inbox_copy=True)
+        for old_receipt in (False, True):
+            with self.subTest(old_receipt=old_receipt):
+                if old_receipt:
+                    older = {**attempt, 'value': {'read_inbox': True}}
+                    mailbox.update_message(self.directory, waiting, attempts=[*tracking['attempts'][:-1], older])
+                ledger = (self.directory / 'inbox-state.json').read_bytes()
+                lines = []
+                report = deliver.run(self.root, agent='recipient', check=True, _present=lines.append)
+                for advice in (inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'],
+                               list_agents.run(self.root, wide=True), '\n'.join(doctor.run(self.root)['problems'])):
+                    self.assertIn('2 messages not delivered: mv2 deliver recipient --retry', advice)
+                self.assertIn('A previous delivery was blocked by retirement', lines[1])
+                self.assertIn('Run mv2 deliver recipient --retry or --dismiss.', lines[1])
+                self.assertNotIn('recipient is retired.', lines[1])
+                self.assertEqual(report['messages'][0]['reason'], attempt['reason'])
+                self.assertEqual((self.directory / 'inbox-state.json').read_bytes(), ledger)
+                unread = mailbox.inbox(self.directory, peek=True)['messages']
+                self.assertIn(waiting, {message['id'] for message in unread})
+        self.assertIs(attempt['value'].get('retirement_refused'), True)
 
     def test_doctor_shows_a_plugin_launch_blocker_before_delivery_advice(self):
         """Retry advice can send a person back to the same failed wake before they see what blocked it."""

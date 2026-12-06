@@ -123,10 +123,12 @@ def damaged_row(scope, error, properties=None):
                                     f'mv2 remove {agent_dir.name} moves it to the trash')
     except OSError:
         pass  # Unreadable authority is not an orphan-removal hint.
+    policy = {key: properties[key] for key in ('retired', 'successor', 'renamed_from')
+              if properties is not None and key in properties}
     return {"id": agent_dir.name, "name": text("name") or agent_dir.name, "harness": text("harness"), "universe": str(scope),
             "live": "unknown", "status": "unknown", "phase": text("phase") or "unknown",
             "status_changed_at": None, "active_now": False,
-            "summary": summary, "damaged": {"file": shown, "reason": reason, **recover}}
+            "summary": summary, "damaged": {"file": shown, "reason": reason, **recover}, **policy}
 
 
 def text_defaults(row):
@@ -192,6 +194,7 @@ ROW_FIELDS = frozenset((
     'native_session_homes', 'native_session_provider', 'native_session_transition',
     'native_storage_environment', 'native_environment', 'native_service_identity',
     'agent_identity', 'agent_environment', 'native_fresh_pending',
+    'retired', 'successor', 'succeeds', 'renamed_from',
     'universe', 'live', 'status', 'status_changed_at', 'active_now', 'reason', 'launch_error', 'connection_error', 'identity_error',
     'recovery_note', 'delivery_problem', 'restart_required', 'focus', 'runtime', 'damaged',
     *USAGE_FIELDS, 'default_model', 'default_model_name',
@@ -241,6 +244,8 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
 
     One agent's damaged records never stop the others: that agent's row says which file is unusable and why
     (see damaged_row). With usage=False, omit usage fields without reading native transcripts."""
+    from . import agent_policy
+
     if only is not None and (not isinstance(only, str) or only in ("", ".", "..") or "/" in only
                              or "\\" in only or os.sep in only or (os.altsep and os.altsep in only)):
         raise ValueError(f"Not an agent ID: {only!r}")
@@ -315,6 +320,8 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
                         wake_unavailable=lambda: observation['live'] in ('stopped', 'dormant')
                             and native.wake_unavailable(scope, path.parent, properties, facts),
                         observed_missing=observed_missing,
+                        retirement_advice=lambda sender, previous: agent_policy.retirement_delivery_advice(
+                            scope, properties, sender, previous),
                         paused_native_id=properties.get('native_session_id') if paused else None,
                         paused_launch_id=paused.get('launch_id') if paused else None,
                         paused_message_ids=paused_ids)
@@ -344,7 +351,7 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
             except Exception as error:  # content no reader expected: this agent's row says so, the others still list
                 rows.append((path.parent, damaged_row(scope, records.RecordError(path.parent, f"unexpected content: {type(error).__name__}: {error}"),
                                         properties)))
-    return rows
+    return agent_policy.project_rows(rows, only=only)
 
 
 def plugins_record(root, command):
@@ -428,10 +435,15 @@ def _effort_problem(reason, properties, requested):
 def start(root, name=None, task=None, harness="codex", model=None, resume=None, socket_path=None,
           wait=False, wait_timeout=60, resume_prompt=None, resume_message_id=None, _recovery=None,
           _queue_wake=False, _restart_queue=False, start_fresh=False, effort=None, screen=False,
-          ask_weaker_limits=False, weaker_limits_confirmation=None):
+          ask_weaker_limits=False, weaker_limits_confirmation=None, successor=False):
     """`screen`: without `wait`, wait briefly (SCREEN_WAIT_SECONDS) to say what the launch's screen shows, for an
     adapter that reads it; `mv2 spawn` and `mv2 resume` ask for it."""
     effects.require('resume' if resume else 'spawn', resume or name or harness)
+    from . import agent_policy
+    if successor and resume:
+        raise ValueError('Only a new spawn can be a successor.')
+    handoff = agent_policy.handoff_actor(root) if successor else None
+    wait = wait or handoff is not None
     requested_model = model
     if start_fresh and (not resume or _recovery or resume_message_id is not None or resume_prompt is not None):
         raise ValueError('--start-fresh requires an explicit resume without a wake prompt')
@@ -457,6 +469,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
         run_root = paths.recorded_directory(saved_root) if saved_root is not None else paths.run_directory()
     socket_path = socket_path or str(run_root / 'tmux.sock')
     planned_launch = uid()
+    if handoff:
+        properties['handoff_from'] = {'id': handoff.identity, 'launch': planned_launch}
     service_dir = paths.native_socket(planned_launch, directory=run_root).parent
     paths.socket_path(socket_path, variable=('MV2_RUN_DIR' if Path(socket_path).is_relative_to(run_root)
                                             else 'MV2_TMUX_SOCKET'))
@@ -502,7 +516,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
         launch_lock = existing_lock
     else:
         launch_lock = lambda path: lock(path, create_parent=False)
-    with plugin_harness.loaded_for_launch(root, getattr(adapter, 'family', None)), \
+    with agent_policy.handoff_attempt(root, agent_dir, planned_launch, enabled=successor), \
+            plugin_harness.loaded_for_launch(root, getattr(adapter, 'family', None)), \
             launch_lock(agent_dir / ".launch.lock"):
         missing_notices = []
         previous_observation = None
@@ -1054,6 +1069,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                                            family=family),
                                            **({'weaker_limits_policy': limits_policy} if limits_policy else {}),
                                            **({'private_file': private} if private else {}),
+                                           **({'successor_launch': True} if handoff else {}),
                                            'task_launch': not resume and bool(values['task'].strip()),
                                            **({'task_trust': True} if task_trust else {}),
                                            'expected_native_id': properties.get('native_session_id') if resume and not fresh else None,
@@ -1078,6 +1094,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                                attempts=[*tracking.get('attempts', []), {'state': 'unknown',
                                    'reason': 'Resume registered; awaiting native process startup',
                                    'launch_id': launch_id, 'at': now()}])
+            if handoff:
+                agent_policy.reserve_handoff(root, handoff, properties, launch_id)
             # Before the runner is released, so ready and exited never come before launched.
             _launched(root, agent_dir, launch_id, command, "wake" if resume_message_id is not None else mode, properties)
             progress.release()
@@ -1111,7 +1129,10 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             raise RuntimeError(f"Agent {properties['name']!r} ({properties['id']}) launch failed: {problem} "
                                f"Failed record preserved. {recovery}.") from error
     if wait:
-        result = wait_ready(root, agent_dir, launch_id, adapter, wait_timeout)
+        with agent_policy.handoff_attempt(root, agent_dir, launch_id, enabled=successor):
+            result = wait_ready(root, agent_dir, launch_id, adapter, wait_timeout)
+        if handoff:
+            result = agent_policy.handoff_result(root, agent_dir, launch_id, handoff, result)
     elif screen and native.adapter_hook(adapter, 'launch_prompt') is not None:
         result = screen_wait(root, agent_dir, launch_id)
     else:
@@ -1365,6 +1386,10 @@ def _wake_prompt(root, agent_dir, properties, message_id):
         raise WakeMessageRead('Message already read in the inbox, not resent')
     if message.get('delivery') not in ('steer', 'follow-up') or tracking.get('submission_state', 'pending') not in ('pending', 'failed'):
         raise ValueError('Wake message is ineligible or may already have been submitted; refusing replay')
+    from .agent_policy import message_admission
+    with message_admission(root, agent_dir, message.get('from')) as reason:
+        if reason:
+            raise ValueError(reason)
     tracking = native.retarget_message(agent_dir, properties, message, tracking)
     return native.framed_text(root, message), tracking
 
@@ -1686,27 +1711,30 @@ def launch_ready(adapter, properties, facts, agent_dir, request, live, *, includ
 
 
 def note_ready(root, agent_dir, launch_id):
-    """Record agent.ready once, the first time this launch passes launch_ready. Never raises.
-
-    Called by the processes that change readiness (the runner after its startup
-    check, startup delivery once done), outside their locks. The pane's liveness is
-    observed as wait_ready observes it. A marker in the launch's directory, created
-    exclusively, makes it once per launch.
-    """
+    """Commit ready handoffs and publish an optional event for this exact launch."""
     try:
         from ..plugins import events
+        from . import agent_policy
         launch = agent_dir / 'launches' / launch_id
         marker = launch / 'ready-event'
-        if marker.exists() or not events.admits(root, 'agent.ready'):
-            return
         properties, facts = retry_missing(lambda: read(agent_dir / 'properties.json')), runtime(agent_dir)
         if facts.get('launch_id') != launch_id:
+            return
+        event = False
+        with suppress(Exception):
+            event = not marker.exists() and events.admits(root, 'agent.ready')
+        if not (event or properties.get('handoff_from') or properties.get('policy_notes')):
             return
         adapter = harnesses.load(root, properties['harness'])
         live = observe(properties, facts)['live']
         if not launch_ready(adapter, properties, facts, agent_dir, retry_missing(lambda: read(launch / 'request.json')), live):
             return
-        _record_ready(agent_dir, launch_id, properties)
+        if properties.get('handoff_from'):
+            with suppress(OSError, ValueError, RuntimeError):
+                agent_policy.finish_handoff(root, agent_dir, launch_id, ready=True, blocking=False)
+        if event:
+            _record_ready(agent_dir, launch_id, properties)
+        agent_policy.deliver_notes(root, agent_dir, launch_id)
     except Exception:
         pass
 

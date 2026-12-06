@@ -143,6 +143,14 @@ If a failed launch is still finishing, `resume` and a failed `send` ask you to r
 For a plain Codex version whose startup screen mv2 recognizes, `--wait` also waits for that screen to settle. A native refusal fails with Codex's reason; a started session proceeds. If the bounded startup window or your explicit `--wait-timeout` ends without either, a healthy process that passed its startup check proceeds with a notice that screen startup could not be confirmed. A process that has not passed that check still times out. Other versions keep process readiness. Screen observations never bind a conversation or grant permissions.
 
 
+## Rename or retire an agent
+
+Run `mv2 rename OLD NEW` to change the agent's name. Its ID, messages and conversation stay with it. mv2 updates the title in its terminal and reports whether the harness's session name changes now or at a later launch. For a custom harness without session naming, mv2 explains that the harness has no session name to update.
+
+Run `mv2 retire NAME` to retire an agent, or give `--successor AGENT` to name an active agent in the same universe. Run `mv2 unretire NAME` to restore normal messaging. Retired agents can message their successor, and the successor can message them. You can still attach to or resume a retired agent, and send messages to it.
+
+Use `mv2 spawn --name NAME --successor` from the predecessor's session to hand off work. The predecessor retires once the successor is verified ready. A failed start leaves it as it was.
+
 ## Save a model without resuming
 
 ```sh

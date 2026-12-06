@@ -315,7 +315,8 @@ with `transcripts.read`.
   so a plugin matches it to the start it saw and reads the reply from there.
 - `source` is `person` (typed in the terminal), `mv2` (an input mv2 delivered:
   a message, including the one a wake starts the resumed session with, a
-  plugin's send, an answer, a command run with `mv2 slash`, the launch's task)
+  plugin's send, an answer, a command run with `mv2 slash` or by `mv2 rename`,
+  the launch's task)
   or `harness` (anything else). `message` is the mv2 message ID for a message,
   from which a plugin reads its sender, and null otherwise; mv2 matches the
   delivery from its own records, including one the harness took in after
