@@ -119,7 +119,7 @@ Each plugin works under an access level you grant it in each universe:
 | --- | --- |
 | `observe` | Reads agents, messages and transcripts, and changes nothing |
 | `spend` | Also uses model tokens, money or time (side questions, one-shot runs), still changing nothing |
-| `act` | Also changes agents, inboxes and files: spawns, sends, stops |
+| `act` | Also changes agents, inboxes and files: spawns, sends, stops, and answers agents' permission prompts and questions |
 
 ```sh
 mv2 plugins enable compaction                  # on a terminal, asks which level to grant
@@ -131,6 +131,7 @@ mv2 plugins grant compaction observe           # changes it later
 - **What it can do here:** `info`, `enable` and the Plugins screen list what its level allows, then what that level holds back, each with the level it needs (`send messages ... (needs act)`). What a plugin's own code does, such as listening on a port, no level holds back. While it is off, they list what it asks to do.
 - **Without a terminal,** `enable` grants the plugin's least level and says how to grant more.
 - **Already turned on:** `plugins.json` may turn a plugin on before it's installed. If no grant is recorded, `install` asks which level it gets, and records the least where nobody can be asked. For one of this checkout's own plugins it always records the least. The output says which level it got. This covers only the universe you install from. If you install a personal plugin that another universe already turns on with no grant, it has only the least access there. For more, run `mv2 -u UNIVERSE plugins grant NAME LEVEL`. A plugin installed before this rule keeps the access it has, through updates too, and so does a folder you put in place by hand.
+- **Answering prompts:** `act` covers answering agents' permission prompts and questions only where you chose `act` for the plugin in that universe, when you turned it on or with `mv2 plugins grant NAME act`. A plugin that had `act` before, granted earlier, by an agent or with no grant recorded, can't answer until you run that. `mv2 plugins`, `mv2 doctor`, the Plugins screen and `mv2 update` name each one. A lower grant takes it away. It belongs to its universe: a new subverse, or a universe made from a template copied from this one, keeps the grant but not this. A plugin whose manifest lists `prompts.answer` itself needs no such step: `enable` showed it.
 - **No grant recorded** means the plugin has what it asks for, so plugins that were on before levels existed keep working. A new personal install has the least access instead.
 - **Agents can't raise a grant.** From an agent, `enable` grants at most the plugin's least level and `grant` won't raise one; both print the command a person runs. Like permissions, this guards against mistakes, not against an agent that edits `plugins.json`.
 - **Read-only:** `"access_ceiling": "observe"` in `plugins.json` caps every plugin in that universe, and `MV2_EFFECTS=observe` caps every plugin in one command or dashboard.

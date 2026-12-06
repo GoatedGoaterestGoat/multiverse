@@ -446,6 +446,8 @@ class InstallerTest(PluginTestCase):
                         self.assertIn("Grant which level here?", asked.call_args_list[1].args[0])
                 self.assertEqual((config.load(self.root).access.get(name), seen[0]), (recorded, recorded))
                 self.assertTrue(config.load(self.root).enabled[name])
+                # Only a person who picked act allowed it to answer agents' prompts (1.25).
+                self.assertEqual(name in config.load(self.root).answering, recorded == "act" and picked is not None)
         with self.subTest("a person grants none: it is installed and off"):
             path = source("look-none")
             on("look-none")

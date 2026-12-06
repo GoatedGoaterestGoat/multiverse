@@ -2040,7 +2040,8 @@ class Agent:
 
     def answer_prompt(self, id, *, choice=None, message=None, answers=None, notes=None, timeout=30, wait=True):
         """Answer a prompt this agent waits on now, through its harness's own answer path, as the person would in
-        its terminal (1.17; act, needs prompts.answer): a permission by `choice` (one of the prompt's choices, with
+        its terminal (1.17; act, needs prompts.answer, which act carries from 1.25 once a person allowed it in that
+        universe, unless the manifest lists it): a permission by `choice` (one of the prompt's choices, with
         an optional `message` where it takes one), a question or a form by `answers` ({question id: label, typed text
         where allowed, or a list of labels where it takes several}), with `notes` ({question id: text}) for a
         question that `takes_note`. Only an open prompt, once, of a waiting agent unless the prompt's
@@ -2066,7 +2067,13 @@ class Agent:
                 or not isinstance(wait, bool)):
             raise Error("answer_prompt() takes a number of seconds (0 or more) as timeout and True or False as wait")
         from ..runtime import prompts
+        from .. import plugins as core_plugins
         with _acting(self._plugin._loaded, "act", self.universe, "answering what it waits on"):
+            loaded = self._plugin._loaded
+            if not core_plugins.answering_allowed(self.universe.path, loaded.name, loaded.manifest):
+                raise AccessDenied(f"{loaded.name}'s act access in {self.universe.path} doesn't cover answering "
+                                   f"agents' prompts yet; a person allows it with "
+                                   f"{core_plugins.answering_command(self.universe.path, loaded.name)}")
             found = _call(prompts.answer, self.universe.path, self.id, id, choice=choice,
                           message=message, answers=None if answers is None else dict(answers),
                           notes=None if notes is None else dict(notes),

@@ -644,7 +644,7 @@ plugin (1.13).
 
 ### Versioning
 
-- `api.VERSION` is `(1, 23)` today. Adding something raises the minor version.
+- `api.VERSION` is `(1, 25)` today. Adding something raises the minor version.
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,
@@ -701,6 +701,13 @@ plugin (1.13).
   both took part. Settings that aren't plain
   JSON and text that isn't valid are refused too, because a program can't be
   started with them.
+  1.25 makes one, the user's decision of 2026-12-06: `act` carries
+  `prompts.answer`, so `mv.can("prompts.answer")` is true for a manifest with
+  `access` and no `permissions` that asks for `act`. Answering still takes a
+  person's own choice of `act` for the plugin in that universe (`plugins.json`
+  `answering`, bound to the universe's ID as `required` is, so a copied list counts
+  nowhere): a grant made before 1.25, an agent's, or none, never covered
+  approving an agent's commands, so nobody gains it without a person.
 - mv2 supports the current major and the one before it for at least one
   release. A plugin on the old major loads with a deprecation note in
   `mv2 plugins`.

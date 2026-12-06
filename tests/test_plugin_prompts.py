@@ -3,12 +3,15 @@ harness's side scripted (PluginTestCase.fake_prompts): the API's checks and core
 validation, exclusive answer, record and wait are real."""
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import sys
 from unittest import mock
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from multiverse import plugins
 from multiverse.plugins import api, config, loader
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.store import read, write
@@ -159,14 +162,106 @@ class PromptApiTest(PluginTestCase):
             self.assertEqual(watcher.prompt_result("perm-1").state, "answered")
             with self.assertRaises(api.AccessDenied):
                 watcher.answer_prompt("perm-1", choice="allow")
-        for name, manifest in (("reader", {**ANSWERER, "permissions": ["agents.read"]}),
-                               ("granted", {k: v for k, v in ANSWERER.items() if k != "permissions"})):
-            with self.subTest("without prompts.answer", plugin=name):
+        for name, manifest, refusal in (
+                ("reader", {**ANSWERER, "permissions": ["agents.read"]}, "prompts.answer"),
+                ("granted", {k: v for k, v in ANSWERER.items() if k != "permissions"}, "plugins grant granted act")):
+            with self.subTest("without prompts.answer, or act a person allowed it", plugin=name):
                 self.write_plugin(name, manifest, {"plugin.py": "def register(mv): pass\n"})
                 self.enable(name)
                 other = self.loaded_plugin(name).universe(self.root).agent("worker")
-                with self.assertRaisesRegex(api.Error, "prompts.answer"):
+                with self.assertRaisesRegex(api.Error, refusal):
                     other.answer_prompt("perm-1", choice="allow")
+        self.assertEqual(len(fake.answers), 2)
+
+    def test_act_covers_answering_only_where_a_person_allowed_it(self):
+        """act carries prompts.answer (1.25), but only a person's own choice of act covers it; fragile because no
+        grant, one made before 1.25 or an agent's would let a plugin approve commands with the person's authority,
+        and nobody would see it happen."""
+        from dataclasses import replace
+        fake = self.fake_prompts([BASH, replace(BASH, id="perm-2")], {}, {})
+        granted = {k: v for k, v in ANSWERER.items() if k != "permissions"}
+        self.write_plugin("granted", granted, {"plugin.py": "def register(mv): pass\n"})
+        self.enable("granted")  # on with no grant recorded: it has act, as before 1.25
+        worker = self.loaded_plugin("granted").universe(self.root).agent("worker")
+        command = f"mv2 -u {shlex.quote(str(self.root))} plugins grant granted act"
+
+        def refused():
+            with self.assertRaisesRegex(api.AccessDenied, re.escape(command)):
+                worker.answer_prompt("perm-1", choice="allow")
+
+        def answering():
+            row = next(item for item in plugins.listing(self.root) if item["name"] == "granted")
+            return row["access"]["answering"]
+
+        with self.subTest("no grant recorded"):
+            refused()
+            self.assertIn(command, " ".join(plugins.answering_unconfirmed(self.root)))
+            self.assertIn(command, " ".join(plugins.notes(self.root)))  # what doctor says
+            self.assertIs(answering(), False)
+            from multiverse.tools import plugins as tool
+            self.assertIn("doesn't cover answering agents' prompts yet: mv2 plugins grant granted act",
+                          tool.text("list", tool.run(self.root)))
+            info = tool.text("info", tool.run(self.root, plugin_action="info", name="granted"))
+            self.assertIn("Its act doesn't cover answering agents' prompts yet (mv2 plugins grant granted act):\n- "
+                          "answer agents'", info)
+            self.assertEqual(info.count("- answer agents' permission prompts"), 1)
+        with self.subTest("an act grant recorded before 1.25, or by an agent"):
+            config.set_grant(self.root, "granted", "act")
+            refused()
+            raised = self.from_agent(lambda: tool.run(self.root, plugin_action="grant", name="granted", level="act"))
+            self.assertIn("only a person allows that, with mv2 plugins grant granted act", tool.text("grant", raised))
+            refused()
+        with self.subTest("a person's act grant"):
+            plugins.set_grant(self.root, "granted", "act")
+            self.assertEqual(worker.answer_prompt("perm-1", choice="allow").state, "answered")
+            self.assertEqual((plugins.answering_unconfirmed(self.root), answering()), ([], True))
+        with self.subTest("a lower grant takes it away; act again comes from the person"):
+            plugins.set_grant(self.root, "granted", "spend")
+            self.assertNotIn("granted", config.load(self.root).answering)
+            plugins.set_grant(self.root, "granted", "act")
+            self.assertEqual(worker.answer_prompt("perm-2", choice="allow").state, "answered")
+        with self.subTest("turned on with act chosen by a person, with nothing chosen, or by an agent"):
+            needs_act = {**granted, "access": {"request": "act", "minimum": "act"}}  # an agent may grant it act
+            for name, manifest, grant, agent in (("chosen", granted, "act", False), ("unchosen", granted, None, False),
+                                                 ("agents", needs_act, "act", True)):
+                self.write_plugin(name, manifest, {"plugin.py": "def register(mv): pass\n"})
+                turn_on = lambda: plugins.set_enabled(self.root, name, True, grant=grant)
+                self.from_agent(turn_on) if agent else turn_on()
+                self.assertEqual(config.load(self.root).access.get(name), grant, name)
+                self.assertEqual(name in config.load(self.root).answering, name == "chosen", name)
+        with self.subTest("a new subverse doesn't inherit it: a person allows it once in each universe"):
+            from multiverse.universe import inheritance
+            child = self.work / "two words" / "child"  # a folder the command must quote
+            inheritance.create(self.root, child, "child", self.work / "project")
+            self.assertEqual(config.load(child).access.get("granted"), "act")  # grants are inherited, as before
+            self.assertNotEqual(config.load(child).answering_universe, config.identity(child))  # the parent's list
+            self.assertIn(f"mv2 -u {shlex.quote(str(child))} plugins grant granted act",
+                          " ".join(plugins.answering_unconfirmed(child)))
+        with self.subTest("plugins.json keeps the list with other changes, and forgets it with the plugin"):
+            plugins.set_enabled(self.root, "chosen", False)  # off: kept, like its grant
+            self.assertIn("chosen", config.load(self.root).answering)
+            config.forget(self.root, "chosen")
+            self.assertEqual(config.load(self.root).answering, frozenset({"granted"}))
+            data = read(config.path(self.root))
+            for damaged in ("granted", ["granted"], {"universe": 3, "plugins": ["granted"]}):
+                write(config.path(self.root), {**data, "answering": damaged})
+                self.assertIn("answering", config.load(self.root).problem)
+            write(config.path(self.root), data)
+        with self.subTest("a list copied from another universe, such as a template made from it, allows nobody"):
+            write(config.path(self.root), {**data, "answering": {"universe": "another", "plugins": ["granted", "chosen"]}})
+            refused()
+            plugins.set_grant(self.root, "granted", "act")  # the person here: the copied list is replaced, not added to
+            self.assertEqual(read(config.path(self.root))["answering"],
+                             {"universe": read(self.root / "universe.json")["id"], "plugins": ["granted"]})
+        with self.subTest("where universe.json can't be read, a person's act adds nobody, then or once it is fixed"):
+            identity = (self.root / "universe.json").read_text()
+            (self.root / "universe.json").write_text("{")
+            try:
+                plugins.set_grant(self.root, "granted", "act")
+                self.assertEqual(read(config.path(self.root))["answering"]["plugins"], [])
+            finally:
+                (self.root / "universe.json").write_text(identity)
+            refused()
         self.assertEqual(len(fake.answers), 2)
 
     def from_agent(self, call):

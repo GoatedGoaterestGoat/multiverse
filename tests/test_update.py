@@ -184,6 +184,9 @@ class SelfUpdateTest(UpdateTest):
                     self.git(self.checkout, "checkout", "-b", "release", "--track", "origin/main")
                 after = self.advance()
                 (self.checkout / "notes.txt").write_text("keep this\n")
+                # What the new code's step says of plugins whose act doesn't cover answering prompts yet (1.25).
+                answering = [f"granted: a person allows it on the {branch} branch"]
+                self.convert_settings.return_value = {"state": "none", "answering": answering}
                 with patch.dict(os.environ, {"GIT_DIR": str(self.remote), "GIT_WORK_TREE": str(self.author),
                                              "UV_PROJECT": str(self.author),
                                              "UV_PROJECT_ENVIRONMENT": str(self.author / ".venv")}):
@@ -198,7 +201,7 @@ class SelfUpdateTest(UpdateTest):
                 self.assertEqual(log["cwd"], str(self.checkout))
                 self.assertEqual(log["environment"], str(self.checkout / ".venv"))
                 self.assertIsNone(log["project"])
-                self.assertEqual(result["notes"], update.NOTES)
+                self.assertEqual(result["notes"], [*update.NOTES, *answering])
 
     def test_check_never_moves_anything(self):
         """--check fetches and counts but never merges or syncs, also when dirty, without upstream or diverged;

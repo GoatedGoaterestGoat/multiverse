@@ -270,6 +270,41 @@ def _orphan_secrets(root):
         return []
 
 
+def answering_allowed(root, name, manifest):
+    """Whether plugin `name`, with act here, may answer agents' prompts (1.25): where its manifest lists
+    prompts.answer itself (the person saw it when turning it on), or where a person chose act for it here. act carries
+    it from 1.25, but a grant made before then, an agent's, or none, never covered approving an agent's commands."""
+    if "prompts.answer" in manifest.permissions:
+        return True
+    settings = config.load(root, observed=True)
+    # The list names its universe: one copied from another (a new subverse, a template made from a universe) is none.
+    return name in settings.answering and settings.answering_universe == config.identity(root) is not None
+
+
+def _answering(root, found):
+    """listing()'s answering: None where the plugin doesn't ask to answer prompts or has less than act here, else
+    answering_allowed()."""
+    manifest = found.manifest
+    if manifest is None or not manifest.permitted("prompts.answer"):
+        return None
+    if loader.access_level(root, found, observed=True) != "act":
+        return None
+    return answering_allowed(root, found.name, manifest)
+
+
+def answering_command(root, name):
+    """What a person runs so that plugin `name`'s act covers answering agents' prompts in universe `root`."""
+    return f"mv2 -u {shlex.quote(str(root))} plugins grant {name} act"
+
+
+def answering_unconfirmed(root):
+    """One sentence for each plugin on here whose act doesn't cover answering agents' prompts until a person allows
+    it, with the command they run: for mv2 doctor, mv2 plugins and mv2 update."""
+    return [f"{found.name}: its act access in {root} doesn't cover answering agents' prompts yet; a person allows it "
+            f"with {answering_command(root, found.name)}" for found in entries(root)
+            if found.on and _answering(root, found) is False]
+
+
 def notes(root):
     """What doctor says without counting it a problem."""
     unknown = config.load(root, observed=True).unknown
@@ -278,7 +313,7 @@ def notes(root):
     ignored = [f"{name}: {legacy} is here but ignored: its settings were converted to "
                f"{settings_files.path(root, name).relative_to(root).as_posix()} already; remove {legacy}"
                for name, legacy in reappeared(root)]
-    return newer + ignored
+    return newer + ignored + answering_unconfirmed(root)
 
 
 def doctor(root, universe_for):
@@ -920,7 +955,9 @@ def _access_here(root, found):
                       if level is not None and levels.rank(level) < levels.rank(wanted.request) else None),
             "ceiling": levels.lowest(*(level for level in (settings.ceiling, levels.process_ceiling())
                                        if level is not None)) if (settings.ceiling or levels.process_ceiling())
-            else None}
+            else None,
+            # Whether its act covers answering agents' prompts here (1.25), None where that doesn't apply.
+            "answering": _answering(root, found) if found.manifest is not None else None}
 
 
 def below_minimum(root, found):
@@ -1185,10 +1222,13 @@ def set_grant(root, name, level):
         raise PluginError(f"{name} asks for at most {wanted.request} access")
     if levels.rank(level) < levels.rank(wanted.minimum):
         raise PluginError(f"{name} needs at least {wanted.minimum} access" + (f": {wanted.why}" if wanted.why else ""))
+    # Only a person's act covers answering prompts (1.25); any lower grant takes it away.
+    answering = False if level != "act" else None if from_agent(root) else True
     try:
         # From an agent, compared with the grant recorded now and written in one locked step: a person who lowers
         # it meanwhile is never overwritten.
-        config.set_grant(root, name, level, no_raise_from=loader.ungranted(found) if from_agent(root) else None)
+        config.set_grant(root, name, level, no_raise_from=loader.ungranted(found) if from_agent(root) else None,
+                         answering=answering)
     except config.WouldRaise as error:
         raise PluginError(f"An agent can't raise a plugin's access ({error}). A person runs: "
                           f"mv2 plugins grant {name} {level}") from None
@@ -1309,6 +1349,7 @@ def set_enabled(root, name, on, grant=None):
             if problem:
                 raise PluginError(f"{name} {problem}")
             found = replace(found, manifest=admitted[2])
+        chosen = grant is not None and not from_agent(root)  # a person's own choice, before any default
         grant = _grant_for(root, found, grant)
     elif grant is not None:
         raise PluginError("A grant is recorded when a plugin is turned on, or with mv2 plugins grant")
@@ -1342,7 +1383,7 @@ def set_enabled(root, name, on, grant=None):
         try:
             config.set_enabled(root, name, bool(on), grant=grant if on else None,
                                no_raise_from=found.manifest.access.request if on and from_agent(root)
-                               and found.manifest else None)
+                               and found.manifest else None, answering=(grant == "act") if on and chosen else None)
         except config.WouldRaise as error:
             raise PluginError(f"An agent can't raise a plugin's access ({error}). A person runs: "
                               f"mv2 plugins grant {name} {grant}") from None

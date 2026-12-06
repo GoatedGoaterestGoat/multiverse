@@ -478,6 +478,7 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
                 result["settings"] = settings
             if settings.get("host"):  # the plugin host the same step restarted, or could not
                 result["host"] = settings["host"]
+            result["notes"] = [*result["notes"], *settings.get("answering", ())]
         if plugin_failures:
             raise ValueError(" ".join(plugin_failures))
         result["ok"] = True
@@ -559,7 +560,10 @@ def _conversion(target, converted):
     state = ("partial" if applied and (failures or missing) else "converted" if applied
              else "failed" if failures else "not_installed" if missing else "none")
     host = record.get("host")
-    return {"state": state, "universe": str(target), "lines": lines,
+    # The new code's plugins whose act doesn't cover answering prompts until a person allows it (1.25).
+    answering = record.get("answering")
+    answering = [line for line in answering if isinstance(line, str)] if isinstance(answering, list) else []
+    return {"state": state, "universe": str(target), "lines": lines, "answering": answering,
             **({"host": host} if isinstance(host, dict) and isinstance(host.get("state"), str) else {})}
 
 

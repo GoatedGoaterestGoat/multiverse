@@ -45,6 +45,13 @@ class ConversionTest(PluginTestCase):
         happens only during a real upgrade."""
         with self.subTest("the checkout's converter, in a child"):
             self.assertEqual(update._convert_settings(CHECKOUT, self.root)["state"], "none")
+            # A plugin whose act a person hasn't allowed to answer prompts yet (1.25): the new code names it.
+            self.write_plugin("granted", {"module": "plugin", "access": {"request": "act", "minimum": "observe"}},
+                              {"plugin.py": "def register(mv): pass\n"})
+            self.enable("granted")
+            said = update._convert_settings(CHECKOUT, self.root)["answering"]
+            self.assertIn("plugins grant granted act", " ".join(said))
+            self.enable("granted", False)
             other, child = self.subverse("other"), self.subverse("child")
             seen = self.work / "seen.txt"
             self.legacy({"colour": "teal"})
@@ -78,12 +85,16 @@ class ConversionTest(PluginTestCase):
                 (record(ok=False), "conversion failed", 1, "failed"),
                 (record(), "", 1, "failed"),
                 *((record(not_installed=missing), "", 0, "failed") for missing in malformed_missing),
-                (record(not_installed=[]), "", 0, "none"))
+                (record(not_installed=[]), "", 0, "none"),
+                *((record(answering=said), "", 0, "none") for said in ("ab", 3, {"a": 1})))
         for stdout, stderr, code, state in rows:
             with self.subTest(stdout=stdout, stderr=stderr, code=code):
                 done = subprocess.CompletedProcess([], code, stdout, stderr)
                 with patch.object(update.subprocess, "run", return_value=done):
-                    self.assertEqual(update._convert_settings(CHECKOUT, self.root)["state"], state)
+                    found = update._convert_settings(CHECKOUT, self.root)
+                self.assertEqual(found["state"], state)
+                if state == "none":  # what isn't a list of sentences says nothing
+                    self.assertEqual(found["answering"], [])
         with self.subTest("plugins not installed, nothing converted"):
             missing = [{"plugin": "compaction", "file": "compaction.json", "universe": str(self.root)},
                        {"plugin": "memo", "file": "memo.json", "universe": str(self.root / "subverses" / "child")}]
