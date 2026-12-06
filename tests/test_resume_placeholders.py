@@ -146,11 +146,14 @@ class ResumePlaceholderTest(TerminalBase):
         def before_registration(backend, name, workdir, argv):
             return create(backend, name, workdir, ['/bin/sleep', '60'])
 
-        for proof in ('unclaimed', 'claimed', 'legacy', 'another request', 'native delivery'):
+        # One agent for every proof: each stops it, saves a wake of its own and closes that wake's pre-child pane.
+        # The proof that returns its wake to the inbox comes last, as it delivers that wake afterwards.
+        first, _, _ = launched(name='wake', harness='recorder')
+        directory = self.root / 'state' / 'agents' / first['id']
+        for proof in ('claimed', 'legacy', 'another request', 'native delivery', 'unclaimed'):
             with self.subTest(proof=proof):
-                first, _, _ = launched(name='wake-' + proof.replace(' ', '-'), harness='recorder')
-                directory = self.root / 'state' / 'agents' / first['id']
                 lifecycle.kill(self.root, first['id'])
+                mailbox.inbox(directory, limit=None)  # read what a broken earlier proof left: it fails only its own row
                 wake = mailbox.append_message(directory, 'saved wake', {'name': 'user'}, delivery='steer')
                 with patch.object(harnesses, 'load', return_value=adapter), \
                         patch.object(lifecycle.Tmux, 'create', before_registration):
@@ -190,7 +193,6 @@ class ResumePlaceholderTest(TerminalBase):
                 else:
                     self.assertEqual(tracking['submission_state'], 'submitting')
                     self.assertEqual(unread, [])
-                lifecycle.kill(self.root, first['id'])
 
     def test_resume_explains_when_a_failed_launch_is_still_finishing(self):
         """A failed runner can own its live pane briefly after a wait returns the failure."""
