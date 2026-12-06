@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run mv2's tests on Linux, in a container: Ubuntu 24.04 with tmux, git and a system python3, Python 3.11 and 3.13
-# from uv, as a user who is not root. The tests run on a clean copy of a checkout, made from git's own file lists, so
-# nothing ignored (.venv, the checkout's .multiverse) and nothing of the host's environment goes in, except the
-# record of past test durations that tests/run.py plans its shards by.
+# Run mv2's tests on Linux, in a container: Ubuntu 24.04 with tmux, git and a system python3, Python 3.11, 3.13 and
+# 3.14 from uv, as a user who is not root. The tests run on a clean copy of a checkout, made from git's own file
+# lists, so nothing ignored (.venv, the checkout's .multiverse) and nothing of the host's environment goes in, except
+# the record of past test durations that tests/run.py plans its shards by.
 #
-#   scripts/linux-tests.sh [--checkout DIR] [--commit REV] [--python 3.11|3.13] [-j N] [--durations N] [MODULE...]
+#   scripts/linux-tests.sh [--checkout DIR] [--commit REV] [--python 3.11|3.13|3.14] [-j N] [--durations N] [MODULE...]
 #
 # With no MODULE it runs the whole suite. By default it copies the working tree of the checkout this script is in,
 # uncommitted changes included, and each initialized submodule's working tree. --commit copies that commit instead,
@@ -28,19 +28,20 @@ while [ $# -gt 0 ]; do
         *) runner_args+=("$1"); shift ;;
     esac
 done
-case "$python" in 3.11|3.13) ;; *) echo "linux-tests: --python is 3.11 or 3.13" >&2; exit 2 ;; esac
+case "$python" in 3.11|3.13|3.14) ;; *) echo "linux-tests: --python is 3.11, 3.13 or 3.14" >&2; exit 2 ;; esac
 command -v docker >/dev/null || { echo "linux-tests: needs Docker" >&2; exit 2; }
 
-# The image, rebuilt only when this text changes: its tag is the text's hash.
+# The image, rebuilt only when this text changes: its tag is the text's hash. The uv version decides which
+# releases of each Python it can install, so it moves when CI's Python versions do.
 dockerfile='FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends tmux git ca-certificates curl python3 procps \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home tester
 USER tester
 WORKDIR /home/tester
-RUN curl -LsSf https://astral.sh/uv/0.7.20/install.sh | env UV_NO_MODIFY_PATH=1 sh
+RUN curl -LsSf https://astral.sh/uv/0.13.10/install.sh | env UV_NO_MODIFY_PATH=1 sh
 ENV PATH=/home/tester/.local/bin:$PATH
-RUN uv python install 3.11 3.13 && mkdir -p /home/tester/.cache/uv'
+RUN uv python install 3.11 3.13 3.14 && mkdir -p /home/tester/.cache/uv'
 digest='import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
 hash=$(printf '%s' "$dockerfile" | python3 -c "$digest")
 image="mv2-linux-tests:${hash:0:12}"
