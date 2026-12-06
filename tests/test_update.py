@@ -235,6 +235,23 @@ class SelfUpdateTest(UpdateTest):
                 if case.startswith("dirty"):
                     self.assertEqual((self.checkout / "version.txt").read_text(), "local edit\n")
 
+    def test_update_merges_the_upstream_commit_it_planned(self):
+        """The count and merge must use the already planned commit even if its tracking ref changes."""
+        tip = self.advance()
+        real_git = update._git
+
+        def repointed(checkout, *args, **options):
+            if args[:1] == ('rev-list',):
+                self.git(self.checkout, 'update-ref', 'refs/remotes/origin/main', self.before)
+            return real_git(checkout, *args, **options)
+
+        with patch.object(update, '_git', side_effect=repointed):
+            result = update.run()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual((result['available'], result['after'], result['commits']), (tip, tip, 1))
+        self.assertEqual(self.git(self.checkout, 'rev-parse', 'HEAD'), tip)
+        self.assertEqual(self.git(self.checkout, 'rev-parse', 'origin/main'), self.before)
+
     def test_every_unsafe_state_refuses_before_anything_moves(self):
         """Dirty, no upstream, fetch failure, ahead, diverged, an untracked collision, detached, a non-checkout and
         edits during the fetch all refuse with HEAD unchanged and uv never run; fragile because each state is a

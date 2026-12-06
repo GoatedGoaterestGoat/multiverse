@@ -43,6 +43,8 @@ plugins migrate --apply` restarts it too. A host whose process can't be proven
 to be the host (it may have ended, its pid now another process's) is never
 signalled; the update says so.
 
+Each update reads a commit's plugin pins and URLs once. It still rechecks local changes before moving the checkout or a plugin.
+
 After updating, do these three things:
 
 1. **Restart the dashboard.**
