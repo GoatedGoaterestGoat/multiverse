@@ -19,7 +19,8 @@ Plugins use `agent.waiting_prompts()`, `agent.answer_prompt()` and `agent.prompt
 ## Who, and when
 
 - **The person or a plugin.** The person answers from a terminal that isn't an agent's, or from the dashboard. A
-  plugin reads at observe and answers at act, the level of messaging. Agents can't read or answer prompts: an
+  plugin reads at observe and answers at act, the level of messaging; what a permission would allow, and the
+  harness's own detail, need `transcripts.read` too (the user, 2026-12-06). Agents can't read or answer prompts: an
   approval carries the person's authority. As with settings commands, this guards against mistakes, since an
   agent's shell carries its identity.
 - **Only now.** Only a prompt open at that moment; nothing is answered ahead of time or held for a later prompt. A
@@ -89,6 +90,46 @@ A harness part that doesn't fill it yet leaves it null, and callers show `summar
 were. `detail` is the harness's own, with no keys shared across harnesses: the [adapter design](harness-adapters.md)
 lists each harness's keys, and a plugin that wants the same view everywhere reads `display`, `tool`, `choices` and
 `questions` instead.
+
+### What a permission would allow
+
+`display` says what is asked, but not everything it would allow: a Write shows its path and not its text, and a long
+command is cut at 500 characters. A plugin that answers for the person, or shows the person what to approve, needs
+the rest: secondbrain's request (2026-12-06). So a permission prompt also carries `request`, the same shape for every
+harness, filled by the adapter and checked by core. Any field may be missing:
+
+| Field | Holds |
+| --- | --- |
+| `command` | The whole command line |
+| `cwd` | The folder it runs in |
+| `changes` | One per change, in order (several can name one file): `path`, `action` (`write`, `edit`, `delete`, `move`), and `content` (a write's whole new text), `old` and `new` (an edit's), `all` (true when an edit replaces every match), `diff` (when the harness gives a diff instead), `to` (a move's destination) |
+| `url` | A fetched address, whole, path and query included (`display` keeps only the host, since they can hold a token) |
+| `server`, `tool` | An MCP tool's server and name |
+| `input` | Any other tool's input, as a JSON object, as the harness gives it |
+| `cut` | Each field that was cut, by its path (`command`, `changes[0].old`, `input.items[2].body`), with its whole length in characters |
+
+Each text is at most 64 KiB and the whole field at most 256 KiB, both in UTF-8 bytes; `cut` gives lengths in
+characters. A cut field keeps its start, so a reader can say it was cut and by how much. Core refuses a listing whose
+`request` breaks the bounds or isn't plain JSON, without repeating what it held. It holds no prompt answer or secret
+response field, but a command or a tool's input can hold a credential. Questions, plans and forms keep their content
+in `questions` and `display`, and have no `request`.
+
+`request` and the harness's own `detail` both need `transcripts.read` (the user, 2026-12-06), as an answer's text
+does. Without it a plugin still gets the kind, tool, summary, `display`, choices and questions; `request` is `None`
+and `detail` is empty. Plugins read `detail` with `agents.read` alone before API 1.25, so taking it away is the user's
+deliberate exception to the API's promise that it only adds.
+
+- **Claude** fills it from the call's input: Bash gives `command` and `cwd` (its description stays in `display`);
+  Write gives a change with `content`; Edit gives one with `old`, `new` and `all`; MultiEdit gives one change per
+  edit, in order; WebFetch gives `url` (its prompt stays in `display`); an MCP tool gives `server`, `tool` and
+  `input`; NotebookEdit and any other tool give `input`. A prompt recorded by an older mod during a hot reload has no
+  `request`.
+- **Codex** fills it from the request's own fields, with no other native call: a command approval gives `command`
+  and `cwd` (a network approval names only a host, so no `url`); a file change gives `changes` with each path's
+  `diff`; a permission grant gives its profile as `input`; an MCP approval gives `server`, `tool` and its tool
+  parameters as `input`. Side, review, unsupported and oversized requests stay terminal-only, and no secret or
+  sign-in data is added.
+- **agy** lists no waiting prompts.
 
 ## The answer
 

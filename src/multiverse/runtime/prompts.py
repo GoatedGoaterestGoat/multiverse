@@ -23,6 +23,9 @@ from . import delivery_evidence, effects, native, prompt_events
 
 LIMIT = 64 * 1024
 INPUT_LIMIT = 128 * 1024
+REQUEST_LIMIT = 256 * 1024
+REQUEST_TEXT = frozenset(('command', 'cwd', 'url', 'server', 'tool'))
+CHANGE_TEXT = frozenset(('path', 'content', 'old', 'new', 'diff', 'to'))
 POLL = .5
 FINAL = frozenset(('answered', 'sent_first', 'person', 'gone', 'refused'))
 STATES = FINAL | {'submitted', 'unknown'}
@@ -124,6 +127,62 @@ def _prompt_display(value):
     return replace(display, lines=tuple(display.lines))
 
 
+def _request_json(value, path, cuts):
+    """Check plain JSON and consume shortening markers for the strings they describe."""
+    if type(value) is str:
+        if len(value) > LIMIT or len(value.encode()) > LIMIT:
+            raise ValueError('Permission request text exceeds its limit')
+        if path in cuts:
+            length = cuts[path]
+            if length is None or length <= len(value):
+                raise ValueError('Ambiguous or invalid shortened permission request field')
+            cuts[path] = None
+    elif type(value) is dict:
+        for key, child in value.items():
+            if type(key) is not str or len(key) > LIMIT or len(key.encode()) > LIMIT:
+                raise ValueError('Invalid permission request key')
+            _request_json(child, f'{path}.{key}' if path else key, cuts)
+    elif type(value) is list:
+        for index, child in enumerate(value):
+            _request_json(child, f'{path}[{index}]', cuts)
+    elif value is not None and type(value) not in (bool, int, float):
+        raise ValueError('Permission request must be plain JSON')
+
+
+def _prompt_request(value, kind):
+    if value is None:
+        return None
+    if kind != 'permission' or type(value) is not dict or value.keys() - REQUEST_TEXT - {'input', 'changes', 'cut'}:
+        raise ValueError('Invalid permission request')
+    if any(type(value[key]) is not str for key in value.keys() & REQUEST_TEXT):
+        raise ValueError('Invalid permission request text')
+    if 'input' in value and type(value['input']) is not dict:
+        raise ValueError('Invalid permission request input')
+    changes = value.get('changes', [])
+    if type(changes) is not list:
+        raise ValueError('Invalid permission request changes')
+    for change in changes:
+        if (type(change) is not dict or change.keys() - CHANGE_TEXT - {'action', 'all'}
+                or type(change.get('path')) is not str
+                or change.get('action') not in ('write', 'edit', 'delete', 'move')
+                or any(type(change[key]) is not str for key in change.keys() & CHANGE_TEXT)
+                or 'all' in change and type(change['all']) is not bool):
+            raise ValueError('Invalid permission request change')
+    cuts = value.get('cut', {})
+    if type(cuts) is not dict or any(type(length) is not int or length <= 0 for length in cuts.values()):
+        raise ValueError('Invalid shortened permission request fields')
+    remaining = cuts.copy()
+    payload = {key: item for key, item in value.items() if key != 'cut'}
+    _request_json(payload, '', remaining)
+    _request_json(cuts, '', {})
+    if any(length is not None for length in remaining.values()):
+        raise ValueError('Unknown shortened permission request field')
+    encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+    if len(encoded) > REQUEST_LIMIT:
+        raise ValueError('Permission request exceeds its limit')
+    return json.loads(encoded)
+
+
 def _prompt(value):
     if isinstance(value, WaitingPrompt):
         value = asdict(value)
@@ -163,7 +222,7 @@ def _prompt(value):
     detail = (dict(item.detail) if len(encoded) <= LIMIT else
               {'truncated': True, 'text': encoded[:(LIMIT - 128) // 2].decode('utf-8', errors='ignore')})
     return replace(item, choices=tuple(choices), questions=tuple(questions), detail=detail,
-                   display=_prompt_display(item.display))
+                   display=_prompt_display(item.display), request=_prompt_request(item.request, item.kind))
 
 
 def _catalog(adapter, session, executor):
@@ -190,7 +249,7 @@ def _catalog(adapter, session, executor):
         return PromptList(state='ok', prompts=prompts, coverage=value['coverage'],
                           reason=reason or ('Some waiting prompts may only be visible in the terminal'
                                             if value['coverage'] == 'unknown' else None))
-    except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
         return PromptList(state='unavailable', reason='The harness returned an unreadable waiting-prompt list')
 
 

@@ -2,7 +2,7 @@
 from dataclasses import asdict, dataclass, field, replace
 import json
 from pathlib import Path
-from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Sequence
+from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TypedDict
 
 from ..errors import LaunchRefused  # noqa: F401 - adapters and core import it from here
 from ..session_ids import normalize_session_id  # noqa: F401 - adapters and core import it from here
@@ -545,6 +545,30 @@ class PromptDisplay:
     lines: tuple[str, ...] = ()
 
 
+class PromptChange(TypedDict, total=False):
+    path: Required[str]
+    action: Required[Literal['write', 'edit', 'delete', 'move']]
+    content: str
+    old: str
+    new: str
+    all: bool
+    diff: str
+    to: str
+
+
+class PromptRequest(TypedDict, total=False):
+    """Portable permission input. Omit fields the harness does not supply."""
+
+    command: str
+    cwd: str
+    changes: list[PromptChange]
+    url: str
+    server: str
+    tool: str
+    input: dict[str, Any]
+    cut: dict[str, int]
+
+
 @dataclass(frozen=True, kw_only=True)
 class WaitingPrompt:
     id: str
@@ -560,6 +584,7 @@ class WaitingPrompt:
     subagent: str | None = None
     requires_waiting: bool = True  # Only retained questions may be answerable outside waiting.
     display: PromptDisplay | None = None
+    request: PromptRequest | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

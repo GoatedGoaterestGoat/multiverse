@@ -65,6 +65,57 @@ class PromptTest(BaseTest):
         self.prompt = replace(self.prompt, id=self.prompt_id, **kwargs)
         self.catalog = [self.prompt]
 
+    def test_waiting_permission_requests_keep_portable_fields_and_bounds(self):
+        """A portable request must preserve ordered changes and explicitly mark text shortened by the harness."""
+        request = {
+            'command': 'é' * (prompts.LIMIT // 2), 'cwd': str(self.work),
+            'changes': [
+                {'path': 'example', 'action': 'edit', 'old': 'before', 'new': 'after', 'all': True},
+                {'path': 'example', 'action': 'edit', 'old': 'after', 'new': 'final'},
+            ],
+            'server': 'example', 'tool': 'update',
+            'input': {'items': [{'body': 'start', 'optional': None}]},
+            'cut': {'command': prompts.LIMIT // 2 + 1, 'changes[0].old': 10, 'input.items[0].body': 9},
+        }
+        self.fresh(request=request)
+        found = prompts.waiting(self.root, self.agent)
+        self.assertEqual(found.state, 'ok')
+        self.assertEqual(found.prompts[0].request, request)
+        self.assertEqual(found.prompts[0].detail, self.prompt.detail)
+
+        self.fresh(kind='question', request=None)
+        [question] = prompts.waiting(self.root, self.agent).prompts
+        self.assertIsNone(question.request)
+
+    def test_waiting_permission_requests_refuse_bad_shapes_without_echoing_input(self):
+        """One malformed request must make the catalog unavailable without exposing its input."""
+        nested = {}
+        for _ in range(2000):
+            nested = {'nested': nested}
+        for label, kind, request in (
+            ('deep nesting', 'permission', {'input': nested}),
+            ('non-permission', 'question', {'command': 'PRIVATE'}),
+            ('too many UTF-8 bytes', 'permission', {'command': 'é' * (prompts.LIMIT // 2 + 1)}),
+            ('too large in total', 'permission', {'input': {str(i): 'x' * prompts.LIMIT for i in range(4)}}),
+            ('unexpected field', 'permission', {'secret_answer': 'PRIVATE'}),
+            ('wrong text type', 'permission', {'command': 12}),
+            ('invalid file change', 'permission', {'changes': [{'path': 'PRIVATE', 'action': 'execute'}]}),
+            ('invalid all flag', 'permission', {'changes': [{'path': 'PRIVATE', 'action': 'edit', 'all': 1}]}),
+            ('input is not an object', 'permission', {'input': ['PRIVATE']}),
+            ('non-JSON member', 'permission', {'input': {'internal': ('PRIVATE',)}}),
+            ('nonfinite member', 'permission', {'input': {'number': float('inf')}}),
+            ('nontext input key', 'permission', {'input': {1: 'PRIVATE'}}),
+            ('unknown cut path', 'permission', {'command': 'PRIVATE', 'cut': {'input.foo': 10}}),
+            ('ambiguous cut path', 'permission',
+             {'input': {'a.b': 'PRIVATE', 'a': {'b': 'OTHER'}}, 'cut': {'input.a.b': 10}}),
+            ('invalid cut length', 'permission', {'command': 'PRIVATE', 'cut': {'command': 2}}),
+        ):
+            with self.subTest(label=label):
+                self.fresh(kind=kind, request=request)
+                found = prompts.waiting(self.root, self.agent)
+                self.assertEqual((found.state, found.reason, found.prompts),
+                                 ('unavailable', 'The harness returned an unreadable waiting-prompt list', ()))
+
     def test_refusals_precede_any_answer_and_focus_does_not_change_authority(self):
         """Permission choices and stale caller identity must be refused before a private answer can exist."""
         plugin = {'kind': 'plugin', 'name': 'helper'}
