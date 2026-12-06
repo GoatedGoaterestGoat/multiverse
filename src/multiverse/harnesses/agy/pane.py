@@ -1,4 +1,4 @@
-"""The live pane without Antigravity CLI's input box and footer (the pane display protocol), as Antigravity 1.5.14–1.5.24
+"""The live pane without Antigravity CLI's input box and footer (the pane display protocol), as Antigravity 1.5.14–1.5.25
 draws them.
 
 The composer sits at the bottom of the screen: a full-width rule of `─`, the prompt rows starting with `>` (or `!`
