@@ -28,7 +28,7 @@ def queued_note(directory, command):
 
 
 def delivery_advice_state(directory, *, root=None):
-    """Observe whether the agent is running and, for a delivery check, whether it can wake."""
+    """Observe a live agent, an unavailable wake, and a failed launch still finishing."""
     from ..runtime import native
     from ..store import read, retry_missing
     from ..universe import agents
@@ -38,13 +38,10 @@ def delivery_advice_state(directory, *, root=None):
         live = native.observe(properties, facts)['live']
         cannot_wake = (root is not None and live in ('stopped', 'dormant')
                        and native.wake_unavailable(root, directory, properties, facts))
-        return live == 'alive', cannot_wake
+        running = live == 'alive'
+        return running, cannot_wake, running and facts.get('state') == 'failed'
     except (OSError, ValueError, KeyError, RuntimeError):
-        return False, False
-
-
-def running_for_delivery_advice(directory):
-    return delivery_advice_state(directory)[0]
+        return False, False, False
 
 
 def failure_reason(reason, text='', *, preserve_details=False, launch_only=False):
@@ -88,7 +85,7 @@ def failure_reason(reason, text='', *, preserve_details=False, launch_only=False
 
 def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, retry=False,
                    accepted=False, text='', running=False, restart_reported=False, failed_inbox=None,
-                   cannot_wake=False):
+                   cannot_wake=False, finishing=False):
     state = receipt.get('state')
     value = receipt.get('value')
     value = value if isinstance(value, dict) else {}
@@ -174,11 +171,17 @@ def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, 
                 return (f'{name}: could not check delivery: {why}. Saved. Restart it with mv2 kill {name}, '
                         f'then mv2 resume {name}. Then run mv2 deliver {name} --check.')
             return f"{name}: could not check delivery: {why}. Saved; resume it, then mv2 deliver {name} --check."
+        if finishing:
+            return (f'Not delivered to {name}: the previous launch failed and is still finishing. '
+                    f'Saved. Retry shortly with mv2 deliver {name} --retry. '
+                    f'If it does not finish, run mv2 kill {name}.')
         if running:
             return (f"Not delivered to {name}: {why}. Saved; restart it with mv2 kill {name}, "
                     f"then mv2 resume {name}, then mv2 deliver {name} --retry or --dismiss.")
         return f"Not delivered to {name}: {why}. Saved; resume it, then mv2 deliver {name} --retry or --dismiss."
     if state == 'unknown':
+        if value.get('recheck_unavailable') is True:
+            return f"{name}: cannot tell whether it received the message. {clean(reason).rstrip('.')}. Do not resend." + dismiss
         if accepted and value.get('evidence_problem'):
             return (f"{name}: message accepted; cannot yet tell whether it arrived. {clean(value['evidence_problem']).rstrip('.')}; "
                     f"then run mv2 deliver {name} --check. Do not resend.") + dismiss

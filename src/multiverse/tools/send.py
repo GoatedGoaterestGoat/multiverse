@@ -10,7 +10,7 @@ from ..store import lock, read
 from ..universe import agents, blocked, focus, records, mailbox
 from ..universe.mailbox import append_message, message_record, update_message
 from ._common import delivery_summary
-from ._messaging import delivery_line, failure_reason, inbox_reminder, running_for_delivery_advice
+from ._messaging import delivery_advice_state, delivery_line, failure_reason, inbox_reminder
 
 def configure(parser):
     parser.add_argument("agent", help="Agent name, or comma-separated names")
@@ -127,8 +127,9 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
             result, receipt = _send_one(root, directory, text, sender, delivery, queue_only, _note_for, holds,
                                         as_user, saved=_saved)
             failed_inbox = result.pop('failed_inbox', None)
-            running = bool(_present and result.get('delivery') != 'inbox-only'
-                           and receipt.get('state') in ('error', 'unavailable') and running_for_delivery_advice(directory))
+            running = finishing = False
+            if (_present or _present_error) and result.get('delivery') != 'inbox-only' and receipt.get('state') in ('error', 'unavailable'):
+                running, _, finishing = delivery_advice_state(directory)
             if result.get('upgrade_damaged'):
                 reason = failure_reason(receipt.get('reason'), result['text'], preserve_details=True)
                 line = f'Original text is saved, but its inbox cannot be read: {reason}. Repair the inbox ledger before reading it.'
@@ -140,7 +141,7 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
                 line = f"Saved to {name}'s inbox; it sees it at its next check."
             else:
                 line = display.with_notices(delivery_line(name, receipt, delivery=result['delivery'], text=result['text'],
-                                          running=running, failed_inbox=failed_inbox), receipt)
+                                          running=running, finishing=finishing, failed_inbox=failed_inbox), receipt)
             if result.get('upgraded_from'):
                 if result['state'] in ('held', 'pending'):
                     prefix = 'Your message was scheduled as a follow-up instead'

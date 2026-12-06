@@ -23,8 +23,10 @@ def prompt_context(adapter, session, prompt, since, environment):
 
 
 def _legacy_context(root, directory, message, tracking, launch_id):
-    """Old receipts can be qualified only while their original exit facts remain."""
+    """Recover old exit facts, or return None if another launch replaced them."""
     facts = agents.runtime(directory)
+    if facts.get('launch_id') and facts['launch_id'] != launch_id:
+        return None
     if (facts.get('launch_id') != launch_id or type(facts.get('exit_code')) is not int
             or facts.get('state') not in ('failed', 'stopped') or facts.get('startup_checked') is True):
         raise ValueError('The original startup exit cannot be established; restore its launch records before checking again')
@@ -60,7 +62,7 @@ def check(root, directory, message, tracking):
         return {'state': 'unknown', 'ok': False,
                 'reason': 'Interactive resume prompt has no correlatable native receipt; no resend',
                 'value': {'transcript_confirmed': None}}
-    evidence, problem, snapshot = _evidence(root, directory, message, tracking, tracking.get('wake_prompt_context'))
+    evidence, problem, snapshot, replaced = _evidence(root, directory, message, tracking, tracking.get('wake_prompt_context'))
     confirmed, failed = evidence is True, evidence is False
     value = {'transcript_confirmed': True if confirmed else False if failed else None}
     if failed:
@@ -73,6 +75,9 @@ def check(root, directory, message, tracking):
         receipt['reason'] = 'Starting prompt confirmed in its original conversation'
     elif failed:
         receipt['reason'] = previous.get('reason') or 'The harness recorded no consumption of this starting prompt'
+    elif replaced:
+        receipt['reason'] = problem
+        value['recheck_unavailable'] = True
     changes = {'submission_state': 'accepted' if confirmed else 'failed' if failed else 'unknown',
                'attempts': [*tracking.get('attempts', [])[:-1], receipt], 'native_receipt': value}
     if snapshot is not None and evidence in (True, False, None):
@@ -84,7 +89,7 @@ def check(root, directory, message, tracking):
 
 
 def _evidence(root, directory, message, tracking, snapshot):
-    """The harness's answer for this wake's exact launch, prompt and storage: (True, False or None, why, snapshot)."""
+    """Return the evidence, its reason, the snapshot, and whether a replacement left no evidence."""
     from .native import adapter_hook
     evidence, problem = None, None
     try:
@@ -93,6 +98,9 @@ def _evidence(root, directory, message, tracking, snapshot):
             raise ValueError('The original launch ID is missing or damaged; repair the delivery record')
         if snapshot is None:
             snapshot = _legacy_context(root, directory, message, tracking, launch_id)
+            if snapshot is None:
+                return (None, 'mv2 has no startup evidence for the previous launch. Inspect its original conversation.',
+                        None, True)
         session = SessionHandle(**snapshot['session'])
         target = tracking.get('target_session') or message.get('target_session')
         if (session.agent_id != directory.name or session.launch_id != launch_id
@@ -119,7 +127,7 @@ def _evidence(root, directory, message, tracking, snapshot):
                         pass  # An optional diagnostic must never alter the evidence.
     except Exception as error:
         evidence, problem = None, f'Cannot read the original startup evidence: {error}'
-    return evidence, problem, snapshot
+    return evidence, problem, snapshot, False
 
 
 def _started(root, directory, message, tracking, previous):
@@ -133,7 +141,7 @@ def _started(root, directory, message, tracking, previous):
         ended = launch_ended(directory, tracking['wake_launch_id'])
     except (OSError, ValueError, TypeError):
         ended = False  # No readable exit proof: the launch may still be holding the prompt.
-    evidence, problem, _ = _evidence(root, directory, message, tracking, tracking['wake_prompt_context'])
+    evidence, problem, _, _ = _evidence(root, directory, message, tracking, tracking['wake_prompt_context'])
     if evidence is True:
         value = {'transcript_confirmed': True}
         receipt = {**previous, 'state': 'ok', 'ok': True, 'message_id': message_id, 'checked_at': now(),

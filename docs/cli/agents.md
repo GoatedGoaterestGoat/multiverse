@@ -138,6 +138,8 @@ Linux launches record the process's start ticks and boot ID, so a wall-clock adj
 
 A `steer` or `follow-up` message to a stopped agent also resumes it (with a harness that supports waking: Claude Code, Codex and Pi; a custom command harness doesn't), with the message as its first prompt. An `inbox-only` send can also wake an agent if it [upgrades to a follow-up because the recipient is blocked on the sender](messaging.md).
 
+If a failed launch is still finishing, `resume` and a failed `send` ask you to retry shortly. Use `mv2 kill NAME` if it does not finish. When an outside terminal close ends a waking launch before its native process starts, an explicit resume reports that it left the wake message unread if mv2 can prove it was never submitted.
+
 For a plain Codex version whose startup screen mv2 recognizes, `--wait` also waits for that screen to settle. A native refusal fails with Codex's reason; a started session proceeds. If the bounded startup window or your explicit `--wait-timeout` ends without either, a healthy process that passed its startup check proceeds with a notice that screen startup could not be confirmed. A process that has not passed that check still times out. Other versions keep process readiness. Screen observations never bind a conversation or grant permissions.
 
 

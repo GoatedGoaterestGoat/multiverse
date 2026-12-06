@@ -69,7 +69,7 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
     counts = {}
     details = []
     running = None
-    cannot_wake = False
+    cannot_wake = finishing = False
 
     def report_inbox_read(message):
         nonlocal finalized
@@ -221,11 +221,12 @@ def _run(root, directory, *, retry=False, check=False, dismiss=False, _present=N
             present = _present_error if summary.get('ok') is False and _present_error else _present
             # A check can share one observation. A retry may have started a new launch before the next failure.
             if not restart and receipt.get('state') in ('error', 'unavailable') and (retry or running is None):
-                running, cannot_wake = delivery_advice_state(directory, root=root if check else None)
+                running, cannot_wake, finishing = delivery_advice_state(directory, root=root if check else None)
             line = display.with_notices(delivery_line(name, receipt, delivery=message['delivery'], check=check, retry=retry, accepted=accepted,
                                   wake=current.get('delivery_method') == 'resume_prompt', text=message['text'],
                                   failed_inbox=failed_inbox,
-                                  running=running, cannot_wake=cannot_wake, restart_reported=bool(restart)), receipt)
+                                  running=running, cannot_wake=cannot_wake, finishing=finishing,
+                                  restart_reported=bool(restart)), receipt)
             if check:
                 details.append((present, line))
             else:

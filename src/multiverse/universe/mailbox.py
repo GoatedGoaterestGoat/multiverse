@@ -1037,14 +1037,14 @@ def claim_uncheckable_report(agent_dir, message_id):
 
 
 def finish_wake(directory, launch_id, message_id, started, reason='', *, uncertain=False, prompt_context=None):
-    """A CLI prompt has no native receipt ID; record process-start evidence only."""
+    """Record process-start evidence for a CLI prompt and return whether it changed."""
     if not message_id:
-        return
+        return False
     with lock(directory / '.delivery.lock'):
         _, tracking = message_record(directory, message_id)
         if (tracking.get('wake_launch_id') != launch_id or
                 tracking.get('submission_state') not in ('submitting', 'unknown')):
-            return
+            return False
         if uncertain:
             reason += '\nStarting prompt consumption is unconfirmed; no automatic resend'
         receipt = {'state': 'unknown' if uncertain else 'ok' if started else 'error', 'ok': started, 'at': now(),
@@ -1054,6 +1054,7 @@ def finish_wake(directory, launch_id, message_id, started, reason='', *, uncerta
         update_message(directory, message_id, submission_state='unknown' if uncertain else 'accepted' if started else 'failed',
                        attempts=[*tracking.get('attempts', [])[:-1], receipt], native_receipt=receipt['value'],
                        **({'wake_prompt_context': prompt_context} if prompt_context is not None else {}))
+        return True
 
 
 def end_startup_messages(directory, launch_id, reason):

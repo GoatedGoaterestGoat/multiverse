@@ -11,12 +11,18 @@ from multiverse.plugins import requirements
 from multiverse.plugins.harness import LaunchPlan
 from multiverse.runtime import lifecycle, runner, rpc
 from multiverse.store import read, write
-from multiverse.universe import agents
+from multiverse.universe import agents, mailbox
 from multiverse.tools import inspect, resume, send, spawn
 from test_native_backends import NativeBackendTest
 
 
 class CommandNoticeTest(NativeBackendTest):
+    def finish_wake(self):
+        # These launch-output fixtures do not run the wake's child.
+        launch = agents.runtime(self.directory)['launch_id']
+        request = read(self.directory / 'launches' / launch / 'request.json')
+        mailbox.finish_wake(self.directory, launch, request['resume_message_id'], True)
+
     def test_runner_cannot_use_a_fallback_with_unconfirmed_weaker_limits(self):
         """An available connected plan cannot authorize weaker limits on a runner-selected fallback."""
         requirements.change(self.root, 'guard', True)
@@ -287,6 +293,7 @@ class CommandNoticeTest(NativeBackendTest):
                 self.assertIn('Selected wake permissions note.', out.getvalue().splitlines())
                 result = send.cli_run(self.root, agent=self.result['id'], text='wake again', json=True)
             self.assertEqual(result['notices'], ['Selected wake permissions note.'])
+            self.finish_wake()
         for value in (None, 5, 'not a tuple', {'bad': 'mapping'}, (None, 5, '')):
             with self.subTest(bad_notes=value), patch.object(self.adapter, 'command',
                     side_effect=lambda context: replace(original(context), notices=value)):
@@ -309,6 +316,7 @@ class CommandNoticeTest(NativeBackendTest):
             output = io.StringIO()
             with redirect_stdout(output):
                 result = send.cli_run(self.root, agent=self.result['id'], text='wake', json=json)
+            self.finish_wake()
             return result if json else output.getvalue()
 
         with patch.object(self.adapter, 'command', side_effect=command), \
