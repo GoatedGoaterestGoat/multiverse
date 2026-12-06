@@ -4,6 +4,7 @@ import asyncio
 from functools import partial
 from pathlib import Path
 
+from rich.text import Text
 from textual import work
 
 from ..display import clean
@@ -13,7 +14,7 @@ from ..tools.unfocus import summary as unfocus_summary
 from ..tools.answer import outcome as answer_outcome
 from .plugin_service import error_text, in_daemon
 from .prompt_screen import AnswerScreen, FittedOutcome, prompt_line
-from .screens import ChoiceScreen, Details, Form
+from .screens import ChoiceScreen, Details, Form, Refusal
 
 # The focus lengths the dashboard offers: (choice, label, backend arguments).
 FOCUS_LENGTHS = (("5m", "5 minutes", {"duration": "5m"}), ("20m", "20 minutes", {"duration": "20m"}),
@@ -51,7 +52,10 @@ class AgentCommands:
         except Exception as error:
             reason = self.code_watch.explain(error)  # old code mixed with new code gets its own sentence
             self.set_status(f"{label} failed: {reason}", error=True)
-            self.notify(reason, title=label, severity="error", markup=False)
+            if self.toast_fits(label, reason):
+                self.notify(reason, title=label, severity="error", markup=False)
+            else:  # a toast grows upwards from the bottom, and its start would be above the top of the screen
+                self.push_screen(Refusal(f"{label} failed", reason))
             if self.draft:
                 self.draft.failed = True  # its menu would cover the reason: closed until the next key or click
         finally:
@@ -65,6 +69,14 @@ class AgentCommands:
         if question:
             self.ask_weaker_limits(question, label, callback, args, after, describe, starts)
         self.refresh_snapshot()
+
+    def toast_fits(self, title, text):
+        """Whether a toast with this title and text fits on the screen. Textual's toast is 60 cells wide but at most
+        half the screen, less a cell of padding each side and one of border, with a row of padding above and below and
+        one of margin; the footer and status line keep their rows."""
+        width = max(1, min(60, self.size.width // 2) - 3)
+        rows = sum(len(Text(part).wrap(self.console, width)) for part in (title, text)) + 3
+        return rows <= self.size.height - 2
 
     def ask_weaker_limits(self, question, label, callback, args, after, describe, starts):
         """Ask before a start that weakens a required plugin's limits. A yes covers only the limits shown: core asks
