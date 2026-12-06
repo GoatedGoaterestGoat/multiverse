@@ -707,7 +707,10 @@ plugin (1.13).
   person's own choice of `act` for the plugin in that universe (`plugins.json`
   `answering`, bound to the universe's ID as `required` is, so a copied list counts
   nowhere): a grant made before 1.25, an agent's, or none, never covered
-  approving an agent's commands, so nobody gains it without a person.
+  approving an agent's commands, so nobody gains it without a person. A second,
+  also the user's (2026-12-06): a waiting prompt's `detail`, like its
+  new `request`, needs `transcripts.read`; before, `agents.read` gave it. Both
+  hold what the agent's tool call says, such as a file's new text.
 - mv2 supports the current major and the one before it for at least one
   release. A plugin on the old major loads with a deprecation note in
   `mv2 plugins`.

@@ -1724,6 +1724,11 @@ def _from_core(kind, value):
         values["choices"] = tuple(_from_core(PromptChoice, item) for item in values.get("choices") or ())
         values["questions"] = tuple(_from_core(PromptQuestion, item) for item in values.get("questions") or ())
         values["display"] = _from_core(PromptDisplay, values["display"]) if values.get("display") else None
+        values["request"] = _from_core(PromptRequest, values["request"]) if values.get("request") else None
+    elif kind is PromptRequest:
+        values["changes"] = tuple(_from_core(PromptChange, item) for item in values.get("changes") or ())
+        values["input"] = copy.deepcopy(dict(values["input"])) if values.get("input") is not None else None
+        values["cut"] = dict(values.get("cut") or {})
     elif kind is PromptDisplay:
         values["lines"] = tuple(str(line) for line in values.get("lines") or ())
     elif kind is PromptQuestion:
@@ -1823,6 +1828,41 @@ class PromptQuestion:
 
 
 @dataclass(frozen=True, kw_only=True)
+class PromptChange:
+    """One change a permission would make (1.25), in order; several can name one file. `action` is write, edit,
+    delete or move. A write's whole new
+    `content`; an edit's `old` and `new` (`all`: every occurrence), or a `diff` where the harness gives one; a move's
+    destination `to`. None where the harness didn't give it."""
+    path: str
+    action: str
+    content: str | None = None
+    old: str | None = None
+    new: str | None = None
+    all: bool | None = None
+    diff: str | None = None
+    to: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class PromptRequest:
+    """What a permission would allow (1.25), the same shape for every harness; None where the harness didn't give it.
+    `command` is the whole command line and `cwd` its folder; `changes` one PromptChange per change, in order; `url` a
+    fetched address, whole; `server` and `tool` an MCP tool's; `input` any other tool's input, as the harness gave it.
+    A text is at most 64 KiB and the whole request 256 KiB: `cut` names each field that was cut ("changes[0].content")
+    with its whole length in characters. When the harness can't give the request whole enough to fit, or gives
+    one core can't accept, it is only cut={"$": N}: "$" is the whole request, N its length or None when unknown.
+    Needs transcripts.read, like `detail`."""
+    command: str | None = None
+    cwd: str | None = None
+    changes: tuple = ()           # PromptChange
+    url: str | None = None
+    server: str | None = None
+    tool: str | None = None
+    input: dict | None = None
+    cut: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True, kw_only=True)
 class WaitingPrompt:
     """A current prompt (1.17): a permission, a question, a plan to approve or a form (`kind`;
     treat one you don't know as not answerable). `id` names this one request: a later prompt, a new launch or a
@@ -1844,6 +1884,7 @@ class WaitingPrompt:
     subagent: str | None = None
     requires_waiting: bool = True
     display: PromptDisplay | None = None  # (1.21) the same shape for every harness; `detail` is the harness's own
+    request: PromptRequest | None = None  # (1.25) what a permission would allow; with `detail`, needs transcripts.read
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2032,13 +2073,18 @@ class Agent:
 
     def waiting_prompts(self):
         """Current prompts, with the choices this agent's harness offers (1.17; observe, needs
-        agents.read): an api.PromptList. While its status is waiting, every open one; otherwise only the retained
+        agents.read): an api.PromptList. Each prompt's `request` and `detail` need transcripts.read too (1.25): without
+        it they are None and empty. While its status is waiting, every open one; otherwise only the retained
         questions that don't need it waiting (requires_waiting False, 1.18), often none."""
         self._plugin._need("agents.read")
         from ..runtime import prompts
         with _acting(self._plugin._loaded, "observe", self.universe, "reading what it waits on"):
-            return _from_core(PromptList, _call(prompts.waiting, self.universe.path, self.id,
-                                                caller=self._prompt_caller()))
+            listed = _from_core(PromptList, _call(prompts.waiting, self.universe.path, self.id,
+                                                  caller=self._prompt_caller()))
+        if self._plugin.can("transcripts.read"):
+            return listed
+        # What a permission would allow, and the harness's own detail, are conversation content (1.25, the user's).
+        return replace(listed, prompts=tuple(replace(item, request=None, detail={}) for item in listed.prompts))
 
     def answer_prompt(self, id, *, choice=None, message=None, answers=None, notes=None, timeout=30, wait=True):
         """Answer a prompt this agent waits on now, through its harness's own answer path, as the person would in

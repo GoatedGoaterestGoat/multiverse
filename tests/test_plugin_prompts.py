@@ -173,6 +173,42 @@ class PromptApiTest(PluginTestCase):
                     other.answer_prompt("perm-1", choice="allow")
         self.assertEqual(len(fake.answers), 2)
 
+    def test_what_a_permission_would_allow_reaches_only_a_plugin_that_reads_conversations(self):
+        """A permission's request (1.25: a file's whole new text, an edit's old and new, a command's whole line) and the
+        harness's own detail reach a plugin only with transcripts.read; fragile because a lost gate hands conversation
+        content to a plugin allowed to see only the agent's state, and nothing shows it."""
+        write_file = api.PromptRequest(changes=(api.PromptChange(path="/w/a.txt", action="write", content="x" * 70),),
+                                       cut={"changes[0].content": 90})
+        edit_file = api.PromptRequest(cwd="/w", changes=(
+            api.PromptChange(path="/w/b.py", action="edit", old="one", new="two", all=True),
+            api.PromptChange(path="/w/c.py", action="edit", diff="@@ -1 +1 @@"),))
+        command = api.PromptRequest(command="rm -rf build", cwd="/w", input={"timeout": 5})
+        too_big = api.PromptRequest(cut={"$": None})  # the harness couldn't give it whole, nor say how long it was
+        from dataclasses import replace
+        self.fake_prompts([replace(BASH, request=command),
+                           replace(BASH, id="perm-2", tool="Write", request=write_file, detail={"file_path": "/w/a.txt"}),
+                           replace(BASH, id="perm-3", tool="Edit", request=edit_file),
+                           replace(BASH, id="perm-4", request=too_big), ASK])
+        reader = {**ANSWERER, "permissions": [*ANSWERER["permissions"], "transcripts.read"]}
+        observer = {"module": "plugin", "api": "1.25", "access": {"request": "observe", "minimum": "observe"}}
+        for name, manifest in (("reader", reader), ("observer", observer)):
+            self.write_plugin(name, manifest, {"plugin.py": "def register(mv): pass\n"})
+            self.enable(name)
+        for name, reads in (("reader", True), ("observer", True), ("answerer", False)):
+            with self.subTest(name, reads=reads):
+                seen = self.loaded_plugin(name).universe(self.root).agent("worker").waiting_prompts().prompts
+                self.assertEqual([item.id for item in seen], ["perm-1", "perm-2", "perm-3", "perm-4", "ask-1"])
+                self.assertEqual([item.request for item in seen], [command, write_file, edit_file, too_big, None]
+                                 if reads else [None] * 5)
+                self.assertEqual(seen[0].detail, {"command": "x"} if reads else {})
+                self.assertEqual((seen[0].summary, seen[0].tool, [choice.id for choice in seen[0].choices]),
+                                 ("rm -rf build", "Bash", ["allow", "deny"]))  # what a plugin sees with agents.read
+                if reads:
+                    self.assertIsInstance(seen[2].request.changes[0], api.PromptChange)
+                    seen[0].request.input["timeout"] = 99  # a copy: the next read is as the harness gave it
+                    again = self.loaded_plugin(name).universe(self.root).agent("worker").waiting_prompts()
+                    self.assertEqual(again.prompts[0].request.input, {"timeout": 5})
+
     def test_act_covers_answering_only_where_a_person_allowed_it(self):
         """act carries prompts.answer (1.25), but only a person's own choice of act covers it; fragile because no
         grant, one made before 1.25 or an agent's would let a plugin approve commands with the person's authority,
