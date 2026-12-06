@@ -113,7 +113,9 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
 
 - A `prompt` is a user row with `origin`, which only rows that start a turn
   have, except a command's caveat and echo (below), which a command mv2 runs
-  has stamped too. `source` is `origin.kind`. Rows from versions without
+  has stamped too, and a hidden row under a command's output, its note to the
+  model, which a command a plugin runs stamps too (a rename, 2.1.337).
+  `source` is `origin.kind`. Rows from versions without
   `origin` fall back to a new `promptId` with text or image content.
 - A `mid_turn` message is a `queued_command` attachment with `commandMode`
   `prompt`. With `commandMode` `task-notification` it is `injected`.
