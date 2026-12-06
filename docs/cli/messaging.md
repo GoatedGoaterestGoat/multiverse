@@ -58,6 +58,8 @@ If a wake is refused, `send` and `deliver --check` show the complete reason, inc
 If a name or UUID prefix matches several agents, the error lists their names
 and full UUIDs. Use one full UUID; nothing is saved to an ambiguous recipient.
 
+If `send --json` cannot resolve a recipient, its result includes `"ok": false`, `"saved": false` and the reason, even for a single name.
+
 A running agent without a live connection can't receive `steer` or `follow-up` messages. Inbox-only still requires both tests above; if action or a needed reply cannot wait, attach to its terminal instead. See [live connection and launch-only](../concepts.md#live-connection-and-launch-only).
 
 ## Read the result

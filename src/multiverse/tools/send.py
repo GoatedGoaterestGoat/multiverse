@@ -97,7 +97,7 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
         if error is not None:
             damaged = isinstance(error, (records.RecordError, agents.AmbiguousAgent))
             detailed = damaged or isinstance(error, agents.AgentNotFound) and bool(error.related_hint)
-            if len(references) == 1:
+            if len(references) == 1 and not json:
                 if detailed:
                     raise error  # Preserve record errors, ambiguity and related-universe advice.
                 raise ValueError(NO_MATCH) from None
@@ -433,7 +433,7 @@ def _completed(directory, message, receipt, *, upgraded):
 
 
 def cli_run(root=None, *, json=False, **options):
-    result = run(root, **options, _present=None if json else lambda line: print(line, flush=True),
+    result = run(root, json=json, **options, _present=None if json else lambda line: print(line, flush=True),
                  _present_error=None if json else lambda line: print(line, file=sys.stderr, flush=True))
     if json:
         return result
