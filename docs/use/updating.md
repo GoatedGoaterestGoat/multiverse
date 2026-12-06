@@ -52,6 +52,8 @@ After updating, do these three things:
 
 ## Refresh a universe
 
+Refresh reports a managed definition that is not a regular file, such as a named pipe. Replace it with a regular file before retrying.
+
 A universe keeps its own copy of its template's files: bootstrap, skills, workflows, harness settings and view. Updating mv2 doesn't touch them. `refresh` brings in the template's changes for files you haven't edited:
 
 ```sh

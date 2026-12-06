@@ -28,17 +28,20 @@ def mergeable(path):
 WHOLE = {("settings", "models")}
 
 
-def _definition_bytes(path):
-    path = Path(path)
-    if mergeable(Path(*path.parts[-3:])):
-        with open_regular(path) as stream:
-            return stream.read()
-    return path.read_bytes()
+def open_definition(path):
+    """Open one definition without waiting on a non-regular file."""
+    try:
+        return open_regular(path)
+    except OSError as error:
+        if error.strerror == 'not a regular file':
+            raise OSError(f'{path}: cannot be read: not a regular file. Replace it with a regular file') from None
+        raise
 
 
 def _text(path):
     try:
-        return _definition_bytes(path).decode("utf-8")
+        with open_definition(path) as stream:
+            return stream.read().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -175,31 +178,28 @@ def template_source(template):
     return source
 
 
-def definition_files(directory):
+def definition_files(directory, *, expected=()):
     """Template-managed files by relative path: never identity, state, trash or nested universes."""
     directory = Path(directory)
     files = {}
     for path in sorted(directory.rglob("*")):
         relative = path.relative_to(directory)
-        if (relative.parts[0] in UNMANAGED or (path.is_dir() and not mergeable(relative))
+        name = relative.as_posix()
+        if (relative.parts[0] in UNMANAGED or (path.is_dir() and name not in expected and not mergeable(relative))
                 or any(part.startswith(".") or part == "__pycache__" for part in relative.parts)):
             continue
-        files[relative.as_posix()] = path
+        files[name] = path
     return files
 
 
 def fingerprint(path):
-    try:
-        return "sha256:" + hashlib.sha256(_definition_bytes(path)).hexdigest()
-    except OSError as error:
-        if error.strerror == 'not a regular file':
-            raise OSError(f'{path}: cannot be read: not a regular file. Replace it with a regular file') from None
-        raise
+    with open_definition(path) as stream:
+        return "sha256:" + hashlib.sha256(stream.read()).hexdigest()
 
 
 def _current(path):
     """A file's fingerprint now, None when it is absent."""
-    return fingerprint(path) if is_file_replaced(path) else None
+    return fingerprint(path) if exists_replaced(path) else None
 
 
 def record_install(directory, template, source=""):
@@ -299,8 +299,9 @@ def refresh_plan(root, template=None, take=()):
     source = base / ((manifest or {}).get("source") or "") if not template else base
     if not (source / "universe.json").is_file():
         raise ValueError(f"Template {name} has no universe at {source}")
-    upstream, local = definition_files(source), definition_files(root)
     recorded = (manifest or {}).get("files", {})
+    upstream = definition_files(source, expected=recorded)
+    local = definition_files(root, expected=set(recorded) | set(upstream))
     bases = (manifest or {}).get("bases") if isinstance((manifest or {}).get("bases"), dict) else {}
     awaiting = _awaiting_migration(root)
     waiting = ", ".join(sorted(set(awaiting.values())))
@@ -371,14 +372,18 @@ def refresh_apply(root, plan):
             if change["action"] == "merge":
                 Path(temp).write_bytes(change["_text"].encode("utf-8"))
             else:
-                shutil.copyfile(origin, temp)
+                with open_definition(origin) as upstream, open(temp, "wb") as staged:
+                    shutil.copyfileobj(upstream, staged)
             saved = None
             if exists_replaced(target):
-                if backup is None:
-                    backup = trash.entry(root, "refresh")
-                saved = backup / change["path"]
-                saved.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, saved)
+                with open_definition(target) as current:
+                    if backup is None:
+                        backup = trash.entry(root, "refresh")
+                    saved = backup / change["path"]
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    with saved.open("wb") as stream:
+                        shutil.copyfileobj(current, stream)
+                shutil.copystat(target, saved)
             # The last step before publication: a file edited since the plan was made, even while an earlier one
             # was written or this one copied to the trash, is left as saved and reported, never written over, and
             # its trash copy dropped.
