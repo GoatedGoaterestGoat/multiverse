@@ -153,6 +153,34 @@ describe('reading in the background', () => {
     expect(await ask($, '/multiverse send m')).toEqual(['engine-row', 'mv2-lead '])
   })
 
+  // On a busy machine two mv2 starts took longer than the first query's wait, and it showed nothing.
+  test("a session's start reads ahead, so the first query never waits, and a turn's end then reads nothing more", async ($, on) => {
+    const w = world(on, (argv) => ({ ...healthy(argv), waitMs: 2000 }))
+    on('session.start', async ($, e) => ({ cwd: e.cwd }))
+    on('turn.complete', async ($, e) => ({ text: e.answer }))
+    await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+    await w.clock.settle()
+    expect(w.runs.sort()).toEqual(ASKED)
+    await w.clock.advance(2000)
+    expect(await ask($, '/multiverse h')).toEqual(['engine-row', 'help'])  // at once, from what is kept
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await w.clock.settle()
+    expect(w.runs.length).toBe(2)
+  })
+
+  test("a turn's end reads ahead when nothing is kept, as after a reload, and returns before the reads end", async ($, on) => {
+    const w = world(on, (argv) => ({ ...healthy(argv), waitMs: 2000 }))
+    on('turn.complete', async ($, e) => ({ text: e.answer }))
+    let returned = false
+    const done = $.turn.complete({ turnId: 't0', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+      .then(() => { returned = true })
+    await w.clock.settle()
+    expect(w.runs.sort()).toEqual(ASKED)
+    expect(returned).toBe(true)  // the reads still have 2 s to go
+    await w.clock.advance(2000)
+    await done
+  })
+
   test('kept for a few seconds, then read again in the background while the kept rows answer', async ($, on) => {
     const w = world(on, healthy)
     await ask($, '/mul')
@@ -165,6 +193,31 @@ describe('reading in the background', () => {
     expect(await ask($, '/multiverse he')).toEqual(['engine-row', 'help'])  // answered from what is kept
     await w.clock.settle()
     expect(w.runs.length).toBe(4)  // and read again, once each
+  })
+
+  // An agent started since the rows were read showed only after another key (qa-claude's PF-1, 3 of 3).
+  test("a query the kept rows can't answer waits for the read under way; one they can answer doesn't", async ($, on) => {
+    const agents = [...AGENTS]
+    const w = world(on, (argv) => ({ stdout: argv[1] === 'catalog' ? CATALOG : JSON.stringify(agents), waitMs: 1000 }))
+    await ask($, '/mul')
+    await w.clock.advance(1000)
+    await w.clock.settle()
+    agents.push({ id: 'a5', name: 'zed', universe: UNIVERSE, live: 'alive', status: 'idle', phase: 'working' })
+    await w.clock.advance(6000)
+    let late: string[] | undefined
+    const waiting = ask($, '/multiverse send z').then((rows) => { late = rows })
+    await w.clock.settle()
+    expect(late).toBeUndefined()  // waiting on the read it started
+    await w.clock.advance(1000)
+    await waiting
+    expect(late).toEqual(['engine-row', 'zed '])
+    await w.clock.advance(6000)
+    let quick: string[] | undefined
+    const answered = ask($, '/multiverse send m').then((rows) => { quick = rows })
+    await w.clock.settle()
+    expect(quick).toEqual(['engine-row', 'mv2-lead '])  // at once, though a read is under way
+    await w.clock.advance(1000)
+    await answered
   })
 
   // The first query past the command's name answers with the first read's rows: answered at once, its rows were never

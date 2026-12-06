@@ -9,10 +9,12 @@ import type { EngineInterface, Register } from 'claude-code'
 // Claude refuses a module that hooks it. The Claude adapter loads this plugin only for 2.1.292 or
 // newer, so the multiverse mod itself keeps working everywhere.
 //
-// The catalog (`mv2 catalog --json`) and the agent list (`mv2 list --json --columns ...`) are read in the background and kept a few seconds,
-// first while `/mu...` is still being typed. Typing never waits on them: Claude draws a plugin's rows whenever its
-// answer comes. A hook answers from what is kept; only a query before anything was ever read waits (up to
-// FIRST_WAIT_MS) for that first read, so its rows appear without another key. A failed read leaves no rows.
+// The catalog (`mv2 catalog --json`) and the agent list (`mv2 list --json --columns ...`) are read in the background and kept a few seconds:
+// first when the session starts (and at a turn's end when nothing is kept, as after a reload), then again while
+// `/mu...` is typed. Typing never waits on them: Claude draws a plugin's rows whenever its answer comes. A hook answers
+// from what is kept. A query before anything was ever read, or one the kept rows can't answer while a read is under way,
+// waits (up to FIRST_WAIT_MS) for that read, so its rows (an agent started since, too) appear without another key. A
+// failed read leaves no rows.
 
 // Kept equal to the multiverse mod's command and subcommands (a Python test compares them).
 export const COMMAND = "multiverse"
@@ -117,9 +119,35 @@ async function load($: EngineInterface, which: "catalog" | "agents", cli: string
   }
 }
 
+// Read ahead what nothing has read yet, so the first query never waits: on a busy machine two mv2 starts can take longer
+// than FIRST_WAIT_MS, and that query then showed nothing.
+async function warm($: EngineInterface) {
+  const cli = await $.env.get("MV2_CLI")
+  if (!cli) return
+  for (const which of ["catalog", "agents"] as const) {
+    const entry = kept[which]
+    if (!entry.loading && entry.at === -Infinity) {
+      entry.loading = true
+      entry.pending = load($, which, cli)
+    }
+  }
+}
+
 export const register: Register = (on) => {
   // A load or reload starts with nothing kept.
   for (const entry of Object.values(kept)) Object.assign(entry, { rows: [], at: -Infinity, loading: false })
+
+  // A hook must not wait on its reads, so they start once it has returned.
+  on("session.start", async ($, e, next) => {
+    const result = await next(e)
+    $.clock.after(0, () => { void warm($) })
+    return result
+  })
+  on("turn.complete", async ($, e, next) => {
+    const result = await next(e)
+    $.clock.after(0, () => { void warm($) })
+    return result
+  })
 
   on("prompt.autocomplete", async ($, e, next) => {
     const theirs = await next(e)
@@ -139,13 +167,16 @@ export const register: Register = (on) => {
         entry.pending = load($, which, cli)  // not awaited here: the answer below uses what is kept
       }
     }
-    // Past the command's name, a query that comes before anything was ever read waits for that first read:
-    // answering at once would leave its rows undrawn until another key is pressed.
-    const unread = Object.values(kept).filter((entry) => entry.at === -Infinity && entry.pending)
-    if (before !== "" && unread.length) {
-      await Promise.race([Promise.all(unread.map((entry) => entry.pending)), $.clock.sleep(FIRST_WAIT_MS)])
+    // Past the command's name, a query the kept rows can't answer waits for a read under way: the first read, or one
+    // that may hold what is new (an agent started since). Answered at once with nothing, its rows were never drawn
+    // until another key was pressed.
+    const offered = () => suggest(before, e.token, { catalog: kept.catalog.rows, agents: kept.agents.rows })
+    let mine = offered()
+    const underway = Object.values(kept).filter((entry) => entry.loading && entry.pending)
+    if (before !== "" && !mine.length && underway.length) {
+      await Promise.race([Promise.all(underway.map((entry) => entry.pending)), $.clock.sleep(FIRST_WAIT_MS)])
+      mine = offered()
     }
-    const mine = suggest(before, e.token, { catalog: kept.catalog.rows, agents: kept.agents.rows })
     return mine.length ? { suggestions: [...theirs.suggestions, ...mine] } : theirs
   })
 }
