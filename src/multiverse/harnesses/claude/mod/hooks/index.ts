@@ -4,7 +4,7 @@ import { DESCRIPTION, HINT, NAME, registerMultiverse } from './multiverse'
 import { INBOX_LIMIT, currentLine, defaultConfig, isSubverse, parseConfig, parseItems, render, setBase } from './statusline'
 import type { Config, Facts, PluginItem } from './statusline'
 import { pythonEnv } from './python'
-import { PRUNE_EVERY, prune } from './prune'
+import { PRUNE_EVERY, prune, remove } from './prune'
 import { retryMissing } from './records'
 import { registerUsage } from './usage'
 import { type Transition, closeAll, closeKeys, form, hold as holdPrompt, sweep, transitions, observedMode, subagentKeys, closeSubagent } from './prompts'
@@ -987,6 +987,11 @@ async function listCommands($: EngineInterface, message: Message) {
   await commandRecord($, message.id, { state: "listed", commands })
 }
 
+// The runs whose record mv2 reads only at once (a rename: core reports one that waits for a turn's end as
+// unconfirmed). Left, nobody would read or remove it, so it goes when the session ends. Kept for each end, as a
+// /clear may end one session while a rename queued before it is still to write its record.
+const transient = new Set<string>()
+
 // Run one command for mv2, as if the person typed it: Claude queues it until the session is idle, in the same queue as
 // follow-ups. Only a name exactly as Claude lists it runs, so an alias the list doesn't show (`quit` runs /exit) never
 // does; a plugin's own command.run hook doesn't see its own runs, so this check is the mod's only one. The check runs in
@@ -995,14 +1000,15 @@ function runCommand($: EngineInterface, message: Message) {
   const id = message.id
   if (id === undefined) return
   inLane(async () => {
-    let request: { command?: unknown; args?: unknown }
+    let request: { command?: unknown; args?: unknown; transient?: unknown }
     try {
-      request = JSON.parse(message.text) as { command?: unknown; args?: unknown }
+      request = JSON.parse(message.text) as { command?: unknown; args?: unknown; transient?: unknown }
     } catch {
       return commandRecord($, id, { state: "refused", reason: "The command request could not be read" })
     }
     const name = typeof request.command === "string" ? request.command : ""
     const args = typeof request.args === "string" ? request.args : ""
+    if (request.transient === true) transient.add(id)
     if (MANAGED.has(name)) return commandRecord($, id, { state: "refused", reason: `mv2 manages /${name}` })
     if (!(await $.command.list()).some((c) => c.name === name)) {
       return commandRecord($, id, { state: "refused", reason: `/${name} is not a command in this session` })
@@ -1070,6 +1076,13 @@ export const register: Register = (on) => {
   registerUsage(on)
 
   registerMultiverse(on)
+
+  on("session.end", async ($, e, next) => {
+    const result = await next(e)
+    const directory = await $.env.get("MV2_AGENT_DIR")
+    if (directory) await remove($, [...transient].map((id) => `${directory}/claude-commands/${id}.json`))
+    return result
+  })
 
   on("session.start", async ($, e, next) => {
     // A /clear while this hook waits makes what it would reset the new conversation's: the turn state stays.
