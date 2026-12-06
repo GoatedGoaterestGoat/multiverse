@@ -327,8 +327,10 @@ class Dashboard(_Points):
         """A Textual screen by "module:Class", opened from the command palette as "PLUGIN: NAME".
 
         The dashboard builds it as Class(root=Path, backend=app.backend): `root` is
-        the selected universe, where the plugin is on. A screen does its file and
-        tool work in workers, as the dashboard's own screens do."""
+        the selected universe, where the plugin is on. Then it sets `.row` (1.25):
+        a copy of the highlighted agent's row, or None on a group's row, readable
+        from compose or on_mount on. A screen does its file and tool work in
+        workers, as the dashboard's own screens do."""
         self._allow("dashboard.screen").screens[str(name)] = _reference(reference)
 
 

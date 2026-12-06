@@ -12,6 +12,8 @@ from multiverse.plugins.testing import PluginTestCase
 PLUGIN = '''
 def register(mv):
     mv.dashboard.screen("board", "screens:Board")
+    mv.dashboard.screen("owned", "screens:Owned")
+    mv.dashboard.screen("built", "screens:Built")
     mv.dashboard.action("Say hello", lambda context: f"hello {context.row['name'] if context.row else '-'}")
 '''
 SLOW = '''
@@ -38,6 +40,14 @@ class Board(FieldScreen):
         yield Static("", classes="cerror")
     def action_save(self):
         self.dismiss("board closed")
+
+class Owned(Board):
+    row = property(lambda self: "its own")  # a name of its own, from before 1.25
+
+class Built(Board):
+    def __init__(self, *arguments, **options):
+        super().__init__(*arguments, **options)
+        self.row = "set when built"
 '''
 
 
@@ -90,6 +100,30 @@ class DashboardTestingTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 gate.touch()  # it finishes loading only now, after the first refresh was drawn
                 await d.run_action("slowpoke: Say hello")  # as the flaky tests did: right after the first refresh
                 self.assertIn("hello from slowpoke", d.status)
+
+    async def test_a_plugin_screen_is_told_the_highlighted_agent(self):
+        """A plugin's screen gets a copy of the highlighted agent's row as screen.row (1.25), and None on a group's
+        row, unless it has a row of its own; fragile because without it a plugin reads the dashboard's own state
+        (redteam read app.selected), a row that isn't a copy lets a screen change what the dashboard shows, and
+        setting it over a screen's own read-only row keeps that screen from opening."""
+        self.subverse("child")
+        self.enable("greeter", root=self.root / "subverses" / "child")
+        async with self.dashboard() as d:
+            d.select("worker")
+            await d.run_action("greeter: board")
+            self.assertEqual(d.screen.row["name"], "worker")
+            d.screen.row["name"] = "changed"
+            await d.close_screen()
+            self.assertEqual(d.app.selected["name"], "worker")
+            d.select("child")
+            await d.run_action("greeter: board")
+            self.assertIsNone(d.screen.row)
+            await d.close_screen()
+            d.select("worker")
+            for title, own in (("owned", "its own"), ("built", "set when built")):  # one with a row of its own keeps it
+                await d.run_action(f"greeter: {title}")
+                self.assertEqual(d.screen.row, own)
+                await d.close_screen()
 
     async def test_the_plugin_host_is_never_started_by_a_test(self):
         """The published dashboard test helper enters on the universe's agents, offers the plugins' palette
