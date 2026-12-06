@@ -38,6 +38,8 @@ Without `--template`, a subverse copies its immediate parent's template and curr
 
 The copy has fresh identity and empty agent state. Agents, inboxes, runtime records, plugin trust and secrets are never copied. Later parent edits do not flow into it. Plugin secrets use a separate store: a subverse without its own value reads its nearest parent's value live, independently of the copied settings.
 
+When an enabled plugin's parent-local copy is absent in the new subverse, creation names it and shows how to review the subverse's plugin list. A same-named parent directory or link is enough to report a copy with an unreadable manifest. The copied switch keeps its setting. The notice also names any omitted plugin that the subverse requires for launches.
+
 The copied install history keeps the parent's template base, so refresh treats inherited edits as local changes. If the parent's install record is missing or damaged, or its template is unavailable, creation refuses. Repair the parent record, or pass `--template NAME` to create a clean copy of that template instead.
 
 To move or remove a subverse, use `mv2 move --subverse` or `mv2 remove --subverse`; see [agents](agents.md#move-and-remove).
