@@ -887,6 +887,20 @@ class ClaudeTranscriptReadingTest(BaseTest):
             # /context's report for the model: a meta row under the command's output, so it is the command's too.
             ('its report', {'type': 'user', 'uuid': 'l3', 'parentUuid': 'l2', 'promptId': 'p4', 'isMeta': True,
                             'message': {'role': 'user', 'content': '## Context Usage'}}, ('command_output', None)),
+            # A command a plugin runs leaves Claude's note to the model hidden, with the plugin's origin, under the
+            # command's output (a rename through mv2, Claude Code 2.1.337): the command's too, never a prompt turn.
+            ('a command a plugin ran', {'type': 'system', 'subtype': 'local_command', 'uuid': 'n1', 'parentUuid': 'l3',
+                                        'content': '<command-name>/rename</command-name>\n<command-args>new-name</command-args>'},
+             ('command', None)),
+            ('its output', {'type': 'system', 'subtype': 'local_command', 'uuid': 'n2', 'parentUuid': 'n1',
+                            'content': '<local-command-stdout>Session renamed to: new-name</local-command-stdout>'}, ('command_output', None)),
+            ("Claude's note to the model, hidden, with the plugin's origin", {
+                'type': 'user', 'uuid': 'n3', 'parentUuid': 'n2', 'promptId': 'p13', 'isMeta': True, 'origin': {'kind': 'plugin', 'name': 'multiverse'},
+                'message': {'role': 'user', 'content': '<system-reminder>\nThe user named this session "new-name".\n</system-reminder>'}},
+             ('command_output', None)),
+            ("a plugin's prompt that isn't hidden stays a prompt", {'type': 'user', 'uuid': 'n4', 'parentUuid': 'n2', 'promptId': 'p14',
+                                                                    'origin': {'kind': 'plugin'}, 'message': {'role': 'user', 'content': 'Next.'}},
+             ('prompt', 'plugin')),
             ('a meta row under anything else', {'type': 'user', 'uuid': 'l4', 'parentUuid': 'u3', 'promptId': 'p3', 'isMeta': True,
                                                 'message': {'role': 'user', 'content': 'A reminder'}}, ('injected', None)),
             ('a typed local command, its caveat first', {'type': 'user', 'uuid': 'v1', 'parentUuid': 'l4', 'promptId': 'p5', 'isMeta': True,

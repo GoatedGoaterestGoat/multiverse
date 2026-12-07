@@ -17,6 +17,7 @@ function world(on: On, options: { run?: (ran: Ran) => Promise<{ text?: string }>
   const clock = mock.clock(on, { now: options.seeded?.now ?? 0 })
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
   on('session.version', async () => ({ value: await (options.version ?? Promise.resolve({ version: '2.1.337' })) }))
+  on('session.end', async ($, e) => e as never)
   on('turn.start', async ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', async ($, e) => ({ text: e.answer }))
   // Claude's queue, as mv2's entries reach it: each command run, each submitted prompt and each peer prompt, in order.
@@ -107,6 +108,20 @@ describe('commands for mv2', () => {
     await Promise.all([steer, command])
     await w.clock.settle()
     expect(w.queue).toEqual(['submit:Rebase.', 'run:compact'])
+  })
+
+  // A rename's record is read only at once (core reports one that waits for a turn's end as unconfirmed): left, it
+  // would never be read or removed.
+  test("a transient run's record is removed when the session ends; any other run's is kept", async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: '/work' } as never)
+    const KEPT = '7a1b2c3d-1111-4222-8333-944455556691'
+    await $.session.receive({ origin: { kind: 'peer' }, text: frame('command', RUN, { command: 'compact', args: 'x', transient: true }) })
+    await $.session.receive({ origin: { kind: 'peer' }, text: frame('command', KEPT, { command: 'compact', args: 'y' }) })
+    await w.clock.settle()
+    expect([record(w.files, RUN)?.state, record(w.files, KEPT)?.state]).toEqual(['ran', 'ran'])
+    await $.session.end({ reason: 'exit', sessionId: '11111111-1111-4111-8111-111111111111' } as never)
+    expect([record(w.files, RUN), record(w.files, KEPT)?.state]).toEqual([null, 'ran'])
   })
 
   // Claude's run resolves aliases itself (`quit` runs /exit and ends the session), and a plugin's own command.run hook

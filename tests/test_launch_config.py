@@ -15,7 +15,7 @@ from multiverse.harnesses.launch_config import merge_native_settings
 from multiverse.harnesses.types import (BridgeUnavailable, CommandSpec, LaunchRefused, ModelCheck, NativeEndpoint,
                                         SharedServiceSpec, StartupRetrySpec, WeakenedLimit)
 from multiverse.plugins import requirements
-from multiverse.runtime import lifecycle, native, required_plugins
+from multiverse.runtime import launch_size, lifecycle, native, required_plugins
 from multiverse.store import read, write
 from multiverse.tools import doctor, inspect, resume, spawn, subverse
 from multiverse.universe import agents, mailbox, templates
@@ -898,6 +898,31 @@ class LaunchConfigTest(BaseTest):
             directory = agents.directory(self.root, launched['id'])
             request = read(directory / 'launches' / launched['runtime']['launch_id'] / 'request.json')
             self.assertNotIn('MV2_TEST_TIMINGS', request['env'])
+
+    def test_oversized_native_command_refuses_before_releasing_a_runner(self):
+        """Check the bytes sent to exec, including the terminating NUL on an exact-size argument."""
+        with patch.object(launch_size, 'limits', return_value=(1024, 100_000)):
+            launch_size.require_fits(('x' * 1023,), {})
+            with self.assertRaisesRegex(LaunchRefused, '1,024-byte per-argument'):
+                launch_size.require_fits(('x' * 1024,), {})
+        long_text = 'é' * 512
+        small = CommandSpec((sys.executable,))
+        for name, command, finalizer, error, panes in (
+            ('argument', replace(small, argv=(*small.argv, long_text)), None, ValueError, 0),
+            ('env', replace(small, environment={'FIXTURE': long_text}), None, ValueError, 0),
+            ('final', small, Mock(return_value=(*small.argv, long_text)), RuntimeError, 1),
+        ):
+            with self.subTest(name=name), patch.object(PlanAdapter, '_launch_command', return_value=command), \
+                    patch.object(PlanAdapter, 'finalize_launch_argv', finalizer, create=True), \
+                    patch.object(launch_size, 'limits', return_value=(1024, 100_000)), \
+                    patch.object(lifecycle, '_launched') as launched:
+                self.backend.create.reset_mock()
+                with self.assertRaisesRegex(error, '1,024-byte.*limit.*short task pointing to it') as refused:
+                    self.start(name=name)
+                self.assertNotIn(long_text, str(refused.exception))
+                self.assertEqual(self.backend.create.call_count, panes)
+                launched.assert_not_called()
+                self.assertFalse(any(self.root.rglob('request.json')))
 
     def test_final_launch_arguments_use_the_owned_socket(self):
         """The socket tmux reports can differ from the planned path, including for fallback or retry."""

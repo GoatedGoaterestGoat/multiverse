@@ -1,6 +1,7 @@
 """One terminal child per launch; no central supervisor or model loop."""
 import asyncio
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +17,7 @@ if __package__ in (None, ""):
 from multiverse.universe.agents import update_runtime, mutate_runtime, bind_session, runtime, stage_before_boundary
 from multiverse.store import exists_replaced, fast_test_timings, lock, now, read, retry_missing, write
 from multiverse.runtime.listen_proof import pid_namespace
+from multiverse.runtime import launch_size
 from multiverse.runtime.process import process_started
 
 
@@ -164,6 +166,25 @@ class RelayPublisher:
     """Keep fatal transport loss separate from optional launch diagnostics."""
     def __init__(self, agent_dir, launch_id):
         self.agent_dir, self.launch_id = agent_dir, launch_id
+
+    def post_bind(self, settled, notice):
+        from multiverse.display import notice_lines
+
+        def changes(facts):
+            relay = facts.get('native_relay') or {}
+            if (facts.get('state') != 'running' or facts.get('ending_at')
+                    or facts.get('native_refusal') or relay.get('state') != 'ready'):
+                return None
+            relay = {key: value for key, value in relay.items() if key != 'post_bind_pending'}
+            if settled:
+                relay['post_bind_done'] = True
+            result = {'native_relay': relay}
+            if notice is not None:
+                result['error'] = 'Native launch relay: ' + notice
+                result['launch_notices'] = notice_lines(facts.get('launch_notices'), [notice])
+            return result
+
+        mutate_runtime(self.agent_dir, self.launch_id, changes)
 
     def __call__(self, detail):
         try:
@@ -484,6 +505,8 @@ def launch_environment(request):
     for key in request.get('unset_env', []):
         env.pop(key, None)
     env.update(request['env'])
+    if not isinstance(env.get('MV2_AGENT_ID'), str):
+        env.pop('MV2_AGENT_ID', None)  # Missing identity stays absent from the exec environment.
     env.pop('MV2_FIRST_TASK', None)
     if request.get('task_launch') is True or request.get('resume_message_id'):
         env['MV2_FIRST_TASK'] = '1'
@@ -516,6 +539,10 @@ def startup_output(text, prelude):
 
 class StartupInputRefused(ValueError):
     """The adapter proved that the exited child did not take startup input."""
+
+
+class PolicyWakeRefused(StartupInputRefused):
+    """Retirement blocked the wake before its starting prompt could reach the child."""
 
 
 def retry_startup(launch, request, adapter, process, elapsed, spawn, *, native_id, prelude=()):
@@ -784,13 +811,19 @@ def main():
             from multiverse.runtime import rpc
             properties = _read_record(agent_dir / 'properties.json')
             adapter = harnesses.load(Path(env['MV2_UNIVERSE']), properties['harness'])
+            protocol = adapter.launch_proxy(request['rpc_proxy']['settings'])
+            has_post_bind = callable(getattr(protocol, 'after_bind', None))
+
             def bound(native_id):
                 if runtime(agent_dir).get('native_refusal'):
                     raise ValueError(runtime(agent_dir)['native_refusal']['message'])
                 if not request['rpc_proxy'].get('binds_session') and attachment.get('readiness') != 'legacy-binding':
                     raise ValueError('Relay did not declare validated session binding')
                 bind_session(Path(env['MV2_UNIVERSE']), agent_dir.name, native_id, launch.name)
-                update_runtime(agent_dir, launch.name, state='running', native_relay={'state': 'ready'})
+                relay = {'state': 'ready'}
+                if has_post_bind:
+                    relay['post_bind_pending'] = True
+                update_runtime(agent_dir, launch.name, state='running', native_relay=relay)
                 from multiverse.runtime.recovery import reconnected
                 reconnected(agent_dir, launch.name)
             from multiverse.runtime.queue_continuation import record_primary_event
@@ -810,12 +843,14 @@ def main():
                         raise OSError('Could not keep the pending native events before the conversation switch')
                 return apply_navigation(action, event)
 
-            proxy = rpc.LaunchProxy(request['rpc_proxy'], adapter.launch_proxy(request['rpc_proxy']['settings']),
+            relay_publisher = RelayPublisher(agent_dir, launch.name)
+            proxy = rpc.LaunchProxy(request['rpc_proxy'], protocol,
                 bound,
                 lambda error: update_runtime(agent_dir, launch.name, error='Native launch relay: ' + error),
-                UsagePublisher(agent_dir, launch.name), RelayPublisher(agent_dir, launch.name),
+                UsagePublisher(agent_dir, launch.name), relay_publisher,
                 record_refusal=lambda evidence: refusal.record(agent_dir, launch.name, evidence),
                 record_connection=attachments.connection_logger(launch, started=runner_started),
+                record_post_bind=relay_publisher.post_bind if has_post_bind else None,
                 record_primary_event=lambda event: record_primary_event(agent_dir, launch.name, event),
                 navigation=navigate,
                 relay_context={'agent_directory': str(agent_dir), 'launch_id': launch.name,
@@ -950,6 +985,7 @@ def main():
             nonlocal process, child_started, env, held
             check_stop()
             env = launch_environment(selected)
+            launch_size.require_fits(selected['argv'], env)
             if selected.get('task_trust') is True:
                 from shlex import quote
                 from multiverse import harnesses
@@ -969,17 +1005,30 @@ def main():
             check_stop()
             if selected.get('private_file'):
                 held = private_files.check(selected['private_file'], env['MV2_RUN_DIR'], launch.name, selected['argv'])
-            if process is None:
-                # A retry already holds the launch lock and has claimed its first child.
-                with lock(agent_dir / '.launch.lock', create_parent=False):
-                    current = runtime(agent_dir)
-                    if (current.get('launch_id') != launch.name or current.get('ending_at')
-                            or current.get('child_start_claimed') is True):
-                        raise SystemExit(0)
-                    if current.get('child_start_claimed') is False:
+            # A retry already holds the launch lock and has claimed its first child.
+            with lock(agent_dir / '.launch.lock', create_parent=False) if process is None else nullcontext():
+                current = runtime(agent_dir)
+                if (current.get('launch_id') != launch.name or current.get('ending_at')
+                        or process is None and current.get('child_start_claimed') is True):
+                    raise SystemExit(0)
+                admission = nullcontext()
+                if wake := selected.get('resume_message_id'):
+                    from multiverse.runtime.agent_policy import message_admission
+                    from multiverse.universe.mailbox import message_record
+                    message, _ = message_record(agent_dir, wake)
+                    admission = message_admission(Path(env['MV2_UNIVERSE']), agent_dir, message.get('from'))
+                with admission as reason:
+                    if reason:
+                        raise PolicyWakeRefused(reason)
+                    if process is None and current.get('child_start_claimed') is False:
                         update_runtime(agent_dir, launch.name, child_start_claimed=True)
             check_stop()
-            process = subprocess.Popen(selected['argv'], env=env, stdin=None)
+            try:
+                process = subprocess.Popen(selected['argv'], env=env, stdin=None)
+            except OSError as error:
+                if error.errno == errno.E2BIG:
+                    raise launch_size.refusal(launch_size.limits()[1], 'combined command-line and environment') from None
+                raise
             child_started = process_started(process.pid)
             try:
                 attachments.record_child(launch, process.pid, child_started)
@@ -1107,6 +1156,21 @@ def main():
             roles['status observer'].close()
             watcher = None
         return code
+    except PolicyWakeRefused as error:
+        from multiverse.display import notice_lines
+        from multiverse.runtime.lifecycle import _event
+
+        reason = str(error)
+        diagnostic = {'reason': reason}  # The wake receipt keeps the refusal without a launch failure.
+        startup_input_refused = True
+        _finish_relay_events(agent_dir, launch.name, proxy, stopping=lambda: stop_signal is not None)
+        mutate_runtime(agent_dir, launch.name, lambda facts: {
+            'state': 'stopped', 'status': 'unknown', 'exit_code': 0, 'stopped_at': now(), 'error': reason,
+            'launch_notices': notice_lines(facts.get('launch_notices'), [reason]),
+        })
+        _event(agent_dir, 'agent.exited', launch.name, {'state': 'stopped', 'exit_code': 0, 'reason': reason})
+        remove_wrapper = True
+        return 0
     except Exception as error:
         startup_input_refused = isinstance(error, StartupInputRefused)
         reason = f'Multiverse launch failed: {error}'
@@ -1186,6 +1250,11 @@ def main():
         if service_dir:
             shutil.rmtree(service_dir, ignore_errors=True)
         attachments.finish(launch, cleanup_errors)
+        if request.get('successor_launch') is True:
+            from multiverse.runtime.agent_policy import finish_handoff
+            with suppress(OSError, ValueError, RuntimeError):
+                finish_handoff(Path(request['env']['MV2_UNIVERSE']), agent_dir, launch.name,
+                               ready=False, blocking=False)
         if remove_wrapper:
             schedule_wrapper_cleanup(launch)
         for signum, handler in previous_handlers.items():

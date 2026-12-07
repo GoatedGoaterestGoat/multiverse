@@ -50,6 +50,7 @@ from datetime import datetime, timezone
 import errno
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import re
@@ -80,6 +81,13 @@ USER_STATUSLINE_TIMEOUT = 1.0
 USER_STATUSLINE_MAX_BYTES = 16 * 1024
 _monotonic = time.monotonic
 SESSION_STATE_FILE = 'agy-session-state.json'
+NAME_SYNC_FILE = 'agy-name-sync.json'
+NAME_SYNC_LOCK = '.agy-name-sync.lock'
+CONVERSATION_UPDATE_PATH = '/product.v1.ConversationService/UpdateConversation'
+LIVE_RENAME_TIMEOUT = 2.5
+HOOK_RENAME_TIMEOUT = 1.5
+NAME_SYNC_BACKOFF_SECONDS = 30.0
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024
 RECEIPTS_DIR = 'agy-receipts'
 MAX_RECORD_BYTES = 1 << 16
 MAX_QUEUE_BYTES = 256 << 10
@@ -232,6 +240,227 @@ def validate_csrf_token(token) -> str:
             or not all(33 <= ord(ch) <= 126 for ch in token)):
         raise ValueError('Invalid Antigravity CSRF token')
     return token
+
+
+def validate_conversation_title(title) -> str:
+    """Verify a conversation title is non-empty single-line text without control characters."""
+    if not isinstance(title, str):
+        raise ValueError('Conversation title must be a string')
+    cleaned = title.strip()
+    if not cleaned or len(cleaned) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError('Conversation title must be non-empty single-line text')
+    return cleaned
+
+
+def _connect_error_detail(raw: bytes) -> tuple[str | None, str]:
+    """Parse Connect JSON error payload `(code, message)` from a bounded response body."""
+    if not raw:
+        return None, ''
+    try:
+        parsed = json.loads(raw.decode('utf-8', errors='replace'))
+    except ValueError:
+        return None, ''
+    if not isinstance(parsed, dict):
+        return None, ''
+    code = parsed.get('code') if isinstance(parsed.get('code'), str) else None
+    msg = parsed.get('message') if isinstance(parsed.get('message'), str) else ''
+    return code, msg.strip()[:200]
+
+
+def update_conversation_title(
+    ls_address: str,
+    csrf_token: str,
+    conversation_id: str,
+    title: str,
+    *,
+    timeout: float = LIVE_RENAME_TIMEOUT,
+) -> tuple[str, str]:
+    """Rename one Antigravity conversation via loopback Connect HTTP+JSON `ConversationService/UpdateConversation`.
+
+    Returns `(state, reason)` where `state` is `'ok'`, `'unavailable'` (older agy without ProductAPI), or `'error'`.
+    """
+    try:
+        ips, port, host_header = _resolve_loopback(ls_address)
+        token = validate_csrf_token(csrf_token)
+        conv_id = normalize_session_id(conversation_id)
+        clean_title = validate_conversation_title(title)
+    except (ValueError, RuntimeError) as error:
+        return 'error', str(error)
+
+    body = json.dumps(
+        {'conversationId': conv_id, 'annotations': {'title': clean_title}},
+        ensure_ascii=False,
+    ).encode('utf-8')
+    headers = {
+        'Host': host_header,
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': token,
+        'Content-Length': str(len(body)),
+        'Connection': 'close',
+    }
+
+    last_error = None
+    for ip in ips:
+        conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+        try:
+            conn.request('POST', CONVERSATION_UPDATE_PATH, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read(MAX_HTTP_RESPONSE_BYTES)
+            status = response.status
+        except (OSError, http.client.HTTPException) as error:
+            last_error = error
+            continue
+        finally:
+            conn.close()
+
+        if status == 200:
+            return 'ok', ''
+        code, detail = _connect_error_detail(raw)
+        if status in (404, 501) or code == 'unimplemented':
+            return 'unavailable', 'This Antigravity CLI version does not expose ConversationService/UpdateConversation'
+        if status in (401, 403) or code in ('unauthenticated', 'permission_denied'):
+            return 'error', f'Antigravity rejected the conversation rename (HTTP {status})'
+        suffix = f': {detail}' if detail else ''
+        return 'error', f'Antigravity conversation rename failed (HTTP {status}{suffix})'
+
+    return 'error', f'Antigravity language server unreachable: {last_error}'
+
+
+def _name_sync_paths(agent_dir) -> tuple[Path, Path]:
+    base = Path(agent_dir)
+    return base / NAME_SYNC_FILE, base / NAME_SYNC_LOCK
+
+
+@contextmanager
+def name_sync_lock(agent_dir):
+    """Serialize live rename and hook-driven title sync for one agent."""
+    _, lock_path = _name_sync_paths(agent_dir)
+    with lock(lock_path, create_parent=False):
+        yield
+
+
+def read_name_sync(agent_dir) -> dict:
+    """Read agent-private `agy-name-sync.json`, returning an empty schema-1 dict when absent or unreadable."""
+    sync_path, _ = _name_sync_paths(agent_dir)
+    data = _read_private_json(sync_path, require_private_mode=True)
+    if not isinstance(data, dict) or data.get('schema') != 1:
+        return {'schema': 1}
+    return data
+
+
+def record_name_sync(
+    agent_dir,
+    *,
+    native_id: str | None = None,
+    synced_name: str | None = None,
+    unsupported_launch_id: str | None = None,
+    failed: dict | None = None,
+    clear_failure: bool = False,
+) -> None:
+    """Persist adapter-local conversation title sync state into `0600` `agy-name-sync.json`."""
+    sync_path, _ = _name_sync_paths(agent_dir)
+    state = read_name_sync(agent_dir)
+    state['schema'] = 1
+    if native_id is not None and synced_name is not None:
+        state['native_id'] = normalize_session_id(native_id)
+        state['synced_name'] = validate_conversation_title(synced_name)
+        state['synced_at'] = now()
+        state.pop('failed', None)
+        state.pop('unsupported_launch_id', None)
+    if unsupported_launch_id is not None:
+        state['unsupported_launch_id'] = normalize_session_id(unsupported_launch_id)
+    if failed is not None:
+        state['failed'] = failed
+    elif clear_failure:
+        state.pop('failed', None)
+    _write_private_json(sync_path, state)
+
+
+def _name_sync_in_backoff(state: dict, launch_id: str, conv_id: str, name: str) -> bool:
+    if state.get('unsupported_launch_id') == launch_id:
+        return True
+    failed = state.get('failed')
+    if not isinstance(failed, dict):
+        return False
+    if (failed.get('launch_id') != launch_id or failed.get('native_id') != conv_id
+            or failed.get('name') != name):
+        return False
+    when = storage.moment(failed.get('at'))
+    if when is None:
+        return False
+    return (datetime.now(timezone.utc) - when).total_seconds() < NAME_SYNC_BACKOFF_SECONDS
+
+
+def sync_conversation_title_if_needed(
+    directory: Path,
+    launch_id: str,
+    conv_id: str | None,
+    properties: dict,
+    *,
+    timeout: float = HOOK_RENAME_TIMEOUT,
+) -> str:
+    """Best-effort one-shot title sync from unsandboxed hooks once `agy-ls.json` exists.
+
+    Runs only when `(conv_id, properties['name'])` differs from `agy-name-sync.json`, so manual `/rename`
+    edits made inside Antigravity's TUI are left alone. Never raises.
+    """
+    try:
+        if not conv_id or properties.get('native_session_id') != conv_id:
+            return 'skip'
+        canonical_launch = normalize_session_id(launch_id)
+        canonical_conv = normalize_session_id(conv_id)
+        desired = validate_conversation_title(properties.get('name'))
+        fast = read_name_sync(directory)
+        if fast.get('native_id') == canonical_conv and fast.get('synced_name') == desired:
+            return 'synced'
+        if _name_sync_in_backoff(fast, canonical_launch, canonical_conv, desired):
+            return 'backoff'
+        ls_info = read_ls_info(directory, canonical_launch)
+        if ls_info is None:
+            return 'no_ls'
+        if ls_info.get('conversation_id') is not None and ls_info['conversation_id'] != canonical_conv:
+            return 'mismatch'
+
+        with name_sync_lock(directory):
+            current_facts = retry_missing(lambda: read(directory / 'runtime.json'))
+            if (not isinstance(current_facts, dict)
+                    or current_facts.get('launch_id') != canonical_launch
+                    or current_facts.get('state') not in ('starting', 'running')
+                    or current_facts.get('ending_at')
+                    or current_facts.get('cleanup_retired')
+                    or current_facts.get('binding_conflict')):
+                return 'skip'
+            current_props = retry_missing(lambda: read(directory / 'properties.json'))
+            if current_props.get('native_session_id') != canonical_conv:
+                return 'skip'
+            desired = validate_conversation_title(current_props.get('name'))
+            state = read_name_sync(directory)
+            if state.get('native_id') == canonical_conv and state.get('synced_name') == desired:
+                return 'synced'
+            if _name_sync_in_backoff(state, canonical_launch, canonical_conv, desired):
+                return 'backoff'
+            ls_info = read_ls_info(directory, canonical_launch)
+            if ls_info is None:
+                return 'no_ls'
+            if ls_info.get('conversation_id') is not None and ls_info['conversation_id'] != canonical_conv:
+                return 'mismatch'
+            result_state, _ = update_conversation_title(
+                ls_info['ls_address'], ls_info['csrf_token'], canonical_conv, desired, timeout=timeout,
+            )
+            if result_state == 'ok':
+                record_name_sync(directory, native_id=canonical_conv, synced_name=desired)
+                return 'ok'
+            if result_state == 'unavailable':
+                record_name_sync(directory, unsupported_launch_id=canonical_launch)
+                return 'unavailable'
+            record_name_sync(
+                directory,
+                failed={'launch_id': canonical_launch, 'native_id': canonical_conv, 'name': desired, 'at': now()},
+            )
+            return 'error'
+    except Exception:
+        return 'error'
 
 
 def _fsync_dir(fd: int) -> None:
@@ -2517,11 +2746,12 @@ def _extract_usage(payload: dict) -> dict | None:
 
 def _status_line_text(directory: Path, properties: dict, facts: dict) -> str:
     """Concise single-line mv2 status bar shown below Antigravity's default status line."""
+    from multiverse.universe import agents
     parts = []
     name = properties.get('name')
     if isinstance(name, str) and name.strip():
         parts.append(f'mv2:{name.strip()}')
-    phase = properties.get('phase')
+    phase = 'retired' if agents.retired(properties) else properties.get('phase')
     if isinstance(phase, str) and phase.strip():
         parts.append(f'phase {phase.strip()}')
     try:
@@ -2966,17 +3196,21 @@ def handle_hook(
         outcome = 'ok'
         if conv_id is not None:
             outcome = _observe_conversation(root, directory, launch_id, properties, conv_id, source)
+        current_props = None
+        target_conv = None
         if outcome == 'ok':
-            target_conv = conv_id or retry_missing(lambda: read(directory / 'properties.json')).get('native_session_id')
+            current_props = retry_missing(lambda: read(directory / 'properties.json'))
+            target_conv = conv_id or current_props.get('native_session_id')
             if target_conv:
                 _ensure_bridge_ready(directory, launch_id, facts)
+                if not facts.get('binding_conflict'):
+                    sync_conversation_title_if_needed(directory, launch_id, target_conv, current_props)
         if outcome == 'ok' and event == 'SessionStart':
             # Clear any stale paused queue_state copied from a prior ended launch on resume.
             existing_qs = facts.get('queue_state')
             if isinstance(existing_qs, dict) and existing_qs.get('launch_id') != launch_id:
                 _sync_runtime_queue_state_locked(directory, launch_id, conv_id, [], clear_stale_launch=True)
         if outcome == 'ok' and event == 'PreInvocation':
-            target_conv = conv_id or retry_missing(lambda: read(directory / 'properties.json')).get('native_session_id')
             start_edges, injected_texts = _on_turn_start(
                 directory, launch_id, target_conv,
                 invocation_num=payload.get('invocationNum'),
@@ -3002,6 +3236,7 @@ def handle_hook(
         target_conv = conv_id or properties.get('native_session_id')
         if not target_conv or properties.get('native_session_id') != target_conv:
             return {}
+        sync_conversation_title_if_needed(directory, launch_id, target_conv, properties)
         initial_steps = payload.get('initialNumSteps')
         initial_steps = initial_steps if type(initial_steps) is int and initial_steps >= 1 else None
         tail_rows = _read_transcript_tail(
@@ -3082,6 +3317,7 @@ def handle_hook(
         target_conv = conv_id or properties.get('native_session_id')
         if not target_conv or properties.get('native_session_id') != target_conv:
             return {}
+        sync_conversation_title_if_needed(directory, launch_id, target_conv, properties)
         reason = str(payload.get('terminationReason') or '').upper()
         if 'CANCEL' in reason:
             _pause_followups(

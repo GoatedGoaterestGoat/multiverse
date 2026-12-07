@@ -1102,13 +1102,14 @@ class Universe:
         .models() and .check() say which models it takes. An unknown name raises api.Error."""
         return Harness(self, name, self._plugin.harness_info(self, name))
 
-    def agents(self, recursive=False):
-        """Agents with their state and reported work (needs agents.read)."""
+    def agents(self, recursive=False, retired=True):
+        """Agents with their state and reported work (needs agents.read); retired=False leaves retired ones out (1.26)."""
         self._plugin._need("agents.read")
         from ..tools import list_agents
         with _acting(self._plugin._loaded, "observe", self, "listing agents"):
-            return [Agent(row, self._plugin) for row in _call(list_agents.run, self.path, recursive=recursive,
-                                                              json=True)]
+            found = [Agent(row, self._plugin) for row in _call(list_agents.run, self.path, recursive=recursive,
+                                                               json=True)]
+        return [agent for agent in found if retired or not agent.retired]
 
     def agent(self, reference):
         """One agent by name, unique ID prefix or ID (needs agents.read)."""
@@ -1133,15 +1134,21 @@ class Universe:
         Agent. Use reload() for a listing snapshot. An invalid ID or a missing or damaged record raises api.Error.
         """
         self._plugin._need("agents.read")
+        from ..runtime import agent_policy
         from ..universe import agents
         with _acting(self._plugin._loaded, "observe", self, "reading an agent by ID"):
             properties, runtime = _call(agents.saved_by_id, self.path, id)
         status = runtime.get("status")
+        # Its own record only (1.26): retired, and its successor as recorded; whom it succeeds needs the others'
+        # records, so succeeds stays empty here, and reload() gives it.
+        retired = agents.retired(properties)
         return Agent({"id": id, "name": properties["name"], "harness": properties["harness"],
                       "task": properties.get("task") or "", "summary": properties.get("summary") or "",
-                      "phase": properties.get("phase"), "workspace": properties.get("workspace"),
+                      "phase": "retired" if retired else properties.get("phase"),
+                      "workspace": properties.get("workspace"),
                       "native_session_id": properties.get("native_session_id"), "universe": str(self.path),
-                      "runtime": runtime, "live": None,
+                      "runtime": runtime, "live": None, "retired": properties["retired"] if retired else None,
+                      "successor": agent_policy.successor(properties),
                       "status": status if isinstance(status, str) and status else "unknown"}, self._plugin)
 
     def spawn(self, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
@@ -1951,6 +1958,9 @@ class SendResult:
     id: str | None = None
 
 
+_KEEP = object()  # Agent.retire's successor left out: the one on record stays
+
+
 class Agent:
     """One agent snapshot. `reload()` refreshes it from the listing."""
 
@@ -1962,6 +1972,13 @@ class Agent:
         self.status = row.get("status", "unknown")  # working, waiting, idle, disconnected or unknown
         self.phase, self.summary, self.task = row.get("phase"), row.get("summary", ""), row.get("task", "")
         self.universe = Universe(row["universe"], plugin)
+        # 1.26: a retired agent's phase reads "retired" (its own report stays in record); its successor's ID counts
+        # only while it is retired; succeeds names the retired agents whose successor it is.
+        self.retired = bool(row.get("retired"))
+        link = row.get("successor")
+        self.successor = link.get("id") if self.retired and isinstance(link, dict) else None
+        self.succeeds = tuple(item["id"] for item in row.get("succeeds") or ()
+                              if isinstance(item, dict) and item.get("id"))
 
     def __repr__(self):
         return f"Agent({self.name!r}, live={self.live!r}, status={self.status!r})"
@@ -2031,6 +2048,33 @@ class Agent:
         from ..tools import kill
         with _acting(self._plugin._loaded, "act", self.universe, "kill"):
             return _call(kill.run, self.universe.path, agent=self.id)
+
+    def rename(self, name):
+        """Rename the agent, as mv2 rename does (1.26; act, needs agents.control): its ID and conversation stay, and
+        the harness's own session takes the name where it can. Returns core's result; reload() for the new name."""
+        self._plugin._need("agents.control")
+        from ..tools import rename
+        with _acting(self._plugin._loaded, "act", self.universe, "rename an agent"):
+            return _call(rename.run, self.universe.path, agent=self.id, name=name)
+
+    def retire(self, successor=_KEEP):
+        """Retire the agent, as mv2 retire does (1.26; act, needs agents.control). `successor`, an Agent or an ID in
+        this universe, sets or replaces its successor; None clears it; left out, the one on record stays. On a
+        retired agent it changes only the successor. Returns core's result."""
+        self._plugin._need("agents.control")
+        from ..runtime import agent_policy
+        from ..tools import retire
+        chosen = agent_policy.KEEP if successor is _KEEP else successor.id if isinstance(successor, Agent) else successor
+        with _acting(self._plugin._loaded, "act", self.universe, "retire an agent"):
+            return _call(retire.run, self.universe.path, agent=self.id, successor=chosen)
+
+    def unretire(self):
+        """Make a retired agent active again, as mv2 unretire does (1.26; act, needs agents.control). Its successor
+        stays on record, unused until it is retired again. Returns core's result."""
+        self._plugin._need("agents.control")
+        from ..tools import unretire
+        with _acting(self._plugin._loaded, "act", self.universe, "unretire an agent"):
+            return _call(unretire.run, self.universe.path, agent=self.id)
 
     def slash_commands(self):
         """The commands this agent's harness offers now, each with why mv2 refuses it if it does (1.16; observe,

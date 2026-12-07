@@ -1,5 +1,6 @@
 """Codex remote launch relay with a scripted offline app-server."""
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 import json
@@ -14,8 +15,13 @@ from uuid import uuid4
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
 
+from isolation import isolate
+
+from multiverse import display
 from multiverse.universe import agents
-from multiverse.runtime import queue_continuation, rpc
+from multiverse.runtime import agent_policy, lifecycle, native, queue_continuation, rpc
+from multiverse.runtime.runner import RelayPublisher
+from multiverse.tools import inspect, rename
 from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.codex.launch import LaunchProtocol, launch_settings
 from multiverse.harnesses.types import LaunchCheck, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, SessionHandle
@@ -29,6 +35,44 @@ class CodexLaunchTest(unittest.TestCase):
                        'bootstrap_json': json.dumps('bootstrap'), 'task': '--literal prompt',
                        'session_id': self.native_id, 'control_socket': '/tmp/owned/rpc.sock'}
         self.context = LaunchContext('spawn', self.values, endpoint=NativeEndpoint('unix-websocket', '/tmp/native.sock'))
+
+    def test_live_rename_uses_only_the_ready_bound_thread(self):
+        """A saved ID alone cannot authorize renaming through a starting, lost or plain launch."""
+        adapter = CodexAdapter.configured('codex', {'inbox_bridge': True})
+        session = SessionHandle('agent', 'codex', '/workspace', launch_id='launch', native_id=self.native_id,
+            state='running', endpoint=self.context.endpoint, native_mode={'mode': 'bridge', 'policy': 'required'},
+            native_relay={'state': 'ready', 'post_bind_done': True})
+        executor = Mock()
+        for changed in (dict(state='stopped'), dict(state='starting'), dict(launch_id=None), dict(native_id=None),
+                        dict(endpoint=None), dict(endpoint=NativeEndpoint('unix-json', '/tmp/native.sock')),
+                        dict(native_relay=None), dict(native_relay={'state': 'lost', 'reason': 'Relay closed'}),
+                        dict(native_relay={'state': 'ready'}), dict(native_relay={'state': 'ready', 'post_bind_done': 1}),
+                        dict(native_mode={'mode': 'plain', 'policy': 'auto'})):
+            with self.subTest(changed=changed):
+                other = replace(session, **changed)
+                self.assertEqual(adapter.capabilities(other)['rename'].state, 'unavailable')
+                self.assertEqual(adapter.rename_session(other, 'new-name', executor).state, 'unavailable')
+        executor.rpc.assert_not_called()
+
+        def rename(spec, timeout):
+            self.assertEqual((spec.socket_path, spec.max_requests, timeout), (session.endpoint.address, 2, 3))
+            plan = spec.plan()
+            self.assertEqual(next(plan).method, 'initialize')
+            request = plan.send({'result': {}})
+            self.assertEqual(request.method, 'thread/name/set')
+            self.assertEqual(request.params, {'threadId': self.native_id, 'name': 'new-name'})
+            with self.assertRaises(StopIteration) as result:
+                plan.send(reply)
+            return result.exception.value
+
+        executor.rpc.side_effect = rename
+        self.assertEqual(adapter.capabilities(session)['rename'].mechanism, 'thread/name/set')
+        for reply, expected in (({'result': {}}, 'ok'),
+                                ({'error': {'code': -32601, 'message': 'Method not found'}}, 'unavailable')):
+            with self.subTest(reply=reply):
+                self.assertEqual(adapter.rename_session(session, 'new-name', executor).state, expected)
+        executor.rpc.side_effect = TimeoutError('Rename timed out')
+        self.assertEqual(adapter.rename_session(session, 'new-name', executor), NativeResult('error', 'Rename timed out'))
 
     def test_update_check_is_off_on_every_launch_path_unless_set(self):
         """Every launch path passes check_for_update_on_startup=false exactly once unless the user set it; fragile
@@ -444,6 +488,8 @@ class CodexLaunchTest(unittest.TestCase):
                         command = adapter.resume(session, context)
                     self.assertEqual(command.native_mode['mode'], 'plain' if bridge is False else 'bridge')
                     self.assertEqual(command.rpc_proxy is None, bridge is False)
+                    if command.rpc_proxy is not None:
+                        self.assertIs(command.rpc_proxy.post_bind_notice, True)
                     self.assertNotIn('--no-daemon', command.argv)
                     self.assertEqual(executor.rpc.call_count, int(bridge is not False))
                     suffix = command.argv[command.argv.index('--') + 1:]
@@ -764,6 +810,10 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
         self.received = asyncio.Queue()
         self.naming = []
         self.name_reply = {'result': {}}
+        self.name_received = asyncio.Event()
+        self.release_name = None
+        self.read_reply = None  # a reply to thread/read, which is otherwise left unanswered
+        self.native_name = None
         self.errors = []
         self.losses = []
         self.connected = asyncio.Event()
@@ -774,12 +824,23 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
             try:
                 async for payload in connection:
                     value = json.loads(payload) if isinstance(payload, str) else {}
+                    if value.get('method') == 'thread/read' and self.read_reply is not None:
+                        await connection.send(json.dumps({'id': value['id'], **self.read_reply}))
+                        continue
                     if value.get('method') in ('initialize', 'initialized', 'thread/name/set'):
                         self.naming.append(value)
                         if value['method'] == 'initialize':
                             await connection.send(json.dumps({'id': value['id'], 'result': {}}))
-                        elif value['method'] == 'thread/name/set' and self.name_reply is not None:
-                            await connection.send(json.dumps({'id': value['id'], **self.name_reply}))
+                        elif value['method'] == 'thread/name/set':
+                            self.name_received.set()
+                            if self.release_name is not None:
+                                await self.release_name.wait()
+                            if self.name_reply is None:
+                                await connection.close()
+                            else:
+                                if 'result' in self.name_reply:
+                                    self.native_name = value['params']['name']
+                                await connection.send(json.dumps({'id': value['id'], **self.name_reply}))
                         continue
                     await self.received.put(payload)
             except Exception:
@@ -789,6 +850,8 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
         self.client = None
 
     async def asyncTearDown(self):
+        if self.release_name is not None:
+            self.release_name.set()
         if self.client:
             await self.client.close()
         if self.proxy:
@@ -877,6 +940,160 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
                             if not task.done():
                                 task.cancel()
                         await asyncio.gather(received, journal, return_exceptions=True)
+
+    async def test_rename_waits_for_definitive_post_bind_naming(self):
+        """An in-flight launch name must never overwrite a live rename reported as successful."""
+        isolate(self)
+        checked_after_bind = LaunchProtocol.after_bind
+
+        def uncertain_after_bind(protocol, path):
+            spec = checked_after_bind(protocol, path)
+
+            def plan():
+                yield from spec.plan()
+                return NativeResult('unknown', 'The initial name could not be confirmed')
+
+            return replace(spec, plan=plan)
+
+        for mode in ('held', 'refused', 'transport', 'unknown', 'stopping'):
+            with self.subTest(mode=mode):
+                await self.fresh()
+                # After a rename, its note checks the live session first; refused at once, as before when the
+                # check waited out its 5 s, so no note is offered.
+                self.read_reply = {'error': {'code': -32601, 'message': 'Method not found'}}
+                write(self.root / 'universe.json', {'schema': 1, 'id': str(uuid4()), 'name': 'test'})
+                manifest = self.root / 'harnesses/codex/harness.json'
+                manifest.parent.mkdir(parents=True)
+                write(manifest, {'schema': 2, 'adapter': 'codex'})
+                agents.update_runtime(self.directory, 'launch', native_relay={'state': 'ready'},
+                    native_mode={'mode': 'bridge', 'policy': 'required'},
+                    control_endpoint={'transport': 'unix-websocket', 'address': self.spec['upstream_path']})
+                if mode in ('held', 'stopping'):
+                    self.release_name = asyncio.Event()
+                elif mode == 'refused':
+                    self.name_reply = {'error': {'code': -32601, 'message': 'Method not found'}}
+                elif mode == 'transport':
+                    self.name_reply = None
+                publisher = RelayPublisher(self.directory, 'launch')
+                await self.connect(record_post_bind=publisher.post_bind)
+                if self.release_name is not None:
+                    self.proxy.POST_BIND_TIMEOUT = 10
+                await self.client.send('{"id":2,"method":"thread/start","params":{}}')
+                await self.receive()
+                bound = json.dumps({'id': 2, 'result': {'thread': {'id': self.native_id, 'cwd': str(self.root)}}})
+                naming = (patch.object(LaunchProtocol, 'after_bind', uncertain_after_bind)
+                          if mode == 'unknown' else nullcontext())
+                backend = Mock()
+                with naming, patch.object(agent_policy, 'observe', return_value={'live': 'alive'}), \
+                        patch.object(agent_policy, 'owned', return_value=(backend, '%1')), \
+                        patch.object(native.NativeExecutor, 'check_session'):
+                    await self.upstream.send(bound)
+                    await asyncio.wait_for(self.name_received.wait(), 5)
+                    try:
+                        if mode == 'held':
+                            early = await asyncio.to_thread(rename.run, self.root, agent='agent', name='saved-early')
+                            self.assertEqual(early['session_name'], 'next_resume', early)
+                            self.assertEqual(read(self.directory / 'properties.json')['name'], 'saved-early')
+                            self.assertEqual(len([v for v in self.naming if v['method'] == 'thread/name/set']), 1)
+                        elif mode == 'stopping':
+                            agents.update_runtime(self.directory, 'launch', ending_at='2026-12-06T00:00:00Z')
+                    finally:
+                        if self.release_name is not None:
+                            self.release_name.set()
+                    self.assertEqual(await asyncio.wait_for(self.client.recv(), 5), bound)
+                    settled = mode in ('held', 'refused')
+                    relay = agents.runtime(self.directory)['native_relay']
+                    self.assertEqual(relay, {'state': 'ready', 'post_bind_done': True} if settled
+                                     else {'state': 'ready'})
+                    self.assertFalse(self.errors)
+                    notices = agents.runtime(self.directory).get('launch_notices')
+                    self.assertEqual(bool(notices), mode in ('refused', 'transport', 'unknown'))
+                    self.name_reply = {'result': {}}
+                    self.native_name = None
+                    final = await asyncio.to_thread(rename.run, self.root, agent='agent', name='renamed')
+                    self.assertEqual(final['session_name'], 'renamed' if settled else 'next_resume', final)
+                    self.assertEqual(read(self.directory / 'properties.json')['name'], 'renamed')
+                    self.assertEqual(self.native_name, 'renamed' if settled else None)
+
+    async def test_resume_and_inspect_show_a_late_native_name_refusal(self):
+        """A ready bridge must not hide a name refusal received after readiness was published."""
+        isolate(self)
+        for wait in (False, True):
+            with self.subTest(wait=wait):
+                await self.fresh()
+                await self.check_late_name_refusal(wait)
+
+    async def check_late_name_refusal(self, wait):
+        write(self.root / 'universe.json', {'schema': 1, 'id': str(uuid4()), 'name': 'test'})
+        directory = self.directory
+        (request := directory / 'launches/launch/request.json').parent.mkdir(parents=True)
+        write(request, {})
+        if not wait:
+            agents.update_runtime(directory, 'launch', state='starting', native_relay={'state': 'starting'})
+            unbound = lifecycle.screen_wait(self.root, directory, 'launch', 0, wait_for_post_bind=True)
+            self.assertEqual(unbound.get('notices', []), [])
+        agents.update_runtime(directory, 'launch', state='running', pid=123, startup_checked=True, startup_screen='started',
+            native_relay={'state': 'ready', 'post_bind_pending': True}, attachment={'readiness': 'binding'},
+            launch_notices=['Saved storage was used.'])
+        self.release_name = asyncio.Event()
+        self.name_reply = {'error': {'code': -32603, 'message': 'Fixture could not set native name'}}
+        publisher = RelayPublisher(directory, 'launch')
+        await self.connect(record_post_bind=publisher.post_bind)
+        self.proxy.POST_BIND_TIMEOUT = 10
+        await self.client.send('{"id":2,"method":"thread/start","params":{}}')
+        await self.receive()
+        bound = json.dumps({'id': 2, 'result': {'thread': {'id': self.native_id, 'cwd': str(self.root)}}})
+        await self.upstream.send(bound)
+        await asyncio.wait_for(self.name_received.wait(), 5)
+        loop = asyncio.get_running_loop()
+        checked_again = asyncio.Event()
+        launch_result = lifecycle.launch_result
+        read_count = 0
+
+        def observe_result(root, agent_dir):
+            nonlocal read_count
+            read_count += 1
+            if read_count == (2 if wait else 3):
+                loop.call_soon_threadsafe(checked_again.set)
+            return launch_result(root, agent_dir)
+
+        adapter = CodexAdapter.configured('codex', {})
+
+        def resume_result(timeout):
+            if wait:
+                return lifecycle.wait_ready(self.root, directory, 'launch', adapter, timeout, wait_for_notices=True)
+            return lifecycle.screen_wait(self.root, directory, 'launch', timeout, wait_for_post_bind=True)
+
+        with patch.object(lifecycle, 'observe', return_value={'live': 'alive'}):
+            self.assertTrue(lifecycle.wait_ready(self.root, directory, 'launch', adapter, 0)['ready'])
+            deadline = resume_result(0)
+            if wait:
+                self.assertTrue(deadline['ready'])
+            self.assertTrue(any('naming is still pending' in row for row in deadline['notices']))
+            with patch.object(lifecycle, 'launch_result', side_effect=observe_result):
+                waited = asyncio.create_task(asyncio.to_thread(resume_result, 5))
+                retried = asyncio.create_task(checked_again.wait())
+                try:
+                    done, _ = await asyncio.wait((waited, retried), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                    self.assertIn(retried, done, 'Resume returned before the naming reply')
+                finally:
+                    self.release_name.set()
+                    retried.cancel()
+                    await asyncio.gather(waited, retried, return_exceptions=True)
+        self.assertEqual(await asyncio.wait_for(self.client.recv(), 5), bound)
+        result = waited.result()
+        warning = 'Native session naming failed: Native RPC -32603: Fixture could not set native name'
+        if wait:
+            self.assertTrue(result['ready'])
+        self.assertEqual(result['notices'], ['Saved storage was used.', warning])
+        self.assertIn(warning, display.outcome(result, 'Resumed', 'did not resume'))
+        self.assertEqual(result['runtime']['native_relay'], {'state': 'ready', 'post_bind_done': True})
+        with patch.object(inspect, 'facts', return_value={**result, 'live': 'alive'}), \
+                patch.object(inspect, 'run', return_value=''):
+            self.assertIn(warning, inspect.cli_run(self.root, agent='agent'))
+            shown = inspect.cli_run(self.root, agent='agent', json=True)
+            self.assertIn(warning, shown['notices'])
+            self.assertIsNone(shown['error'])
 
     async def test_start_merges_instructions_and_roots_and_binds_exact_reply(self):
         """mv2's bootstrap and writable roots are merged into the TUI's thread/start and the exact reply binds, also

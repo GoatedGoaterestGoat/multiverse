@@ -34,6 +34,7 @@ def configure(parser):
                                           "fields of each entry instead, such as id,name,live,status; usage is read "
                                           f"only for {', '.join(USAGE_FIELDS)}")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--retired", action="store_true", help="Show retired agents too; they are left out otherwise")
 
 
 def chosen(columns, json=False):
@@ -67,14 +68,22 @@ def place(row, root):
         return str(path)
 
 
-def run(root=None, *, recursive=False, json=False, wide=False, columns=None):
+def run(root=None, *, recursive=False, json=False, wide=False, columns=None, retired=True):
     """The listing as text, or with `json` as rows: every field, or with `columns` enough for those fields (cli_run
-    keeps just them). Usage is read only where the output shows it, as the slowest part of a listing."""
+    keeps just them). Usage is read only where the output shows it, as the slowest part of a listing.
+
+    `retired` keeps retired agents. A caller in Python (the plugin API's universe.agents()) gets them; mv2 list leaves
+    them out unless --retired, and the table then ends by saying how many it left out."""
     names = chosen(columns, json) if columns is not None else (None if json else DEFAULT_COLUMNS)
     root = universe.resolve(root)
     rows = lifecycle.listing(root, recursive, usage=json and (names is None or any(name in USAGE_FIELDS for name in names)))
+    hidden = 0 if retired else sum(1 for row in rows if row.get("retired"))
+    if hidden:
+        rows = [row for row in rows if not row.get("retired")]
     if json:
         return rows
+    noun = "agent" if hidden == 1 else "agents"
+    left_out = [f"{hidden} retired {noun} not shown (--retired shows them)"] if hidden else []
     if "model" in names:  # a running agent's model is what its session reports: read only those agents' usage
         for row in rows:
             if row.get("live") == "alive" and not row.get("damaged") and "identity_error" not in row:
@@ -86,7 +95,7 @@ def run(root=None, *, recursive=False, json=False, wide=False, columns=None):
     if len(names) == 1:  # for scripts: one value per agent, and nothing that could be read as one
         return "\n".join(COLUMNS[names[0]](row, root, wide) for row in rows)
     if not rows:
-        return "No agents."
+        return "\n".join(["No agents."] + left_out)
     # Agents that wait on a person come first; otherwise the order is the listing's.
     rows = sorted(rows, key=lambda row: row.get("status") != "waiting")
     table = [[COLUMNS[name](row, root, wide) for name in names] for row in rows]
@@ -98,7 +107,7 @@ def run(root=None, *, recursive=False, json=False, wide=False, columns=None):
         where = None if columns is not None else place(row, root)
         lines.append((line + (f"  [{where}]" if where else "")).rstrip())
         lines.extend(problems(row, wide))
-    return "\n".join(lines)
+    return "\n".join(lines + left_out)
 
 
 def problems(row, wide):
@@ -125,8 +134,8 @@ def problems(row, wide):
     return lines
 
 
-def cli_run(root=None, *, recursive=False, json=False, wide=False, columns=None):
-    result = run(root, recursive=recursive, json=json, wide=wide, columns=columns)
+def cli_run(root=None, *, recursive=False, json=False, wide=False, columns=None, retired=False):
+    result = run(root, recursive=recursive, json=json, wide=wide, columns=columns, retired=retired)
     if not json:
         return result or None  # one column and no agents: print nothing, not an empty line
     # The dashboard uses run(json=True) and retains the core observation enum.

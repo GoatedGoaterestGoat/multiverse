@@ -27,6 +27,8 @@ def run(root=None, *, agent=None, phase=None, summary=None, blocked_on=None, blo
     if launch_id:
         from ..runtime import native
         native.try_shell_callback(root, directory, launch_id)
+    from ..runtime.agent_policy import repair_handoff
+    repair_handoff(root, directory)
     dependency = blocked.select(root, directory, blocked_on, blocked_on_universe) if blocked_on is not None else None
     # Serialize the phase/dependency change with send's upgrade decision. Same order as focus and send.
     with lock(directory / '.send.lock', create_parent=False), lock(directory / '.launch.lock', create_parent=False):
@@ -54,6 +56,8 @@ def cli_run(root=None, *, agent=None, phase=None, summary=None, blocked_on=None,
     target = blocked.display(directory.parent.parent.parent, record) if dependency else None
     label = display.blocked_label(target)
     line = f"Reported blocked on {label}." if label else f"Reported {record.get('phase') or 'unknown'}."
+    if agents.retired(record):
+        line += f" Listings show {display.clean(record['name'])} as retired."
     if record.get('phase') == 'done':
         count = unread(directory)
         if count:

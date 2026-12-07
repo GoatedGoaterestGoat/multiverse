@@ -64,15 +64,42 @@ describe('reading the catalog and the agents', () => {
     expect(agentRows({ agents: [] })).toEqual([])
   })
 
+  // Core's rule: a retired agent reaches only its own successor, and is reached only by its own successor. An agent
+  // offered against it is a send core refuses (reviewer-agy, 4 of 4).
+  test("only the agents core lets this one message are offered, by core's rule for retirement", async () => {
+    const retired = { at: '2026-12-06T00:00:00Z' }
+    const me = (fields: object) => ({ id: 'self-id', name: 'me', universe: UNIVERSE, ...fields })
+    const others = [{ id: 'p', name: 'old-me', universe: UNIVERSE, retired, successor: { id: 'self-id', name: 'me' } },
+                    { id: 'q', name: 'gone', universe: UNIVERSE, retired, successor: { id: 'r', name: 'other' } },
+                    { id: 'r', name: 'other', universe: UNIVERSE, retired: null, successor: null }]
+    // Active: the active agents, and the retired ones whose successor it is.
+    expect(texts(agentRows([me({ retired: null, successor: null }), ...others], 'self-id', UNIVERSE))).toEqual(['old-me', 'other'])
+    // Retired: its successor alone, not the other active agents or its predecessors.
+    expect(texts(agentRows([me({ retired, successor: { id: 'r', name: 'other' } }), ...others], 'self-id', UNIVERSE))).toEqual(['other'])
+    // Retired, and its successor retired too: only if that one's successor is this agent.
+    const theirs = (id: string) => ({ id: 'n', name: 'new-me', universe: UNIVERSE, retired, successor: { id, name: 'x' } })
+    expect(texts(agentRows([me({ retired, successor: { id: 'n', name: 'new-me' } }), theirs('q')], 'self-id', UNIVERSE))).toEqual([])
+    expect(texts(agentRows([me({ retired, successor: { id: 'n', name: 'new-me' } }), theirs('self-id')], 'self-id', UNIVERSE))).toEqual(['new-me'])
+    // Retired with no successor: nobody. Active with a successor kept on record: that one counts for nothing.
+    expect(texts(agentRows([me({ retired, successor: null }), ...others], 'self-id', UNIVERSE))).toEqual([])
+    expect(texts(agentRows([me({ retired: null, successor: { id: 'n', name: 'new-me' } }), theirs('q')], 'self-id', UNIVERSE))).toEqual([])
+    // Not knowing which agent it is: no retired agent.
+    expect(texts(agentRows([{ id: 'g', name: 'ghost', universe: UNIVERSE, retired, successor: null }], undefined, UNIVERSE))).toEqual([])
+  })
+
   // The typeahead asks mv2 list for LIST_FIELDS alone: a field agentRows starts reading that isn't asked
   // for silently drops out of every description, and asking for a usage field brings back the 11 s read.
   test('the agent rows read nothing the listing is not asked for', async () => {
     const asked = new Set(LIST_FIELDS.split(','))
     const full = [{ id: 'a', name: 'alpha', universe: UNIVERSE, live: 'alive', status: 'working', phase: 'done',
-                    harness: 'claude', summary: 'busy', usage: { tokens: 1 }, tokens: 1 },
-                  { id: 'b', name: 'beta', universe: UNIVERSE, live: 'dormant', damaged: { file: 'runtime.json', reason: 'torn' } }]
+                    harness: 'claude', summary: 'busy', usage: { tokens: 1 }, tokens: 1, retired: null, successor: null,
+                    succeeds: [{ id: 'c', name: 'gamma' }] },  // succeeds isn't asked for: a successor names its predecessor
+                  { id: 'b', name: 'beta', universe: UNIVERSE, live: 'dormant', damaged: { file: 'runtime.json', reason: 'torn' } },
+                  { id: 'c', name: 'gamma', universe: UNIVERSE, retired: { at: 't' }, successor: { id: 'a', name: 'alpha' } },
+                  { id: 'd', name: 'delta', universe: UNIVERSE, retired: { at: 't' }, successor: null }]
     const trimmed = full.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => asked.has(key))))
-    expect(agentRows(trimmed, undefined, UNIVERSE)).toEqual(agentRows(full, undefined, UNIVERSE))
+    expect(agentRows(trimmed, 'a', UNIVERSE)).toEqual(agentRows(full, 'a', UNIVERSE))
+    expect(texts(agentRows(full, 'a', UNIVERSE))).toEqual(['gamma'])  // its predecessor, not the other retired one
     expect([...asked].some((key) => ['usage', 'tokens', 'usage_detail'].includes(key))).toBe(false)
   })
 })
@@ -130,7 +157,7 @@ function world(on: On, reply: (argv: readonly string[]) => Reply, env: Record<st
 const healthy = (argv: readonly string[]): Reply =>
   argv[1] === 'catalog' ? { stdout: CATALOG } : { stdout: JSON.stringify(AGENTS) }
 // mv2 is asked for JSON both times.
-const ASKED = ['catalog --json', `list --json --columns ${LIST_FIELDS}`]
+const ASKED = ['catalog --json', `list --json --retired --columns ${LIST_FIELDS}`]
 
 type Autocomplete = (input: PromptAutocompleteInput) => Promise<PromptAutocompleteResult>
 
@@ -181,7 +208,7 @@ describe('reading in the background', () => {
     await done
   })
 
-  test('kept for a few seconds, then read again in the background while the kept rows answer', async ($, on) => {
+  test('kept for a few seconds and answered at once, then read again', async ($, on) => {
     const w = world(on, healthy)
     await ask($, '/mul')
     await w.clock.settle()
@@ -190,34 +217,39 @@ describe('reading in the background', () => {
     await ask($, '/multiverse he')
     expect(w.runs.length).toBe(2)  // still fresh: no new read
     await w.clock.advance(2000)
-    expect(await ask($, '/multiverse he')).toEqual(['engine-row', 'help'])  // answered from what is kept
+    expect(await ask($, '/multiverse he')).toEqual(['engine-row', 'help'])  // answered from the read it started
     await w.clock.settle()
     expect(w.runs.length).toBe(4)  // and read again, once each
   })
 
-  // An agent started since the rows were read showed only after another key (qa-claude's PF-1, 3 of 3).
-  test("a query the kept rows can't answer waits for the read under way; one they can answer doesn't", async ($, on) => {
-    const agents = [...AGENTS]
+  // After a pause the first query answered from rows kept since before it: an agent started since showed only after
+  // another key (qa-claude's PF-1), and a retired agent or an old name was offered (PR2-1, 3 of 3).
+  test("past the command's name, a query waits for the read its old rows started; fresh rows answer at once", async ($, on) => {
+    const agents: Record<string, unknown>[] = [...AGENTS]
     const w = world(on, (argv) => ({ stdout: argv[1] === 'catalog' ? CATALOG : JSON.stringify(agents), waitMs: 1000 }))
     await ask($, '/mul')
     await w.clock.advance(1000)
     await w.clock.settle()
+    // Since then: mv2-lead renamed, compaction retired, zed started.
+    agents[1] = { ...agents[1], name: 'lead-two' }
+    agents[3] = { ...agents[3], retired: { at: 't' }, successor: null }
     agents.push({ id: 'a5', name: 'zed', universe: UNIVERSE, live: 'alive', status: 'idle', phase: 'working' })
     await w.clock.advance(6000)
     let late: string[] | undefined
-    const waiting = ask($, '/multiverse send z').then((rows) => { late = rows })
+    const waiting = ask($, '/multiverse send m').then((rows) => { late = rows })
     await w.clock.settle()
-    expect(late).toBeUndefined()  // waiting on the read it started
+    expect(late).toBeUndefined()  // the kept rows still offer mv2-lead: waiting on the read they started
     await w.clock.advance(1000)
     await waiting
-    expect(late).toEqual(['engine-row', 'zed '])
-    await w.clock.advance(6000)
-    let quick: string[] | undefined
-    const answered = ask($, '/multiverse send m').then((rows) => { quick = rows })
-    await w.clock.settle()
-    expect(quick).toEqual(['engine-row', 'mv2-lead '])  // at once, though a read is under way
-    await w.clock.advance(1000)
-    await answered
+    expect(late).toEqual(['engine-row'])  // no agent named m... now
+    for (const [query, rows] of [['/multiverse send l', ['engine-row', 'lead-two ']], ['/multiverse send c', ['engine-row', 'codex-status ']],
+                                 ['/multiverse send z', ['engine-row', 'zed ']]] as const) {
+      let quick: string[] | undefined
+      const answered = ask($, query).then((found) => { quick = found })
+      await w.clock.settle()
+      expect(quick).toEqual([...rows])  // fresh: at once, and as they are now
+      await answered
+    }
   })
 
   // The first query past the command's name answers with the first read's rows: answered at once, its rows were never

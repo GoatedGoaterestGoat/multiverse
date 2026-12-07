@@ -45,6 +45,8 @@ When a harness requires verified workspace trust before running an initial promp
 
 If a spawn refusal names a private saved task file, pass it with `--task-file` after fixing the problem. You can remove that copy once the task starts or you discard it.
 
+The operating system limits launch arguments and environment variables. If mv2 reports a size limit, put long task text in a file the agent can read and give it a short task pointing to the file. A harness can still put the contents of `--task-file` on its command line.
+
 If a message tried to wake the agent, use `mv2 deliver NAME --retry` after approval.
 
 To start an agent in a subverse, select the subverse with `-u`:
@@ -61,9 +63,10 @@ mv2 list --recursive            # and every subverse
 mv2 list --wide                 # full summaries and errors
 mv2 list --columns name,phase   # only these columns, in this order
 mv2 list --columns name         # one name per line, for scripts
+mv2 list --retired              # retired agents too
 ```
 
-Each line shows the agent's name, status, reported phase and summary. A `working` or `blocked` phase also says how long ago the agent last reported, such as `working (10m)`. A blocked agent's summary starts with what it's waiting for, if it said, such as `Waiting for user: decide the model list`; `--json` gives them as `reported_at` and `blocked_on`. The status is what a live agent is doing, or why it isn't live, such as `dormant`. Lines that start with `!` under an agent say what is wrong with it. When a live agent has paused messages that mv2 knows are still queued, `mv2 list` and `mv2 inspect` show their count and the cause when recorded. `mv2 inspect --json` includes these details as `paused_queue`. Agents waiting for you come first.
+Each line shows the agent's name, status, reported phase and summary. A `working` or `blocked` phase also says how long ago the agent last reported, such as `working (10m)`. A blocked agent's summary starts with what it's waiting for, if it said, such as `Waiting for user: decide the model list`; `--json` gives them as `reported_at` and `blocked_on`. The status is what a live agent is doing, or why it isn't live, such as `dormant`. Lines that start with `!` under an agent say what is wrong with it. When a live agent has paused messages that mv2 knows are still queued, `mv2 list` and `mv2 inspect` show their count and the cause when recorded. `mv2 inspect --json` includes these details as `paused_queue`. Agents waiting for you come first. Retired agents are left out unless you add `--retired`. While they're left out, the table ends with a line such as `2 retired agents not shown (--retired shows them)`; `--json` and a single `--columns` leave them out the same way, with no such line. A retired agent's phase reads `retired`, and an agent blocked on one reads `Waiting for NAME (retired)`.
 
 `--columns` chooses the columns and their order from `name`, `status`, `phase`, `summary`, `harness`, `model`, `universe` and `id`. `model` shows the agent's model by its display name with its effort, such as `Opus 5.5 (xhigh)`: for a running agent, what its session last reported, otherwise its launch choice or its harness's default ([the dashboard's Model column](../reference/dashboard.md) explains which). It reads running agents' usage, so it takes longer than the other columns. With one column, `mv2 list` prints one value per line and nothing else, so `for name in $(mv2 list --columns name)` sees only agents. An empty list, an empty entry or a column named twice is refused rather than guessed at.
 
@@ -142,6 +145,20 @@ If a failed launch is still finishing, `resume` and a failed `send` ask you to r
 
 For a plain Codex version whose startup screen mv2 recognizes, `--wait` also waits for that screen to settle. A native refusal fails with Codex's reason; a started session proceeds. If the bounded startup window or your explicit `--wait-timeout` ends without either, a healthy process that passed its startup check proceeds with a notice that screen startup could not be confirmed. A process that has not passed that check still times out. Other versions keep process readiness. Screen observations never bind a conversation or grant permissions.
 
+
+## Rename or retire an agent
+
+Run `mv2 rename OLD NEW` to change the agent's name. Its ID, messages and conversation stay with it. mv2 updates the title in its terminal and reports whether the harness's session name changes now or at a later launch. For a custom harness without session naming, mv2 explains that the harness has no session name to update.
+
+Run `mv2 retire NAME` to retire an agent, or give `--successor AGENT` to name an active agent in the same universe. Run `mv2 unretire NAME` to restore normal messaging. Retired agents can message their successor, and the successor can message them. You can still attach to or resume a retired agent, and send messages to it.
+
+Use `mv2 spawn --name NAME --successor` from the predecessor's session to hand off work. The predecessor retires once the successor is verified ready. A failed start leaves it as it was.
+
+### Use the hand-off skill
+
+Ask the predecessor to load `"$MV2_CLI" command skills/handoff` and tell it which harness and model the successor should use. The agent writes `handoff.md` in its state folder and passes it to `spawn --successor --task-file`. The successor receives the handoff as its first prompt.
+
+The base and Silicon23 templates include this skill. In an existing universe installed from either template, run `mv2 refresh` to preview the addition, then `mv2 refresh --apply` to install it.
 
 ## Save a model without resuming
 

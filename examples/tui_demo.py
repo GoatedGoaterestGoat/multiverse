@@ -100,6 +100,18 @@ class DemoBackend:
             return {"ok": True, "id": agent["id"], "name": agent["name"], "model": agent["model"],
                     "effort": agent.get("effort"), "notices": notices}
 
+    def rename(self, root, reference, name):
+        """As mv2 rename does: a taken or ID-shaped name is refused; a stopped agent's session follows at resume."""
+        with self.lock:
+            agent = self.find(root, reference)
+            taken = {other["name"] for other in self.agents
+                     if other["universe"] == agent["universe"] and other is not agent}
+            if name in taken:
+                raise ValueError(f"{name} is taken in this universe: choose another name")
+            previous, agent["name"] = agent["name"], name
+            return {"ok": True, "id": agent["id"], "name": name, "previous": previous,
+                    "session_name": "renamed" if agent["live"] == "alive" else "next_resume", "notices": []}
+
     def send(self, root, reference, text, delivery="steer", queue_only=False):
         with self.lock:
             agent = self.find(root, reference)

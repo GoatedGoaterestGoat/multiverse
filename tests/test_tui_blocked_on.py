@@ -25,10 +25,11 @@ class BlockedOnSummaryTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_a_blocked_agents_summary_says_what_it_waits_on_where_shown_and_never_misleads(self):
         """The target crosses core, a view mark and two columns, so a drift points the person at the wrong agent."""
         lead, user_agent, ada = self.agent("lead"), self.agent("user"), self.agent("ada")
+        retiree = self.agent("retiree")
         far = self.subverse("qa")
         self.agent("tester", root=far)
         waiting = {name: self.agent(name) for name in ("on-lead", "on-user", "on-self", "on-agent-user", "on-far",
-                                                         "on-gone", "working")}
+                                                         "on-gone", "on-retired", "working")}
 
         def block(name, reference, universe=None, summary=None):
             directory = waiting[name]
@@ -42,6 +43,9 @@ class BlockedOnSummaryTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         block("on-far", "tester", str(far))
         block("on-gone", "ada")
         shutil.rmtree(ada)
+        block("on-retired", "retiree")
+        write(retiree / "properties.json", {**read(retiree / "properties.json"),
+                                            "retired": {"at": "2026-12-06T00:00:00+00:00"}})
         block("working", "lead", summary="the old summary")
         agents.report(self.root, "working", "working", "back to work")  # any other phase clears it
         properties = read(lead / "properties.json")
@@ -52,6 +56,7 @@ class BlockedOnSummaryTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         expected = {"on-lead": "Waiting for lead-renamed", "on-user": "Waiting for user: decide the model list",
                     "on-self": "Waiting for self: tests running, ETA 5 min", "on-agent-user": "Waiting for agent user",
                     "on-far": "Waiting for tester in qa", "on-gone": "Waiting for ada (gone)",
+                    "on-retired": "Waiting for retiree (retired)",
                     "working": "back to work"}
         plain = {**dict.fromkeys(expected, "—"), "on-user": "decide the model list",
                  "on-self": "tests running, ETA 5 min", "working": "back to work"}

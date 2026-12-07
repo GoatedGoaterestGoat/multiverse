@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from ..plugins import access
 from .. import universe, display
-from ..runtime import native, missing_runtime, queued_prompts
+from ..runtime import agent_policy, native, missing_runtime, queued_prompts
 from ..terminal.recovery import Unreachable
 from ..store import lock, read
 from ..universe import agents, blocked, focus, records, mailbox
@@ -97,7 +97,7 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
         if error is not None:
             damaged = isinstance(error, (records.RecordError, agents.AmbiguousAgent))
             detailed = damaged or isinstance(error, agents.AgentNotFound) and bool(error.related_hint)
-            if len(references) == 1:
+            if len(references) == 1 and not json:
                 if detailed:
                     raise error  # Preserve record errors, ambiguity and related-universe advice.
                 raise ValueError(NO_MATCH) from None
@@ -114,6 +114,12 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
             # Recovery folders can differ from their stored agent identity.
             recipient_id = properties.get('id', directory.name)
             name = properties['name']
+            with agent_policy.message_admission(root, directory, sender) as refused:
+                if refused:
+                    results.append({'agent': name, 'ok': False, 'saved': False, 'reason': refused})
+                    if _present_error or _present:
+                        (_present_error or _present)(f'Not sent to {name}: {refused}')
+                    continue
             if recipient_id in queued_senders and not force:
                 clean_name = display.clean(name)
                 reason = (f'Your message to {clean_name} is not delivered because you have unread messages from '
@@ -139,6 +145,8 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
                 line = f'Original text is saved, but its inbox cannot be read: {reason}. Repair the inbox ledger before reading it.'
             elif result['state'] == 'held':
                 line = f"{name} is currently focused. Your message has been delivered as an inbox message instead."
+            elif result['state'] == 'refused':
+                line = f"Not sent to {name}: {result['reason']}"
             elif result['state'] == 'skipped':
                 line = f"Not sent to {name}: {result['reason']}."
             elif result['delivery'] == 'inbox-only':
@@ -212,13 +220,14 @@ def _normalized(sender, in_agent):
         except ValueError:
             caller = None
         if caller is not None and not plugin and sender.get("agent_id") == caller.identity:
-            return caller.sender()  # its own, with its own name, whatever name it passed
+            return {**caller.sender(), 'agent_origin': caller.sender()}
         agent = caller.sender().get("name") if caller is not None else None
         if plugin:
             name = f"plugin {plugin}, run by agent {agent}" if agent else f"plugin {plugin}, run in an agent's session"
         else:
             name = f"agent {agent}" if agent else "an agent's session"
         return {"name": name, "agent_id": None, "agent_process": True, "labelled": True,
+                **({"agent_origin": caller.sender()} if caller else {}),
                 **({"plugin": plugin} if plugin else {})}
     if clean.get("agent_id"):
         return clean
@@ -228,6 +237,11 @@ def _normalized(sender, in_agent):
 def _unread_senders(caller):
     """Optional output advice: peek once before sending, outside every delivery lock."""
     return mailbox.unread_senders(caller.directory) if caller is not None else set()
+
+
+def _retirement_refusal(text, sender, delivery, reason):
+    return ({'text': text, 'from': sender, 'delivery': delivery, 'state': 'refused',
+             'saved': False, 'ok': False, 'reason': reason}, {})
 
 
 def _skipped(sender, text, delivery, reason):
@@ -276,9 +290,13 @@ def _deliver_one(root, directory, text, sender, delivery, note_for, holds=True, 
     # A focus starts only under the send lock, so a newer one cannot begin between this check and the send.
     if note_for is not None and (focus.current(directory) or (focus.last(directory) or {}).get('id') != note_for):
         return _skipped(sender, text, delivery, 'a newer focus began')
-    held = focus.hold(directory, lambda focus_id: append_message(directory, text, sender, 'inbox-only', intended=delivery,
-                                                                 focus=focus_id)) if (
-        delivery != 'inbox-only' and note_for is None and holds) else None
+    held = None
+    if delivery != 'inbox-only' and note_for is None and holds:
+        with agent_policy.message_admission(root, directory, sender) as reason:
+            if reason:
+                return _retirement_refusal(text, sender, delivery, reason)
+            held = focus.hold(directory, lambda focus_id: append_message(
+                directory, text, sender, 'inbox-only', intended=delivery, focus=focus_id))
     if held:
         # An agent's: saved as inbox-only, so nothing reaches the harness while the agent waits on the user.
         record, message = held
@@ -337,9 +355,12 @@ def _deliver_one(root, directory, text, sender, delivery, note_for, holds=True, 
                                          focus_note=note_for)
                 focus.commit_note(directory, note_for, message['id'])
         else:
-            message = append_message(directory, text, sender, delivery, target_session=target,
-                                     inbox_only_text=original_text if upgraded and delivery == 'follow-up' else None,
-                                     as_user=as_user)
+            with agent_policy.message_admission(root, directory, sender) as reason:
+                if reason:
+                    return _retirement_refusal(text, sender, delivery, reason)
+                message = append_message(directory, text, sender, delivery, target_session=target,
+                                         inbox_only_text=original_text if upgraded and delivery == 'follow-up' else None,
+                                         as_user=as_user)
     if saved is not None:
         saved(message['id'])
     result = {key: message[key] for key in ('at', 'from', 'text', 'delivery')}
@@ -412,7 +433,7 @@ def _completed(directory, message, receipt, *, upgraded):
 
 
 def cli_run(root=None, *, json=False, **options):
-    result = run(root, **options, _present=None if json else lambda line: print(line, flush=True),
+    result = run(root, json=json, **options, _present=None if json else lambda line: print(line, flush=True),
                  _present_error=None if json else lambda line: print(line, file=sys.stderr, flush=True))
     if json:
         return result

@@ -2311,8 +2311,30 @@ class AgyAdapter(ConfiguredAdapter):
         if not session.agent_id:
             return {**result, **self._would_support(executor)}
         bridge = self._bridge(session)
-        result['session_name'] = Capability(
-            'unavailable', 'Antigravity CLI has no non-interactive conversation rename API',
+        ls_info = (
+            agy_bridge.read_ls_info(Path(session.session_file).parent, session.launch_id)
+            if bridge.ready and session.session_file and session.launch_id else None
+        )
+        ls_mismatch = (
+            ls_info is not None
+            and ls_info.get('conversation_id') is not None
+            and bool(session.native_id)
+            and ls_info['conversation_id'] != session.native_id
+        )
+        ls_ready = ls_info is not None and not ls_mismatch
+        result['session_name'] = (
+            Capability('supported', mechanism='ConversationService/UpdateConversation') if bridge.launched
+            else Capability('unavailable', bridge.reason,
+                            mechanism='launch-only' if bridge.final else None)
+        )
+        rename_reason = (
+            'Antigravity bridge credentials belong to another conversation; run an mv2 command inside this session'
+            if ls_mismatch else (NOT_REGISTERED if bridge.ready else bridge.reason)
+        )
+        result['rename'] = (
+            Capability('supported', mechanism='ConversationService/UpdateConversation') if ls_ready
+            else Capability('unavailable', rename_reason,
+                            mechanism='launch-only' if bridge.final else None)
         )
         result['send_steer'] = (
             Capability('supported', mechanism='agy-hooks', required=True) if bridge.ready
@@ -2348,6 +2370,8 @@ class AgyAdapter(ConfiguredAdapter):
             why = problem and (f'Launches of this harness refuse to start: {problem}' if self.bridge_policy == 'required'
                                else f'Agents of this harness launch without the bridge: {problem}')
         mechanisms = {
+            'session_name': 'ConversationService/UpdateConversation',
+            'rename': 'ConversationService/UpdateConversation',
             'send_steer': 'agy-hooks',
             'send_follow_up': 'agy-hooks',
             'get_delivery': 'agy-transcript',
@@ -2360,11 +2384,57 @@ class AgyAdapter(ConfiguredAdapter):
                                    required=name.startswith('send_')))
             for name, mechanism in mechanisms.items()
         }
-        result['session_name'] = Capability(
-            'unavailable', 'Antigravity CLI has no non-interactive conversation rename API',
-        )
         result['get_usage'] = Capability('supported', mechanism='agy-transcript')
         return result
+
+    def rename_session(self, session, name, executor) -> NativeResult:
+        try:
+            clean_name = agy_bridge.validate_conversation_title(name)
+        except ValueError as error:
+            return NativeResult('error', str(error))
+        bridge = self._bridge(session)
+        if not bridge.ready:
+            return unavailable(bridge)
+        if not session.session_file or not session.launch_id or not session.native_id:
+            return NativeResult('unavailable', 'No agent directory, launch ID or conversation ID recorded')
+        try:
+            canonical_conv = normalize_session_id(session.native_id)
+        except ValueError as error:
+            return NativeResult('error', str(error))
+        agent_dir = Path(session.session_file).parent
+        try:
+            current_facts = retry_missing(lambda: read(agent_dir / 'runtime.json'))
+            if isinstance(current_facts, dict) and current_facts.get('binding_conflict'):
+                return NativeResult('unavailable', str(current_facts['binding_conflict']))
+        except (OSError, ValueError):
+            pass
+        ls_info = agy_bridge.read_ls_info(agent_dir, session.launch_id)
+        if ls_info is None or ls_info.get('launch_id') != session.launch_id:
+            return NativeResult('unavailable', NOT_REGISTERED)
+        if ls_info.get('conversation_id') is not None and ls_info['conversation_id'] != canonical_conv:
+            return NativeResult(
+                'unavailable',
+                'Antigravity bridge credentials belong to another conversation; run an mv2 command inside this session',
+            )
+        executor.check_session()
+        with agy_bridge.name_sync_lock(agent_dir):
+            state, reason = agy_bridge.update_conversation_title(
+                ls_info['ls_address'], ls_info['csrf_token'], canonical_conv, clean_name,
+                timeout=agy_bridge.LIVE_RENAME_TIMEOUT,
+            )
+            if state == 'ok':
+                try:
+                    agy_bridge.record_name_sync(agent_dir, native_id=canonical_conv, synced_name=clean_name)
+                except (OSError, ValueError):
+                    pass
+                return NativeResult('ok')
+            if state == 'unavailable':
+                try:
+                    agy_bridge.record_name_sync(agent_dir, unsupported_launch_id=session.launch_id)
+                except (OSError, ValueError):
+                    pass
+                return NativeResult('unavailable', reason)
+            return NativeResult('error', reason)
 
     def send(self, session, message, executor) -> NativeResult:
         mode = MODES.get(message.delivery)

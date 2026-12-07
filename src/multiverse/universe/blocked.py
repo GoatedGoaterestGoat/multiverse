@@ -84,13 +84,13 @@ def display(root, properties, cache=None):
                     continue
                 checked.add(scope)
                 if target := _find(scope, value['id']):
-                    found = (scope, target['name'])
+                    found = (scope, target['name'], agents.retired(target))
                     break
         except (OSError, ValueError, KeyError):
             pass
         cache[key] = found
     found = cache[key]
-    scope, name = found if found else (saved, value['name'])
+    scope, name, retired = found if found else (saved, value['name'], False)
     if scope == root:
         place = None
     else:
@@ -98,4 +98,5 @@ def display(root, properties, cache=None):
             place = '/'.join(part for part in scope.relative_to(root).parts if part != 'subverses')
         except ValueError:
             place = str(scope)
-    return {'kind': 'agent', 'id': value['id'], 'name': name, 'universe': place, 'gone': found is None}
+    return {'kind': 'agent', 'id': value['id'], 'name': name, 'universe': place, 'gone': found is None,
+            **({'retired': True} if retired else {})}

@@ -58,6 +58,8 @@ If a wake is refused, `send` and `deliver --check` show the complete reason, inc
 If a name or UUID prefix matches several agents, the error lists their names
 and full UUIDs. Use one full UUID; nothing is saved to an ambiguous recipient.
 
+If `send --json` cannot resolve a recipient, its result includes `"ok": false`, `"saved": false` and the reason, even for a single name.
+
 A running agent without a live connection can't receive `steer` or `follow-up` messages. Inbox-only still requires both tests above; if action or a needed reply cannot wait, attach to its terminal instead. See [live connection and launch-only](../concepts.md#live-connection-and-launch-only).
 
 ## Read the result
@@ -168,6 +170,12 @@ copies in the inbox.
 
 `mv2 deliver NAME --check` gives the same inbox or dismiss advice for a
 recorded failure when the stopped agent's harness cannot wake it.
+
+When retirement blocks retrying a message to a retired agent, delivery advice
+names the retired agent and its successor, if any, and shows how to unretire the
+agent. Once retirement allows delivery again, eligible failures show retry
+advice. The earlier refusal stays in delivery history, and any unread copy
+stays in the inbox.
 
 An explicit resume settles messages that were still waiting for an ended launch
 to start. Its notice says how many went undelivered and how many are waiting in

@@ -22,7 +22,7 @@ from .. import harnesses
 from ..errors import WakeNeedsInbox
 from ..plugins.access import Denied
 from . import effects, launch_files
-from ..harnesses.types import (NativeResult, CommandSpec, SessionHandle, Message, NativeEndpoint,
+from ..harnesses.types import (NativeResult, CommandResult, CommandSpec, SessionHandle, Message, NativeEndpoint,
                                BridgeUnavailable, NativeServiceHandle, ServiceIdentity, AttachmentSpec,
                                ShellCallbackResult)
 from ..harnesses.types import ObservedBinding, RestartRequired, normalize_session_id
@@ -164,8 +164,9 @@ def execute_rpc(spec, workspace, timeout=10):
 
 
 class NativeExecutor:
-    def __init__(self, workspace, properties=None, facts=None):
+    def __init__(self, workspace, properties=None, facts=None, *, directory=None):
         self.workspace, self.properties, self.facts = workspace, properties, facts
+        self.directory = directory
         self.stopping = False
 
     def run_once(self, adapter, session, prepare, *, timeout=600):
@@ -305,6 +306,24 @@ class NativeExecutor:
     def write_prompt_answer(self, session, answer):
         from .prompts import write_answer
         return write_answer(self, session, answer)
+
+    def command_proof(self, session, *, command, args):
+        """Reserve an attribution ID under the caller's launch lock before a native rename."""
+        from ..plugins import agent_files
+        effects.require('rename_session', session.agent_id)
+        self.check_session()
+        if (self.directory is None or self.stopping or not session.native_id or not session.launch_id
+                or command != 'rename' or args != self.properties.get('name')
+                or session != SessionHandle.from_records(self.properties, self.facts, self.directory)):
+            raise ValueError('No matching live session rename was admitted by core')
+        identity = str(uuid4())
+        result = CommandResult(id=identity, command=command, args=args, state='unknown',
+                               reason='The native rename outcome is unconfirmed')
+        agent_files.write_json(self.directory / 'slash' / (identity + '.json'), {
+            'schema': 1, 'id': identity, 'agent': self.directory.name, 'command': command, 'args': args,
+            'requested_at': now(), 'changes_settings': False, 'session': asdict(session), 'result': asdict(result),
+        })
+        return identity
 
 
 def _plugin_as_user(sender):
@@ -566,7 +585,7 @@ def context(root, reference, *, reconcile=False):
         properties, facts = session_snapshot(root, directory, properties, facts, adapter=adapter, launch_locked=True)
     return (directory, adapter,
             SessionHandle.from_records(properties, facts, directory),
-            NativeExecutor(properties['workspace'], properties, facts))
+            NativeExecutor(properties['workspace'], properties, facts, directory=directory))
 
 
 def stop(root, reference):
@@ -1138,6 +1157,11 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
                     'reason': reason + '; try deliver --check again. Prior acceptance is unchanged',
                     'value': {'evidence_problem': reason, 'check_deferred': True}}
         if not check:
+            from . import agent_policy
+            if tracking.get('submission_state', 'pending') in ('pending', 'failed'):
+                with agent_policy.message_admission(root, directory, message.get('from')) as reason:
+                    if reason:
+                        return agent_policy.refuse_saved(directory, message, tracking, reason)
             deferred = navigation.defer(directory, message, tracking, agents.runtime(directory),
                                         retry=retry, new_message=new_message)
             if deferred is not None:
@@ -1244,10 +1268,13 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
             attempt['delivery_context'] = delivery_context
         # Persist BEFORE the native call: a crash cannot turn uncertain submission
         # into pending and silently replay it on restart.
-        update_message(directory, message_id, submission_state='submitting', target_session=target or session.native_id,
-                       delivery_method='native', attempts=[*previous, attempt], restart_on_delivery=False,
-                       last_receipt=None, native_receipt=None, transcript_confirmed_at=None,
-                       final_reason=None, delivery_context=delivery_context)
+        with agent_policy.message_admission(root, directory, message.get('from')) as reason:
+            if reason:
+                return agent_policy.refuse_saved(directory, message, tracking, reason)
+            update_message(directory, message_id, submission_state='submitting', target_session=target or session.native_id,
+                           delivery_method='native', attempts=[*previous, attempt], restart_on_delivery=False,
+                           last_receipt=None, native_receipt=None, transcript_confirmed_at=None,
+                           final_reason=None, delivery_context=delivery_context)
         try:
             restart = message_id if not retry and (new_message or tracking.get('restart_on_delivery') is True) else None
             result = submit_input(directory, adapter, session,
@@ -1281,7 +1308,7 @@ def send_or_wake(root, reference, message_id, retry=False, *, new_message=False)
     effects.require('send', reference)
     # Waking a stopped agent launches it, and launching uses this module: the one
     # import that has to wait until the call.
-    from . import lifecycle, missing_runtime
+    from . import agent_policy, lifecycle, missing_runtime
     directory = agents.directory(root, reference)
     with lock(directory / '.launch.lock'):
         message, tracking = message_record(directory, message_id)
@@ -1291,6 +1318,10 @@ def send_or_wake(root, reference, message_id, retry=False, *, new_message=False)
             return inbox_read_receipt(message_id, retry=True)
         if tracking.get('uncheckable_reported_at'):
             return _final_lineage_receipt(message_id)
+        if tracking.get('submission_state', 'pending') in ('pending', 'failed'):
+            with agent_policy.message_admission(root, directory, message.get('from')) as reason:
+                if reason:
+                    return agent_policy.refuse_saved(directory, message, tracking, reason)
         facts = agents.runtime(directory)
         from .navigation import defer
         deferred = defer(directory, message, tracking, facts, retry=retry, new_message=new_message)

@@ -171,7 +171,8 @@ class LaunchProxy:
                  publish_usage=lambda usage: None, record_lost=lambda reason: None,
                  record_refusal=lambda evidence: None, record_connection=None, record_primary_event=lambda event: None,
                  navigation=None, relay_context=None, record_delivery_observation=None, record_delivery_error=None,
-                 record_prompt_transitions=None, publish_prompt_events=None, record_turn_transitions=None):
+                 record_prompt_transitions=None, publish_prompt_events=None, record_turn_transitions=None,
+                 record_post_bind=None):
         import threading
         self.spec, self.protocol, self.bind = spec, protocol, bind
         self.record_error = record_error
@@ -186,6 +187,7 @@ class LaunchProxy:
         self.record_delivery_error = record_delivery_error
         self.record_prompt_transitions = record_prompt_transitions
         self.record_turn_transitions = record_turn_transitions
+        self.record_post_bind = record_post_bind
         self.publish_prompt_events = publish_prompt_events
         self.prompt_batches = deque()
         self.turn_batches = deque()
@@ -221,6 +223,31 @@ class LaunchProxy:
         self.thread.join(5)
         if self.thread.is_alive():
             raise TimeoutError('Native launch relay is still closing')
+
+    async def _after_bind(self, protocol):
+        after_bind = getattr(protocol, 'after_bind', None)
+        if after_bind is None and self.record_post_bind is None:
+            return
+        settled, notice = False, None
+        try:
+            spec = after_bind(self.spec['upstream_path']) if after_bind is not None else None
+            observed = (await _execute(spec, self.POST_BIND_TIMEOUT, self.record_connection)
+                        if spec is not None else None)
+            # A timeout or unknown result can leave a native write in flight.
+            settled = observed is None or observed.state in ('ok', 'unavailable', 'error')
+            if observed is not None and observed.state != 'ok':
+                raise ValueError(observed.reason)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+            notice = f'Native session naming failed: {error}'
+        if self.record_post_bind is not None:
+            try:
+                self.record_post_bind(settled, notice)
+                return
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+                if notice is None:
+                    notice = f'Native session naming result could not be recorded: {error}'
+        if notice is not None:
+            self._record_error(notice)
 
     def _record_error(self, error):
         try:
@@ -678,16 +705,7 @@ class LaunchProxy:
                         if native_id is not None:
                             self.bind(native_id)
                             self.owner = client
-                            after_bind = getattr(protocol, 'after_bind', None)
-                            if after_bind is not None:
-                                try:
-                                    spec = after_bind(self.spec['upstream_path'])
-                                    if spec is not None:
-                                        observed = await _execute(spec, self.POST_BIND_TIMEOUT, self.record_connection)
-                                        if observed.state != 'ok':
-                                            raise ValueError(observed.reason)
-                                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
-                                    self._record_error(f'Native session naming failed: {error}')
+                            await self._after_bind(protocol)
                         observe = getattr(protocol, 'usage', None)
                         if observe is not None:
                             try:

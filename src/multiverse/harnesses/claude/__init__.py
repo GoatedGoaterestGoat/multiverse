@@ -79,6 +79,7 @@ PROMPT_BRIDGES = (BRIDGE,)
 BRIDGES = ('claude-mod-v1', 'claude-mod-v2', 'claude-mod-v3', BRIDGE)
 LIST_TIMEOUT = 10  # the mod answers a command list at once, from Claude's own
 COMMAND_BYTES = 1 << 20  # a command result holds at most 64 KiB of output, JSON-escaped
+RENAME_WAIT = 3  # core holds its launch fence through a rename; an idle session renames in well under this
 # A name mv2 slash can address: Claude also lists MCP prompts under a display name with a space ('… (MCP)').
 COMMAND_NAME = re.compile(r'[^/\s\x00-\x1f][^\s\x00-\x1f]*')
 FUNCTION_HOOKS = 'CLAUDE_CODE_ENABLE_FUNCTION_HOOKS'  # loads the mod: set for bridge launches only
@@ -2230,6 +2231,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         problem = self._slash_bridge(session)
         result['slash'] = (Capability('supported', mechanism='claude-mod-command') if problem is None
                            else Capability('unavailable', problem.reason))
+        result['rename'] = result['slash']  # Claude's own /rename, run the way mv2 slash runs a command
         problem = self._prompt_bridge(session)
         result['answer'] = (Capability('supported', mechanism='claude-mod-prompts') if problem is None
                             else Capability('unavailable', problem.reason))
@@ -2254,7 +2256,7 @@ class ClaudeAdapter(ConfiguredAdapter):
                                else f'Agents of this harness launch without the bridge: {problem}')
         mechanisms = {'send_steer': 'claude-peer-inbox', 'send_follow_up': 'claude-peer-inbox',
                       'ask': 'claude-model-fork', 'get_delivery': 'claude-mod-receipt', 'slash': 'claude-mod-command',
-                      'answer': 'claude-mod-prompts', 'queued': 'claude-mod-queue'}
+                      'rename': 'claude-mod-command', 'answer': 'claude-mod-prompts', 'queued': 'claude-mod-queue'}
         result = {name: (Capability('supported', found, mechanism, required=name.startswith('send_')) if found
                          else Capability('unavailable', why, required=name.startswith('send_')))
                   for name, mechanism in mechanisms.items()}
@@ -2699,6 +2701,35 @@ class ClaudeAdapter(ConfiguredAdapter):
             return written
         return NativeResult('unknown', 'Queued in the Claude session; it runs once the session is idle',
                             {'state': 'queued'})
+
+    def rename_session(self, session, name, executor):
+        """Run Claude's own /rename NAME in the running session, through the mod as mv2 slash runs a command, under the
+        ID core reserves (executor.command_proof), so the run's turn is mv2's. Claude runs it at once when idle, or once
+        its current turn ends. Waits RENAME_WAIT for the mod's record: ran is ok, refused or failed says why, and none
+        yet is unknown: a written frame proves only that the socket took it. A record read is removed here, and one
+        written later the mod removes when the session ends."""
+        problem = self._slash_bridge(session)
+        if problem is not None:
+            return problem
+        frame_id = executor.command_proof(session, command='rename', args=name)
+        # transient: the mod removes the run's record when the session ends, as nobody reads it after RENAME_WAIT.
+        written = self._command_frame(session, executor, 'command', frame_id,
+                                      {'command': 'rename', 'args': name, 'transient': True})
+        if written.state != 'ok':
+            return written
+        path = Path(session.session_file).parent / 'claude-commands' / f'{frame_id}.json'
+        deadline = time.monotonic() + RENAME_WAIT
+        while time.monotonic() < deadline:
+            record = _json_record(path, COMMAND_BYTES)
+            if record and record.get('id') == frame_id and record.get('state') in ('ran', 'refused', 'failed'):
+                path.unlink(missing_ok=True)
+                if record['state'] == 'ran':
+                    return NativeResult('ok', 'Renamed')
+                reason = record.get('reason')
+                return NativeResult('error', f"Claude didn't rename its session: "
+                                             f"{reason if isinstance(reason, str) else 'no reason given'}")
+            time.sleep(0.1)
+        return NativeResult('unknown', 'Claude may finish it after the current turn.')
 
     def slash_result(self, session, request, executor=None):
         """The mod's result for one command run, read only: works after the launch ended. A missing file is

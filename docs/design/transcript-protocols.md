@@ -113,7 +113,9 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
 
 - A `prompt` is a user row with `origin`, which only rows that start a turn
   have, except a command's caveat and echo (below), which a command mv2 runs
-  has stamped too. `source` is `origin.kind`. Rows from versions without
+  has stamped too, and a hidden row under a command's output, its note to the
+  model, which a command a plugin runs stamps too (a rename, 2.1.337).
+  `source` is `origin.kind`. Rows from versions without
   `origin` fall back to a new `promptId` with text or image content.
 - A `mid_turn` message is a `queued_command` attachment with `commandMode`
   `prompt`. With `commandMode` `task-notification` it is `injected`.
@@ -315,7 +317,8 @@ with `transcripts.read`.
   so a plugin matches it to the start it saw and reads the reply from there.
 - `source` is `person` (typed in the terminal), `mv2` (an input mv2 delivered:
   a message, including the one a wake starts the resumed session with, a
-  plugin's send, an answer, a command run with `mv2 slash`, the launch's task)
+  plugin's send, an answer, a command run with `mv2 slash` or by `mv2 rename`,
+  the launch's task)
   or `harness` (anything else). `message` is the mv2 message ID for a message,
   from which a plugin reads its sender, and null otherwise; mv2 matches the
   delivery from its own records, including one the harness took in after

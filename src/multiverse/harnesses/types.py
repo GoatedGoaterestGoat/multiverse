@@ -30,7 +30,7 @@ EFFECTS: Mapping[str, Effect] = {
     'ask': 'spend',
     'run_plan': 'spend',
     **dict.fromkeys(('spawn', 'resume', 'finalize_launch_argv', 'stop', 'send', 'continue_queued',
-                   'launch_proxy', 'run_slash', 'answer_prompt', 'shell_callback'), 'act'),
+                   'launch_proxy', 'run_slash', 'answer_prompt', 'shell_callback', 'rename_session'), 'act'),
 }
 
 
@@ -150,11 +150,13 @@ class RpcProxySpec:
 
     binds_session promises incoming() returns an ID only after validating the
     exact native binding, workspace and effective requested permissions.
+    post_bind_notice lets a CLI resume briefly collect a naming notice.
     """
     socket_path: str
     upstream_path: str
     settings: Mapping[str, Any]
     binds_session: bool = False
+    post_bind_notice: bool = False
 
 
 @dataclass(frozen=True)
@@ -358,7 +360,7 @@ ASK_CODES = ('not_running', 'not_ready', 'no_turn_yet', 'not_settled', 'unchecke
 
 DeliveryMode = Literal['steer', 'follow-up']
 # session_name describes naming during spawn/resume, not a live rename operation.
-CAPABILITIES = ('spawn', 'resume', 'wake', 'session_name', 'stop', 'send_steer', 'send_follow_up', 'ask', 'get_usage', 'get_delivery', 'slash', 'answer', 'queued')
+CAPABILITIES = ('spawn', 'resume', 'wake', 'session_name', 'rename', 'stop', 'send_steer', 'send_follow_up', 'ask', 'get_usage', 'get_delivery', 'slash', 'answer', 'queued')
 
 
 @dataclass(frozen=True)
@@ -444,6 +446,7 @@ class Executor(Protocol):
     def rpc(self, specification: RpcSpec, timeout: float = 10) -> NativeResult: ...
     def write_lines(self, session: SessionHandle, lines: list[str], timeout: float = 10) -> NativeResult: ...
     def write_prompt_answer(self, session: SessionHandle, answer: 'PromptAnswer') -> NativeResult: ...
+    def command_proof(self, session: SessionHandle, *, command: str, args: str) -> str: ...
 
 
 class HarnessAdapter(Protocol):
@@ -492,6 +495,10 @@ class CommandResult:
     changed: tuple[str, ...] = ()
     reason: str | None = None
     saved_default: bool = False
+
+
+class RenameProvider(Protocol):
+    def rename_session(self, session: SessionHandle, name: str, executor: Executor) -> NativeResult: ...
 
 
 class SlashProvider(Protocol):

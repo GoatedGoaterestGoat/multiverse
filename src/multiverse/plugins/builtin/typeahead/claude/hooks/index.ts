@@ -12,9 +12,9 @@ import type { EngineInterface, Register } from 'claude-code'
 // The catalog (`mv2 catalog --json`) and the agent list (`mv2 list --json --columns ...`) are read in the background and kept a few seconds:
 // first when the session starts (and at a turn's end when nothing is kept, as after a reload), then again while
 // `/mu...` is typed. Typing never waits on them: Claude draws a plugin's rows whenever its answer comes. A hook answers
-// from what is kept. A query before anything was ever read, or one the kept rows can't answer while a read is under way,
-// waits (up to FIRST_WAIT_MS) for that read, so its rows (an agent started since, too) appear without another key. A
-// failed read leaves no rows.
+// from what is kept while it is fresh. Past the command's name, a query with a read under way (the first read, or one
+// its kept rows were too old for) waits for it, up to FIRST_WAIT_MS, so its rows are the agents as they are now
+// (started, renamed or retired since, too) and appear without another key. A failed read leaves no rows.
 
 // Kept equal to the multiverse mod's command and subcommands (a Python test compares them).
 export const COMMAND = "multiverse"
@@ -58,19 +58,30 @@ export function catalogRows(entries: readonly CatalogEntry[]): Suggestion[] {
   }))
 }
 
-type Listed = { id?: unknown; name?: unknown; universe?: unknown; live?: unknown; status?: unknown; phase?: unknown; damaged?: unknown }
+type Listed = { id?: unknown; name?: unknown; universe?: unknown; live?: unknown; status?: unknown; phase?: unknown; damaged?: unknown
+                retired?: unknown; successor?: unknown }
 // Exactly the fields agentRows reads: asking for no usage field keeps mv2 from reading every agent's transcript.
-export const LIST_FIELDS = "id,name,universe,live,status,phase,damaged"
+export const LIST_FIELDS = "id,name,universe,live,status,phase,damaged,retired,successor"
+
+const idOf = (value: unknown) => value !== null && typeof value === "object" ? (value as { id?: unknown }).id : undefined
 
 // The agents `mv2 send` can reach from here: `mv2 list --json` also shows other universes' agents,
 // which it cannot. This agent is left out, and so is a name `send` could not take as one word, and a row
-// built from a damaged record (an orphan's name is its ID): send can't reach it.
+// built from a damaged record (an orphan's name is its ID): send can't reach it. Core's rule for retirement: a retired
+// agent reaches only its own successor, and is reached only by its own successor. So a retired agent here is offered
+// its successor alone, and only an active one or one whose successor it is; an active agent is offered the active
+// agents and the retired ones whose successor it is.
 export function agentRows(listed: unknown, self?: string, universe?: string): Suggestion[] {
   if (!Array.isArray(listed)) return []
+  const mine = (listed as Listed[]).find((agent) => agent?.id === self)
+  const retired = mine?.retired != null
+  const successor = idOf(mine?.successor)  // it counts only while this agent is retired
   return (listed as Listed[]).flatMap((agent) => {
     const name = agent?.name
     if (typeof name !== "string" || !/^[^\s,]+$/.test(name) || agent.id === self || agent.damaged != null) return []
     if (universe && agent.universe !== universe) return []
+    if (retired && (successor === undefined || agent.id !== successor)) return []
+    if (agent.retired != null && !(self !== undefined && idOf(agent.successor) === self)) return []
     const status = typeof agent.status === "string" && agent.status !== "-" && agent.status !== "unknown" ? agent.status : undefined
     const parts = [agent.live, status, agent.phase].filter((part): part is string => typeof part === "string" && part !== "")
     return [{ text: name, description: parts.join(" · ") }]
@@ -106,7 +117,7 @@ const kept: Record<"catalog" | "agents", Kept> = {
 async function load($: EngineInterface, which: "catalog" | "agents", cli: string) {
   const entry = kept[which]
   try {
-    const result = await $.process.run([cli, ...(which === "catalog" ? ["catalog", "--json"] : ["list", "--json", "--columns", LIST_FIELDS])],
+    const result = await $.process.run([cli, ...(which === "catalog" ? ["catalog", "--json"] : ["list", "--json", "--retired", "--columns", LIST_FIELDS])],
                                        { timeoutMs: LOAD_TIMEOUT_MS })
     if (result.exitCode !== 0) entry.rows = []
     else if (which === "catalog") entry.rows = catalogRows(catalogEntries(JSON.parse(result.stdout)))
@@ -167,13 +178,14 @@ export const register: Register = (on) => {
         entry.pending = load($, which, cli)  // not awaited here: the answer below uses what is kept
       }
     }
-    // Past the command's name, a query the kept rows can't answer waits for a read under way: the first read, or one
-    // that may hold what is new (an agent started since). Answered at once with nothing, its rows were never drawn
-    // until another key was pressed.
+    // Past the command's name, a query waits for a read under way: the first read, or one started because the kept rows
+    // are older than FRESH_MS (an agent may have started, been renamed or retired since). Answered from those rows, or
+    // at once with nothing, its rows stayed wrong until another key was pressed. Fresh rows start no read, and answer
+    // at once.
     const offered = () => suggest(before, e.token, { catalog: kept.catalog.rows, agents: kept.agents.rows })
     let mine = offered()
     const underway = Object.values(kept).filter((entry) => entry.loading && entry.pending)
-    if (before !== "" && !mine.length && underway.length) {
+    if (before !== "" && underway.length) {
       await Promise.race([Promise.all(underway.map((entry) => entry.pending)), $.clock.sleep(FIRST_WAIT_MS)])
       mine = offered()
     }

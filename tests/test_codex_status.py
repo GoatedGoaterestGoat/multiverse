@@ -258,11 +258,13 @@ class RunnerLifetimeTest(unittest.TestCase):
                 process.wait.side_effect = waited
                 with patch.object(runner.sys, 'argv', ['runner', str(launch)]), \
                      patch.object(runner, 'process_started', return_value=None), \
-                     patch.object(runner.subprocess, 'Popen', return_value=process), \
+                     patch.object(runner.subprocess, 'Popen', return_value=process) as popen, \
                      patch('multiverse.harnesses.load') as loaded, \
                      patch('multiverse.runtime.rpc.LaunchProxy') as proxy_factory:
                     loaded.return_value.family = family
                     self.assertEqual(runner.main(), 0)
+                expected_identity = {'present': agent_id, '': ''}.get(identity)
+                self.assertEqual(popen.call_args.kwargs['env'].get('MV2_AGENT_ID'), expected_identity)
                 callbacks = proxy_factory.call_args.kwargs
                 if family == 'codex' and identity == 'present':
                     observer = callbacks['record_delivery_observation']

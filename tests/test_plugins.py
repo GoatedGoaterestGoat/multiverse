@@ -1788,6 +1788,61 @@ class ApiTest(PluginTestCase):
                                                                             set()).agents], ["worker"])
             self.assertEqual(plugins.panel_context(found["blind"], self.root, {}, rows, set()).agents, ())
 
+    def test_a_plugin_renames_and_retires_agents_and_sees_who_succeeds_whom(self):
+        """agent.rename, retire and unretire (1.26) run core's own commands at act, and an Agent says whether it is
+        retired, its successor and whom it succeeds; fragile because a plugin keyed to the old fields would show a
+        retired agent as working, or a plugin could retire agents from inside an agent's session."""
+        self.write_plugin("keeper", {"module": "plugin", "permissions": ["agents.read", "agents.control"],
+                                     "access": {"request": "act", "minimum": "observe"}},
+                          {"plugin.py": "def register(mv): pass\n"})
+        self.enable("keeper")
+        for name in ("worker", "helper"):
+            self.agent(name, phase="building")
+        universe = api.Plugin(loader.load(self.entry("keeper"))).universe(self.root)
+        worker, helper = universe.agent("worker"), universe.agent("helper")
+        self.assertEqual((worker.retired, worker.successor, worker.succeeds, worker.phase), (False, None, (), "building"))
+        with self.subTest("retired, with a successor, and listed unless asked not to"):
+            worker.retire(successor=helper)
+            worker, helper = worker.reload(), helper.reload()
+            self.assertEqual((worker.retired, worker.successor, worker.phase), (True, helper.id, "retired"))
+            self.assertEqual(helper.succeeds, (worker.id,))
+            alone = universe.agent_by_id(worker.id)  # its own record only
+            self.assertEqual((alone.phase, alone.retired, alone.successor), ("retired", True, helper.id))
+            self.assertEqual({agent.name for agent in universe.agents()}, {"worker", "helper"})
+            self.assertEqual([agent.name for agent in universe.agents(retired=False)], ["helper"])
+        with self.subTest("retire() keeps the successor, None clears it, unretire keeps it on record"):
+            worker.retire()
+            self.assertEqual(worker.reload().successor, helper.id)
+            worker.retire(successor=None)
+            self.assertEqual(worker.reload().successor, None)
+            worker.retire(successor=helper.id)
+            worker.unretire()
+            worker = worker.reload()
+            self.assertEqual((worker.retired, worker.successor, worker.phase), (False, None, "building"))
+            self.assertEqual(worker.record["successor"]["id"], helper.id)
+        with self.subTest("a rename keeps the ID, and the successor follows it"):
+            worker.retire(successor=helper)
+            helper.rename("aide")
+            self.assertEqual((universe.agent_by_id(helper.id).name, worker.reload().successor), ("aide", helper.id))
+        with self.subTest("core's refusals, and inside an agent's session"):
+            with self.assertRaisesRegex(api.Error, "cannot be its own successor"):
+                helper.retire(successor=helper)
+            with mock.patch.dict(os.environ, {"MV2_AGENT_ID": helper.id}):
+                with self.assertRaisesRegex(api.Error, "An agent cannot rename an agent"):
+                    helper.rename("other")
+            self.assertEqual(universe.agent_by_id(helper.id).name, "aide")
+        with self.subTest("agents.control, at act"):
+            self.write_plugin("viewer", {"module": "plugin", "permissions": ["agents.read"]},
+                              {"plugin.py": "def register(mv): pass\n"})
+            self.enable("viewer")
+            viewed = api.Plugin(loader.load(self.entry("viewer"))).universe(self.root).agent("aide")
+            for call in (lambda: viewed.rename("x"), lambda: viewed.retire(), viewed.unretire):
+                with self.assertRaisesRegex(api.Error, "agents.control"):
+                    call()
+            plugins.set_grant(self.root, "keeper", "spend")
+            with self.assertRaises(api.AccessDenied):
+                universe.agent("aide").rename("x")
+
     def test_history_gives_the_last_messages_and_which_are_unread_without_reading_any(self):
         """history() gives the last K messages flagged unread as the inbox shows them, marking none read; it once always raised, and a consuming read or a wrong flag hides an unseen message."""
         import shutil

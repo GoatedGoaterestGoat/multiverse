@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 7
+ROW_DERIVATION = 8
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1155,6 +1155,11 @@ def label_row(item, state):
                 item.prompt_id is not None and item.prompt_id == state.caveat[0]
                 or item.parent is not None and item.parent == state.caveat[1]):
             label = 'command_output'
+        elif item.meta and item.parent is not None and item.parent in state.outputs:
+            # A hidden row under a command's output is that command's: its report, or Claude's note to the model
+            # about it, which a command a plugin ran stores with the plugin's origin (a rename, 2.1.337). Claude never
+            # stores a real plugin prompt hidden, so a hidden row with an origin is no prompt.
+            label = 'command_output'
         elif item.origin:
             label, source = 'prompt', item.origin
         elif item.tool_result:
@@ -1173,8 +1178,6 @@ def label_row(item, state):
             label, state.command = 'command', item.prompt_id
         elif item.mark in ('slash', 'compact') and new and not item.meta:
             label, state.command = 'command', item.prompt_id
-        elif item.meta and item.parent is not None and item.parent in state.outputs:
-            label = 'command_output'
         elif item.companion or item.mark == 'interrupted' or item.meta:
             label = 'injected'
         elif state.span:

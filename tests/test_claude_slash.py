@@ -91,6 +91,51 @@ class ClaudeSlashTest(BaseTest):
                 content = json.loads(executor.write_lines.call_args.args[1][1])['message']['content']
                 self.assertEqual(f' sent={sent}' in content, tagged)
 
+    def test_a_rename_runs_claudes_own_under_cores_proof_and_says_only_what_the_mod_reported(self):
+        """A wrong answer tells the person their running agent was renamed when Claude never did it, and a frame without
+        core's proof ID leaves the rename's turn credited to nobody: only the mod's record of this run may say ran."""
+        proof, session = str(uuid4()), self.session()
+        executor = Mock()
+        cases = [('ran', {'id': proof, 'state': 'ran', 'text': 'Session renamed to: new', 'prompted': False}, 'ok', 'Renamed'),
+                 ('refused', {'id': proof, 'state': 'refused', 'reason': '/rename is not a command in this session'}, 'error',
+                  '/rename is not a command in this session'),
+                 ('failed', {'id': proof, 'state': 'failed', 'reason': 'boom'}, 'error', 'boom'),
+                 ("another run's record", {'id': str(uuid4()), 'state': 'ran'}, 'unknown', 'after the current turn'),
+                 ('a record still being written', '{"id": "', 'unknown', 'after the current turn'),
+                 ('no record yet', None, 'unknown', 'after the current turn')]
+        with patch('multiverse.harnesses.claude.RENAME_WAIT', 0.3):
+            for label, record, state, words in cases:
+                with self.subTest(label):
+                    executor.reset_mock()
+                    executor.write_lines.return_value = NativeResult('ok')
+                    executor.command_proof.return_value = proof
+                    path = self.result_file(proof, record) if record is not None else None
+                    reply = self.adapter.rename_session(session, 'new', executor)
+                    self.assertEqual(reply.state, state)
+                    self.assertIn(words, reply.reason)
+                    executor.command_proof.assert_called_once_with(session, command='rename', args='new')
+                    (auth, frame), = [call.args[1] for call in executor.write_lines.call_args_list]
+                    found = mod_tag().search(json.loads(frame)['message']['content'])
+                    self.assertEqual(found.groups()[:2], ('command', proof))
+                    self.assertEqual(json.loads(found.group(4)), {'command': 'rename', 'args': 'new', 'transient': True})
+                    # This run's record is removed once read; another's is left to the mod's pruning.
+                    if path is not None:
+                        self.assertEqual(path.exists(), state == 'unknown')
+                        path.unlink(missing_ok=True)
+        # A rename core didn't admit for this session writes no frame.
+        executor.reset_mock()
+        executor.command_proof.side_effect = ValueError('No matching live session rename was admitted by core')
+        with self.assertRaises(ValueError):
+            self.adapter.rename_session(session, 'new', executor)
+        executor.write_lines.assert_not_called()
+        # A mod that runs no command for mv2 can't rename, and is asked for no proof.
+        executor.reset_mock()
+        older = self.session('claude-mod-v2')
+        self.assertEqual(self.adapter.rename_session(older, 'new', executor).state, 'unavailable')
+        executor.command_proof.assert_not_called()
+        self.assertEqual(self.adapter.capabilities(older)['rename'].state, 'unavailable')
+        self.assertEqual(self.adapter.capabilities(session)['rename'].state, 'supported')
+
     def test_the_table_lets_through_only_what_its_version_check_classified(self):
         """A built-in the table doesn't know may open a screen in the agent's terminal or save the person's settings
         (/model does), so it is refused until a version check classifies it; one that saves settings is marked so core
