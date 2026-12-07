@@ -20,6 +20,7 @@ function world(on: On, env: Record<string, string> = {}, slow = false, heldInfo 
   const python = `/python-${++worlds}`
   mock.env(on, { MV2_PYTHON: python, MV2_AGENT_DIR: '/agent', MV2_LAUNCH_ID: 'launch-1', ...env })
   const clock = mock.clock(on, { now: 0 })
+  on('session.version', async () => ({ value: { version: '2.1.337' } }))  // steers go in with wait: false
   // Claude's own part of session.start and turn.complete; `heldHooks`, when set, holds it (the mod's hook resumes later).
   const heldHooks: { start?: Promise<void>; complete?: Promise<void>; compact?: Promise<void> } = {}
   on('session.start', async ($, e) => { if (heldHooks.start !== undefined) await heldHooks.start; return { cwd: e.cwd } })

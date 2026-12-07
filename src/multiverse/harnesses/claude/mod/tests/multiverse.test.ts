@@ -10,7 +10,7 @@ import type { On } from 'claude-code'
 import { describe, expect, mock, test } from './kit'
 import { agePhrase } from '../hooks/age'
 import { dialogIn, watch, EVERY_MS, FIRST_MS } from '../hooks/dialog'
-import { register, submission } from '../hooks/index'
+import { register, steersJoin, submission, takesWait } from '../hooks/index'
 
 const STEER = '3f2a0c1e-1111-4222-8333-944455556661'
 const FOLLOW_UP = '3f2a0c1e-1111-4222-8333-944455556662'
@@ -35,7 +35,7 @@ async function append($: { session: { append: (input: never) => Promise<unknown>
 // and that call reaches the next test's hooks. Each world names its own Python, so it counts only its own copy's.
 let worlds = 0
 
-function world(on: On, options: { sessionId?: string; moveExit?: number; file?: () => string | undefined; now?: number; refuse?: string; holdRefusals?: Promise<void>; holdSubmits?: Promise<void>; holdUnsure?: Promise<void>; env?: Record<string, string>; statusThrows?: number } = {}) {
+function world(on: On, options: { sessionId?: string; moveExit?: number; file?: () => string | undefined; now?: number; refuse?: string; holdRefusals?: Promise<void>; holdSubmits?: Promise<void>; holdUnsure?: Promise<void>; env?: Record<string, string>; statusThrows?: number; version?: string | null } = {}) {
   const python = `/python-${++worlds}`
   mock.env(on, { MV2_PYTHON: python, MV2_AGENT_DIR: '/agent', ...options.env })
   const clock = mock.clock(on, { now: options.now ?? 0 })
@@ -44,6 +44,11 @@ function world(on: On, options: { sessionId?: string; moveExit?: number; file?: 
   on('turn.start', async ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', async ($, e) => ({ text: e.answer }))
   on('session.receive', async ($, e) => ({ text: e.text }))
+  // Claude's version, which picks the route a steer takes (2.1.333 on: submitted with wait: false); null: unreadable.
+  on('session.version', async () => {
+    if (options.version === null) throw new Error('unknown version')
+    return { value: { version: options.version ?? '2.1.337' } }
+  })
   // The row the mod hands down to be stored.
   const appended: unknown[] = []
   on('session.append', async ($, e, next) => { appended.push(e.message.content); return next(e) })
@@ -431,8 +436,10 @@ describe('delivery', () => {
     // in it would show there. Their rows are stored as bare text, with no wrapper, and credited by that text.
     expect(w.submitted).toEqual([{ text: 'Hello.', asUser: true }, { text: 'Then test.', asUser: true }])
     // A steer goes in with `wait: false`, into the running turn; a follow-up without, so it never enters one.
-    expect([submission({ text: 'Hello.', mode: 'steer' }), submission({ text: 'Then test.', mode: 'follow-up' })])
+    expect([submission({ text: 'Hello.', mode: 'steer' }, true), submission({ text: 'Then test.', mode: 'follow-up' }, true)])
       .toEqual([{ text: 'Hello.', asUser: true, wait: false }, { text: 'Then test.', asUser: true }])
+    // Below 2.1.333 no message is submitted with it: an older Claude takes no wait: false.
+    expect(submission({ text: 'Hello.', mode: 'steer' }, false)).toEqual({ text: 'Hello.', asUser: true })
     const stored = await append($, {
       message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Hello.' }] },
       door: 'prompt', origin: { kind: 'plugin', name: 'multiverse', asUser: true }, uuid: 'row-2' })
@@ -570,6 +577,52 @@ describe('delivery', () => {
     await w.clock.settle()
     expect(w.submitted).toEqual([{ text: 'Late.', asUser: true }])
     expect(await $.prompt.submit({ text: 'Late.', origin: { kind: 'peer' }, wait: false } as never)).toEqual({ text: 'Late.', origin: { kind: 'peer' } })
+  })
+
+  // Claude Code below 2.1.333 forwards only text and asUser and queues a plugin's prompt at `later`: a steer submitted
+  // there waits for the whole turn, behind queued follow-ups (Shao's review of #56). Running agents hot-reload the mod,
+  // so it reads the version itself, at the first message: no session.start here, as after a reload.
+  for (const version of ['2.1.332', null] as const) {  // null: a version that can't be read takes the old route, which works everywhere
+    test(`below 2.1.333 (${version ?? 'unreadable'}) a mid-turn steer goes through Claude’s queue clean and is stored without Claude’s wrapper`, async ($, on) => {
+      const w = world(on, { version })
+      await $.turn.start({ text: 'work', turnId: 't1' })
+      const text = 'Message from lead:\nRebase first.'
+      expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>${text}<</MV2>>` })).toEqual({ text })
+      await w.clock.settle()
+      expect(w.submitted).toEqual([])
+      const stored = await append($, {
+        message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true, content: [{ type: 'text', text: wrapped(text) }] },
+        door: 'delivery', origin: { kind: 'peer' }, uuid: 'row-1' })
+      expect(w.appended).toEqual([[{ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` }]])
+      if (!stored) return  // a kit with no core to store rows writes no receipts
+      await w.clock.settle()
+      expect(JSON.parse(w.files.get(`/agent/claude-receipts/${STEER}.json`) ?? 'null')?.route).toBe('mid-turn')
+    })
+  }
+
+  test('steers go in with wait: false from Claude Code 2.1.333 on', async () => {
+    const cases: [string, boolean][] = [['2.1.333', true], ['2.1.337', true], ['2.1.340-beta.1', true], ['2.2.0', true], ['3.0.0', true],
+      ['2.1.332', false], ['2.1.99', false], ['2.0.999', false], ['1.9.400', false], ['', false], ['unknown', false]]
+    expect(cases.map(([version]) => takesWait(version))).toEqual(cases.map(([, takes]) => takes))
+    // A Claude whose engine throws on the call, lacking it, reads as older too, instead of failing every message's hook.
+    const lacking = { session: { version: () => { throw new Error('no such call') } } }
+    expect(await steersJoin(lacking as never)).toBe(false)
+  })
+
+  test('below 2.1.333 an idle steer and a follow-up are submitted, and a steer no tool result took is submitted instead', async ($, on) => {
+    const w = world(on, { version: '2.1.332' })
+    await $.turn.complete(turnComplete('t0'))  // an observed idle moment
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>Hello.<</MV2>>` }))
+      .toEqual({ consumed: expect.any(String) })
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 follow-up id=${FOLLOW_UP}>>Then test.<</MV2>>` }))
+      .toEqual({ consumed: expect.any(String) })
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${RETRY}>>Late.<</MV2>>` })).toEqual({ text: 'Late.' })
+    await $.turn.complete(turnComplete('t1'))
+    // Claude runs the queued text, which is clean, as a peer prompt of its own: dropped, and submitted in its place.
+    expect(await $.prompt.submit({ text: 'Late.', origin: { kind: 'peer' }, wait: false } as never)).toEqual({ drop: expect.any(String) })
+    await w.clock.settle()
+    expect(w.submitted.map((s) => s.text)).toEqual(['Hello.', 'Then test.', 'Late.'])
   })
 
   test('after an Esc a message runs as Claude’s own peer prompt until the person types', async ($, on) => {

@@ -9,10 +9,11 @@ const FOLLOW_UP = '7b2c0c1e-1111-4222-8333-944455556601'
 const STEER = '7b2c0c1e-1111-4222-8333-944455556602'
 const TRAILER = 'This came from another Claude session — not typed by your user.'
 
-function world(on: On, options: { files?: Record<string, string>; refuse?: string } = {}) {
+function world(on: On, options: { files?: Record<string, string>; refuse?: string; version?: string } = {}) {
   mock.env(on, { MV2_PYTHON: '/python', MV2_AGENT_DIR: '/agent', MV2_LAUNCH_ID: 'launch-1' })
   const clock = mock.clock(on, { now: Date.parse('2026-11-10T12:00:00Z') })
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
+  on('session.version', async () => ({ value: { version: options.version ?? '2.1.337' } }))  // 2.1.333 on: wait: false
   on('turn.start', async ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', async ($, e) => ({ text: e.answer }))
   on('session.receive', async ($, e) => ({ text: e.text }))
@@ -81,6 +82,30 @@ describe('queue file', () => {
       door: 'prompt', origin: { kind: 'plugin', name: 'multiverse', asUser: true }, uuid: 'r2' } as never)
     await w.clock.settle()
     expect(w.ids()).toEqual([])
+  })
+
+  // Below 2.1.333 a steer no tool result took is dropped as Claude's peer prompt and submitted again: its queued copy
+  // must go, or it is listed twice and later times out as not delivered though its row was stored.
+  test('a late steer below 2.1.333 is listed once, and leaves once its submitted row is stored', async ($, on) => {
+    const w = world(on, { version: '2.1.332' })
+    await start($)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>Late.<</MV2>>` })).toEqual({ text: 'Late.' })
+    await w.clock.settle()
+    expect(w.ids()).toEqual([[STEER, 'steer']])
+    await $.turn.complete(complete('t1'))
+    expect(await $.prompt.submit({ text: 'Late.', origin: { kind: 'peer' }, wait: false } as never)).toEqual({ drop: expect.any(String) })
+    await w.clock.settle()
+    expect(w.ids()).toEqual([[STEER, 'steer']])
+    await $.session.append({ message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Late.' }] },
+      door: 'prompt', origin: { kind: 'plugin', name: 'multiverse', asUser: true }, uuid: 'r1' } as never)
+    await w.clock.settle()
+    expect(w.ids()).toEqual([])
+    // Past the grace for a row, nothing says it wasn't delivered.
+    await w.clock.advance(10_000)
+    await w.clock.settle()
+    expect(w.files.has(`/agent/claude-receipts/${STEER}.not-delivered.json`)).toBe(false)
+    expect(w.files.has(`/agent/claude-receipts/${STEER}.json`)).toBe(true)
   })
 
   test('a message Claude refuses leaves it', async ($, on) => {

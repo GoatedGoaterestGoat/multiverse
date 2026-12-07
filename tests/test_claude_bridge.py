@@ -152,21 +152,23 @@ class ClaudeBridgeTest(BaseTest):
                     self.assertIsNone(old.control_endpoint)
                     self.assertNotIn('CLAUDE_CODE_ENABLE_FUNCTION_HOOKS', old.environment)
                     self.assertEqual((old.native_mode['policy'], old.native_mode['mode']), ('auto', 'plain'))
-                    self.assertIn('Claude Code 2.1.270 is older than 2.1.333', old.native_mode['fallback_reason'])
-            # The floor the user chose: the first Claude whose plugins can submit with wait: false, as the mod's steers do.
-            for version, mode in (((2, 1, 332), 'plain'), ((2, 1, 333), 'bridge')):
+                    self.assertIn('Claude Code 2.1.270 is older than 2.1.280', old.native_mode['fallback_reason'])
+            # The floor: the oldest Claude the mod was built on. Claude's stable channel (2.1.332 as of #56) connects:
+            # the mod picks a steer's route by version, so it needs no newer one (Shao's review of #56).
+            for version, mode in (((2, 1, 279), 'plain'), ((2, 1, 280), 'bridge'), ((2, 1, 332), 'bridge'), ((2, 1, 333), 'bridge')):
                 with self.subTest(version=version):
                     found, _ = self.launch(None, version)
                     self.assertEqual(found.native_mode['mode'], mode)
                     self.assertEqual(found.native_mode['fallback_reason'] and found.native_mode['fallback_reason'].startswith(
-                        'Claude Code 2.1.332 is older than 2.1.333'), mode == 'plain' or None)
+                        'Claude Code 2.1.279 is older than 2.1.280'), mode == 'plain' or None)
+            self.assertEqual(self.launch(True, (2, 1, 332))[0].native_mode['mode'], 'bridge')
             # A version that cannot be read is no reason to give up the bridge: the launch shows whether the mod loads.
             unknown, _ = self.launch(None, None)
             self.assertEqual(unknown.native_mode['mode'], 'bridge')
         with self.subTest('true requires the bridge and false never loads it'):
             required, _ = self.launch(True, (2, 1, 334))
             self.assertEqual(required.native_mode, {'policy': 'required', 'mode': 'bridge', 'fallback_reason': None})
-            with self.assertRaisesRegex(ValueError, 'older than 2.1.333'):
+            with self.assertRaisesRegex(ValueError, 'older than 2.1.280'):
                 self.launch(True, (2, 1, 270))
             for version in ((2, 1, 334), (2, 1, 270)):
                 plain, probe = self.launch(False, version)
@@ -188,7 +190,7 @@ class ClaudeBridgeTest(BaseTest):
             offered = adapter.capabilities(session)
             self.assertEqual((offered['send_steer'].state, offered['get_delivery'].state, offered['ask'].state),
                              ('supported', 'supported', 'supported'))
-            reason = 'Claude Code 2.1.270 is older than 2.1.333, which the multiverse mod needs'
+            reason = 'Claude Code 2.1.270 is older than 2.1.280, which the multiverse mod needs'
             fell_back = SessionHandle('agent', 'claude', str(self.work),
                                       native_mode={'policy': 'auto', 'mode': 'plain', 'fallback_reason': reason},
                                       **{**running, 'endpoint': None, 'bridge': None})
@@ -261,13 +263,13 @@ class ClaudeBridgeTest(BaseTest):
             self.assertEqual(new['send_steer']['state'], 'supported')
             unreadable, _ = self.harness(None, version=None, probe=True)
             self.assertEqual(unreadable['send_steer']['state'], 'supported')  # as launches treat it
-            old, _ = self.harness(None, version=(2, 1, 332), probe=True)
-            refused, _ = self.harness(True, version=(2, 1, 332), probe=True)
+            old, _ = self.harness(None, version=(2, 1, 279), probe=True)
+            refused, _ = self.harness(True, version=(2, 1, 279), probe=True)
             for found, how in ((old, 'launch without the bridge'), (refused, 'refuse to start')):
                 for name in ('send_steer', 'send_follow_up', 'ask'):
                     self.assertEqual(found[name]['state'], 'unavailable')
                     self.assertIn(how, found[name]['reason'])
-                    self.assertIn('2.1.332 is older than 2.1.333', found[name]['reason'])
+                    self.assertIn('2.1.279 is older than 2.1.280', found[name]['reason'])
         with self.subTest("capabilities --harness with no launch: usage from Claude's transcript (CLAUDE-9)"):
             for setting in (None, True, False):
                 for probe in (False, True):
@@ -275,7 +277,7 @@ class ClaudeBridgeTest(BaseTest):
                         found, _ = self.harness(setting, probe=probe)
                         self.assertEqual((found['get_usage']['state'], found['get_usage']['mechanism']),
                                          ('supported', 'claude-transcript'))
-            old, _ = self.harness(None, version=(2, 1, 332), probe=True)  # plain, but its transcript still counts
+            old, _ = self.harness(None, version=(2, 1, 279), probe=True)  # plain, but its transcript still counts
             self.assertEqual(old['get_usage']['state'], 'supported')
 
     def test_steer_writes_one_tagged_frame_for_the_exact_session(self):
@@ -469,7 +471,7 @@ class ClaudeBridgeTest(BaseTest):
         plain = replace(live, native_mode={'policy': 'plain', 'mode': 'plain', 'fallback_reason': None}, endpoint=None,
                         bridge=None)
         fell_back = replace(plain, native_mode={'policy': 'auto', 'mode': 'plain', 'fallback_reason':
-                                                'Claude Code 2.1.270 is older than 2.1.333, which the multiverse mod needs'})
+                                                'Claude Code 2.1.270 is older than 2.1.280, which the multiverse mod needs'})
         for case, harness, session, code in (
                 ('the harness setting is off', self.bridge(False), plain, 'unsupported'),
                 ('an auto launch fell back for its Claude version', adapter, fell_back, 'unchecked'),
@@ -514,9 +516,9 @@ class ClaudeBridgeTest(BaseTest):
         with self.subTest('off on every resume of a Claude that knows the flag'):
             # With Claude's snapshot on, a resumed conversation keeps the system prompt of its first request.
             for setting in (None, True, False):
-                for version in ((2, 1, 334), (2, 1, 333), None):
+                for version in ((2, 1, 334), (2, 1, 280), None):
                     with self.subTest(setting=setting, version=version):
-                        if setting is True and version is not None and version < (2, 1, 333):
+                        if setting is True and version is not None and version < (2, 1, 280):
                             continue
                         resumed, probe = self.launch(setting, version, 'resume')
                         argv = list(resumed.argv)

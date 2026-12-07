@@ -61,7 +61,7 @@ it reaches the conversation, so one still queued when the process dies is gone. 
 that launch has exited and a later one on the same session has come up idle, core asks
 `accepted_message_evidence(session, message_id, text, since, home)`: delivered when the
 transcript holds a peer row carrying the message ID (a message sent after an interruption,
-or a mid-turn steer before Claude Code 2.1.333) or a copy of the text from the accept time on
+or a mid-turn steer on Claude Code older than 2.1.333) or a copy of the text from the accept time on
 (a steer's `queued_command` row, a follow-up's or an idle steer's user row), lost only
 when every transcript that could hold it was read whole without either, else unknown.
 For an older record that kept only the body, a body match stays unknown. It never confirms
@@ -1707,7 +1707,7 @@ or `true` the bridge, checked against the installed version only with `--probe`,
 since reading it runs `claude`.
 
 Claude bridge mode steers through the session's own peer inbox. `inbox_bridge` unset is auto: the bridge is used unless the installed
-Claude Code is older than 2.1.333 (the first whose plugins can put a prompt into the running turn, as the mod submits every steer; a version that cannot be read does not count), in which case the
+Claude Code is older than 2.1.280 (the oldest the mod was built on; a version that cannot be read does not count), in which case the
 launch is plain and `native_mode.fallback_reason` says why. `true` makes that case an error and `false` never loads the mod. Each launch
 passes `--messaging-socket-path` (the core-assigned private socket),
 `--plugin-dir` for the source-owned `multiverse` mod, `--settings` with
@@ -1952,10 +1952,15 @@ framed text sits between `<<MV2 steer id=UUID>>` (or `follow-up`) and `<</MV2>>`
 the mode, which the mod honors, and the message ID for its receipt. The mod acts
 only on tagged text and shows the model the text alone:
 
-- Every message is taken in `session.receive` and submitted as its clean text,
-  as the person's own words: `$.prompt.submit({ text, asUser: true })`. Claude
-  keeps a prompt's text as given, in its queue line, the stored row and the screen,
-  so a tag left in it would show for good.
+- On Claude Code 2.1.333 and newer, every message is taken in `session.receive`
+  and submitted as its clean text, as the person's own words:
+  `$.prompt.submit({ text, asUser: true })`. Claude keeps a prompt's text as given,
+  in its queue line, the stored row and the screen, so a tag left in it would show
+  for good. The mod reads the version with `$.session.version()` once a load, so a
+  mod that hot-reloads into a running agent picks its route the same way. Every
+  tagged message, a command or a question too, waits for that one read before it
+  enters the mod's lane, so their order holds; a call that fails or throws counts
+  as an older Claude.
 - A steer goes in with `wait: false` (Claude Code 2.1.333 and newer): it enters the
   running turn after the tool calls under way, stored as a `queued_command`
   attachment with the plugin's origin, in Claude's own wrapper ("The user sent a
@@ -1963,6 +1968,14 @@ only on tagged text and shows the model the text alone:
   comes as the turn ends, or while idle, as a turn of its own.
 - A follow-up goes in without it: a turn of its own once the current turn has
   ended. The terminal shows these as ordinary prompts; the transcript names the plugin.
+- An older Claude (2.1.280 to 2.1.332, or a version the mod can't read) takes no
+  `wait: false` and queues a plugin's prompt behind the whole turn. There a follow-up
+  and an idle steer are submitted the same way, and a steer to a busy agent is queued
+  at `next` as its clean text: it merges at the next tool result as a queued command,
+  and `session.append` hands the model that row without Claude's peer wrapper. One
+  that no tool result took would start its own turn as a wrapped peer prompt, so
+  `prompt.submit` drops it and submits it. This path goes once Claude's stable
+  channel reaches 2.1.333.
 - After an interruption (a main-loop turn that ended aborted, such as Esc),
   Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
   input since") until the person types, but not a peer prompt. Until the person's
@@ -2037,7 +2050,7 @@ requested ID in the shape the mod writes. It reads receipts (and `ask` answers) 
 the file and with a size bound: core holds the agent's launch and delivery locks
 while it reads, so a FIFO at a receipt's name, or anything too large to be one,
 reads as unknown at once. Claude also stamps a peer row (the peer prompt a
-message runs as after an interruption, or an older mod's mid-turn steer) with
+message runs as after an interruption, or a mid-turn steer on Claude Code older than 2.1.333) with
 the attempt's ID, so delivery evidence matches it exactly.
 
 `mv2 ask` sends the question tagged `<<MV2 ask id=UUID>>` over the same inbox.

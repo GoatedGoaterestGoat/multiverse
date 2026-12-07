@@ -182,7 +182,7 @@ def moment(text):
 
 # The oldest Claude Code the mod runs on: the first whose plugins can put a prompt into the running turn
 # ($.prompt.submit with `wait: false`), as the mod submits every steer.
-MIN_BRIDGE_VERSION = (2, 1, 333)
+MIN_BRIDGE_VERSION = (2, 1, 280)
 # Resume passes `--system-prompt-snapshot off`, which Claude Code has had since this version. With the
 # snapshot on (its default) a resumed conversation keeps the system prompt recorded at its first request,
 # so a bootstrap changed since then (a plugin's line added or removed, a template update) never applies.

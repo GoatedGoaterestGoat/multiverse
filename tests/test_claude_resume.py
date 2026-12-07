@@ -25,11 +25,16 @@ class ClaudeResumeTest(BaseTest):
         super().setUp()
         self.storage = self.work / 'claude-config'
         self.environment = {'CLAUDE_CONFIG_DIR': str(self.storage)}
+        # Claude's stable channel as of #56, not this machine's claude: with the bridge required, an older floor refused
+        # this launch wherever the installed claude was 2.1.332 or older (Shao's review of #56).
+        self.claude = self.work / 'claude-2.1.332'
+        self.claude.write_text(f'#!{sys.executable}\nprint("2.1.332 (Claude Code)")\n')
+        self.claude.chmod(0o755)
 
     def adapter(self, bridge):
         path = self.root / 'harnesses/claude/harness.json'
         config = read(path)
-        config['settings']['inbox_bridge'] = bridge
+        config['settings'].update(inbox_bridge=bridge, executable=str(self.claude))
         write(path, config)
         return harnesses.load(self.root, 'claude')
 
