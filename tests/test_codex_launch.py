@@ -812,6 +812,7 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
         self.name_reply = {'result': {}}
         self.name_received = asyncio.Event()
         self.release_name = None
+        self.read_reply = None  # a reply to thread/read, which is otherwise left unanswered
         self.native_name = None
         self.errors = []
         self.losses = []
@@ -823,6 +824,9 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
             try:
                 async for payload in connection:
                     value = json.loads(payload) if isinstance(payload, str) else {}
+                    if value.get('method') == 'thread/read' and self.read_reply is not None:
+                        await connection.send(json.dumps({'id': value['id'], **self.read_reply}))
+                        continue
                     if value.get('method') in ('initialize', 'initialized', 'thread/name/set'):
                         self.naming.append(value)
                         if value['method'] == 'initialize':
@@ -954,6 +958,9 @@ class LaunchRelayTest(unittest.IsolatedAsyncioTestCase):
         for mode in ('held', 'refused', 'transport', 'unknown', 'stopping'):
             with self.subTest(mode=mode):
                 await self.fresh()
+                # After a rename, its note checks the live session first; refused at once, as before when the
+                # check waited out its 5 s, so no note is offered.
+                self.read_reply = {'error': {'code': -32601, 'message': 'Method not found'}}
                 write(self.root / 'universe.json', {'schema': 1, 'id': str(uuid4()), 'name': 'test'})
                 manifest = self.root / 'harnesses/codex/harness.json'
                 manifest.parent.mkdir(parents=True)
