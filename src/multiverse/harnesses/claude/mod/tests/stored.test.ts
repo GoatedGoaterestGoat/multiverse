@@ -20,6 +20,7 @@ function world(on: On, env: Record<string, string> = {}, slow = false, heldInfo 
   const python = `/python-${++worlds}`
   mock.env(on, { MV2_PYTHON: python, MV2_AGENT_DIR: '/agent', MV2_LAUNCH_ID: 'launch-1', ...env })
   const clock = mock.clock(on, { now: 0 })
+  on('session.version', async () => ({ value: { version: '2.1.337' } }))  // steers go in with wait: false
   // Claude's own part of session.start and turn.complete; `heldHooks`, when set, holds it (the mod's hook resumes later).
   const heldHooks: { start?: Promise<void>; complete?: Promise<void>; compact?: Promise<void> } = {}
   on('session.start', async ($, e) => { if (heldHooks.start !== undefined) await heldHooks.start; return { cwd: e.cwd } })
@@ -158,9 +159,10 @@ const J1 = 'b2222222-2222-4222-8222-222222222222'
 const FOLLOW = '7a1b2c3d-1111-4222-8333-944455556672'
 const mv2Prompt = ($: Raise, uuid: string, text: string) =>
   row($, uuid, 'prompt', { kind: 'plugin', name: 'multiverse', asUser: true }, { type: 'user', content: [{ type: 'text', text }] })
+// Claude's queued command for the mod's prompt that entered the running turn (`wait: false`).
 const steerRow = ($: Raise, uuid: string, text: string) =>
-  row($, uuid, 'delivery', { kind: 'peer' }, { type: 'attachment', name: 'queued_command', isMeta: true,
-    content: [{ type: 'text', text: `<system-reminder>\nAnother Claude session sent a message while you were working:\n${text}\n</system-reminder>` }] })
+  row($, uuid, 'delivery', { kind: 'plugin', name: 'multiverse', asUser: true }, { type: 'attachment', name: 'queued_command', isMeta: true,
+    content: [{ type: 'text', text: `<system-reminder>\nThe user sent a new message while you were working:\n${text}\n</system-reminder>` }] })
 const ended = (turnId: string, reason: string, isAborted = false) => ({ turnId, answer: '', durationMs: 1, isAborted, reason })
 type W = ReturnType<typeof world>
 const until = async (w: W, done: () => boolean, steps = 40, ms = 100) => {

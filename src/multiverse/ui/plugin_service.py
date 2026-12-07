@@ -150,6 +150,9 @@ class PluginService:
     def set_enabled(self, root, name, on, grant=None):
         return plugins.set_enabled(Path(root), name, on, grant=grant)
 
+    def set_grant(self, root, name, level):
+        return plugins.set_grant(Path(root), name, level)
+
     def not_granted(self, root, name):
         """Why a plugin whose access wasn't granted stays off, in mv2 plugins enable's words, naming what caps it."""
         return str(plugins.not_granted(plugins.entry(Path(root), name), root=Path(root)))

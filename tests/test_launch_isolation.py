@@ -935,7 +935,7 @@ class LaunchIsolationTest(unittest.TestCase):
 
         env = {'IS_SANDBOX': '1', 'NO_COLOR': '1', 'LITERAL': 'a "quoted" $(false) é'}
         values = self.adapter_values()
-        with patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 289)):
+        with patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 334)):
             for provider, bridge in (('claude', False), ('claude', True), ('pi', False), ('codex', False)):
                 adapter = harnesses.BUILTINS[provider].configured(provider, {'inbox_bridge': bridge, 'env': env})
                 handle = SessionHandle(values['agent_id'], provider, values['workspace'],
@@ -1053,7 +1053,7 @@ class LaunchIsolationTest(unittest.TestCase):
         from multiverse.universe import mailbox
         from multiverse.tools import deliver
         executable = self.work / 'claude-version-only'
-        executable.write_text(f'#!{sys.executable}\nprint("2.1.310 (Claude Code)")\n')
+        executable.write_text(f'#!{sys.executable}\nprint("2.1.334 (Claude Code)")\n')
         executable.chmod(0o755)
         manifest = self.root / 'harnesses/claude/harness.json'
         definition = read(manifest)
@@ -1146,7 +1146,7 @@ class LaunchIsolationTest(unittest.TestCase):
                     config = read(manifest)
                     write(scope / "harnesses" / name / "harness.json",
                           {**config, "settings": {**config["settings"], **settings}})
-                    with patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 302)):
+                    with patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 334)):
                         command = harnesses.load(scope, name).spawn(LaunchContext('spawn', values))
                     launch_id, agent_id, universe_id = (str(uuid4()) for _ in range(3))
                     agent = scope / 'state/agents' / agent_id
@@ -1201,7 +1201,7 @@ class LaunchIsolationTest(unittest.TestCase):
             adapter = harnesses.load(self.root, 'claude')
             for mode in ('spawn', 'resume'):
                 with self.subTest(settings=settings, mode=mode), \
-                        patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 302)):
+                        patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 334)):
                     if mode == 'spawn':
                         command = adapter.spawn(LaunchContext('spawn', values))
                     else:

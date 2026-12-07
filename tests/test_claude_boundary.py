@@ -59,7 +59,7 @@ class BoundaryBase:
         self.config = self.work / 'claude-config'
         self.enterContext(patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.config)}))
         # The version probe never runs a real or stand-in binary here.
-        self.enterContext(patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 289)))
+        self.enterContext(patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 334)))
 
     def adapter(self, setting=None):
         path = self.root / 'harnesses/claude/harness.json'

@@ -644,7 +644,7 @@ plugin (1.13).
 
 ### Versioning
 
-- `api.VERSION` is `(1, 23)` today. Adding something raises the minor version.
+- `api.VERSION` is `(1, 25)` today. Adding something raises the minor version.
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,
@@ -701,6 +701,16 @@ plugin (1.13).
   both took part. Settings that aren't plain
   JSON and text that isn't valid are refused too, because a program can't be
   started with them.
+  1.25 makes one, the user's decision of 2026-12-06: `act` carries
+  `prompts.answer`, so `mv.can("prompts.answer")` is true for a manifest with
+  `access` and no `permissions` that asks for `act`. Answering still takes a
+  person's own choice of `act` for the plugin in that universe (`plugins.json`
+  `answering`, bound to the universe's ID as `required` is, so a copied list counts
+  nowhere): a grant made before 1.25, an agent's, or none, never covered
+  approving an agent's commands, so nobody gains it without a person. A second,
+  also the user's (2026-12-06): a waiting prompt's `detail`, like its
+  new `request`, needs `transcripts.read`; before, `agents.read` gave it. Both
+  hold what the agent's tool call says, such as a file's new text.
 - mv2 supports the current major and the one before it for at least one
   release. A plugin on the old major loads with a deprecation note in
   `mv2 plugins`.
@@ -1058,7 +1068,9 @@ class Contribution:          # what it may return
   for a harness, or code that extends `launch`, for the harnesses it names, or
   every one when it names none. From 1.23 `contribute()` refuses a harness the
   manifest doesn't name; a plugin written for an older API may add to any, so it
-  counts for every one. One with no manifest at all counts for every harness. If finding or planning the plugins itself fails, the launch goes on
+  counts for every one. One with no manifest at all counts for every harness. A plugin that adds startup text
+  (bootstrap) counts for every launch, custom harnesses' too, so `check_startup` refuses it in `lifecycle.start`,
+  beside `check_switches`, after waiting for its load in full: the user's decision of 2026-12-06. If finding or planning the plugins itself fails, the launch goes on
   exactly as the adapter made it, with a warning (`error`, and a problem of the
   launch), unless a plugin is already known to be broken or had answered with
   limits that would be lost (`LaunchChecks.protects()`). A plugin that merely does

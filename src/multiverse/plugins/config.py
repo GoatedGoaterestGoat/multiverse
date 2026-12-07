@@ -25,7 +25,7 @@ from .manifest import check_name
 
 FILE = "plugins.json"
 # "keys" chose between plugins' dashboard keys, which are gone; a file that still has it reads as before.
-KNOWN_FIELDS = {"schema", "enabled", "theme", "keys", "events", "access", "access_ceiling", "required"}
+KNOWN_FIELDS = {"schema", "enabled", "theme", "keys", "events", "access", "access_ceiling", "required", "answering"}
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,8 @@ class Config:
     unknown: tuple = ()  # top-level fields a newer mv2 wrote: kept in the file, not used here
     access: dict = field(default_factory=dict)  # plugin name -> the level granted here
     ceiling: str | None = None  # access_ceiling: no plugin here has more
+    answering: frozenset = frozenset()  # plugins whose act a person allowed to answer agents' prompts (1.25)
+    answering_universe: str | None = None  # the ID of the universe that list is for: a copied one counts nowhere else
 
     def is_on(self, name, default="off"):
         if self.problem:
@@ -118,8 +120,15 @@ def parse(data, where=FILE):
     ceiling = data.get("access_ceiling")
     if ceiling is not None and ceiling not in levels.LEVELS:
         raise ValueError(f"{where}: access_ceiling must be observe, spend, act or null")
+    answering = data.get("answering", {"universe": None, "plugins": []})
+    if not isinstance(answering, dict) or not isinstance(answering.get("plugins", []), list) or not isinstance(
+            answering.get("universe"), (str, type(None))):
+        raise ValueError(f'{where}: answering must be {{"universe": ID, "plugins": [names]}}')
+    for name in answering.get("plugins", []):
+        check_name(name, f"answering: {name!r}")
     return Config(enabled=dict(enabled), theme=theme, events=dict(events), exists=True, unknown=unknown,
-                  access=dict(access), ceiling=ceiling)
+                  access=dict(access), ceiling=ceiling, answering=frozenset(answering.get("plugins", [])),
+                  answering_universe=answering.get("universe"))
 
 
 def load(root, *, observed=False):
@@ -146,10 +155,35 @@ def _no_raise(parsed, name, level, held_default):
         raise WouldRaise(f"{name} has {held} access recorded here now")
 
 
-def set_enabled(root, name, value, grant=None, *, no_raise_from=None):
+def identity(root):
+    """The ID in this universe's universe.json, or None when it is gone or can't be read."""
+    try:
+        found = json.loads(_text(Path(root) / "universe.json"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = found.get("id") if isinstance(found, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _answering(data, name, value, root):
+    """Add `name` to the plugins whose act a person allowed to answer prompts in universe `root` (True), take it out
+    (False), or leave the list alone (None). The list names its universe, as "required" does: one copied from another
+    universe (a new subverse's, a template's) counts for nobody here, and is replaced. Where the universe can't be told,
+    nobody is added."""
+    if value is None:
+        return
+    universe, found = identity(root), data.get("answering")
+    names = list(found.get("plugins") or []) if isinstance(found, dict) and found.get("universe") == universe else []
+    names = [item for item in names if item != name] + ([name] if value and universe is not None else [])
+    if names or found is not None:
+        data["answering"] = {"universe": universe, "plugins": sorted(names)}
+
+
+def set_enabled(root, name, value, grant=None, *, no_raise_from=None, answering=None):
     """Turn a plugin on (True) or off (False) here, and record `grant` with it when given, changing nothing
     else in the file. With `no_raise_from` (the plugin's request, its grant where none is recorded), a grant
-    above the one recorded now is refused instead (WouldRaise), in the same locked step."""
+    above the one recorded now is refused instead (WouldRaise), in the same locked step. `answering` records
+    whether a person allowed its act to answer prompts (_answering)."""
     check_name(name)
     if not isinstance(value, bool):
         raise ValueError("A plugin is turned on with true or off with false")
@@ -165,6 +199,7 @@ def set_enabled(root, name, value, grant=None, *, no_raise_from=None):
         data.setdefault("enabled", {})[name] = value
         if grant is not None:
             data.setdefault("access", {})[name] = grant
+        _answering(data, name, answering, root)
         write(path(root), data)
     return load(root)
 
@@ -190,12 +225,16 @@ def forget(root, name, *, keep_grant=False):
             if isinstance(data.get(key), dict) and name in data[key]:
                 del data[key][name]
                 found = True
+        listed = data.get("answering")
+        if isinstance(listed, dict) and name in (listed.get("plugins") or []):
+            listed["plugins"] = [item for item in listed["plugins"] if item != name]
+            found = True
         if found:
             write(path(root), data)
     return found
 
 
-def set_grant(root, name, level, *, no_raise_from=None):
+def set_grant(root, name, level, *, no_raise_from=None, answering=None):
     """Record the access level granted to a plugin here, changing nothing else in the file. With `no_raise_from`
     (the plugin's request, its grant where none is recorded), a level above the grant recorded now is refused
     (WouldRaise), compared and written in one locked step."""
@@ -209,5 +248,6 @@ def set_grant(root, name, level, *, no_raise_from=None):
         if no_raise_from is not None:
             _no_raise(parsed, name, level, no_raise_from)
         data.setdefault("access", {})[name] = level
+        _answering(data, name, answering, root)
         write(path(root), data)
     return load(root)

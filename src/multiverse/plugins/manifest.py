@@ -65,8 +65,8 @@ PERMISSIONS = {
     "harness.agy": "add to Antigravity CLI launches",
 }
 MODEL_PERMISSION = re.compile(r"models\.[a-z][a-z0-9-]*")
-# Needs act, but no level carries it (1.17): approving an agent's commands is more than the act grants made before
-# it allowed, so a plugin lists it, and mv2 plugins enable shows it, before it can.
+# Needs act (1.17). act carries it from 1.25, but a grant made before then never covered approving an agent's
+# commands, so where a manifest doesn't list it, a person allows it once for each universe (plugins.answering).
 ANSWERING = frozenset({"prompts.answer"})
 # The permissions each access level carries, for a manifest with "access" and no "permissions" (1.13).
 # harness.*, process.spawn and network.listen are declarations of what the plugin's own code does: never derived.
@@ -74,7 +74,7 @@ LEVEL_PERMISSIONS = {
     "observe": frozenset({"agents.read", "messages.read", "transcripts.read"}),
     "spend": frozenset({"agents.read", "messages.read", "transcripts.read", "messages.ask"}),
     "act": frozenset({"agents.read", "messages.read", "transcripts.read", "messages.ask", "agents.control",
-                      "messages.send", "universe.write"}),
+                      "messages.send", "universe.write", "prompts.answer"}),
 }
 WHY_CHARACTERS = 300
 DEFAULTS = ("on", "off")

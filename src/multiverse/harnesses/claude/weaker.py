@@ -61,7 +61,7 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
         ((flag, value) for flag, value in given if flag == '--permission-mode'), (None, None))
     granted = (effective.get('permissions') or {}).get('additionalDirectories', ())
     written = private and _written([workspace, *granted, *(value for flag, value in given if flag == '--add-dir')],
-                                   effective, workspace, private)
+                                   effective, workspace, private, home)
     # Strict: Claude also ignores what opens a sandbox in a project's files. A user's own file only forbids leaving it.
     user = Path(home) / 'settings.json'
     said = _leaving(effective)
@@ -117,10 +117,13 @@ def limits(offers, *, effective, definition, where, words, place, home, files, m
     return tuple(found)
 
 
-def _written(folders, effective, workspace, private):
-    """Whether a sandboxed command may write in the private file's folder, which a relative sandbox path starts in."""
+def _written(folders, effective, workspace, private, home=''):
+    """Whether a sandboxed command may write in the private file's folder. Claude's docs start a relative sandbox path
+    at the project's root for a project's settings and at Claude's home for the user's, and don't say for a
+    --settings file, so it counts from each of those and from the file's own folder."""
     paths = [os.path.join(workspace, os.path.expanduser(folder)) for folder in folders]
-    paths += [os.path.join(private, os.path.expanduser(path)) for path in _value(effective, 'sandbox.filesystem.allowWrite') or ()]
+    paths += [os.path.join(place, os.path.expanduser(path)) for path in _value(effective, 'sandbox.filesystem.allowWrite') or ()
+              for place in (private, workspace, home) if place]
     for rule in _value(effective, 'permissions.allow') or ():  # Claude gives its sandbox these too
         if found := re.fullmatch(r'(?:Edit|Write|MultiEdit|NotebookEdit)(?:\((.*)\))?', str(rule), re.DOTALL):
             path = found[1] or '//'  # a bare rule: anywhere

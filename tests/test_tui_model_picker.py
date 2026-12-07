@@ -235,13 +235,16 @@ class ModelPickerTests(PickerCase):
 
 
     async def test_a_failed_start_is_readable_over_the_open_menu(self):
-        """The menu never covers the reason a start failed; a break goes unnoticed because the reason is still in a
-        wide terminal, and only a person with a narrow one can't read it (BUG-DASHBOARD-031)."""
-        reason = " ".join(f"word{number:02d}" for number in range(40))  # about as many rows as a real refusal
-        for field, presses, size, reopen in (("harness", (), (40, 30), "key"), ("model", ("tab",), (40, 30), "key"),
-                                             ("model", ("tab",), (40, 30), "paste"),
-                                             ("model", ("tab",), (120, 36), "click")):
-            with self.subTest(field=field, size=size, reopen=reopen):
+        """The menu never covers the reason a start failed, and a reason too long for the screen opens whole in a
+        dialog; a break goes unnoticed because the reason is still in a wide terminal, and only a person with a narrow
+        one can't read it (BUG-DASHBOARD-031)."""
+        short = " ".join(f"word{number:02d}" for number in range(40))  # about as many rows as a real refusal
+        long = " ".join(f"word{number:03d}" for number in range(160))  # taller than a toast at 40x30, not at 120x36
+        for field, presses, size, reopen, reason in (
+                ("harness", (), (40, 30), "key", short), ("model", ("tab",), (40, 30), "key", short),
+                ("model", ("tab",), (40, 30), "paste", short), ("model", ("tab",), (120, 36), "click", long),
+                ("harness", (), (40, 30), "dialog", long)):
+            with self.subTest(field=field, size=size, reopen=reopen, words=len(reason.split())):
                 self.app = MultiverseApp(self.backend.root, self.backend, refresh_interval=0)
                 async with self.app.run_test(size=size, notifications=True) as pilot:
                     await self.settle(pilot)
@@ -258,12 +261,28 @@ class ModelPickerTests(PickerCase):
                         drawn = [strip.crop(toast.x + 1, toast.right).text for strip in strips]
                         return " ".join(" ".join(drawn).split())
 
-                    with patch.object(self.backend, "spawn", side_effect=OSError(reason)):
+                    def drawn():
+                        return " ".join(" ".join(strip.text for strip in
+                                                 self.app.screen._compositor.render_strips()).split())
+
+                    with patch.object(self.backend, "spawn", side_effect=OSError(reason)), \
+                            patch.object(self.app, "notify", wraps=self.app.notify) as notify:
                         await pilot.press("enter")
-                        await self.until(pilot, lambda: reason in shown(), "the whole reason drawn")
+                        if reopen == "dialog":
+                            await self.until(pilot, lambda: "word000" in drawn(), "the reason's start in a dialog")
+                            await pilot.press("end")
+                            await self.until(pilot, lambda: "word159" in drawn(), "the reason's end, scrolled to")
+                            self.assertEqual(notify.call_count, 0)
+                            await pilot.press("enter")
+                            await self.until(pilot, lambda: len(self.app.screen_stack) == 1, "the dialog closed")
+                            fits = " ".join(["a" * 16] * 23)  # 23 rows in a toast at 40x30: room for a 1-row title only
+                            self.assertTrue(self.app.toast_fits("Spawn agent", fits))
+                            self.assertFalse(self.app.toast_fits("y" * 40, fits))  # its title takes 3 rows
+                        else:
+                            await self.until(pilot, lambda: reason in shown(), "the whole reason drawn")
                     self.assertEqual(self.app.draft.active, field)
                     self.assertEqual(self.menu(), [])
-                    if reopen == "key":
+                    if reopen in ("key", "dialog"):
                         await pilot.press("down")
                     elif reopen == "paste":
                         self.app.query_one("#agents").post_message(events.Paste("opus"))

@@ -38,13 +38,15 @@ Without `--template`, a subverse copies its immediate parent's template and curr
 
 The copy has fresh identity and empty agent state. Agents, inboxes, runtime records, plugin trust and secrets are never copied. Later parent edits do not flow into it. Plugin secrets use a separate store: a subverse without its own value reads its nearest parent's value live, independently of the copied settings.
 
+When an enabled plugin's parent-local copy is absent in the new subverse, creation names it and shows how to review the subverse's plugin list. A same-named parent directory or link is enough to report a copy with an unreadable manifest. The copied switch keeps its setting. The notice also names any omitted plugin that the subverse requires for launches.
+
 The copied install history keeps the parent's template base, so refresh treats inherited edits as local changes. If the parent's install record is missing or damaged, or its template is unavailable, creation refuses. Repair the parent record, or pass `--template NAME` to create a clean copy of that template instead.
 
 To move or remove a subverse, use `mv2 move --subverse` or `mv2 remove --subverse`; see [agents](agents.md#move-and-remove).
 
 ## Templates
 
-mv2 bundles two templates. `base` has the coordination and mv2-help skills, a help command, a review workflow, and Claude, Codex and Pi harness definitions, with default models for Claude (`claude-opus-5-5`) and Codex (`gpt-6.2-sol`); `mv2 init` uses it unless you pass `--template`. While the compaction plugin is on, `base` makes Sonnet 4.6 take over a Claude turn that Sonnet 5.5 refuses to summarize (in `plugin-settings/compaction.json`). `mv2 subverse` copies its parent unless you pass `--template`. `Silicon23` is a team template: leads own the high-level direction of an area and implementers own the details of their features, as its `team` skill describes. It has Claude and Codex harnesses that skip their permission prompts (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`), with the same default models, and that allow only Fable 5.2, Opus, Sonnet and Haiku 5.5, and Sonnet 4.6 for Claude and GPT 6.2 Astra and Sol, GPT 6.1 Terra and GPT 6 Luna for Codex, plus the retained GPT 6 Astra and GPT 6.1 Sol (their `models`; a model's aliases count too). Its dashboard leaves out the Live column and gives the models short names, such as `Opus` or `Sol` (its harnesses' `model_names`). It also sets tree compaction for Claude, in `plugin-settings/compaction.json`: a budget of 150,000 tokens, and the same Sonnet 4.6 fallback as `base`. These apply only while the compaction plugin is on, and everything else there keeps the plugin's defaults, where the budget is 0 and there is no fallback model.
+mv2 bundles two templates. `base` has the coordination and mv2-help skills, a help command, a review workflow, and Claude, Codex and Pi harness definitions, with default models for Claude (`claude-opus-5-5`) and Codex (`gpt-6.2-sol`); `mv2 init` uses it unless you pass `--template`. `mv2 subverse` copies its parent unless you pass `--template`. `Silicon23` is a team template: leads own the high-level direction of an area and implementers own the details of their features, as its `team` skill describes. It has Claude and Codex harnesses that skip their permission prompts (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`), with the same default models, and that allow only Fable 5.2, Opus, Sonnet and Haiku 5.5, and Sonnet 4.6 for Claude and GPT 6.2 Astra and Sol, GPT 6.1 Terra and GPT 6 Luna for Codex, plus the retained GPT 6 Astra and GPT 6.1 Sol (their `models`; a model's aliases count too). Its dashboard leaves out the Live column and gives the models short names, such as `Opus` or `Sol` (its harnesses' `model_names`). It also gives Claude a tree compaction budget of 150,000 tokens, in `plugin-settings/compaction.json`. It applies only while the compaction plugin is on, and everything else keeps the plugin's defaults, where the budget is 0 and Sonnet 4.6 takes over a Claude turn that Sonnet 5.5 refuses to summarize.
 
 `--template` takes a directory path or a name. mv2 looks a name up in `~/.multiverse/templates/NAME` first, then in `src/multiverse/templates/`. A template is a directory with a `universe.json` at its top (name, workspace and description) and the definition files you want: `bootstrap.md`, `skills/`, `harnesses/` and so on. It can't contain symlinks. To make your own, such as the `qa` template above, copy `src/multiverse/templates/base/` to `~/.multiverse/templates/qa` and edit it; [templates](../develop/templates.md) explains the layout. Templates are trusted files, since their harness definitions can run programs.
 
@@ -62,7 +64,7 @@ The [updating](../use/updating.md) page covers `mv2 update` and `mv2 refresh`.
 mv2 doctor
 ```
 
-`doctor` checks the following in each universe and subverse:
+Doctor bases launch advice on the required plugins of the universe it is checking. It checks the following in each universe and subverse:
 
 - Its workspace exists.
 - Its prompts load.

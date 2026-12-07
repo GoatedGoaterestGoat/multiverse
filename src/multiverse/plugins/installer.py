@@ -683,7 +683,9 @@ def _settled(root, summary, grant):
     if levels.rank(level) > levels.rank(wanted["request"]):
         raise InstallError(f"{name} asks for at most {wanted['request']} access, so nothing was installed")
     try:
-        config.set_grant(root, name, level)
+        # A person who picked act allowed it to answer agents' prompts too (1.25); the least, where nobody was asked,
+        # never does.
+        config.set_grant(root, name, level, answering=(grant == "act") if grant else None)
     except (OSError, ValueError) as error:
         raise InstallError(f"{name}'s access couldn't be recorded, so nothing was installed: {error}") from None
     return level

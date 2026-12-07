@@ -284,7 +284,7 @@ class NetworkEdgeRecordsTest(BaseTest):
         store.write(path, {'name': 'reader'})
         with patch.object(agents, 'runtime', return_value={}), \
                 patch.object(native, 'observe', return_value={'live': 'alive'}):
-            self.assert_gaps(path, lambda: _messaging.running_for_delivery_advice(self.directory), True, False)
+            self.assert_gaps(path, lambda: _messaging.delivery_advice_state(self.directory)[0], True, False)
         with patch.object(inbox, 'callback', return_value=(self.root, self.directory, None)), \
                 patch.object(inbox.mailbox, 'inbox', return_value={'messages': [{'text': 'ready'}], 'cursor': 0}):
             self.assert_gaps(path, lambda: inbox.run(self.root, wait=True)['messages'][0]['text'], 'ready', ValueError)

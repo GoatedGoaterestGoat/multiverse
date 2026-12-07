@@ -119,7 +119,7 @@ Each plugin works under an access level you grant it in each universe:
 | --- | --- |
 | `observe` | Reads agents, messages and transcripts, and changes nothing |
 | `spend` | Also uses model tokens, money or time (side questions, one-shot runs), still changing nothing |
-| `act` | Also changes agents, inboxes and files: spawns, sends, stops |
+| `act` | Also changes agents, inboxes and files: spawns, sends, stops, and answers agents' permission prompts and questions |
 
 ```sh
 mv2 plugins enable compaction                  # on a terminal, asks which level to grant
@@ -131,6 +131,7 @@ mv2 plugins grant compaction observe           # changes it later
 - **What it can do here:** `info`, `enable` and the Plugins screen list what its level allows, then what that level holds back, each with the level it needs (`send messages ... (needs act)`). What a plugin's own code does, such as listening on a port, no level holds back. While it is off, they list what it asks to do.
 - **Without a terminal,** `enable` grants the plugin's least level and says how to grant more.
 - **Already turned on:** `plugins.json` may turn a plugin on before it's installed. If no grant is recorded, `install` asks which level it gets, and records the least where nobody can be asked. For one of this checkout's own plugins it always records the least. The output says which level it got. This covers only the universe you install from. If you install a personal plugin that another universe already turns on with no grant, it has only the least access there. For more, run `mv2 -u UNIVERSE plugins grant NAME LEVEL`. A plugin installed before this rule keeps the access it has, through updates too, and so does a folder you put in place by hand.
+- **Answering prompts:** `act` covers answering agents' permission prompts and questions only where you chose `act` for the plugin in that universe, when you turned it on or with `mv2 plugins grant NAME act`. A plugin that had `act` before, granted earlier, by an agent or with no grant recorded, can't answer until you run that, or press `a` on it in the Plugins screen. `mv2 plugins`, `mv2 doctor`, the Plugins screen and `mv2 update` name each one. A lower grant takes it away. It belongs to its universe: a new subverse, or a universe made from a template copied from this one, keeps the grant but not this. A plugin whose manifest lists `prompts.answer` itself needs no such step: `enable` showed it.
 - **No grant recorded** means the plugin has what it asks for, so plugins that were on before levels existed keep working. A new personal install has the least access instead.
 - **Agents can't raise a grant.** From an agent, `enable` grants at most the plugin's least level and `grant` won't raise one; both print the command a person runs. Like permissions, this guards against mistakes, not against an agent that edits `plugins.json`.
 - **Read-only:** `"access_ceiling": "observe"` in `plugins.json` caps every plugin in that universe, and `MV2_EFFECTS=observe` caps every plugin in one command or dashboard.
@@ -284,7 +285,7 @@ A broken plugin loses only its own part of mv2:
 - Its inspector line shows `unavailable`.
 - Its command fails with `mv2: plugin NAME: …`. An error the command gives on purpose (a `ValueError`, `OSError`, `KeyError` or `RuntimeError`) prints `mv2: MESSAGE`, as a built-in command's does.
 
-**If an agent should have the plugin, it doesn't start.** A plugin that is on is expected to be there, so mv2 refuses the launch. The message names each such plugin, what is wrong, and what to do: fix it, or run `mv2 plugins disable NAME`. A message that would have woken the agent is kept. The agents that don't start are those of the harnesses the plugin is for. That covers a plugin that:
+**If an agent should have the plugin, it doesn't start.** A plugin that is on is expected to be there, so mv2 refuses the launch. The message names each such plugin, what is wrong, and what to do: fix it, or run `mv2 plugins disable NAME`. A message that would have woken the agent is kept. The agents that don't start are those of the harnesses the plugin is for, and every agent, custom ones too, when it adds startup text, which every agent gets. That covers a plugin that:
 
 - isn't installed, isn't trusted, or changed since you trusted it
 - fails to load, or is still loading (try again)
@@ -296,7 +297,7 @@ A broken plugin loses only its own part of mv2:
 
 **The agent starts without the plugin** when the plugin isn't for that harness or version, when you turned the live connection off, when a plugin that is on only by default misses the connection or can't be checked against the harness's version, and when a plugin works with the access you gave it but that isn't enough for launches. If finding the plugins fails in some other way, agents start without them, with a warning. With `MV2_PLUGINS=off`, they start without plugins.
 
-`mv2 inspect` and the inspector say which plugins stayed out and why, also a plugin you turned on that adds only to other harnesses. Spawn, resume and a send that wakes the agent also say it, in `notices` with `--json`, for a plugin you turned on that is for another version of the harness (whether or not the connection is off), that misses the connection you turned off, or that you gave too little access, and for one that is on only by default when the harness's version can't be read. With `MV2_PLUGINS=off`, all of them say only that no plugin is in the launch, for Claude, Codex, Pi and Antigravity CLI agents. Plugins add no settings, variables or folders to a custom harness, only status-line items and capabilities, so nothing is said there.
+`mv2 inspect` and the inspector say which plugins stayed out and why, also a plugin you turned on that adds only to other harnesses. Spawn, resume and a send that wakes the agent also say it, in `notices` with `--json`, for a plugin you turned on that is for another version of the harness (whether or not the connection is off), that misses the connection you turned off, or that you gave too little access, and for one that is on only by default when the harness's version can't be read. With `MV2_PLUGINS=off`, all of them say only that no plugin is in the launch. A custom harness gets no settings, variables or folders from plugins, only status-line items and startup text, so there it is said only when a plugin that is on adds one of them.
 
 | Where | What you see |
 | --- | --- |

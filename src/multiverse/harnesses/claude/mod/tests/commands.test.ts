@@ -12,10 +12,11 @@ type Ran = { command: string; args: string }
 function world(on: On, options: { run?: (ran: Ran) => Promise<{ text?: string }>; model?: string; list?: Promise<void>;
   settings?: Record<string, unknown>; rows?: { role: 'user' | 'assistant'; text: string }[];
   rowsHold?: { next?: Promise<void> }; peerHold?: { until?: Promise<void> };
-  seeded?: { files: Record<string, string>; mtimes: Record<string, number>; now: number } } = {}) {
+  seeded?: { files: Record<string, string>; mtimes: Record<string, number>; now: number }; version?: Promise<{ version: string }> } = {}) {
   mock.env(on, { MV2_PYTHON: '/python', MV2_AGENT_DIR: '/agent' })
   const clock = mock.clock(on, { now: options.seeded?.now ?? 0 })
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
+  on('session.version', async () => ({ value: await (options.version ?? Promise.resolve({ version: '2.1.337' })) }))
   on('turn.start', async ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', async ($, e) => ({ text: e.answer }))
   // Claude's queue, as mv2's entries reach it: each command run, each submitted prompt and each peer prompt, in order.
@@ -90,6 +91,22 @@ describe('commands for mv2', () => {
     expect(w.ran).toEqual([{ command: 'compact', args: 'keep the plan' }])
     expect(record(w.files, RUN)).toEqual({ id: RUN, state: 'ran', text: 'ran /compact', prompted: false,
       model: 'claude-haiku-4-5', session_id: '11111111-1111-4111-8111-111111111111', at: expect.any(Number) })
+  })
+
+  // The first message of a load waits for the one version read; a command sent just after a steer must not overtake
+  // it by skipping that wait (reviewer-agy).
+  test('a command sent just after a steer runs after it, while the first version read is in flight', async ($, on) => {
+    let release: (found: { version: string }) => void = () => {}
+    const w = world(on, { version: new Promise((resolve) => { release = resolve }) })
+    await $.session.start({ cwd: '/work' } as never)
+    const steer = $.session.receive({ origin: { kind: 'peer' }, text: '<<MV2 steer id=7a1b2c3d-1111-4222-8333-944455556699>>Rebase.<</MV2>>' })
+    const command = $.session.receive({ origin: { kind: 'peer' }, text: frame('command', RUN, { command: 'compact', args: '' }) })
+    await w.clock.settle()
+    expect(w.queue).toEqual([])  // both wait for the version
+    release({ version: '2.1.337' })
+    await Promise.all([steer, command])
+    await w.clock.settle()
+    expect(w.queue).toEqual(['submit:Rebase.', 'run:compact'])
   })
 
   // Claude's run resolves aliases itself (`quit` runs /exit and ends the session), and a plugin's own command.run hook

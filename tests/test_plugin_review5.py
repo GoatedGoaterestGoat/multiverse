@@ -155,6 +155,22 @@ class HangMarkTest(PluginTestCase):
             self.delay.write_text("0")
             loader.reset()
             self.assertIn("steady", [found.name for found in loader.active(self.root, patient="claude")])
+        with self.subTest("one that adds startup text and hung before is waited for in full before every launch"):
+            texter = self.work / "texter-delay"  # steady's code, adding a startup line instead
+            os.environ["TEXTER_DELAY"] = str(texter)
+            self.write_plugin("texter", {"api": "1.25", "module": "plugin", "extends": ["bootstrap"]},
+                              {"plugin.py": STEADY.replace("STEADY_DELAY", "TEXTER_DELAY").replace(
+                                  'mv.launch.contribute("claude", lambda info: None)', 'mv.bootstrap.line("hi")')})
+            self.enable("texter")
+            texter.write_text("hang")
+            loader.reset()
+            with mock.patch.object(loader, "LOAD_SECONDS", 0.3), self.assertRaises(loader.PluginError):
+                loader.load(self.entry("texter"))
+            loader.reset()
+            texter.write_text("0.6")  # longer than the brief wait
+            harness.check_startup(self.root)  # refuses, still loading, when waited for briefly
+            self.assertEqual(self.entry("texter").state, "loaded")
+            self.enable("texter", False)
         with self.subTest("one that appears once the lock is taken is never waited for there"):
             later = self.work / "later.release"  # its load ends once the test lets it
             self.addCleanup(later.touch)

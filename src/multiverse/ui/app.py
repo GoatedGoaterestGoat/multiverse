@@ -851,7 +851,12 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
             if plugin not in await asyncio.to_thread(self.plugin_service.on_here, root):
                 self.set_status(f"{plugin} is off in {universe_name(root)}: turn it on from the Plugins screen (P)", error=True)
                 return
-            self.push_screen(screen(root=root, backend=self.backend), self.plugin_screen_closed)
+            opened = screen(root=root, backend=self.backend)
+            # The highlighted agent's row, a copy (1.25): None on a group's row or with no agent highlighted. A screen
+            # written before 1.25 that has a row of its own, in its class or set when it was built, keeps it.
+            if getattr(opened, "row", None) is None:
+                opened.row = columns.plugin_row(self.selected) if self.selected else None
+            self.push_screen(opened, self.plugin_screen_closed)
         except Exception as error:
             await asyncio.to_thread(self.plugin_service.record, loaded, f"screen {reference}", error, root)
             self.set_status(f"{plugin}: screen failed: {error_text(error, kind=False)}", error=True)

@@ -24,6 +24,8 @@ Separate several recipients with commas. Each one gets the message and its own r
 
 When a recipient is missing here but exists in a [related universe](agents.md#find-and-refer-to-agents), its error names the universe and suggests `-u PATH` before `send`. Several matches are listed without selecting one; nothing is sent to them until you choose the universe explicitly. If the quick search reaches its limit before finding a match, the error says so and suggests `mv2 -u TOP list --recursive`, with the top related universe's path, to include parents and siblings as well as subverses. If the top cannot be verified, it asks you to run the listing from the related tree’s top universe instead. Select the match explicitly with `mv2 -u PATH send NAME`.
 
+If no match is found, run `mv2 list --recursive` to look in this universe and its subverses. Then select the recipient's universe explicitly.
+
 If the sender's record is unreadable or damaged, the sender line keeps the message's saved name, or `user` if none was saved. An unreadable or damaged sender universe uses its saved path in that line. The message stays readable and deliverable.
 
 ## Choose a delivery
@@ -231,6 +233,8 @@ is reported once with the message text and advice to send a new message delibera
 submitted. A proven loss emits `message.failed` for plugins. The final result
 remains in inbox history. A message aimed outside the agent's recorded session
 lineage is reported once as uncheckable, with its saved delivery evidence unchanged. It is never retried automatically.
+
+If a wake has no startup evidence after its launch is replaced, inspect its original conversation. Use `mv2 deliver NAME --dismiss` to close the warning when you are done checking. Dismissal keeps its history entry.
 On a verified checked Codex bridge, mv2 also records delivery as it happens:
 starting or completing a native user-message item confirms its exact saved
 submission ID. The receipt is durable in mv2, so future checks omit it without

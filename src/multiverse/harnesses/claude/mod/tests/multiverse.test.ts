@@ -10,7 +10,7 @@ import type { On } from 'claude-code'
 import { describe, expect, mock, test } from './kit'
 import { agePhrase } from '../hooks/age'
 import { dialogIn, watch, EVERY_MS, FIRST_MS } from '../hooks/dialog'
-import { register } from '../hooks/index'
+import { register, steersJoin, submission, takesWait } from '../hooks/index'
 
 const STEER = '3f2a0c1e-1111-4222-8333-944455556661'
 const FOLLOW_UP = '3f2a0c1e-1111-4222-8333-944455556662'
@@ -35,7 +35,7 @@ async function append($: { session: { append: (input: never) => Promise<unknown>
 // and that call reaches the next test's hooks. Each world names its own Python, so it counts only its own copy's.
 let worlds = 0
 
-function world(on: On, options: { sessionId?: string; moveExit?: number; file?: () => string | undefined; now?: number; refuse?: string; holdRefusals?: Promise<void>; holdSubmits?: Promise<void>; holdUnsure?: Promise<void>; env?: Record<string, string>; statusThrows?: number } = {}) {
+function world(on: On, options: { sessionId?: string; moveExit?: number; file?: () => string | undefined; now?: number; refuse?: string; holdRefusals?: Promise<void>; holdSubmits?: Promise<void>; holdUnsure?: Promise<void>; env?: Record<string, string>; statusThrows?: number; version?: string | null } = {}) {
   const python = `/python-${++worlds}`
   mock.env(on, { MV2_PYTHON: python, MV2_AGENT_DIR: '/agent', ...options.env })
   const clock = mock.clock(on, { now: options.now ?? 0 })
@@ -44,6 +44,11 @@ function world(on: On, options: { sessionId?: string; moveExit?: number; file?: 
   on('turn.start', async ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', async ($, e) => ({ text: e.answer }))
   on('session.receive', async ($, e) => ({ text: e.text }))
+  // Claude's version, which picks the route a steer takes (2.1.333 on: submitted with wait: false); null: unreadable.
+  on('session.version', async () => {
+    if (options.version === null) throw new Error('unknown version')
+    return { value: { version: options.version ?? '2.1.337' } }
+  })
   // The row the mod hands down to be stored.
   const appended: unknown[] = []
   on('session.append', async ($, e, next) => { appended.push(e.message.content); return next(e) })
@@ -102,6 +107,12 @@ function world(on: On, options: { sessionId?: string; moveExit?: number; file?: 
 
 // The text as the mod hands it to Claude: tagged with its ID (and send time), stripped where the row is stored.
 const handed = (id: string, text: string, sent?: string) => `<<MV2 id=${id}${sent !== undefined ? ` sent=${sent}` : ''}>>${text}<</MV2>>`
+
+// Claude's queued command for a plugin's prompt that entered the running turn (`wait: false`), as 2.1.337 stores it.
+function midTurn(text: string) {
+  return `<system-reminder>\nThe user sent a new message while you were working:\n${text}\n\nThis is how Claude Code surfaces messages the user sends mid-turn.\n</system-reminder>`
+}
+const MULTIVERSE = { kind: 'plugin', name: 'multiverse', asUser: true } as const
 
 function wrapped(text: string, midTurn = true) {
   const header = midTurn ? 'Another Claude session sent a message while you were working:' : 'Another Claude session sent a message:'
@@ -390,24 +401,24 @@ describe('status', () => {
 })
 
 describe('delivery', () => {
-  test('a mid-turn steer shows without tags and is stored without Claude’s wrapper', async ($, on) => {
-    // Claude stores and draws queued text exactly as the mod hands it over, for good, so the steer goes clean: a
-    // tag left in it showed in the terminal and reached GOAT's reading of the transcript.
+  test('a mid-turn steer goes into the running turn clean, and its row is credited', async ($, on) => {
+    // Claude stores and draws a prompt's text exactly as the mod hands it over, for good, so the steer goes clean: a
+    // tag left in it showed in the terminal and reached GOAT's reading of the transcript. With `wait: false` it enters
+    // the running turn after the tool calls under way, stored as Claude's queued command, in Claude's own wrapper.
     const w = world(on)
     await $.turn.start({ text: 'work', turnId: 't1' })
     const text = 'Message from lead:\nRebase first.'
-    const received = await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>${text}<</MV2>>` })
-    expect(received).toEqual({ text })
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>${text}<</MV2>>` }))
+      .toEqual({ consumed: expect.any(String) })
+    await w.clock.settle()
+    expect(w.submitted).toEqual([{ text, asUser: true }])
     const stored = await append($, {
-      message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
-                 content: [{ type: 'text', text: wrapped(text) }] },
-      door: 'delivery', origin: { kind: 'peer' }, uuid: 'row-1' })
-    expect(w.appended).toEqual([[{ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` }]])
-    expect(w.submitted).toEqual([])
+      message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true, content: [{ type: 'text', text: midTurn(text) }] },
+      door: 'delivery', origin: MULTIVERSE, uuid: 'row-1' })
+    expect(w.appended).toEqual([[{ type: 'text', text: midTurn(text) }]])
     if (stored) {
-      // Stored, so the mod writes its receipt for this message.
       await w.clock.settle()
-      expect([...w.files.keys()].filter((path) => path.includes('claude-receipts'))).toEqual([`/agent/claude-receipts/${STEER}.json`])
+      expect(JSON.parse(w.files.get(`/agent/claude-receipts/${STEER}.json`) ?? 'null')?.route).toBe('prompt')
     }
   })
 
@@ -424,6 +435,11 @@ describe('delivery', () => {
     // Submitted clean: Claude shows a submitted prompt's text in its queue line until it runs (CLAUDE-16), so a tag
     // in it would show there. Their rows are stored as bare text, with no wrapper, and credited by that text.
     expect(w.submitted).toEqual([{ text: 'Hello.', asUser: true }, { text: 'Then test.', asUser: true }])
+    // A steer goes in with `wait: false`, into the running turn; a follow-up without, so it never enters one.
+    expect([submission({ text: 'Hello.', mode: 'steer' }, true), submission({ text: 'Then test.', mode: 'follow-up' }, true)])
+      .toEqual([{ text: 'Hello.', asUser: true, wait: false }, { text: 'Then test.', asUser: true }])
+    // Below 2.1.333 no message is submitted with it: an older Claude takes no wait: false.
+    expect(submission({ text: 'Hello.', mode: 'steer' }, false)).toEqual({ text: 'Hello.', asUser: true })
     const stored = await append($, {
       message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Hello.' }] },
       door: 'prompt', origin: { kind: 'plugin', name: 'multiverse', asUser: true }, uuid: 'row-2' })
@@ -434,44 +450,39 @@ describe('delivery', () => {
     }
   })
 
-  // Identical texts can't be told apart once stored. Every message goes clean, and Claude stores its queue and its
-  // submitted prompts in order, so identical ones are credited oldest first; neither is left "accepted, no
-  // confirmation" while the agent is live (CLAUDE-14), and a queued steer and a submitted prompt never take each
-  // other's row.
+  // Identical texts can't be told apart once stored. Every message goes clean, and Claude stores them in the order it
+  // takes them (the steers in the running turn, then the follow-ups), so identical ones are credited oldest first;
+  // none is left "accepted, no confirmation" while the agent is live (CLAUDE-14).
   test('identical messages each get their own receipt, oldest first', async ($, on) => {
     const w = world(on)
     const second = (id: string) => id.slice(0, -1) + (id === STEER ? '7' : '8')
     const receipts = () => [...w.files.keys()].filter((path) => path.includes('claude-receipts')).sort()
     const named = (...ids: string[]) => ids.map((id) => `/agent/claude-receipts/${id}.json`).sort()
     await $.turn.start({ text: 'work', turnId: 't1' })
-    const steers: string[] = []
     for (const id of [STEER, second(STEER)]) {
-      const handed = await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${id}>>Same words.<</MV2>>` })
-      steers.push((handed as { text: string }).text)
+      expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${id}>>Same words.<</MV2>>` }))
+        .toEqual({ consumed: expect.any(String) })
     }
     for (const id of [FOLLOW_UP, second(FOLLOW_UP)]) {
       await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 follow-up id=${id}>>Same words.<</MV2>>` })
     }
     await w.clock.settle()
-    expect(steers).toEqual(['Same words.', 'Same words.'])
-    expect(w.submitted.map((submitted) => submitted.text)).toEqual(['Same words.', 'Same words.'])
+    expect(w.submitted.map((submitted) => submitted.text)).toEqual(['Same words.', 'Same words.', 'Same words.', 'Same words.'])
     const steered = () => append($, { message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
-      content: [{ type: 'text', text: wrapped('Same words.') }] }, door: 'delivery', origin: { kind: 'peer' } })
+      content: [{ type: 'text', text: midTurn('Same words.') }] }, door: 'delivery', origin: MULTIVERSE })
     const prompted = () => append($, { message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Same words.' }] },
-      door: 'prompt', origin: { kind: 'plugin', name: 'multiverse', asUser: true } })
+      door: 'prompt', origin: MULTIVERSE })
     // Another plugin's prompt with the same words is not ours.
     const other = await append($, { message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Same words.' }] },
       door: 'prompt', origin: { kind: 'plugin', name: 'other', asUser: true } })
     if (!other) return  // a kit with no core to store rows writes no receipts
     await w.clock.settle()
     expect(receipts()).toEqual([])
+    await steered()
+    await w.clock.settle()
+    expect(receipts()).toEqual(named(STEER))
+    await steered()
     await prompted()
-    await w.clock.settle()
-    expect(receipts()).toEqual(named(FOLLOW_UP))  // a prompt row is a submitted message's, never a queued steer's
-    await steered()
-    await w.clock.settle()
-    expect(receipts()).toEqual(named(FOLLOW_UP, STEER))
-    await steered()
     await prompted()
     await w.clock.settle()
     expect(receipts()).toEqual(named(STEER, second(STEER), FOLLOW_UP, second(FOLLOW_UP)))
@@ -479,7 +490,7 @@ describe('delivery', () => {
   })
 
   test('a stored steer is the waiting one whose whole text it holds, the longest first', async ($, on) => {
-    // Queued steers are told by their text alone; a short one inside a longer one must not take its row, or the
+    // Steers are told by their text alone; a short one inside a longer one must not take its row, or the
     // longer one is left unconfirmed and the shorter one confirmed before Claude stored it.
     const w = world(on)
     const receipts = () => [...w.files.keys()].filter((path) => path.includes('claude-receipts')).sort()
@@ -488,7 +499,7 @@ describe('delivery', () => {
     await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>Rebase.<</MV2>>` })
     await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${longer}>>Rebase. Then test.<</MV2>>` })
     const steered = (text: string) => append($, { message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
-      content: [{ type: 'text', text: wrapped(text) }] }, door: 'delivery', origin: { kind: 'peer' } })
+      content: [{ type: 'text', text: midTurn(text) }] }, door: 'delivery', origin: MULTIVERSE })
     if (!(await steered('Rebase. Then test.'))) return  // a kit with no core to store rows writes no receipts
     await w.clock.settle()
     expect(receipts()).toEqual([`/agent/claude-receipts/${longer}.json`])
@@ -509,10 +520,10 @@ describe('delivery', () => {
     const steer = 'Message from lead:\nRebase first.'
     await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER} sent=${at(25 * MIN)}>>${steer}<</MV2>>` })
     await append($, {
-      message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
-                 content: [{ type: 'text', text: wrapped(handed(STEER, steer, at(25 * MIN))) }] },
-      door: 'delivery', origin: { kind: 'peer' }, uuid: 'row-1' })
-    expect(w.appended.at(-1)).toEqual([{ type: 'text', text: '<system-reminder>\nMessage from lead (sent 25 min ago):\nRebase first.\n</system-reminder>' }])
+      message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true, content: [{ type: 'text', text: midTurn(steer) }] },
+      door: 'delivery', origin: MULTIVERSE, uuid: 'row-1' })
+    // Inside Claude's own wrapper, on the message's sender line.
+    expect(w.appended.at(-1)).toEqual([{ type: 'text', text: midTurn('Message from lead (sent 25 min ago):\nRebase first.') }])
     // Follow-ups typed in as the person's words: the age counts from sending to the moment the row is stored.
     const rows: [string, number, number, string, string][] = [
       ['ten minutes is not late', 10 * MIN, 0, 'Message from lead:', 'Message from lead:'],
@@ -556,16 +567,62 @@ describe('delivery', () => {
     expect(agePhrase('2026-10-23T10:00:00+00:00', now)).toBe('sent 2 hours ago')
   })
 
-  test('a steer no tool result took is dropped as a peer prompt and submitted instead', async ($, on) => {
+  test('a steer is submitted once, whenever in the turn it comes, and a peer prompt is Claude’s own', async ($, on) => {
+    // Claude places a prompt sent with `wait: false` itself: into the running turn, or as a turn of its own if that
+    // one has ended. The mod no longer drops a peer prompt to submit it again.
     const w = world(on)
     await $.turn.start({ text: 'work', turnId: 't1' })
     await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>Late.<</MV2>>` })
     await $.turn.complete(turnComplete('t1'))
-    // Claude runs the queued text, which is clean, as a peer prompt of its own.
-    const own = await $.prompt.submit({ text: 'Late.', origin: { kind: 'peer' }, wait: false } as never)
-    expect(own).toEqual({ drop: expect.any(String) })
     await w.clock.settle()
     expect(w.submitted).toEqual([{ text: 'Late.', asUser: true }])
+    expect(await $.prompt.submit({ text: 'Late.', origin: { kind: 'peer' }, wait: false } as never)).toEqual({ text: 'Late.', origin: { kind: 'peer' } })
+  })
+
+  // Claude Code below 2.1.333 forwards only text and asUser and queues a plugin's prompt at `later`: a steer submitted
+  // there waits for the whole turn, behind queued follow-ups (Shao's review of #56). Running agents hot-reload the mod,
+  // so it reads the version itself, at the first message: no session.start here, as after a reload.
+  for (const version of ['2.1.332', null] as const) {  // null: a version that can't be read takes the old route, which works everywhere
+    test(`below 2.1.333 (${version ?? 'unreadable'}) a mid-turn steer goes through Claude’s queue clean and is stored without Claude’s wrapper`, async ($, on) => {
+      const w = world(on, { version })
+      await $.turn.start({ text: 'work', turnId: 't1' })
+      const text = 'Message from lead:\nRebase first.'
+      expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>${text}<</MV2>>` })).toEqual({ text })
+      await w.clock.settle()
+      expect(w.submitted).toEqual([])
+      const stored = await append($, {
+        message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true, content: [{ type: 'text', text: wrapped(text) }] },
+        door: 'delivery', origin: { kind: 'peer' }, uuid: 'row-1' })
+      expect(w.appended).toEqual([[{ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` }]])
+      if (!stored) return  // a kit with no core to store rows writes no receipts
+      await w.clock.settle()
+      expect(JSON.parse(w.files.get(`/agent/claude-receipts/${STEER}.json`) ?? 'null')?.route).toBe('mid-turn')
+    })
+  }
+
+  test('steers go in with wait: false from Claude Code 2.1.333 on', async () => {
+    const cases: [string, boolean][] = [['2.1.333', true], ['2.1.337', true], ['2.1.340-beta.1', true], ['2.2.0', true], ['3.0.0', true],
+      ['2.1.332', false], ['2.1.99', false], ['2.0.999', false], ['1.9.400', false], ['', false], ['unknown', false]]
+    expect(cases.map(([version]) => takesWait(version))).toEqual(cases.map(([, takes]) => takes))
+    // A Claude whose engine throws on the call, lacking it, reads as older too, instead of failing every message's hook.
+    const lacking = { session: { version: () => { throw new Error('no such call') } } }
+    expect(await steersJoin(lacking as never)).toBe(false)
+  })
+
+  test('below 2.1.333 an idle steer and a follow-up are submitted, and a steer no tool result took is submitted instead', async ($, on) => {
+    const w = world(on, { version: '2.1.332' })
+    await $.turn.complete(turnComplete('t0'))  // an observed idle moment
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>Hello.<</MV2>>` }))
+      .toEqual({ consumed: expect.any(String) })
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 follow-up id=${FOLLOW_UP}>>Then test.<</MV2>>` }))
+      .toEqual({ consumed: expect.any(String) })
+    expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${RETRY}>>Late.<</MV2>>` })).toEqual({ text: 'Late.' })
+    await $.turn.complete(turnComplete('t1'))
+    // Claude runs the queued text, which is clean, as a peer prompt of its own: dropped, and submitted in its place.
+    expect(await $.prompt.submit({ text: 'Late.', origin: { kind: 'peer' }, wait: false } as never)).toEqual({ drop: expect.any(String) })
+    await w.clock.settle()
+    expect(w.submitted.map((s) => s.text)).toEqual(['Hello.', 'Then test.', 'Late.'])
   })
 
   test('after an Esc a message runs as Claude’s own peer prompt until the person types', async ($, on) => {
@@ -689,31 +746,23 @@ describe('delivery', () => {
   })
 
   test('an old tagged peer row does not confirm a new clean steer after reload', async ($, on) => {
-    // An older mod queued STEER inside its tag; a reload forgot it, and this instance queued RETRY, a separate message
+    // An older mod queued STEER inside its tag; a reload forgot it, and this instance submitted RETRY, a separate message
     // with the same text, clean. STEER's row names STEER by its outer tag, so it must not confirm RETRY (lifecycle's
-    // review of the clean queued route); RETRY stays waiting for its own row.
+    // review of the clean queued route); RETRY is confirmed by its own row.
     const w = world(on)
     const body = 'Message from lead:\nSame text.'
     await $.turn.start({ text: 'work', turnId: 't1' })
     await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${RETRY}>>${body}<</MV2>>` })
     const stored = await append($, { message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
       content: [{ type: 'text', text: wrapped(handed(STEER, body)) }] }, door: 'delivery', origin: { kind: 'peer' } })
-    if (stored) {
-      await w.clock.settle()
-      expect(w.files.has(`/agent/claude-receipts/${STEER}.json`)).toBe(true)
-      expect(w.files.has(`/agent/claude-receipts/${RETRY}.json`)).toBe(false)
-    }
-    // The same on the own-turn route: the old message's peer prompt is the old message, and RETRY still waits.
-    const older = STEER.slice(0, -1) + '0'
-    await $.turn.complete(turnComplete('t1'))
-    expect(await $.prompt.submit({ text: handed(older, body), origin: { kind: 'peer' }, wait: false } as never))
-      .toEqual({ drop: expect.any(String) })
+    if (!stored) return
     await w.clock.settle()
-    expect(w.submitted.at(-1)).toEqual({ text: body, asUser: true })  // submitted clean, as every prompt is
-    expect(await $.prompt.submit({ text: body, origin: { kind: 'peer' }, wait: false } as never)).toEqual({ drop: expect.any(String) })
+    expect(w.files.has(`/agent/claude-receipts/${STEER}.json`)).toBe(true)
+    expect(w.files.has(`/agent/claude-receipts/${RETRY}.json`)).toBe(false)
+    await append($, { message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
+      content: [{ type: 'text', text: midTurn(body) }] }, door: 'delivery', origin: MULTIVERSE })
     await w.clock.settle()
-    expect(w.submitted.length).toBe(2)
-    expect(w.submitted.at(-1)).toEqual({ text: body, asUser: true })
+    expect(w.files.has(`/agent/claude-receipts/${RETRY}.json`)).toBe(true)
   })
 
   test('a tag quoted in a clean message is never taken for an older mod\'s envelope, with nothing waiting', async ($, on) => {
@@ -753,8 +802,8 @@ describe('delivery', () => {
 
   test('a message that itself mentions the tags keeps them: only the outer envelope comes off', async ($, on) => {
     // A body discussing this protocol must survive whole: a literal <</MV2>>, and even a whole valid tag with a real
-    // ID inside it, is the message's own text. A prompt the mod submits travels tagged; a queued steer goes clean, and
-    // its row must still be the steer's, not the inner example's (lifecycle's review of the clean queued route).
+    // ID inside it, is the message's own text. Every message goes clean, and
+    // a steer's row must still be the steer's, not the inner example's (lifecycle's review of the clean queued route).
     const w = world(on)
     const receipts = () => [...w.files.keys()].filter((path) => path.includes('claude-receipts'))
     const body = `Message from lead:\nThe closing marker is \`<</MV2>>\`, as in \`<<MV2 id=${ASK}>>hi<</MV2>>\`.`
@@ -780,29 +829,22 @@ describe('delivery', () => {
     const [head = '', tail = ''] = handed(RETRY, body).split('\nThe')
     await prompted([{ type: 'text', text: head }, { type: 'text', text: `The${tail}` }])
     expect(w.appended.at(-1)).toEqual([{ type: 'text', text: 'Message from lead:' }, { type: 'text', text: `The${body.split('\nThe')[1]}` }])
-    // A mid-turn steer's peer row keeps it too.
+    // A mid-turn steer's row keeps it too.
     await $.turn.start({ text: 'work', turnId: 't1' })
-    const queuedText = (await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>${body}<</MV2>>` }) as { text: string }).text
-    expect(queuedText).toBe(body)
+    await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>${body}<</MV2>>` })
+    await w.clock.settle()
+    expect(w.submitted.at(-1)).toEqual({ text: body, asUser: true })
     await append($, { message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true,
-      content: [{ type: 'text', text: wrapped(queuedText) }] }, door: 'delivery', origin: { kind: 'peer' } })
-    expect(w.appended.at(-1)).toEqual([{ type: 'text', text: `<system-reminder>\n${body}\n</system-reminder>` }])
+      content: [{ type: 'text', text: midTurn(body) }] }, door: 'delivery', origin: MULTIVERSE })
+    expect(w.appended.at(-1)).toEqual([{ type: 'text', text: midTurn(body) }])
     await w.clock.settle()
     expect(receipts()).toContain(`/agent/claude-receipts/${STEER}.json`)
     expect(receipts()).not.toContain(`/agent/claude-receipts/${ASK}.json`)
-    // So does a steer no tool result took, which Claude runs as its own peer prompt: it is submitted whole.
-    const own = STEER.slice(0, -1) + '9'
-    await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${own}>>${body}<</MV2>>` })
-    await $.turn.complete(turnComplete('t1'))
-    expect(await $.prompt.submit({ text: body, origin: { kind: 'peer' }, wait: false } as never)).toEqual({ drop: expect.any(String) })
-    await w.clock.settle()
-    expect(w.submitted.at(-1)).toEqual({ text: body, asUser: true })
   })
 
   test('a row is credited by its own tag alone, even after a reload forgot what was waiting', async ($, on) => {
     // A reload empties what the mod remembers, which is the normal model here. An older mod's tagged row is credited by
-    // its tag; a prompt row is never a queued steer's by its text (RETRY here took the queued route, as nothing has
-    // shown the session idle yet).
+    // its tag, never to a waiting message that has the same text; that message takes its own clean row.
     const w = world(on)
     const receipt = (id: string) => JSON.parse(w.files.get(`/agent/claude-receipts/${id}.json`) ?? 'null')
     const prompted = (text: string) => append($, { message: { type: 'user', role: 'user', content: [{ type: 'text', text }] },
@@ -814,9 +856,6 @@ describe('delivery', () => {
     await w.clock.settle()
     expect([receipt(STEER)?.route, receipt(RETRY)]).toEqual(['prompt', null])
     await prompted('Hello.')
-    await w.clock.settle()
-    expect(receipt(RETRY)).toBe(null)
-    await prompted(handed(RETRY, 'Hello.'))
     await w.clock.settle()
     expect(receipt(RETRY)?.route).toBe('prompt')
   })
@@ -846,9 +885,9 @@ describe('delivery', () => {
     const w = world(on)
     const refusal = (id: string) => JSON.parse(w.files.get(`/agent/claude-receipts/${id}.not-delivered.json`) ?? 'null')
     await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
-    // A steer takes the queued way, right whether a turn is running or not; a follow-up is submitted, to run after.
+    // Both are submitted: Claude puts the steer into a running turn, or starts one, and runs the follow-up after.
     expect(await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${STEER}>>Rebase first.<</MV2>>` }))
-      .toEqual({ text: 'Rebase first.' })
+      .toEqual({ consumed: expect.any(String) })
     await $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 follow-up id=${FOLLOW_UP}>>Then test.<</MV2>>` })
     await w.clock.settle()
     await w.clock.advance(60_000)

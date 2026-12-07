@@ -8,6 +8,7 @@ universe's trash directory, so it can be undone by moving the entry back.
 """
 from contextlib import ExitStack
 import os
+import socket
 
 from . import exact, parent, trash, tree, workspace
 from .agents import directory, runtime, update_runtime, name_matches, record_paths, orphaned, properties_missing
@@ -196,7 +197,15 @@ def remove_agent(root, reference):
               "origin": str(agent_dir), "removed_at": now()}
     write(entry / trash.RECORD, record)
     _event(root, "agent.removed", properties, {"trash": str(entry)})
-    return {**record, "trash": str(entry)}
+    # The private files of its launches (a crash left one): the agent is removed already, so whatever happens here only
+    # adds to what the reply says is left.
+    try:
+        from ..runtime import private_files
+        facts = runtime(entry)
+        left = private_files.remove_launches(entry, agent_dir.name, facts, here=facts.get('host') == socket.gethostname())
+    except Exception as error:
+        left = [f"the private files of its launches, which could not be checked ({type(error).__name__})"]
+    return {**record, "trash": str(entry), **({"left": left} if left else {})}
 
 
 def remove_subverse(path):

@@ -77,7 +77,7 @@ class FailedWakeTest(BaseTest):
         prompt = (self.launch / 'task.md').read_text()
         cases = [('saved', False), ('saved', True), ('replaced', False), ('replaced', True),
                  ('outside lineage', False), ('outside lineage', True),
-                 ('legacy', False), ('legacy', True), ('legacy replaced', None), ('live', None),
+                 ('legacy', False), ('legacy', True), ('legacy replaced', None), ('no snapshot after resume', None), ('live', None),
                  ('wrong request', None), ('missing task', None), ('damaged context', None), ('unfinished', None)]
         for case, consumed in cases:
             with self.subTest(case=case, consumed=consumed):
@@ -103,7 +103,7 @@ class FailedWakeTest(BaseTest):
                         deliver.run(self.root, agent='wake', retry=True)
                 finally:
                     project.chmod(0o700)
-                if case in ('legacy', 'legacy replaced', 'live', 'wrong request', 'missing task'):
+                if case in ('legacy', 'legacy replaced', 'no snapshot after resume', 'live', 'wrong request', 'missing task'):
                     mailbox.update_message(self.directory, self.message['id'], wake_prompt_context=None)
                     # Old launch requests did not retain ambient HOME or CLAUDE_CONFIG_DIR.
                     write(self.launch / 'request.json', {**request, 'env': {
@@ -122,6 +122,8 @@ class FailedWakeTest(BaseTest):
                 elif case == 'live':
                     write(self.directory / 'runtime.json', {**facts, 'state': 'running', 'exit_code': None,
                         'tmux': {'socket': str(self.work / 'absent.sock'), 'session': '$1', 'pane': '%1'}})
+                elif case == 'no snapshot after resume':
+                    write(self.directory / 'runtime.json', {**facts, 'launch_id': uid()})
                 elif case == 'wrong request':
                     write(self.launch / 'request.json', {**request, 'resume_message_id': uid()})
                 elif case == 'missing task':
@@ -141,6 +143,12 @@ class FailedWakeTest(BaseTest):
                 self.assertEqual(tracking['submission_state'], 'unknown' if consumed is None else 'accepted' if consumed else 'failed')
                 self.assertEqual(result['ok'], consumed is True)
                 self.assertIs(tracking['native_receipt']['transcript_confirmed'], consumed)
+                if case == 'no snapshot after resume':
+                    line = next(line for line in lines if 'no startup evidence for the previous launch' in line)
+                    self.assertIn('Inspect its original conversation. Do not resend.', line)
+                    self.assertIn('mv2 deliver wake --dismiss', line)
+                    self.assertNotIn('--check', line)
+                    self.assertNotIn('restore', line)
                 if case == 'outside lineage' and consumed is False:
                     with self.assertRaisesRegex(ValueError, 'outside.*lineage'):
                         lifecycle._wake_prompt(self.root, self.directory,

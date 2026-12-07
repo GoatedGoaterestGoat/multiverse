@@ -184,6 +184,9 @@ class SelfUpdateTest(UpdateTest):
                     self.git(self.checkout, "checkout", "-b", "release", "--track", "origin/main")
                 after = self.advance()
                 (self.checkout / "notes.txt").write_text("keep this\n")
+                # What the new code's step says of plugins whose act doesn't cover answering prompts yet (1.25).
+                answering = [f"granted: a person allows it on the {branch} branch"]
+                self.convert_settings.return_value = {"state": "none", "answering": answering}
                 with patch.dict(os.environ, {"GIT_DIR": str(self.remote), "GIT_WORK_TREE": str(self.author),
                                              "UV_PROJECT": str(self.author),
                                              "UV_PROJECT_ENVIRONMENT": str(self.author / ".venv")}):
@@ -198,7 +201,7 @@ class SelfUpdateTest(UpdateTest):
                 self.assertEqual(log["cwd"], str(self.checkout))
                 self.assertEqual(log["environment"], str(self.checkout / ".venv"))
                 self.assertIsNone(log["project"])
-                self.assertEqual(result["notes"], update.NOTES)
+                self.assertEqual(result["notes"], [*update.NOTES, *answering])
 
     def test_check_never_moves_anything(self):
         """--check fetches and counts but never merges or syncs, also when dirty, without upstream or diverged;
@@ -234,6 +237,23 @@ class SelfUpdateTest(UpdateTest):
                     self.assertEqual((result["commits"], result["available"]), (1, after))
                 if case.startswith("dirty"):
                     self.assertEqual((self.checkout / "version.txt").read_text(), "local edit\n")
+
+    def test_update_merges_the_upstream_commit_it_planned(self):
+        """The count and merge must use the already planned commit even if its tracking ref changes."""
+        tip = self.advance()
+        real_git = update._git
+
+        def repointed(checkout, *args, **options):
+            if args[:1] == ('rev-list',):
+                self.git(self.checkout, 'update-ref', 'refs/remotes/origin/main', self.before)
+            return real_git(checkout, *args, **options)
+
+        with patch.object(update, '_git', side_effect=repointed):
+            result = update.run()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual((result['available'], result['after'], result['commits']), (tip, tip, 1))
+        self.assertEqual(self.git(self.checkout, 'rev-parse', 'HEAD'), tip)
+        self.assertEqual(self.git(self.checkout, 'rev-parse', 'origin/main'), self.before)
 
     def test_every_unsafe_state_refuses_before_anything_moves(self):
         """Dirty, no upstream, fetch failure, ahead, diverged, an untracked collision, detached, a non-checkout and

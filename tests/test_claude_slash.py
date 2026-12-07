@@ -34,7 +34,7 @@ class ClaudeSlashTest(BaseTest):
         self.agent_dir = self.work / 'agent'
         self.agent_dir.mkdir()
         self.enterContext(patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.config)}))
-        self.enterContext(patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 316)))
+        self.enterContext(patch('multiverse.harnesses.claude.claude_version', return_value=(2, 1, 334)))
         path = self.root / 'harnesses/claude/harness.json'
         config = read(path)
         config['settings']['inbox_bridge'] = True

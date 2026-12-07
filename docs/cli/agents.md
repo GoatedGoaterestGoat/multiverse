@@ -138,6 +138,8 @@ Linux launches record the process's start ticks and boot ID, so a wall-clock adj
 
 A `steer` or `follow-up` message to a stopped agent also resumes it (with a harness that supports waking: Claude Code, Codex and Pi; a custom command harness doesn't), with the message as its first prompt. An `inbox-only` send can also wake an agent if it [upgrades to a follow-up because the recipient is blocked on the sender](messaging.md).
 
+If a failed launch is still finishing, `resume` and a failed `send` ask you to retry shortly. Use `mv2 kill NAME` if it does not finish. When an outside terminal close ends a waking launch before its native process starts, an explicit resume reports that it left the wake message unread if mv2 can prove it was never submitted.
+
 For a plain Codex version whose startup screen mv2 recognizes, `--wait` also waits for that screen to settle. A native refusal fails with Codex's reason; a started session proceeds. If the bounded startup window or your explicit `--wait-timeout` ends without either, a healthy process that passed its startup check proceeds with a notice that screen startup could not be confirmed. A process that has not passed that check still times out. Other versions keep process readiness. Screen observations never bind a conversation or grant permissions.
 
 
@@ -168,7 +170,7 @@ mv2 trash                                  # list what's in the trash
 mv2 trash --empty                          # delete it permanently
 ```
 
-Stop agents before you move or remove them. A subverse can move only when all its agents are stopped. A moved agent keeps its inbox and conversation. `move` prints `Moved NAME to UNIVERSE (PATH).` or `Moved subverse NAME to PATH.`, with the commands that trust its plugins again for those you trusted that are still there, and `remove` prints `Moved NAME to the trash.`, and `trash` lists one entry per line, such as `agent worker, removed 2026-10-18 00:30 UTC`. All three take `--json` for the records.
+Stop agents before you move or remove them. A subverse can move only when all its agents are stopped. A moved agent keeps its inbox and conversation. `remove` also deletes the private Claude settings file its latest launch left after a crash, when that launch ran on this computer and nothing holds the file. It names any file it leaves, an older launch's included, with `Left PATH`. `move` prints `Moved NAME to UNIVERSE (PATH).` or `Moved subverse NAME to PATH.`, with the commands that trust its plugins again for those you trusted that are still there, and `remove` prints `Moved NAME to the trash.`, and `trash` lists one entry per line, such as `agent worker, removed 2026-10-18 00:30 UTC`. All three take `--json` for the records.
 
 Move and remove use the same ownership checks when `runtime.json` is missing or
 its launch identity is damaged. A tagged terminal, a live or unverified recorded

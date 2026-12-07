@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from multiverse import harnesses, store
-from multiverse.harnesses.types import NativeResult, PromptAnswer, PromptChoice, PromptQuestion, WaitingPrompt
+from multiverse.harnesses.types import NativeResult, PromptAnswer, PromptChoice, PromptDisplay, PromptQuestion, WaitingPrompt
 from multiverse.plugins import access
 from multiverse.runtime import native, prompts
 from multiverse.universe import agents
@@ -64,6 +64,89 @@ class PromptTest(BaseTest):
         self.prompt_id = str(uuid4())
         self.prompt = replace(self.prompt, id=self.prompt_id, **kwargs)
         self.catalog = [self.prompt]
+
+    def test_waiting_permission_requests_keep_portable_fields_and_bounds(self):
+        """A portable request must preserve ordered changes and explicitly mark text shortened by the harness."""
+        request = {
+            'command': 'é' * (prompts.LIMIT // 2), 'cwd': str(self.work),
+            'changes': [
+                {'path': 'example', 'action': 'edit', 'old': 'before', 'new': 'after', 'all': True},
+                {'path': 'example', 'action': 'edit', 'old': 'after', 'new': 'final'},
+            ],
+            'server': 'example', 'tool': 'update',
+            'input': {'items': [{'body': 'start', 'optional': None}]},
+            'cut': {'command': prompts.LIMIT // 2 + 1, 'changes[0].old': 10, 'input.items[0].body': 9},
+        }
+        self.fresh(request=request)
+        found = prompts.waiting(self.root, self.agent)
+        self.assertEqual(found.state, 'ok')
+        self.assertEqual(found.prompts[0].request, request)
+        self.assertEqual(found.prompts[0].detail, self.prompt.detail)
+
+        for length in (None, 524289):
+            with self.subTest(whole_request_length=length):
+                cut = {'cut': {'$': length}}
+                self.fresh(request=cut)
+                [permission] = prompts.waiting(self.root, self.agent).prompts
+                self.assertEqual(permission.request, cut)
+
+    def test_bad_permission_requests_keep_the_prompt_and_its_siblings(self):
+        """An adapter's malformed request must stay private and must not hide any waiting prompt."""
+        nested = {}
+        for _ in range(2000):
+            nested = {'nested': nested}
+        for label, kind, request in (
+            ('deep nesting', 'permission', {'input': nested}),
+            ('non-permission', 'question', {'command': 'PRIVATE'}),
+            ('too many UTF-8 bytes', 'permission', {'command': 'é' * (prompts.LIMIT // 2 + 1)}),
+            ('too large in total', 'permission', {'input': {str(i): 'x' * prompts.LIMIT for i in range(4)}}),
+            ('unexpected field', 'permission', {'secret_answer': 'PRIVATE'}),
+            ('wrong text type', 'permission', {'command': 12}),
+            ('invalid file change', 'permission', {'changes': [{'path': 'PRIVATE', 'action': 'execute'}]}),
+            ('invalid all flag', 'permission', {'changes': [{'path': 'PRIVATE', 'action': 'edit', 'all': 1}]}),
+            ('input is not an object', 'permission', {'input': ['PRIVATE']}),
+            ('non-JSON member', 'permission', {'input': {'internal': ('PRIVATE',)}}),
+            ('nonfinite member', 'permission', {'input': {'number': float('inf')}}),
+            ('nontext input key', 'permission', {'input': {1: 'PRIVATE'}}),
+            ('oversized input key', 'permission', {'input': {'é' * (prompts.LIMIT // 2 + 1): 'PRIVATE'}}),
+            ('whole cut with preview', 'permission', {'input': {'preview': 'PRIVATE'}, 'cut': {'$': 80}}),
+            ('invalid whole cut length', 'permission', {'cut': {'$': 0}}),
+            ('unknown cut path', 'permission', {'command': 'PRIVATE', 'cut': {'input.foo': 10}}),
+            ('ambiguous cut path', 'permission',
+             {'input': {'a.b': 'PRIVATE', 'a': {'b': 'OTHER'}}, 'cut': {'input.a.b': 10}}),
+            ('invalid cut length', 'permission', {'command': 'PRIVATE', 'cut': {'command': 2}}),
+        ):
+            with self.subTest(label=label):
+                self.fresh(kind=kind, request=request)
+                sibling = replace(self.prompt, id=str(uuid4()), kind='permission', request={'command': 'OTHER'})
+                self.catalog.append(sibling)
+                found = prompts.waiting(self.root, self.agent)
+                self.assertEqual((found.state, found.coverage), ('ok', 'complete'))
+                self.assertEqual([row.id for row in found.prompts], [self.prompt.id, sibling.id])
+                self.assertEqual(found.prompts[0].request, {'cut': {'$': None}} if kind == 'permission' else None)
+                self.assertEqual(found.prompts[0].summary, self.prompt.summary)
+                self.assertEqual(found.prompts[1].request, sibling.request)
+
+    def test_public_prompt_text_removes_url_credentials_but_keeps_command_text(self):
+        """A summary and display can reach plugins without transcript access."""
+        url = "https://test:it's-secret@[::1]:8080/path?token=secret#private"
+        public = 'https://[::1]:8080/path'
+        command = f'curl "{url}"'
+        for tool, summary, subject, detail, request, expected_summary, expected_subject in (
+            ('WebFetch', f'Fetch ({url}).', url, {'input': {'url': url}}, {'url': url}, f'Fetch ({public}).', public),
+            ('WebFetch', f'Fetch {public}#private', None, {}, None, f'Fetch {public}', None),
+            ('command', command, command, {'command': command}, {'command': command}, command, command),
+            ('Bash', command, command, {'input': {'command': command}}, None, command, command),
+            ('MCP', 'Open https://person:long-secret…', None, {}, {'cut': {'$': None}}, 'Open https://…', None),
+        ):
+            with self.subTest(tool=tool):
+                self.fresh(tool=tool, summary=summary, detail=detail, request=request,
+                           display=PromptDisplay(title=f'Open {url}', subject=subject, lines=(f'Details at <{url}>',)))
+                [prompt] = prompts.waiting(self.root, self.agent).prompts
+                self.assertEqual(prompt.summary, expected_summary)
+                self.assertEqual(prompt.display, PromptDisplay(title=f'Open {public}', subject=expected_subject,
+                                                               lines=(f'Details at <{public}>',)))
+                self.assertEqual((prompt.detail, prompt.request), (detail, request))
 
     def test_refusals_precede_any_answer_and_focus_does_not_change_authority(self):
         """Permission choices and stale caller identity must be refused before a private answer can exist."""

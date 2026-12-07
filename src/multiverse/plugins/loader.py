@@ -38,7 +38,7 @@ import types
 from ..store import now, open_regular, retry_missing, is_file_replaced
 from . import access as levels, config, manifest as manifests, settings as settings_files, trust
 
-API_VERSION = (1, 24)
+API_VERSION = (1, 25)
 BUNDLED = Path(__file__).parent / "builtin"
 # plugins/ beside src/ when this code runs from a checkout; None when it runs from an installed package.
 _REPOSITORY = Path(__file__).resolve().parents[3]
@@ -1421,7 +1421,8 @@ def active(root, wait=None, patient=None):
 
     Every plugin not loaded yet starts loading at once, side by side, and this waits for them at most `wait`
     seconds in all (default: until each load ends, within LOAD_SECONDS, but briefly for one that hung before, unless it
-    may add to a launch of the harness `patient`); one still loading then is left out of this answer only. What shows a
+    adds startup text, which every launch takes, or may add to a launch of the harness `patient`: True for a launch of
+    no harness plugins add to); one still loading then is left out of this answer only. What shows a
     plugin on its next refresh (the dashboard) waits REFRESH_WAIT, so a register() that hangs costs its first screen
     that at most."""
     if safe_mode():
@@ -1439,7 +1440,9 @@ def active(root, wait=None, patient=None):
     for found in usable:
         try:
             # Patient: each has its whole time, counted from when its own load started.
-            result.append(load(found, wait=LOAD_SECONDS + 1 if patient and found.manifest.launches(patient) else
+            whole = patient and ("bootstrap" in found.manifest.extends
+                                 or patient is not True and found.manifest.launches(patient))
+            result.append(load(found, wait=LOAD_SECONDS + 1 if whole else
                                None if deadline is None else max(0.0, deadline - time.monotonic())))
         except PluginError:
             continue

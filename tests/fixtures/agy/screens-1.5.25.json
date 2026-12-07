@@ -1,0 +1,18 @@
+[
+ {
+  "name": "idle bridge",
+  "note": "real 1.5.25 idle screen with stacked footer and mv2 statusLine under the box: box and footer go",
+  "cli_version": "1.5.25",
+  "width": 80,
+  "text": "\n      ▄▀▀▄        Antigravity CLI 1.5.25\n     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)\n    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (Medium)\n   ▄▀▀    ▀▀▄     /tmp/mv2-pane-1525\n  ▄▀▀      ▀▀▄\n\n────────────────────────────────────────────────────────────\n> Run \"$MV2_CLI\" report --phase working --summary b1, then reply with only\n  OK_B1.\n\n● Ran (\"$MV2_CLI\" report --phase working --summary b1) (ctrl+o to expand)\n\n  OK_B1\n\n────────────────────────────────────────────────────────────────────────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────────────────────────────────────────────────────────────────────────\n? for shortcuts                                auto · Gemini 4 Hydrogen · medium\nmv2:q2 · phase working · bridge\n\n\n\n\n",
+  "shown": "\n      ▄▀▀▄        Antigravity CLI 1.5.25\n     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)\n    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (Medium)\n   ▄▀▀    ▀▀▄     /tmp/mv2-pane-1525\n  ▄▀▀      ▀▀▄\n\n────────────────────────────────────────────────────────────\n> Run \"$MV2_CLI\" report --phase working --summary b1, then reply with only\n  OK_B1.\n\n● Ran (\"$MV2_CLI\" report --phase working --summary b1) (ctrl+o to expand)\n\n  OK_B1"
+ },
+ {
+  "name": "trust dialog",
+  "note": "real 1.5.25 workspace trust dialog with bottom model footer: unchanged",
+  "cli_version": "1.5.25",
+  "width": 120,
+  "text": "Accessing workspace:\n\n/tmp/mv2-pane-1525\n\nDo you trust the contents of this project?\n\nAntigravity CLI requires permission to read, edit, and execute files here.\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n                                                                                       auto · Gemini 4 Hydrogen · medium\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+  "shown": "Accessing workspace:\n\n/tmp/mv2-pane-1525\n\nDo you trust the contents of this project?\n\nAntigravity CLI requires permission to read, edit, and execute files here.\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n                                                                                       auto · Gemini 4 Hydrogen · medium\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+ }
+]

@@ -1,5 +1,6 @@
 """Update a universe's definition files from its template (dry run unless --apply)."""
 import difflib
+import io
 from pathlib import Path
 import tempfile
 
@@ -23,7 +24,11 @@ def configure(parser):
 
 def _diff(root, source, path, merged=None):
     def lines(file):
-        return file.read_text().splitlines(keepends=True) if file.is_file() else []
+        try:
+            with io.TextIOWrapper(templates.open_definition(file)) as stream:
+                return stream.read().splitlines(keepends=True)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
     theirs = merged.splitlines(keepends=True) if merged is not None else lines(Path(source) / path)
     label = f"merged/{path}" if merged is not None else f"template/{path}"
     return "".join(difflib.unified_diff(lines(Path(root) / path), theirs, f"universe/{path}", label))

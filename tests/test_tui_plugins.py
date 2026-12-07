@@ -1362,6 +1362,8 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         self.write_plugin("plain", {"module": "plugin"}, {"plugin.py": GRANTED})  # no access: act, nothing to choose
         self.write_plugin("needy", {"module": "plugin", "api": "1.13",
                                     "access": {"request": "act", "minimum": "spend"}}, {"plugin.py": GRANTED})
+        self.write_plugin("answerer", {"module": "plugin", "api": "1.13",
+                                       "access": {"request": "act", "minimum": "act"}}, {"plugin.py": GRANTED})
 
         def found(name):
             return next(item for item in plugins.listing(self.root) if item["name"] == name)
@@ -1432,6 +1434,47 @@ class GrantPromptTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: "needy is on but held back below its minimum" in str(
                     shown.query_one("#plugin-details").render()), "needy's problem in the details")
                 self.assertIn("mv2 plugins grant needy spend", str(shown.query_one("#plugin-details").render()))
+            with self.subTest("act that doesn't cover answering prompts yet says so, and a asks first (API 1.25)"):
+                details = lambda: str(shown.query_one("#plugin-details").render())
+                await select("plain")
+                await d.press("a")  # nothing to allow: no question
+                await d.settle()
+                self.assertIs(d.screen, shown)
+                await select("answerer")
+                await d.press("space")  # all it asks for is all it needs: no question, so nobody allowed answering
+                await d.until(lambda: found("answerer")["on"] and not shown.busy, "answerer to be on")
+                self.assertIs(found("answerer")["access"]["answering"], False)
+                await d.until(lambda: "Answering agents' waiting prompts: not yet" in details(), "the note")
+                off = [{**item, "on": False} if item["name"] == "answerer" else item for item in shown.items]
+                with mock.patch.object(shown.service, "listing", return_value=off):  # off: answering False, no note
+                    shown.load()
+                    await d.until(lambda: "Answering agents' waiting prompts" not in details(), "no note while off")
+                    await d.press("a")
+                    await d.settle()
+                    self.assertIs(d.screen, shown)
+                shown.load()
+                await d.until(lambda: "Answering agents' waiting prompts: not yet" in details(), "the note again")
+                for answer in ("escape", "agent", "allow"):
+                    await d.press("a")
+                    await d.until(lambda: isinstance(d.screen, ChoiceScreen) and d.screen.query("#choices"),
+                                  "the question")
+                    choices = d.screen.query_one("#choices", OptionList)
+                    self.assertEqual([choices.get_option_at_index(index).id for index in range(choices.option_count)],
+                                     ["cancel", "allow"])
+                    self.assertEqual(choices.highlighted, 0)
+                    with mock.patch.object(plugins, "from_agent", return_value=answer == "agent"):
+                        await d.press(*(("escape",) if answer == "escape" else ("down", "enter")))
+                        await d.until(lambda: d.screen is shown and not shown.busy, "the Plugins screen again")
+                    if answer != "allow":  # an agent's terminal records nothing, and the screen says so
+                        self.assertIs(found("answerer")["access"]["answering"], False)
+                        self.assertNotIn("answerer", (json.loads(config.read_text()).get("answering") or {})
+                                         .get("plugins", []))
+                    if answer == "agent":
+                        self.assertIn("only a person can allow it", status())
+                await d.until(lambda: "answerer may answer agents' waiting prompts here now" in status(), "the result")
+                self.assertIs(found("answerer")["access"]["answering"], True)
+                self.assertIn("answerer", json.loads(config.read_text())["answering"]["plugins"])
+                await d.until(lambda: "Answering agents' waiting prompts" not in details(), "the note gone")
 
 
 class CappedGrantTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
@@ -1687,8 +1730,10 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                         lines()
                         await d.settle()
                         self.assertIn("on on · required", row())
-            for width, name in ((36, "guard-with…"), (35, "guard-wit…"), (30, "guard…")):
-                for state, said in (("on", f"{name} on on"), ("failed", "guard… on failed")):
+            # then a long state breaks between its words, and the whole state is read down the cell
+            for width, name, failed in ((36, "guard-with…", "guard-wit…"), (35, "guard-wit…", "guard-wi…"),
+                                        (30, "guar…", "guar…"), (28, "gua…", "gua…")):
+                for state, said in (("on", f"{name} on on"), ("failed", f"{failed} on failed to load required")):
                     with self.subTest("a narrower window has the label on its own line", width=width, state=state):
                         with mock.patch.object(shown.service, "listing", return_value=[
                                 {**item, "state": state} for item in shown.items]):
@@ -1696,6 +1741,7 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                             shown.load()
                             await d.until(lambda: "required" in drawn() and said in drawn(), "the whole label")
             await d.pilot.resize_terminal(120, 30)
+            shown.load()  # the real list again, after the made-up states (a resize only refits the rows)
             await d.until(lambda: f"{long} on on · required" in row(), "one line again")
             with self.subTest("a resize while a question is open"):
                 shown.busy = True
@@ -1707,21 +1753,33 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(shown.reads, reads)  # none while it's busy
                 shown.busy = False  # as when the question closes
                 await d.until(lambda: "on on · required" in row(), "the whole label")
-            with self.subTest("a read after a resize that fails keeps a row held"):
+            with self.subTest("an open screen refits its rows to a new width at once, from the list it has"):
+                with mock.patch.object(shown.service, "listing", wraps=shown.service.listing) as read:
+                    shown.busy = True  # keeps the follow tick out: the resize itself refits
+                    for width, whole in ((100, True), (40, False)):
+                        await d.pilot.resize_terminal(width, 30)
+                        await d.until(lambda: "on on · required" in row() and (long in row()) is whole, "refitted")
+                    shown.busy, shown.width = False, 0  # as if a resize came before the table had its new width
+                    shown.follow()
+                    self.assertEqual(shown.width, shown.row_width())
+                self.assertEqual(read.call_count, 0)  # not a second later, on the follow tick's read
+            with self.subTest("neither a resize nor a read that fails lets a held row go"):
                 shown.stale.add(long)
                 with mock.patch.object(shown.service, "listing", side_effect=OSError("denied")) as read:
                     await d.pilot.resize_terminal(100, 30)
-                    await d.until(lambda: read.called and "denied" in str(shown.query_one(".cerror", Static).render()),
-                                  "the failed read")
+                    await d.until(lambda: long in row(), "refitted")
+                    self.assertEqual((read.called, shown.stale), (False, {long}))  # a refit isn't a read
+                    shown.load()
+                    await d.until(lambda: "denied" in str(shown.query_one(".cerror", Static).render()), "a failed read")
                 self.assertEqual(shown.stale, {long})
                 shown.load()
                 await d.until(lambda: not shown.stale, "a read that works")
-            with self.subTest("a slow read after a resize isn't started again"):
+            with self.subTest("a slow read isn't started again by the next tick"):
                 gate, real = threading.Event(), shown.service.listing
                 with mock.patch.object(shown.service, "listing",
                                        side_effect=lambda root: gate.wait(20) and real(root)) as read:
                     try:
-                        await d.pilot.resize_terminal(60, 30)
+                        shown.generation = None  # as when a plugin finished loading
                         shown.follow()
                         for _ in range(3):  # not d.until or d.settle: they wait for the held read
                             await asyncio.sleep(0.1)
@@ -1733,7 +1791,7 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     await d.until(lambda: "on on · required" in row(), "the whole label")
             await d.pilot.resize_terminal(100, 30)
             await d.until(lambda: shown.width == shown.row_width() and long in row(), "the wide list")
-            with self.subTest("no read without a new width"):
+            with self.subTest("no read for a new height either"):
                 with mock.patch.object(shown.service, "listing", wraps=shown.service.listing) as read:
                     await d.pilot.resize_terminal(100, 34)
                     for _ in range(3):
@@ -1749,6 +1807,9 @@ class RequiredTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.until(lambda: len(shown.items) > 30 and table.show_vertical_scrollbar, "the scroll bar")
                 table.move_cursor(row=[item["name"] for item in shown.items].index(long), animate=False)
                 await d.until(lambda: "on on · required" in row(), "the whole label")
+            with self.subTest("30 columns beside a scroll bar"):
+                await d.pilot.resize_terminal(30, 24)
+                await d.until(lambda: table.show_vertical_scrollbar and "required" in drawn(), "the whole label")
         async with self.dashboard(size=(40, 90)) as d:
             shown = await d.open_plugins()
             table = shown.query_one("#plugins-table", DataTable)

@@ -320,6 +320,29 @@ class LaunchConfigTest(BaseTest):
             on = lifecycle.start(self.root, name='plugins-on', harness='custom')
             launch = agents.directory(self.root, on['id']) / 'launches' / on['runtime']['launch_id']
             self.assertNotIn('plugins_off', read(launch / 'request.json'))
+        # A plugin that adds startup text to every agent and can't be used (1.25): never trusted, as a cloned project's.
+        texter = self.root / 'plugins' / 'texter'
+        texter.mkdir(parents=True)
+        write(texter / 'plugin.json', {'schema': 1, 'name': 'texter', 'version': '1.0.0', 'api': '1.25',
+                                       'module': 'plugin', 'extends': ['bootstrap']})
+        (texter / 'plugin.py').write_text('def register(mv):\n    mv.bootstrap.line("hi")\n')
+        write(switches, {'schema': 1, 'enabled': {'texter': True}})
+        self.backend.create.reset_mock()
+        for path, launch in (
+            ('custom spawn', lambda: lifecycle.start(self.root, name='texted', harness='custom')),
+            ('resume', lambda: self.start(resume=worker['id'])),
+            ('wake', lambda: self.start(resume=worker['id'], resume_message_id=message['id'])),
+        ):
+            with self.subTest('a plugin with startup text that cannot be used refuses', path=path), \
+                    self.assertRaisesRegex(ValueError, r'texter can.t be in this launch.*startup text.*trust texter'):
+                launch()
+        self.backend.create.assert_not_called()
+        self.assertEqual(mailbox.message_record(directory, message['id'])[1]['submission_state'], 'pending')
+        with self.subTest('plugins off: a custom launch says so where a plugin would add to it'), \
+                patch.dict(os.environ, {'MV2_PLUGINS': 'off'}):
+            noted = lifecycle.start(self.root, name='noted', harness='custom')
+            self.assertIn('MV2_PLUGINS=off: no plugin is in this launch', noted.get('notices', []))
+        self.assertNotIn('MV2_PLUGINS=off', ' '.join(allowed.get('notices', [])))  # with every plugin off anyway
 
     def test_required_plugins_need_proof_and_refused_wakes_keep_their_input(self):
         """A loaded plugin record could let a wake start without its required contribution."""

@@ -138,6 +138,89 @@ class ResumePlaceholderTest(TerminalBase):
                 unread = {message['id']: message['text'] for message in mailbox.inbox(directory, peek=True)['messages']}
                 self.assertEqual(unread, expected)
 
+    def test_resume_keeps_an_unstarted_wake_when_its_terminal_closes_outside_mv2(self):
+        """Only the exact pre-child launch proves that a submitting wake was never submitted."""
+        adapter, launched = self.recorder()
+        create = lifecycle.Tmux.create
+
+        def before_registration(backend, name, workdir, argv):
+            return create(backend, name, workdir, ['/bin/sleep', '60'])
+
+        # One agent for every proof: each stops it, saves a wake of its own and closes that wake's pre-child pane.
+        # The proof that returns its wake to the inbox comes last, as it delivers that wake afterwards.
+        first, _, _ = launched(name='wake', harness='recorder')
+        directory = self.root / 'state' / 'agents' / first['id']
+        for proof in ('claimed', 'legacy', 'another request', 'native delivery', 'unclaimed'):
+            with self.subTest(proof=proof):
+                lifecycle.kill(self.root, first['id'])
+                mailbox.inbox(directory, limit=None)  # read what a broken earlier proof left: it fails only its own row
+                wake = mailbox.append_message(directory, 'saved wake', {'name': 'user'}, delivery='steer')
+                with patch.object(harnesses, 'load', return_value=adapter), \
+                        patch.object(lifecycle.Tmux, 'create', before_registration):
+                    waiting = lifecycle.start(self.root, resume=first['id'], resume_message_id=wake['id'],
+                                              socket_path=self.socket)
+                facts = waiting['runtime']
+                old = facts['launch_id']
+                self.assertIs(facts['child_start_claimed'], False)
+                self.assertEqual(mailbox.message_record(directory, wake['id'])[1]['submission_state'], 'submitting')
+                self.backend.run('kill-pane', '-t', facts['tmux']['pane'])
+                if proof == 'claimed':
+                    write(directory / 'runtime.json', {**facts, 'child_start_claimed': True})
+                elif proof == 'legacy':
+                    write(directory / 'runtime.json', {key: value for key, value in facts.items()
+                                                       if key != 'child_start_claimed'})
+                elif proof == 'another request':
+                    path = directory / 'launches' / old / 'request.json'
+                    request = read(path)
+                    request['env']['MV2_LAUNCH_ID'] = uid()
+                    write(path, request)
+                elif proof == 'native delivery':
+                    mailbox.update_message(directory, wake['id'], delivery_method='native')
+                resumed, task, _ = launched(resume=first['id'])
+                self.assertNotEqual(resumed['runtime']['launch_id'], old)
+                self.assertEqual(task, '')
+                _, tracking = mailbox.message_record(directory, wake['id'])
+                unread = mailbox.inbox(directory, peek=True)['messages']
+                notice = f"The previous wake message was left unread in {first['name']}'s inbox."
+                self.assertEqual(notice in resumed.get('notices', ()), proof == 'unclaimed')
+                if proof == 'unclaimed':
+                    self.assertEqual(tracking['submission_state'], 'failed')
+                    self.assertEqual([(row['id'], row['text']) for row in unread], [(wake['id'], 'saved wake')])
+                    lifecycle.kill(self.root, first['id'])
+                    _, received, _ = launched(resume=first['id'], resume_message_id=wake['id'])
+                    self.assertIn('saved wake', received)
+                    self.assertEqual(mailbox.message_record(directory, wake['id'])[1]['submission_state'], 'accepted')
+                else:
+                    self.assertEqual(tracking['submission_state'], 'submitting')
+                    self.assertEqual(unread, [])
+
+    def test_resume_explains_when_a_failed_launch_is_still_finishing(self):
+        """A failed runner can own its live pane briefly after a wait returns the failure."""
+        adapter, launched = self.recorder()
+        first, _, _ = launched(name='finishing', harness='recorder')
+        directory = self.root / 'state' / 'agents' / first['id']
+        facts = first['runtime']
+        for state, expected in (('running', 'refusing a duplicate launch'),
+                                ('failed', 'previous launch failed and is still finishing. Retry shortly. '
+                                 'If it does not finish, run mv2 kill finishing.')):
+            with self.subTest(state=state), patch.object(harnesses, 'load', return_value=adapter):
+                write(directory / 'runtime.json', {**facts, 'state': state})
+                with self.assertRaisesRegex(ValueError, expected):
+                    lifecycle.start(self.root, resume=first['id'], socket_path=self.socket)
+                receipt = {'state': 'unavailable', 'ok': False, 'reason': "This agent isn't running: resume it first"}
+                lines = []
+                with patch('multiverse.runtime.native.send_or_wake', return_value=receipt):
+                    result = send.run(self.root, agent='finishing', text='saved', _present=lines.append)
+                self.assertTrue(result['saved'])
+                if state == 'failed':
+                    self.assertIn('failed and is still finishing. Saved. Retry shortly', lines[-1])
+                    self.assertNotIn('mv2 resume finishing', lines[-1])
+                else:
+                    self.assertIn('restart it with mv2 kill finishing, then mv2 resume finishing', lines[-1])
+        self.backend.run('kill-pane', '-t', facts['tmux']['pane'])
+        resumed, _, _ = launched(resume=first['id'])
+        self.assertNotEqual(resumed['runtime']['launch_id'], facts['launch_id'])
+
     def test_start_fresh_does_not_suggest_retrying_input_for_the_retired_conversation(self):
         """Input stranded by an outside pane kill must never be suggested for retry into a fresh conversation."""
         adapter, launched = self.recorder()

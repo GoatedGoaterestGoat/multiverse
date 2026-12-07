@@ -18,6 +18,34 @@ class PluginsTest(PluginUpdateTest):
         """The plugin checkout's commit, branch and changes."""
         return self.git(self.submodule, "status", "--porcelain=v2", "--branch")
 
+    def test_update_checks_each_revision_tree_once_per_run(self):
+        """A repeated commit can share its tree and config, while a fetch can add a different upstream commit."""
+        for case in ('current', 'incoming'):
+            with self.subTest(case=case):
+                tip = self.before if case == 'current' else self.advance()
+                with patch.object(update, '_git', wraps=update._git) as git:
+                    result = update.run(check=True)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['available'], tip)
+                revisions = list(dict.fromkeys((self.before, tip)))
+                trees = [call.args[3] for call in git.call_args_list if call.args[1:3] == ('ls-tree', '-z')]
+                blobs = [call.args[3] for call in git.call_args_list if call.args[1:3] == ('config', '--blob')]
+                self.assertEqual(trees, revisions)
+                self.assertEqual(blobs, [f'{commit}:.gitmodules' for commit in revisions])
+                worktree_checks = [call for call in git.call_args_list
+                                   if call.args[0] == self.submodule and call.args[1] == 'status']
+                self.assertEqual(len(worktree_checks), 2)
+
+    def test_plugin_gitdir_does_not_make_a_subfolder_its_own_repository(self):
+        """Git may resolve a nested path's .git pointer while still reporting a nonempty worktree prefix."""
+        nested = self.submodule / 'engine'
+        nested.mkdir()
+        git_directory = self.git(self.submodule, 'rev-parse', '--absolute-git-dir')
+        (nested / '.git').write_text(f'gitdir: {git_directory}\n')
+        self.assertEqual(self.git(nested, 'rev-parse', '--show-prefix'), 'engine/')
+        with self.assertRaisesRegex(ValueError, 'not a repository of its own'):
+            update._plugin_repository(self.checkout, 'plugins/compaction/engine')
+
     def test_an_offline_plugin_remote_never_blocks_mv2s_update(self):
         """Against real git, an offline plugin remote still lets mv2 update with a warning and the pin kept, --check
         does not fetch it, and when access returns the plugin updates and syncs once; fragile because git's
@@ -248,7 +276,8 @@ class PluginsTest(PluginUpdateTest):
             return args[:1] == ("merge",)
 
         def plugin_read_after_merge(directory, args, merged):
-            return merged and Path(directory) == self.submodule and args[:2] == ("rev-parse", "HEAD")
+            return (merged and Path(directory) == self.submodule
+                    and args == ("rev-parse", "--show-prefix", "--absolute-git-dir", "HEAD"))
 
         written = []
 

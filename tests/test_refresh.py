@@ -82,6 +82,77 @@ else:
                 else:
                     path.unlink()
 
+    def test_refresh_never_blocks_on_a_special_definition(self):
+        """A FIFO can arrive before planning or while apply or diff reopens the same definition."""
+        pipe = self.work / "pipe"
+        os.mkfifo(pipe)
+        self.put("bootstrap.md", "Bootstrap v2\n")
+        probe = """
+import os
+import sys
+from pathlib import Path
+from multiverse.tools import refresh
+
+root, path, phase, operation = sys.argv[1:]
+path = Path(path)
+if phase == "after plan":
+    plan = refresh.templates.refresh_plan
+    def swapped(*args, **kwargs):
+        answer = plan(*args, **kwargs)
+        path.unlink()
+        os.mkfifo(path)
+        return answer
+    refresh.templates.refresh_plan = swapped
+elif phase == "after backup":
+    copystat = refresh.templates.shutil.copystat
+    def swapped(source, target, **options):
+        copystat(source, target, **options)
+        if Path(source) == path:
+            path.unlink()
+            os.mkfifo(path)
+    refresh.templates.shutil.copystat = swapped
+refresh.run(Path(root), diff=operation == "diff", apply=operation == "apply")
+"""
+        for location, phase, kind, operation in (
+            ("template", "before plan", "pipe", "plan"),
+            ("universe", "before plan", "link", "plan"),
+            ("universe", "before plan", "directory", "plan"),
+            ("template", "after plan", "pipe", "diff"),
+            ("template", "after plan", "pipe", "apply"),
+            ("universe", "after plan", "pipe", "apply"),
+            ("universe", "after backup", "pipe", "apply"),
+        ):
+            with self.subTest(location=location, phase=phase, kind=kind, operation=operation):
+                path = (self.template if location == "template" else self.root) / "bootstrap.md"
+                original = path.read_bytes()
+                if phase == "before plan":
+                    path.unlink()
+                    if kind == "link":
+                        path.symlink_to(pipe)
+                    elif kind == "directory":
+                        path.mkdir()
+                    else:
+                        os.mkfifo(path)
+                try:
+                    result = subprocess.run([sys.executable, "-c", probe, str(self.root), str(path), phase, operation],
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{path}: cannot be read: not a regular file", result.stderr)
+                    if kind == "directory":
+                        self.assertTrue(path.is_dir())
+                    elif kind == "link":
+                        self.assertTrue(path.is_symlink())
+                    else:
+                        self.assertTrue(path.is_fifo())
+                    if location == "template":
+                        self.assertEqual((self.root / "bootstrap.md").read_text(), "Bootstrap v1\n")
+                finally:
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    path.write_bytes(original)
+
     def test_refresh_never_overwrites_or_resurrects_local_state(self):
         """refresh decides each file from manifest, template and local hashes: unedited files update with a backup,
         edits and deletions are kept, a missing manifest means unknown, a file new to the template is added, take
@@ -373,13 +444,13 @@ else:
             copying = install("copying")
             edit(copying, lambda s: s.update(args=["--mine"]))
             template(args=["--a"], model="m1", env={"OLD": "1", "NEW": "1"})
-            real_copy = templates.shutil.copy2
+            real_stat = templates.shutil.copystat
 
-            def copy2(source, target, **options):  # the person saves while refresh copies the file to the trash
-                real_copy(source, target, **options)
+            def copystat(source, target, **options):  # the person saves while refresh backs up the file
+                real_stat(source, target, **options)
                 if Path(source) == copying / path:
                     edit(copying, lambda s: s.update(args=["--newer"]))
-            with mock.patch.object(templates.shutil, "copy2", side_effect=copy2):
+            with mock.patch.object(templates.shutil, "copystat", side_effect=copystat):
                 applied = refresh.run(copying, apply=True)["universes"][0]["applied"]
             self.assertEqual((applied["written"], applied["skipped"], applied["trash"]), ([], [path], None))
             self.assertEqual(read(copying / path)["settings"]["args"], ["--newer"])

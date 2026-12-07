@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from test_multiverse import BaseTest
 from multiverse import universe
+from multiverse.plugins import requirements
 from multiverse.store import read, write
 from multiverse.tools import subverse, refresh
 from multiverse.ui.backend import LocalBackend
@@ -94,6 +95,53 @@ class SubverseInheritanceTest(BaseTest):
         other.mkdir()
         placed = Path(subverse.run(self.root, name='placed', workspace=str(other))['universe'])
         self.assertEqual(universe.workspace(placed), other)
+
+    def test_inherited_subverse_reports_local_plugins_it_did_not_copy(self):
+        """Copying switches without their local plugin files should be visible in text and JSON."""
+        parent = templates.create(self.work / 'space root', 'parent', workdir=self.work)
+        for name in ('local-enabled', 'local-disabled', 'shadowed'):
+            write(parent / 'plugins' / name / 'plugin.json', {'schema': 1, 'name': name, 'version': '1.0.0', 'api': '1.1'})
+        external = self.work / 'shared-plugins'
+        for name in ('external', 'shadowed'):
+            write(external / name / 'plugin.json', {'schema': 1, 'name': name, 'version': '1.0.0', 'api': '1.1'})
+        write(parent / 'plugins.json', {'schema': 1, 'enabled': {
+            'local-enabled': True, 'local-disabled': False, 'external': True, 'shadowed': True,
+        }})
+        with patch.dict(os.environ, {'MV2_PLUGIN_PATH': str(external)}):
+            result = subverse.cli_run(parent, name='qa', json=True)
+            child = Path(result['universe'])
+            [notice] = result['notices']
+            self.assertIn("not copied: local-enabled.", notice)
+            self.assertIn(f"mv2 -u '{child}' plugins list", notice)
+            self.assertEqual(read(child / 'plugins.json'), read(parent / 'plugins.json'))
+            self.assertFalse((child / 'plugins' / 'local-enabled').exists())
+            self.assertIn('not copied: local-enabled.', subverse.cli_run(parent, name='text'))
+            self.assertNotIn('Required here:', notice)
+            requirements.change(parent, 'local-enabled', True)
+            required = subverse.cli_run(parent, name='required')
+            self.assertIn('Required here: local-enabled. Every agent in this subverse needs them to start.', required)
+            manifest = parent / 'plugins' / 'local-enabled' / 'plugin.json'
+            manifest.unlink()
+            for case, damage in (
+                ('torn', lambda: manifest.write_text('{')),
+                ('empty', manifest.touch),
+                ('array', lambda: manifest.write_text('[]')),
+                ('pipe', lambda: os.mkfifo(manifest)),
+                ('folder', manifest.mkdir),
+                ('missing', lambda: None),
+                ('dead-link', lambda: (manifest.parent.rmdir(), manifest.parent.symlink_to(parent / 'gone'))),
+            ):
+                with self.subTest(manifest=case):
+                    damage()
+                    [damaged_notice] = subverse.cli_run(parent, name=case, json=True)['notices']
+                    self.assertIn('not copied: local-enabled.', damaged_notice)
+                    self.assertIn('Required here: local-enabled.', damaged_notice)
+                    if manifest.is_dir():
+                        manifest.rmdir()
+                    else:
+                        manifest.unlink(missing_ok=True)
+            clean = subverse.cli_run(parent, name='clean', template='base', json=True)
+            self.assertNotIn('notices', clean)
 
     def test_inherited_refresh_uses_the_parents_main_era_base(self):
         """Recording inherited edits as shipped can later restore deleted permission flags or lose the new keys."""

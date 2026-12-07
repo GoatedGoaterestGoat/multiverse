@@ -43,6 +43,10 @@ plugins migrate --apply` restarts it too. A host whose process can't be proven
 to be the host (it may have ended, its pid now another process's) is never
 signalled; the update says so.
 
+The update that adds prompt answering to `act` still runs the old updater. Afterwards, `mv2 plugins`, `mv2 doctor`, the Plugins screen and subsequent `mv2 update` runs show which existing `act` grants need confirmation.
+
+Each update reads a commit's plugin pins and URLs once. It still rechecks local changes before moving the checkout or a plugin.
+
 After updating, do these three things:
 
 1. **Restart the dashboard.**
@@ -51,6 +55,8 @@ After updating, do these three things:
 3. **Refresh each universe**, as described below.
 
 ## Refresh a universe
+
+Refresh reports a managed definition that is not a regular file, such as a named pipe. Replace it with a regular file before retrying.
 
 A universe keeps its own copy of its template's files: bootstrap, skills, workflows, harness settings and view. Updating mv2 doesn't touch them. `refresh` brings in the template's changes for files you haven't edited:
 

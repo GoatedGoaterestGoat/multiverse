@@ -600,6 +600,16 @@ def _script_harness(test, scripted, ended):
         test.addCleanup(patcher.stop)
 
 
+def _core_prompt(prompt):
+    """An api.WaitingPrompt as a dict, as a harness gives core one: its request without what it doesn't give."""
+    request = prompt.get("request")
+    if request is not None:
+        prompt["request"] = {key: ([{name: item for name, item in change.items() if item is not None}
+                                    for change in value] if key == "changes" else value)
+                             for key, value in request.items() if value not in (None, (), {})}
+    return prompt
+
+
 class FakePrompts:
     """The prompts a harness shows, answered from a script (1.17), for PluginTestCase.fake_prompts(). The real API
     and core run: access and permission, the caller rule, the status gate, the checks of an answer against the
@@ -625,7 +635,7 @@ class FakePrompts:
     def __init__(self, test, prompts, outcomes):
         from dataclasses import asdict
         from ..harnesses import types
-        self.open = {item.id: asdict(item) for item in prompts}  # the API's dataclass, as the dict core reads
+        self.open = {item.id: _core_prompt(asdict(item)) for item in prompts}  # the API's dataclass, as core reads it
         self.outcomes, self.answers, self._settled, self._ended = list(outcomes), [], {}, set()
         self._test, self._answered_by = test, {}  # a prompt's id -> the session that answered it
         self._inputs = {}  # an input's id ("prompt-" + the prompt's) -> the outcome its delivery takes

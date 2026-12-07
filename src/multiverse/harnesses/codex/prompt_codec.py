@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 import json
 from urllib.parse import urlsplit
 
+from ..types import PromptChange, PromptRequest
+
 
 VERSION = (0, 174, 0)
 VERSIONS = frozenset(((0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), VERSION))
@@ -173,6 +175,66 @@ def filesystem_display_lines(files):
         if isinstance(paths, list):
             lines.extend(f'{label} {path}' for path in paths[:8] if isinstance(path, str))
     return list(dict.fromkeys(lines))
+
+
+def permission_request(method, prompt) -> PromptRequest | None:
+    """Project the bounded offer kept by the relay without changing answer authority."""
+    if prompt.get('kind') != 'permission' or prompt.get('answerable') is not True:
+        return None
+    omitted: PromptRequest = {'cut': {'$': None}}
+    try:
+        # The 64 KiB native detail budget is tighter than the portable
+        # budget. Taking selected fields from it needs no per-field cuts.
+        detail = bounded(object_value(prompt.get('detail')))
+    except ValueError:
+        return omitted
+    if detail.get('terminal_only'):
+        return None
+    tool = METHODS.get(method) if isinstance(method, str) else None
+    request: PromptRequest
+    if tool == 'command':
+        request = {key: detail[key] for key in ('command', 'cwd') if isinstance(detail.get(key), str)}
+    elif tool == 'file_change':
+        changes = _permission_changes(detail.get('changes'))
+        request = {'changes': changes} if changes else {}
+    elif tool == 'permissions' and isinstance(detail.get('permissions'), dict):
+        request = {'input': detail['permissions']}
+        if isinstance(detail.get('cwd'), str):
+            request['cwd'] = detail['cwd']
+    elif tool == 'mcp':
+        request = {}
+        if isinstance(detail.get('serverName'), str):
+            request['server'] = detail['serverName']
+        meta = detail.get('_meta')
+        if isinstance(meta, dict) and meta.get('codex_approval_kind') == 'mcp_tool_call':
+            if isinstance(meta.get('tool_name'), str):
+                request['tool'] = meta['tool_name']
+            if isinstance(meta.get('tool_params'), dict):
+                request['input'] = meta['tool_params']
+    else:
+        return omitted
+    return request or omitted
+
+
+def _permission_changes(changes) -> list[PromptChange] | None:
+    if not isinstance(changes, list):
+        return None
+    actions = {'add': 'write', 'update': 'edit', 'delete': 'delete'}
+    projected = []
+    for change in changes:
+        if (not isinstance(change, dict) or not isinstance(change.get('path'), str)
+                or not isinstance(change.get('diff'), str) or not isinstance(change.get('kind'), dict)):
+            return None
+        kind = change['kind'].get('type')
+        target = change['kind'].get('move_path')
+        if not isinstance(kind, str) or kind not in actions or target is not None and (
+                kind != 'update' or not isinstance(target, str) or not target):
+            return None
+        row = {'path': change['path'], 'action': actions[kind], 'diff': change['diff']}
+        if target is not None:
+            row.update(action='move', to=target)
+        projected.append(row)
+    return projected
 
 
 @dataclass

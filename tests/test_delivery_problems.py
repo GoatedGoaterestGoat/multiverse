@@ -434,7 +434,7 @@ class DeliveryProblemTest(BaseTest):
         original = read(manifest)
         write(manifest, CUSTOM)
         with patch.object(native, 'observe', return_value={'live': 'alive'}):
-            self.assertEqual(deliver.delivery_advice_state(self.directory, root=self.root), (True, False))
+            self.assertEqual(deliver.delivery_advice_state(self.directory, root=self.root), (True, False, False))
         expected = '1 message not delivered. Have recipient run mv2 inbox to read 1 saved message.'
         self.assertEqual(inspect.cli_run(self.root, agent='recipient', json=True)['delivery_problem'], expected)
         self.assertTrue(any(expected in reason for reason in doctor.run(self.root)['problems']))

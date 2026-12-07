@@ -184,7 +184,9 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
                 print(f"Receipt migration did not run: {error}", file=sys.stderr)
         result = {"universe": str(root), "planned": planned, "applied": done, "apply": apply,
                   "not_installed": [{"plugin": name, "file": legacy, "universe": str(scope)}
-                                    for scope in scopes for name, legacy in plugins.not_installed(scope)]}
+                                    for scope in scopes for name, legacy in plugins.not_installed(scope)],
+                  # Plugins whose act a person hasn't allowed to answer prompts yet (1.25), for mv2 update to say.
+                  "answering": [line for scope in scopes for line in plugins.answering_unconfirmed(scope)]}
         from ..plugins import host
         if apply:
             # The step every mv2 update runs with the code it just installed, older updaters too: a plugin host
@@ -871,6 +873,11 @@ def _permission_lines(result):
     if access.get("held_back"):
         lines.append(f'Held back by its {access["level"]} access ({access["raise"]}):')
         lines.extend(f'- {item["text"]} (needs {item["needs"]})' for item in access["held_back"])
+    if access.get("answering") is False:  # act carries it from 1.25, once a person allows it here
+        answering = f'- {manifests.permission_text("prompts.answer")}'
+        lines = [line for line in lines if line != answering]
+        lines += [f"Its act doesn't cover answering agents' prompts yet (mv2 plugins grant {result['name']} act):",
+                  answering]
     return lines
 
 
@@ -939,6 +946,9 @@ def text(action, result):
             lines.append(line.rstrip())
             if item.get("required"):
                 lines.append("  required: no agent here starts without it")
+            if (item.get("access") or {}).get("answering") is False:
+                lines.append(f"  its act doesn't cover answering agents' prompts yet: "
+                             f"mv2 plugins grant {item['name']} act")
             for override in item.get("overrides", []):
                 lines.append(f'  overrides the {override["source"]} {item["name"]} ({override["directory"]})')
             lines += [f'  {shadow["directory"]} is a link to {shadow["leads"]}, which nobody trusted, so it isn\'t used'
@@ -1020,7 +1030,9 @@ def text(action, result):
         return (f'Granted {result["name"]} {result["granted"]} access in {result["universe"]}'
                 + (f'; it has {level} here now.' if level and level != result["granted"]
                    else "." if level else "; it has none while it is off.")
-                + " Agents launched from now on use it; restart running agents to use it there.")
+                + " Agents launched from now on use it; restart running agents to use it there."
+                + (f' Its act doesn\'t cover answering agents\' prompts: only a person allows that, with mv2 plugins '
+                   f'grant {result["name"]} act.' if (result.get("access") or {}).get("answering") is False else ""))
     if action == "secrets":
         if not result["secrets"]:
             return f"{result['name']} declares no secrets."

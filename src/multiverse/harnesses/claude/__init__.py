@@ -10,8 +10,8 @@ Like Codex, `inbox_bridge` unset is auto (the bridge unless this Claude Code can
 shown), true requires it and false launches plain. With the bridge, each launch binds Claude's peer inbox at the core-assigned
 socket and loads the multiverse mod (`mod/`). `send` writes one steering
 message to that inbox at `next` priority, its text tagged for the mod. The mod
-shows the model the text alone: mid-turn it removes Claude's peer wrapper from
-the queued message; otherwise it types the text in as a prompt. The mod
+types the text in as the person's own words: a steer into the running turn, a
+follow-up as a turn of its own (after an interruption, Claude's peer prompt). The mod
 registers the bridge (`BRIDGE`) for its launch and reports the session's
 status: working, waiting (a permission prompt or question) or idle.
 
@@ -180,7 +180,8 @@ def moment(text):
         return None
 
 
-# The oldest Claude Code the mod and the peer inbox were built and tested on.
+# The oldest Claude Code the mod runs on: the first whose plugins can put a prompt into the running turn
+# ($.prompt.submit with `wait: false`), as the mod submits every steer.
 MIN_BRIDGE_VERSION = (2, 1, 280)
 # Resume passes `--system-prompt-snapshot off`, which Claude Code has had since this version. With the
 # snapshot on (its default) a resumed conversation keeps the system prompt recorded at its first request,
@@ -518,8 +519,8 @@ def prompt_evidence(native_id, prompt, since, environment, workspaces=()):
 
 
 def _delivery_row(row):
-    """What one transcript row says about mv2's deliveries: ('id', msg_id) for the queued_command a mid-turn steer
-    becomes or the peer prompt one runs as after an interruption (both carry Claude's stamp of the message ID),
+    """What one transcript row says about mv2's deliveries: ('id', msg_id) for the peer prompt a message runs as
+    after an interruption, or an older mod's mid-turn steer (both carry Claude's stamp of the message ID),
     ('text', text, timestamp) for a prompt, None for any other row, or False when a row of either kind is
     malformed (valid JSON in the wrong shape is damage, never an empty message)."""
     if not isinstance(row, dict):
@@ -712,14 +713,14 @@ def message_delivered(native_id, message_id, text, since, environment, workspace
                       directory=None, receipts=None, active=()):
     """(answer, why) for whether a message Claude accepted reached session `native_id`'s conversation.
 
-    Never confirms falsely: when in doubt the answer is None (can't tell). True for our receipt, or the
-    queued_command row a mid-turn steer becomes, which carries our message ID. Otherwise a stored copy of the
-    framed text (a follow-up or idle steer the mod typed in, equal to it once stripped) counts once, by its row
+    Never confirms falsely: when in doubt the answer is None (can't tell). True for our receipt, or a peer row
+    that carries our message ID. Otherwise a stored copy of the framed text (a message the mod typed in, equal to
+    it once stripped, a steer's queued_command row included) counts once, by its row
     uuid across transcript copies. `cohort` holds the session's other acceptances as (message_id, framed text,
     since). Among those with our text, an exact receipt (the mod's file in `directory`, else the ledger's in
     `receipts`) first takes its own copy: a prompt or peer-prompt receipt the one unused copy stored between its
     accept time and it, within a minute (none, or more than one, leaves this unknown; a peer prompt's row that
-    kept its msg_id is an ID row instead); a mid-turn receipt none, being a queued_command row. The remaining copies go to the others from their accept
+    kept its msg_id is an ID row instead); a mid-turn receipt, an older peer row with its ID, none. The remaining copies go to the others from their accept
     times on, oldest first. False only when every transcript that could hold it was read whole and no copy is
     left from our accept time on. With `framed` False, `text` is only the body (older records): a match is not
     proof, since another message can share it; its absence still is. An identical acceptance in `active` (accepted by
@@ -806,7 +807,7 @@ def message_delivered(native_id, message_id, text, since, environment, workspace
         elif not receipt and other in (active or ()):
             return None, ("An identical message the live launch accepted may still be stored and confirmed: check again "
                           "once it is confirmed or its launch has ended")
-        elif not receipt:  # a mid-turn receipt is a queued_command row: it takes no prompt copy
+        elif not receipt:  # a mid-turn receipt is an older peer row with its ID: it takes no prompt copy
             rivals.append((accepted, other, False))
     free = sorted(copies)
     for written, accepted in sorted(holders):
@@ -899,14 +900,16 @@ def _short(value, limit=4096):
 
 def published_prompt(record, id, session):
     """A prompt the mod published, as core lists it, or None when it isn't this launch's and conversation's open
-    prompt or doesn't read as one. An answer path not checked on its Claude Code version is listed, not answerable."""
+    prompt or doesn't read as one. An answer path not checked on its Claude Code version is listed, not answerable. A
+    damaged detail loses only the call's details, never the prompt."""
     if not record or record.get('schema') != 1 or record.get('id') != id or record.get('kind') not in PROMPT_KINDS:
         return None
     if record.get('launch') != session.launch_id or session.native_id and record.get('session') != session.native_id:
         return None
     summary, detail, reason = _short(record.get('summary'), 512), record.get('detail'), record.get('reason')
-    if summary is None or not isinstance(detail, dict) or type(record.get('answerable')) is not bool or reason is not None and _short(reason) is None:
+    if summary is None or type(record.get('answerable')) is not bool or reason is not None and _short(reason) is None:
         return None
+    detail = detail if isinstance(detail, dict) else {}
     schema = prompt_schema(record)
     if schema is None:
         return None
@@ -920,6 +923,7 @@ def published_prompt(record, id, session):
         reason = (f"mv2's answers aren't checked on Claude Code {record.get('claude') or 'of unknown version'}: answer it in "
                   'the terminal')
     return {'id': id, 'kind': record['kind'], 'summary': summary, 'display': prompt_display(record, questions), 'detail': detail,
+            'request': prompt_request(record),
             'asked_at': _short(record.get('asked_at'), 64),
             'tool': _short(record.get('tool'), 256), 'choices': choices, 'questions': questions, 'answerable': answerable,
             'reason': reason if not answerable else None, 'subagent': _short(record.get('subagent'), 256)}
@@ -1015,6 +1019,109 @@ def prompt_display(record, questions):
             title = f'Use {tool}' if tool else 'Allow a tool'
     kept = [cut for line in lines if (cut := _plain(line, DISPLAY_LINE)) is not None][:DISPLAY_LINES]
     return {'title': _plain(title, 80) or 'Answer a prompt', 'subject': _plain(subject, 500), 'lines': kept}
+
+
+REQUEST_TEXT, REQUEST_BYTES = 64 * 1024, 256 * 1024  # core's bounds for one text and for the whole request, in UTF-8
+
+
+def _whole_cut():
+    """Core's mark for a request that can't be given whole: nothing else beside it, its length unknown."""
+    return {'cut': {'$': None}}
+
+
+def prompt_request(record):
+    """What a permission would allow, in core's shape (types.PromptRequest), from the call's input the mod published;
+    None for a question, plan or form. The mod cuts each text to 64K characters and names each cut; here each is cut to
+    core's 64 KiB of UTF-8, and the longest again until the whole fits. One that can't be given whole, as a mod's
+    preview or a damaged record with no input, is core's whole-request mark."""
+    detail = record.get('detail') if isinstance(record.get('detail'), dict) else {}
+    data, marked, tool = detail.get('input'), detail.get('cut'), record.get('tool') if isinstance(record.get('tool'), str) else ''
+    if record.get('kind') != 'permission':
+        return None
+    if not isinstance(data, dict):  # a damaged record: the call's input is gone
+        return _whole_cut()
+    if not isinstance(marked, dict):
+        if data.keys() == {'truncated', 'preview'} and data['truncated'] is True:  # a mod kept only a preview
+            return _whole_cut()
+        marked = {}  # an older mod's, which kept an input up to 64 KiB whole
+    text = lambda value: value if isinstance(value, str) else None
+    edits = [data] if tool == 'Edit' else data.get('edits') if tool == 'MultiEdit' and isinstance(data.get('edits'), list) else None
+    request, sources = {}, {}  # sources: a text's path here -> its path in the call's input, where the mod cut it
+    if tool == 'Bash' and text(data.get('command')) is not None:
+        request, sources = {'command': data['command']}, {'command': 'command'}
+        if text(detail.get('cwd')) is not None:
+            request['cwd'] = detail['cwd']
+    elif tool == 'Write' and text(data.get('file_path')) is not None and text(data.get('content')) is not None:
+        request = {'changes': [{'path': data['file_path'], 'action': 'write', 'content': data['content']}]}
+        sources = {'changes[0].path': 'file_path', 'changes[0].content': 'content'}
+    elif edits and text(data.get('file_path')) is not None and all(
+            isinstance(edit, dict) and text(edit.get('old_string')) is not None and text(edit.get('new_string')) is not None for edit in edits):
+        request = {'changes': [{'path': data['file_path'], 'action': 'edit', 'old': edit['old_string'], 'new': edit['new_string'],
+                                **({'all': True} if edit.get('replace_all') is True else {})} for edit in edits]}
+        for index in range(len(edits)):
+            within = '' if tool == 'Edit' else f'edits[{index}].'
+            sources |= {f'changes[{index}].path': 'file_path', f'changes[{index}].old': f'{within}old_string',
+                        f'changes[{index}].new': f'{within}new_string'}
+    elif tool == 'WebFetch' and text(data.get('url')) is not None:
+        request, sources = {'url': data['url']}, {'url': 'url'}
+    else:
+        if mcp := re.fullmatch(r'mcp__(.+?)__(.+)', tool):
+            request = {'server': mcp[1], 'tool': mcp[2]}
+        # A key holding '.', '[' or ']' would make a cut's path name two places, and one past 64 KiB core refuses.
+        if _odd_keys(data):
+            return _whole_cut()
+        request['input'] = data
+    cut = {}
+
+    def bound(value, path, limit):
+        if isinstance(value, dict):
+            return {key: bound(child, f'{path}.{key}' if path else key, limit) for key, child in value.items()}
+        if isinstance(value, list):
+            return [bound(child, f'{path}[{index}]', limit) for index, child in enumerate(value)]
+        if not isinstance(value, str):
+            return value
+        short = value.encode()[:limit].decode(errors='ignore')
+        source = sources.get(path, path.removeprefix('input.') if path.startswith('input.') else None)
+        if source in marked or short != value:
+            cut.setdefault(path, marked.get(source) if isinstance(marked.get(source), int) else len(value))
+        return short
+    request = bound(request, '', REQUEST_TEXT)
+    if any(len(path.encode()) > REQUEST_TEXT for path in cut):  # a cut's path, deep in long keys, past core's bound
+        return _whole_cut()
+    while len(json.dumps({**request, 'cut': cut}, ensure_ascii=False).encode()) > REQUEST_BYTES:
+        longest = max(_texts(request), key=lambda found: len(found[1].encode()), default=None)
+        if longest is None or len(longest[1]) < 2:
+            return _whole_cut()
+        request = _shorten(request, longest[0], cut)
+    return {**request, **({'cut': cut} if cut else {})}
+
+
+def _odd_keys(value):
+    """Whether a key anywhere in `value` holds '.', '[' or ']', or is longer than core takes."""
+    if isinstance(value, dict):
+        return any(re.search(r'[.\[\]]', key) or len(key.encode()) > REQUEST_TEXT or _odd_keys(child) for key, child in value.items())
+    return isinstance(value, list) and any(_odd_keys(child) for child in value)
+
+
+def _texts(value, path=''):
+    """(path, text) for every text in `value`, as core names their paths."""
+    if isinstance(value, dict):
+        return [found for key, child in value.items() for found in _texts(child, f'{path}.{key}' if path else key)]
+    if isinstance(value, list):
+        return [found for index, child in enumerate(value) for found in _texts(child, f'{path}[{index}]')]
+    return [(path, value)] if isinstance(value, str) else []
+
+
+def _shorten(value, target, cut, path=''):
+    """`value` with the text at `target` cut to half its UTF-8, its whole length kept in `cut`."""
+    if isinstance(value, dict):
+        return {key: _shorten(child, target, cut, f'{path}.{key}' if path else key) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_shorten(child, target, cut, f'{path}[{index}]') for index, child in enumerate(value)]
+    if path != target:
+        return value
+    cut.setdefault(path, len(value))
+    return value.encode()[:len(value.encode()) // 2].decode(errors='ignore')
 
 
 def prompt_schema(record):
@@ -1495,15 +1602,29 @@ def _remove(blockers):
     return 'remove those settings' if len(blockers) > 1 else 'remove that setting'
 
 
-def _may_be_plain(values, environment, definition):
-    """Whether an agent may start without the connection. Not where a plugin is required: that start is refused too."""
-    root = plugins.universe_of(values.get('agent_dir')) or next(
+def _universe(values, environment, definition):
+    """The universe a launch runs in, or None."""
+    return plugins.universe_of(values.get('agent_dir')) or next(
         (folder for folder in (environment.get('MV2_UNIVERSE'), *list(Path(definition).parents)[2:3])
          if folder and (Path(folder) / 'universe.json').is_file()), None)
+
+
+def _may_be_plain(values, environment, definition):
+    """Whether an agent may start without the connection. Not where a plugin is required: that start is refused too."""
+    root = _universe(values, environment, definition)
     try:
         return not (root and requirements.required_by(root))
     except (OSError, ValueError):  # which are required can't be told
         return False
+
+
+def _required(values, environment, definition):
+    """The plugins required where a launch runs: none when that can't be told (the launch is refused elsewhere then)."""
+    root = _universe(values, environment, definition)
+    try:
+        return frozenset(requirements.required_by(root)) if root else frozenset()
+    except (OSError, ValueError):
+        return frozenset()
 
 
 STAND_IN = '/mv2-stand-in'  # for mv2's own values in the copy Claude checks, so agents share one proof
@@ -1771,6 +1892,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             connection_off='; '.join(found.chosen) or None if policy != 'plain' else f'{definition}: settings.inbox_bridge is false',
             version=claude_version(executable) if policy != 'plain' else known_version(executable),
             mod=MOD if bridge else None,  # mv2's own mod, whose name in Claude a plugin's folder may not have
+            required=_required(context.values, context.environment, definition),
             candidate=self._merged(own_settings(context, bridge, stand_in=True), found, definition),
             prove=self._prove(context.check, context.environment, workspace), model=context.model or found.model,
             environment={**context.environment, **self.environment, **provider_of(settings)})

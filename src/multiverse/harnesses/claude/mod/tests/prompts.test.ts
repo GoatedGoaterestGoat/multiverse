@@ -217,16 +217,31 @@ describe('prompts for mv2', () => {
     // What mv2 shows and validates against: a rule saved to the person's settings must be marked so a plugin can't
     // choose it, and a question's options must be the tool's own.
     const w = world(on)
-    const asks = [ask($, 'Bash', BASH, [...SESSION, ...SAVED])]
+    const asks = [ask($, 'Bash', BASH, [...SESSION, ...SAVED], { cwd: '/work' })]
     await w.until(() => w.published().length === 1)
     const record = w.record(w.published()[0] ?? '')
     expect(record).toMatchObject({ schema: 1, launch: 'launch-1', session: 's1', claude: '2.1.319', tool_use_id: 'toolu_1', kind: 'permission',
       tool: 'Bash', summary: 'touch /tmp/x/a.txt', answerable: true, subagent: null, transcript: { path: '/home/.claude/projects/p/s1.jsonl', offset: 4096 } })
-    expect(record.detail).toMatchObject({ input: BASH, reason: 'touch in /tmp/x needs approval' })
+    // The whole call and where it runs, for what the permission would allow (mv2's request).
+    expect(record.detail).toMatchObject({ input: BASH, cut: {}, cwd: '/work', reason: 'touch in /tmp/x needs approval' })
+    // A long text keeps its start, and its place and whole length in characters (an emoji is one) are noted.
+    const long = 'x'.repeat(65535) + '\u{1F600}' + 'yz'
+    asks.push(ask($, 'MultiEdit', { file_path: '/w/a.txt', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: long, new_string: 'c' }] }))
+    await w.until(() => w.published().length === 2)
+    const edit = w.published().map(w.record).find((r) => r.tool === 'MultiEdit')
+    expect(edit.detail.cut).toEqual({ 'edits[1].old_string': 65538 })
+    expect([...edit.detail.input.edits[1].old_string].length).toBe(65536)
+    expect(edit.detail.input.edits[1].old_string.endsWith('\u{1F600}')).toBe(true)
+    expect(edit.detail.input.edits[0]).toEqual({ old_string: 'a', new_string: 'b' })
+    // Too big even with each text cut: a preview, and no cut, so mv2 builds no request from it.
+    asks.push(ask($, 'Grep', { parts: Array.from({ length: 10 }, () => 'p'.repeat(60000)) }))
+    await w.until(() => w.published().length === 3)
+    const big = w.published().map(w.record).find((r) => r.tool === 'Grep')
+    expect([big.detail.input.truncated, big.detail.cut]).toEqual([true, null])
     expect(record.choices.map((c: { id: string; saves_rule: boolean }) => [c.id, c.saves_rule])).toEqual(
       [['allow', false], ['allow_session', false], ['allow_session_2', false], ['allow_always', true], ['deny', false]])
     asks.push(ask($, 'AskUserQuestion', QUESTIONS))
-    await w.until(() => w.published().length === 2)
+    await w.until(() => w.published().length === 4)
     const question = w.published().map(w.record).find((r) => r.kind === 'question')
     expect(question.questions.map((q: { id: string; multiple: boolean; options: unknown }) => [q.id, q.multiple, q.options])).toEqual(
       [['Which colour?', false, [['Blue', ''], ['Red', '']]], ['Which fruits?', true, [['Apple', ''], ['Plum', '']]]])

@@ -60,15 +60,16 @@ without the command, which core adds. Claude keeps an accepted message only in i
 it reaches the conversation, so one still queued when the process dies is gone. Once
 that launch has exited and a later one on the same session has come up idle, core asks
 `accepted_message_evidence(session, message_id, text, since, home)`: delivered when the
-transcript holds the `queued_command` row carrying the message ID (a mid-turn steer) or
-a user row with the text from the accept time on (a follow-up or idle steer), lost only
+transcript holds a peer row carrying the message ID (a message sent after an interruption,
+or a mid-turn steer on Claude Code older than 2.1.333) or a copy of the text from the accept time on
+(a steer's `queued_command` row, a follow-up's or an idle steer's user row), lost only
 when every transcript that could hold it was read whole without either, else unknown.
 For an older record that kept only the body, a body match stays unknown. It never confirms
 falsely: each stored copy of a text counts once (by its row uuid, across copies of the
 transcript, and once however many paths reach a file), and among the session's acceptances of
 the same text (the cohort core passes), an exact receipt first takes its own copy: a prompt or
 peer-prompt receipt the copy stored just before it (a peer row that lost its `msg_id` is just text
-then), a mid-turn receipt none. The remaining copies go to the
+then), a mid-turn receipt, an older peer row that carries its ID, none. The remaining copies go to the
 others oldest first. A receipt that could match more than one copy, a copy without a row uuid, or
 a copy left to another identical message makes the answer unknown. So does an identical message the
 current live launch accepted that has no receipt yet, since it may still write one for a copy, and
@@ -1583,6 +1584,16 @@ The callback detail can include routing fields such as `threadId`, `turnId`,
 The bounded display fields and choice meanings use a separate presentation
 budget from the native prompt and answer.
 
+The portable permission `request` uses the same scoped snapshot and keeps
+the full command and cwd, each exact file diff and known action or move
+destination, and the native permission profile. An MCP tool approval
+includes the server, tool name and `_meta.tool_params` when supplied.
+A network approval's host stays in the Codex detail. The catalog derives
+the request from the saved offer at read time, with a separate budget.
+An answerable permission whose request cannot be projected carries the
+whole-request marker.
+Requests outside the native detail limit stay terminal-only.
+
 The owning terminal can stop a command even when the offered choices omit stop.
 Codex reports a known terminal decision with its meaning when the listing has
 no matching choice. Strict review, external setup, user verification and
@@ -1743,7 +1754,10 @@ starts, and the launch records keep the path. Everyone else's command is unchang
 The launch folder wouldn't do: the agent's folder is a working directory, so a
 sandboxed command may write there. `weaker.limits` asks when one may write in the run
 folder too: through the workspace, a granted folder, `--add-dir`, `allowWrite`, or an
-`Edit` or `Write` allow rule, which Claude's sandbox also takes. Run on 2.1.336, macOS, in a terminal, without mv2 and without a sandbox;
+`Edit` or `Write` allow rule, which Claude's sandbox also takes. A relative `allowWrite` path counts
+from the settings file's folder, where Claude reads it (below), and also from the workspace and
+Claude's home, where Claude's docs start one in a project's or the user's settings, in case a
+later Claude reads a `--settings` file the same way. Run on 2.1.336, macOS, in a terminal, without mv2 and without a sandbox;
 older versions and Linux weren't run:
 
 | The settings file | Claude |
@@ -1781,8 +1795,9 @@ Anthropic's side that is off by default, Claude saves where it first found 66 pr
 Linux it turns the sandbox off when `PATH` finds `bwrap` or `socat` somewhere else, until a
 person runs `claude accept-program` (read in 2.1.337, not run). The check has its own home
 with no saved paths, so it can't see that. Only `sandbox.failIfUnavailable: true` makes such
-a start refuse; the user page says so. On macOS and Windows that check leaves the sandbox
-alone. One launch has 30 s for all its
+a start refuse. So on Linux, a launch with a required plugin that turns a sandbox on without
+it, in the plugin's settings or the person's, carries a note saying so (`plugin_checks.check`).
+On macOS and Windows that check leaves the sandbox alone. One launch has 30 s for all its
 checks, the person's settings first.
 
 mv2 checks the program the agent's pane will start: found on the launch's `PATH`,
@@ -1937,18 +1952,30 @@ framed text sits between `<<MV2 steer id=UUID>>` (or `follow-up`) and `<</MV2>>`
 the mode, which the mod honors, and the message ID for its receipt. The mod acts
 only on tagged text and shows the model the text alone:
 
-- A steer arriving mid-turn is queued as its clean text in `session.receive`.
-  Claude keeps queued text as given, in its queue line, the stored row and the
-  screen, so a tag left in it would show for good. It merges at the next tool
-  result as a queued command, and `session.append` hands the model that row
-  without Claude's peer wrapper; the model, the transcript and later resumes read
-  the text alone.
-- A steer arriving while idle, and every follow-up, is taken in `session.receive`
-  and submitted with `$.prompt.submit({ text, asUser: true })`: the model reads it
-  bare, as the person's own words, in a turn of its own once the current turn has
-  ended. A steer queued mid-turn that no tool result took would start its own turn
-  as a wrapped peer prompt, so `prompt.submit` drops it and submits it this way.
-  The terminal shows these as ordinary prompts; the transcript names the plugin.
+- On Claude Code 2.1.333 and newer, every message is taken in `session.receive`
+  and submitted as its clean text, as the person's own words:
+  `$.prompt.submit({ text, asUser: true })`. Claude keeps a prompt's text as given,
+  in its queue line, the stored row and the screen, so a tag left in it would show
+  for good. The mod reads the version with `$.session.version()` once a load, so a
+  mod that hot-reloads into a running agent picks its route the same way. Every
+  tagged message, a command or a question too, waits for that one read before it
+  enters the mod's lane, so their order holds; a call that fails or throws counts
+  as an older Claude.
+- A steer goes in with `wait: false` (Claude Code 2.1.333 and newer): it enters the
+  running turn after the tool calls under way, stored as a `queued_command`
+  attachment with the plugin's origin, in Claude's own wrapper ("The user sent a
+  new message while you were working"), in the same turn. Claude places one that
+  comes as the turn ends, or while idle, as a turn of its own.
+- A follow-up goes in without it: a turn of its own once the current turn has
+  ended. The terminal shows these as ordinary prompts; the transcript names the plugin.
+- An older Claude (2.1.280 to 2.1.332, or a version the mod can't read) takes no
+  `wait: false` and queues a plugin's prompt behind the whole turn. There a follow-up
+  and an idle steer are submitted the same way, and a steer to a busy agent is queued
+  at `next` as its clean text: it merges at the next tool result as a queued command,
+  and `session.append` hands the model that row without Claude's peer wrapper. One
+  that no tool result took would start its own turn as a wrapped peer prompt, so
+  `prompt.submit` drops it and submits it. This path goes once Claude's stable
+  channel reaches 2.1.333.
 - After an interruption (a main-loop turn that ended aborted, such as Esc),
   Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
   input since") until the person types, but not a peer prompt. Until the person's
@@ -2022,9 +2049,9 @@ is waiting, a clean row is nobody's, and its message stays unconfirmed. `get_del
 requested ID in the shape the mod writes. It reads receipts (and `ask` answers) without waiting on
 the file and with a size bound: core holds the agent's launch and delivery locks
 while it reads, so a FIFO at a receipt's name, or anything too large to be one,
-reads as unknown at once. Claude also stamps a peer row (a
-mid-turn steer's queued command, or the peer prompt one runs as after an
-interruption) with the attempt's ID, so delivery evidence matches it exactly.
+reads as unknown at once. Claude also stamps a peer row (the peer prompt a
+message runs as after an interruption, or a mid-turn steer on Claude Code older than 2.1.333) with
+the attempt's ID, so delivery evidence matches it exactly.
 
 `mv2 ask` sends the question tagged `<<MV2 ask id=UUID>>` over the same inbox.
 The mod consumes it in `session.receive`, so nothing enters the conversation,
@@ -2161,10 +2188,22 @@ host and port, never the URL's credentials, path, query or fragment, or the sear
 query) and its other lines (a command's description, its further lines); a
 question's count and, for one, its header; a plan's first lines; a form's server
 and message. Text is cut to core's bounds. `detail` is Claude's own: `input` (the
-call's whole input, bounded; `display` repeats its main parts), `reason` (the
-reason Claude's permission check gave) and `permission_mode` (Claude's mode at the
-time; internal) for a permission, question or plan; `server`, `message`, `mode`
-and `schema` (the form's requested schema) for an MCP form.
+call's whole input, each text cut to 64K characters; `display` repeats its main
+parts), `cut` (each cut text's place in `input`, such as `edits[1].old_string`, with
+its whole length in characters), `cwd` (the folder Claude was in when it asked),
+`reason` (the reason Claude's permission check gave) and `permission_mode` (Claude's
+mode at the time; internal) for a permission, question or plan; `server`, `message`,
+`mode` and `schema` (the form's requested schema) for an MCP form. A permission's
+`request` (waiting-prompts, "What a permission would allow") is built from `input`,
+`cut` and `cwd` by `prompt_request`: each text is cut to 64 KiB of UTF-8 and the
+longest again until the whole fits in 256 KiB, each cut named with its whole length.
+Past 512 KiB once its texts are cut, the mod keeps only a preview of `input`, with no
+`cut`, as an older mod did for anything past 64 KiB. Such a prompt's `request` is core's
+whole-request mark, `{"cut": {"$": null}}`, and so is one whose tool input has a key
+that holds `.`, `[` or `]` (a cut's path would name two places) or is longer than core
+takes, or that won't fit even with every text cut, or a damaged record with no input:
+never a part of the request, which a plugin would read as all of it. Such a record is
+still listed, with an empty `detail`. An older mod's input that wasn't cut is given whole.
 
 A person who answers in Claude's own dialog first can make choices no published
 choice describes, and Claude stores some different answers alike. So the adapter

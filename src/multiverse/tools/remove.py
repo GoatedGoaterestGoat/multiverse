@@ -21,7 +21,8 @@ def cli_run(root=None, *, target, subverse=False, json=False):
     if json:
         return record
     kind = "subverse " if record.get("kind") == "subverse" else ""
-    return f"Moved {kind}{record.get('name') or target} to the trash."
+    left = ''.join(f" Left {path}: mv2 can't be sure nothing uses it." for path in record.get('left', ()))
+    return f"Moved {kind}{record.get('name') or target} to the trash.{left}"
 
 
 if __name__ == "__main__":

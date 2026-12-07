@@ -465,6 +465,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
     try:
         from ..plugins import harness as plugin_harness
         plugin_harness.check_switches(root)  # before anything of a launch is loaded or prepared, for every harness
+        plugin_harness.check_startup(root)  # a plugin whose startup text every agent takes, for every harness too
         adapter = harnesses.load(root, harness)
     except LaunchRefused as error:
         if not resume and task:
@@ -560,8 +561,13 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             previous = prepared
         if _recovery:
             _check_recovery(previous, properties, _recovery)
-        if previous and (previous_observation or observe(properties, previous))["live"] not in ('stopped', 'dormant'):
-            raise ValueError("Agent is running or its liveness is unknown; refusing a duplicate launch")
+        if previous:
+            live = (previous_observation or observe(properties, previous))['live']
+            if live == 'alive' and previous.get('state') == 'failed':
+                raise ValueError('The previous launch failed and is still finishing. Retry shortly. '
+                                 f'If it does not finish, run mv2 kill {quote(properties["name"])}.')
+            if live not in ('stopped', 'dormant'):
+                raise ValueError("Agent is running or its liveness is unknown; refusing a duplicate launch")
         if previous and (closing := attachments.problem(agent_dir, previous)):
             raise RuntimeError(closing + '; retry after terminal cleanup finishes')
         if recorded_wake_socket and _wake_socket(root, previous, run_root, socket_path) is None:
@@ -866,6 +872,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                 if waiting:
                     notices.append(f'{waiting} saved {"message was" if waiting == 1 else "messages were"} not submitted. {reason}.')
                 if resume_prompt is None:
+                    if _settle_unstarted_wake(agent_dir, properties['id'], previous):
+                        notices.append(f"The previous wake message was left unread in {properties['name']}'s inbox.")
                     settled = mailbox.end_startup_messages(agent_dir, previous.get('launch_id'),
                                                           'Previous launch ended before startup delivery')
                     if failed := settled['failed_startup_messages']:
@@ -1330,6 +1338,24 @@ def _check_recovery(previous, properties, recovery):
 
 class WakeMessageRead(ValueError):
     """The saved prompt was read in the inbox while a wake was being prepared."""
+
+
+def _settle_unstarted_wake(agent_dir, agent_id, facts):
+    """Return proven unsent wake input to the inbox before replacing the ended launch."""
+    if facts.get('child_start_claimed') is not False or facts.get('pid') is not None:
+        return False
+    request = storage_records.launch_request(agent_dir, facts)
+    message_id, environment = request.get('resume_message_id'), request.get('env')
+    launch_id = facts.get('launch_id')
+    if (not isinstance(message_id, str) or not isinstance(environment, dict)
+            or environment.get('MV2_AGENT_ID') != agent_id or environment.get('MV2_LAUNCH_ID') != launch_id):
+        return False
+    with suppress(ValueError):  # A damaged request or inbox cannot prove which input was saved.
+        _, tracking = mailbox.message_record(agent_dir, message_id)
+        if tracking.get('delivery_method') == 'resume_prompt':
+            return mailbox.finish_wake(agent_dir, launch_id, message_id, False,
+                                       'Previous launch ended before the wake prompt could be submitted')
+    return False
 
 
 def _wake_prompt(root, agent_dir, properties, message_id):

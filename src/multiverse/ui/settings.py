@@ -160,6 +160,7 @@ class Choice(Static, can_focus=True):
 class FieldScreen(ModalScreen):
     """Shared behaviour of the screens that edit fields: widgets, visibility and the error line."""
     BINDINGS = [Binding("escape", "close", "Close"), Binding("ctrl+enter", "save", "Save")]
+    row = None  # a plugin's screen: the agent row highlighted when the dashboard opened it, a copy (1.25)
     # The look of a field screen travels with the class, so a plugin's screen needs nothing from app.tcss for
     # its fields: rows (.frow with .flabel and an Input or Choice), the error line (.cerror), section titles
     # (.csection), notes (.cwarn) and a field's help (.fhelp).

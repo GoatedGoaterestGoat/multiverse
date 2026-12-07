@@ -319,7 +319,7 @@ _DERIVED_SENSITIVE_HOME_REL = (
 )
 
 # Narrow hard exclusions for person-written rules (harness --settings and personal agy settings):
-# ~/.ssh, ~/.gnupg, ~/Library/Keychains, Antigravity (checked on 1.5.24) sign-in and file-backed secret stores
+# ~/.ssh, ~/.gnupg, ~/Library/Keychains, Antigravity (checked on 1.5.25) sign-in and file-backed secret stores
 # (~/.gemini/antigravity-browser-profile, ~/.gemini/jetski-standalone-oauth-token,
 # ~/.gemini/antigravity-cli/{antigravity,jetski,jetski-cli}-oauth-token,
 # ~/.gemini/antigravity/antigravity-oauth-token, ~/.gemini/antigravity-cli/mcp_oauth_tokens.json,

@@ -1,4 +1,6 @@
 """Create a nested, independent universe."""
+import shlex
+
 from .. import universe
 from ..universe import inheritance, templates
 from ..store import read
@@ -12,7 +14,10 @@ def configure(parser):
 
 def cli_run(root=None, *, name, template=None, workspace=None, json=False):
     record = run(root, name=name, template=template, workspace=workspace)
-    return record if json else f"Created subverse {record.get('name') or name} in {record.get('universe')}."
+    if json:
+        return record
+    line = f"Created subverse {record.get('name') or name} in {record.get('universe')}."
+    return '\n'.join([line, *record.get('notices', ())])
 
 
 def run(root=None, *, name, template=None, workspace=None, json=False):  # `json`: presentation only
@@ -22,7 +27,45 @@ def run(root=None, *, name, template=None, workspace=None, json=False):  # `json
     workdir = workspace or universe.workspace(root)
     child = (inheritance.create(root, destination, name, workdir) if template is None else
              templates.create(destination, name, template, workdir))
-    return {"universe": str(child), **read(child / "universe.json")}
+    record = {"universe": str(child), **read(child / "universe.json")}
+    if template is None and (notice := _local_plugin_notice(root, child)):
+        record["notices"] = [notice]
+    return record
+
+
+def _local_plugin_notice(root, child):
+    """Warn about missing copies without loading plugins or changing the child's switches."""
+    from ..plugins import required_here
+    from ..plugins.config import load
+    from ..plugins.loader import declared
+
+    visible = {}
+    try:
+        for found in declared(root):
+            visible.setdefault(found.name, found)
+        names = [name for name, found in visible.items() if found.on and found.source == "universe"
+                 and not (child / "plugins" / found.directory.name / "plugin.json").is_file()]
+        # A damaged manifest is absent from declared(). The copied switch and a same-named local directory
+        # or link still identify the omitted copy.
+        for name, on in load(child, observed=True).enabled.items():
+            parent_copy = root / "plugins" / name
+            if (on and name not in visible and (parent_copy.is_symlink() or parent_copy.is_dir())
+                    and not (child / "plugins" / name / "plugin.json").is_file()):
+                names.append(name)
+        names.sort()
+    except (OSError, ValueError):
+        return None  # Discovering the warning must not fail a successful creation.
+    if not names:
+        return None
+    notice = (f"Enabled parent-local plugins were not copied: {', '.join(names)}. "
+              f"Run mv2 -u {shlex.quote(str(child))} plugins list to review the copied switches and available plugins.")
+    try:
+        required = set(required_here(child)['effective'])
+    except (OSError, ValueError):
+        return notice
+    if omitted := [name for name in names if name in required]:
+        notice += f" Required here: {', '.join(omitted)}. Every agent in this subverse needs them to start."
+    return notice
 
 
 if __name__ == "__main__":

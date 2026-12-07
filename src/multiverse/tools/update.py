@@ -8,6 +8,7 @@ One that is not initialized is never fetched or initialized; a new one
 is only reported (mv2 plugins install NAME). A plugin that cannot move leaves
 the rest of the update in place, and says how to repair it.
 """
+from functools import cache
 import json
 import math
 import os
@@ -135,9 +136,7 @@ def _plugin_urls(checkout, revision):
 
 
 def _plugin_repository(checkout, path):
-    """(directory, its resolved git directory) of the initialized submodule at exactly checkout/path, or None
-    when it is not initialized. Raises ValueError when it cannot be trusted: a symbolic link anywhere on the
-    way, a directory outside the checkout, or a repository Git cannot read."""
+    """Directory, resolved Git directory and HEAD of the exact initialized submodule, or None."""
     directory = checkout
     for part in Path(path).parts:
         directory = directory / part
@@ -147,10 +146,14 @@ def _plugin_repository(checkout, path):
         return None
     if not directory.resolve().is_relative_to(checkout.resolve()):
         raise ValueError(f"{path} is outside the mv2 checkout")
-    top = Path(_must(directory, "rev-parse", "--show-toplevel").strip()).resolve()
-    if top != directory.resolve():
+    # An empty prefix proves this directory is the root of its own worktree. Read HEAD in the same command.
+    prefix, _, remainder = _must(directory, "rev-parse", "--show-prefix", "--absolute-git-dir", "HEAD").partition("\n")
+    if prefix:
         raise ValueError(f"{path} is not a repository of its own")
-    return directory, str(Path(_must(directory, "rev-parse", "--absolute-git-dir").strip()).resolve())
+    git_dir, separator, head = remainder.rstrip("\n").rpartition("\n")
+    if not separator or not git_dir or not head:
+        raise ValueError(f"could not read the repository and HEAD of {path}")
+    return directory, str(Path(git_dir).resolve()), head
 
 
 def _plugin_facts(checkout, path):
@@ -158,8 +161,7 @@ def _plugin_facts(checkout, path):
     found = _plugin_repository(checkout, path)
     if found is None:
         return None
-    directory, identity = found
-    head = _must(directory, "rev-parse", "HEAD").strip()
+    directory, identity, head = found
     changes = _must(directory, "status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=untracked")
     conflict = _must(checkout, "ls-files", "-u", "-z", "--", path)
     branch = _git(directory, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -358,6 +360,8 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
               "upstream": None, "before": None, "after": None, "commits": 0,
               "environment": {"state": "not_run"}, "notes": []}
     refusals = []
+    # Share reads of immutable revision data for this update only. Re-read worktree, index and refs as before.
+    plugin_links, plugin_urls = cache(_plugin_links), cache(_plugin_urls)
     try:
         if not math.isfinite(plugin_fetch_timeout) or plugin_fetch_timeout <= 0:
             raise ValueError("--plugin-fetch-timeout must be a positive finite number of seconds.")
@@ -370,7 +374,8 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
             raise ValueError("The mv2 checkout has no current branch (detached HEAD); select a branch manually before updating.")
         branch = branch_result.stdout.strip()
         result["branch"] = branch
-        links = _plugin_links(checkout, "HEAD")
+        before = _read(checkout, "rev-parse", "HEAD")
+        links = plugin_links(checkout, before)
         state, plugin_refusals = _plugin_state(checkout, links)
         if plugin_refusals and not check:
             raise ValueError(" ".join(plugin_refusals))
@@ -382,7 +387,6 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
         if upstream.returncode:
             raise ValueError(f"The mv2 branch {branch} has no upstream; configure one before updating.")
         result["upstream"] = upstream.stdout.strip()
-        before = _read(checkout, "rev-parse", "HEAD")
         result["before"] = result["after"] = before
         remote = _read(checkout, "config", "--get", f"branch.{branch}.remote")
         fetched = _git(checkout, "fetch", "--no-recurse-submodules", "--", remote)
@@ -391,7 +395,8 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
         dirty = _clean(checkout, allow_dirty=check, plugins=links)
         if dirty and dirty not in refusals:
             refusals.append(dirty)
-        now_links, (now_state, _) = _plugin_links(checkout, "HEAD"), _plugin_state(checkout, links)
+        now_head = _read(checkout, "rev-parse", "HEAD")
+        now_links, (now_state, _) = plugin_links(checkout, now_head), _plugin_state(checkout, links)
         moved = sorted(path for path in set(links) | set(now_links) | set(state) | set(now_state)
                        if links.get(path) != now_links.get(path) or state.get(path) != now_state.get(path))
         if moved:
@@ -400,23 +405,24 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
             if not check:
                 raise ValueError(changed)
             refusals.append(changed)
-        upstream_links = _plugin_links(checkout, "@{u}")
-        plan = _plugin_plan(checkout, links, upstream_links, state, _plugin_urls(checkout, "HEAD"),
-                            _plugin_urls(checkout, "@{u}"))
+        available = _read(checkout, "rev-parse", "@{u}")
+        upstream_links = plugin_links(checkout, available)
+        plan = _plugin_plan(checkout, links, upstream_links, state, plugin_urls(checkout, before),
+                            plugin_urls(checkout, available))
         if plan:
             result["plugins"] = plan
         if (_read(checkout, "symbolic-ref", "--quiet", "--short", "HEAD") != branch
                 or _read(checkout, "rev-parse", "HEAD") != before):
             raise ValueError("The mv2 branch changed during the check; try again after other Git operations finish.")
-        ahead, behind = map(int, _read(checkout, "rev-list", "--left-right", "--count", "HEAD...@{u}").split())
+        ahead, behind = map(int, _read(checkout, "rev-list", "--left-right", "--count", f"{before}...{available}").split())
         result["commits"] = behind
-        result["available"] = _read(checkout, "rev-parse", "@{u}")
+        result["available"] = available
         if ahead and behind:
             raise ValueError(f"The mv2 branch {branch} has diverged from {result['upstream']}; resolve it manually before updating.")
         if ahead:
             raise ValueError(f"The mv2 branch {branch} is ahead of {result['upstream']}; publish or resolve its local commits before updating.")
         uv = shutil.which("uv")
-        has_lock = (not _git(checkout, "cat-file", "-e", "@{u}:uv.lock").returncode
+        has_lock = (not _git(checkout, "cat-file", "-e", f"{available}:uv.lock").returncode
                     if check else (checkout / "uv.lock").is_file())
         if not has_lock:
             result["environment"] = {"state": "skipped", "reason": "uv.lock is missing"}
@@ -431,7 +437,7 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
                 result["ok"] = True
             return result
         if behind:
-            merged = _git(checkout, "merge", "--ff-only", "@{u}")
+            merged = _git(checkout, "merge", "--ff-only", available)
             result["after"] = _read(checkout, "rev-parse", "HEAD")
             if result["after"] != before:
                 result["notes"] = list(NOTES)
@@ -472,6 +478,7 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
                 result["settings"] = settings
             if settings.get("host"):  # the plugin host the same step restarted, or could not
                 result["host"] = settings["host"]
+            result["notes"] = [*result["notes"], *settings.get("answering", ())]
         if plugin_failures:
             raise ValueError(" ".join(plugin_failures))
         result["ok"] = True
@@ -553,7 +560,10 @@ def _conversion(target, converted):
     state = ("partial" if applied and (failures or missing) else "converted" if applied
              else "failed" if failures else "not_installed" if missing else "none")
     host = record.get("host")
-    return {"state": state, "universe": str(target), "lines": lines,
+    # The new code's plugins whose act doesn't cover answering prompts until a person allows it (1.25).
+    answering = record.get("answering")
+    answering = [line for line in answering if isinstance(line, str)] if isinstance(answering, list) else []
+    return {"state": state, "universe": str(target), "lines": lines, "answering": answering,
             **({"host": host} if isinstance(host, dict) and isinstance(host.get("state"), str) else {})}
 
 

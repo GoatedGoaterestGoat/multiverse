@@ -175,3 +175,8 @@ class Details(ModalScreen):
 
     def action_close(self):
         self.dismiss()
+
+
+class Refusal(Details):
+    """A failure too long for a toast, whole and scrollable; Enter or Esc closes it."""
+    BINDINGS = [Binding("escape", "close", "Close"), Binding("enter", "close", "Close")]

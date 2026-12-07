@@ -404,6 +404,68 @@ class PromptRelayTest(unittest.TestCase):
     def result(self, id):
         return prompts.outcome(self.session, SimpleNamespace(id=id)).value
 
+    def test_permission_requests_project_exact_tool_input_without_changing_the_offer(self):
+        """A bounded display or partial file map cannot tell a plugin exactly what its answer would approve."""
+        # Near the existing answerability limit, a second copy must not count
+        # towards the saved native offer's size or its answer comparison.
+        command = 'echo ' + 'é' * 31700
+        self.relay.observe('incoming', {'method': 'item/fileChange/patchUpdated', 'params': {
+            'threadId': self.native, 'turnId': 'turn-one', 'itemId': 'item-one', 'changes': [
+                {'path': '/add', 'kind': {'type': 'add'}, 'diff': '+a'},
+                {'path': '/edit', 'kind': {'type': 'update', 'move_path': None}, 'diff': '-a\n+b'},
+                {'path': '/delete', 'kind': {'type': 'delete'}, 'diff': '-a'},
+                {'path': '/old', 'kind': {'type': 'update', 'move_path': '/new'}, 'diff': '-a\n+b'},
+            ]}})
+        profile = {'network': {'enabled': False}, 'fileSystem': {'write': ['/fixture']}}
+        tool_params = {'options': [{'key': 'value'}], 'flag': False}
+        self.relay.observe('incoming', {'method': 'item/fileChange/patchUpdated', 'params': {
+            'threadId': self.native, 'turnId': 'turn-one', 'itemId': 'unknown-action', 'changes': [
+                {'path': '/unknown', 'kind': {'type': 'future-action'}, 'diff': '+a'},
+            ]}})
+        omitted = {'cut': {'$': None}}
+        cases = (
+            (COMMAND, {'command': command, 'cwd': '/workspace'},
+             {'command': command, 'cwd': '/workspace'}),
+            (COMMAND, {'networkApprovalContext': {'host': 'example.invalid'}}, omitted),
+            (FILE, {}, {'changes': [
+                {'path': '/add', 'action': 'write', 'diff': '+a'},
+                {'path': '/edit', 'action': 'edit', 'diff': '-a\n+b'},
+                {'path': '/delete', 'action': 'delete', 'diff': '-a'},
+                {'path': '/old', 'action': 'move', 'diff': '-a\n+b', 'to': '/new'},
+            ]}),
+            (FILE, {'itemId': 'unknown-action'}, omitted),
+            (FILE, {'itemId': 'wrong-item'}, None),
+            (PERMISSIONS, {'permissions': profile, 'cwd': '/fixture'}, {'input': profile, 'cwd': '/fixture'}),
+            (MCP, {'mode': 'form', 'serverName': 'fixture', '_meta': {'codex_approval_kind': 'mcp_tool_call',
+                   'tool_name': 'example', 'tool_params': tool_params, 'private': 'not tool input'}},
+             {'server': 'fixture', 'tool': 'example', 'input': tool_params}),
+            (MCP, {'mode': 'form', 'serverName': 'fixture', '_meta': {'codex_approval_kind': None,
+                   'tool_name': 'example', 'tool_params': tool_params}}, {'server': 'fixture'}),
+            (MCP, {'mode': 'form', 'serverName': 'fixture',
+                   'requestedSchema': {'type': 'object', 'properties': {'field': {'type': 'string'}}}}, None),
+            (MCP, {'mode': 'url', 'serverName': 'fixture', 'url': 'https://example.invalid/sign-in?token=test-only'}, None),
+            (QUESTION, {'questions': [{'id': 'question', 'question': 'Secret?', 'isSecret': True}]}, None),
+            (COMMAND, {'command': 'é' * 33000}, None),
+        )
+        taken = []
+        executor = SimpleNamespace(check_session=lambda: None, write_prompt_answer=lambda session, request:
+                                    taken.append(request) or NativeResult('pending'))
+        for wire, (method, arguments, expected) in enumerate(cases, 80):
+            with self.subTest(wire=wire, method=method):
+                id = self.request(method, wire=wire, **arguments)
+                try:
+                    [listed] = prompts.catalog(self.session).value['prompts']
+                    if expected == omitted:
+                        self.assertIs(listed['answerable'], True)
+                    self.assertEqual(core_prompts._prompt(listed).request, expected)
+                    self.assertNotIn('request', self.relay.files.read(id + '.open.json')['prompt'])
+                    if wire == 80:
+                        approval = PromptAnswer(id=id, choice='allow')
+                        self.assertEqual(prompts.submit(self.session, approval, executor).state, 'pending')
+                        self.assertEqual(taken, [approval])
+                finally:
+                    self.resolve(wire)
+
     def test_terminal_stop_survives_the_scoped_callback_receipt(self):
         """A stock terminal interruption must survive result storage even if stop was never offered."""
         id = self.request(availableDecisions=['accept'])

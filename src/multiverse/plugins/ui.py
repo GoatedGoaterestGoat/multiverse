@@ -17,7 +17,11 @@ is part of the API version.
 Promised from API 1.8 (it changes only by adding, or in a new major version):
 
 - `FieldScreen(root, backend)`: a ModalScreen with `.root` (a Path), `.backend`,
-  `.fields`, `.rows`, `.widgets` and `.saving`. Esc calls `action_close` (it
+  `.fields`, `.rows`, `.widgets` and `.saving`. `.row` (1.25) is a copy of the
+  agent row highlighted when the dashboard opened the screen, or None on a
+  group's row or with no agent highlighted. The dashboard sets it on any plugin
+  screen after building it, unless the screen has a `row` of its own (in its
+  class, or set in `__init__`), so read it from `compose` or `on_mount` on. Esc calls `action_close` (it
   dismisses with None) and Ctrl+Enter calls `action_save`, which the plugin's
   screen implements. `dismiss("text")` makes that text the dashboard's status
   line; any other result sets nothing.
