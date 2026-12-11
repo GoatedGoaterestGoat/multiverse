@@ -3,6 +3,7 @@ from pathlib import Path
 
 from rich.cells import cell_len
 from rich.text import Text
+from textual.coordinate import Coordinate
 from textual.css.query import NoMatches
 from textual.widgets import DataTable, Input, Static
 
@@ -109,14 +110,26 @@ class FleetView:
         rendered = [(row["key"], [cell(row, field) for field in fields]) for row in projected]
         signature = (list(widths.items()), rendered)
         if signature != self._table_signature:
+            # clear() puts the list back at its top, and moving the cursor makes the table scroll to it a frame
+            # later. Keep the place the person scrolled to instead: a selection in view stays in view, scrolling
+            # only as far as it must; one scrolled out of view stays out; a new selection is scrolled to.
+            place = (table.scroll_x, table.scroll_y)
+            was = table.row_count and table.coordinate_to_cell_key((table.cursor_row, 0))[0].value
+            shown = table.scrollable_content_region.height - (table.header_height if table.show_header else 0)
+            in_view = 0 <= table.cursor_row - int(table.scroll_y) < shown
             with self.batch_update(), table.prevent(DataTable.RowHighlighted, DataTable.RowSelected):
+                table.set_reactive(DataTable.cursor_coordinate, Coordinate(0, 0))  # so clear() doesn't move it
                 table.clear(columns=True)
                 for field in fields:
                     table.add_column(Text(lookup(field).title), key=field, width=widths[field])
                 for key, cells in rendered:
                     table.add_row(*cells, key=key)
+                table.scroll_to(*place, animate=False, immediate=True)
                 if keys:
-                    table.move_cursor(row=keys.index(self.selected_key), animate=False)
+                    # set without the table's watcher, which scrolls to the cursor whatever the person did
+                    table.set_reactive(DataTable.cursor_coordinate, Coordinate(keys.index(self.selected_key), 0))
+                    if in_view or was != self.selected_key:
+                        table.move_cursor(row=table.cursor_row, animate=False)  # scrolls once the rows are measured
             self._table_signature = signature
         self.query_one("#empty", Static).display = not keys
         self.query_one("#empty", Static).update("No matches. Esc clears search.")
