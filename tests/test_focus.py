@@ -1,4 +1,4 @@
-"""Focus: a focused agent refuses steer and follow-up messages and takes inbox-only ones."""
+"""Focus: a focused agent keeps other agents' steer and follow-up messages in its inbox, and mv2 held reads them."""
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -871,7 +871,7 @@ class FocusCommandTest(BaseTest):
         without the count the agent never reads what was held back."""
         self.assertEqual(self.output('send', 'asker', '--text', 'before', '--queue-only'),
                          "Saved to asker's inbox; it sees it at its next check.\n")
-        output = self.output('focus', agent='asker')
+        output = self.output('focus', '--until-unfocus', agent='asker')
         self.assertIn('Focused until unfocused.', output)
         self.assertIn('Run mv2 unfocus once the user has answered', output)
         self.output('send', 'asker', '--text', 'during', '--delivery', 'inbox-only')
@@ -901,12 +901,12 @@ class FocusCommandTest(BaseTest):
             return QueueReport(state='unavailable', reason='Reading the harness queue took longer than 2 s.',
                                observed_at=store.now()), frozenset(), unconfirmed
         rows = [
-            (complete('follow-up', 'steer', 'follow-up'), ['--turn'], 'asker',
+            (complete('follow-up', 'steer', 'follow-up'), [], 'asker',
              "2 follow-up messages were already queued for you before this focus, and it won't stop them: they arrive "
              "when your turn ends and start a new turn. A turn focus counts any turn end, so it will likely end with that "
-             "turn, before the user answers. To stay focused until the user answers, run mv2 focus instead, and mv2 "
-             "unfocus once they have."),
-            (complete('follow-up'), [], 'asker',
+             "turn, before the user answers. To stay focused until the user answers, run mv2 focus --until-unfocus "
+             "instead, and mv2 unfocus once they have."),
+            (complete('follow-up'), ['--until-unfocus'], 'asker',
              "1 follow-up message was already queued for you before this focus, and it won't stop it: it arrives when "
              "your turn ends. The focus holds only agents' messages sent from now on."),
             (complete('follow-up', 'follow-up'), ['asker', '--turn'], None,
@@ -986,6 +986,52 @@ class FocusCommandTest(BaseTest):
         self.output('focus', '--for', '5m', agent='asker', code=1)
         self.assertIn('Only the user can focus you for a time', self.stderr)
         self.output('focus', 'asker', '--for', '5m', agent='asker', code=1)
+
+    def test_extending_a_focus_before_it_ends_keeps_one_focus_for_held(self):
+        """A focus extended before it ends stays one focus for mv2 held; a break hides what it held earlier."""
+        directory = self.directories['asker']
+        agents.update_runtime(directory, self.launch, status='working')
+        self.output('focus', agent='asker')
+        before = focus.current(directory)
+        self.output('send', 'asker', '--text', 'held before', agent='helper')
+        agents.update_runtime(directory, self.launch, status='idle')
+        agents.update_runtime(directory, self.launch, status='working')
+        self.output('focus', agent='asker')
+        after = focus.current(directory)
+        self.assertEqual((after['id'], after['since'], after['turns']), (before['id'], before['since'], 2))
+        self.output('send', 'asker', '--text', 'held after', agent='helper')
+        self.assertEqual(focus.last(directory)['held'], 2)
+        for status in ('idle', 'working', 'idle'):
+            agents.update_runtime(directory, self.launch, status=status)
+        self.assertIsNone(focus.current(directory))
+        self.assertEqual(self.output('held', agent='asker'),
+                         'Message from helper (steer, held while you were focused):\nheld before\n\n'
+                         'Message from helper (steer, held while you were focused):\nheld after\n')
+
+    def test_an_agents_plain_focus_ends_with_its_next_turn_and_the_persons_stays(self):
+        """An agent's plain focus is a turn focus while the person's and the dashboard's last until unfocus; a break
+        leaves an agent focused for good, holding the reply it waits for, or cuts the person's focus short."""
+        from multiverse.ui.backend import LocalBackend
+        directory = self.directories['asker']
+        def lasts(*arguments, agent=None):
+            focus.end(directory)
+            record = json.loads(self.output('focus', '--json', *arguments, agent=agent))
+            return record['turns'], record['until']
+        for arguments, agent, expected in ((), 'asker', (2, None)), (('--turn',), 'asker', (2, None)), \
+                (('--until-unfocus',), 'asker', (None, None)), (('asker',), None, (None, None)), \
+                (('asker', '--until-unfocus'), None, (None, None)), (('asker', '--turn'), None, (1, None)):
+            with self.subTest(arguments=arguments, agent=agent):
+                self.assertEqual(lasts(*arguments, agent=agent), expected)
+        focus.end(directory)
+        self.assertEqual(LocalBackend().focus(self.root, 'asker')['turns'], None)
+        self.output('focus', '--turn', '--until-unfocus', agent='asker', code=2)
+        # A harness that isn't reporting its turns now: the agent is told how to focus anyway.
+        focus.end(directory)
+        agents.update_runtime(directory, self.launch, status='unknown')
+        self.output('focus', agent='asker', code=1)
+        self.assertIn('use mv2 focus --until-unfocus instead', self.stderr)
+        self.assertIsNone(focus.current(directory))
+        self.assertEqual(lasts('--until-unfocus', agent='asker'), (None, None))
 
     def test_a_mismatched_or_outdated_agent_identity_is_refused(self):
         """focus and unfocus inside an agent need the same verified identity as send: an agent can't claim another's
@@ -1104,8 +1150,8 @@ class FocusCommandTest(BaseTest):
             focus_tool.run(self.root, agent='asker', turn=True)
         agents.update_runtime(directory, self.launch, status='working')
         output = self.output('focus', '--turn', agent='asker')
-        self.assertIn('Focused until your next turn ends.', output)
-        self.assertIn('It ends by itself', output)
+        self.assertEqual(output.split('\n')[0],
+                         "Focused until the turn after this one ends; other agents' steers and follow-ups are held.")
         self.assertEqual(focus.current(directory)['turns'], 2)
         for status in ('idle', 'working'):
             self.assertIn('currently focused', self.output('send', 'asker', '--text', 'ping', agent='helper'))

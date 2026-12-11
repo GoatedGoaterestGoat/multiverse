@@ -46,7 +46,7 @@ any receipt, not any read mark.
 
 Right after `mv2 focus` begins a focus (the CLI, not the dashboard), it reads the focused agent's report once.
 Follow-ups the harness already holds went in before the focus, so the focus can't hold them back: the output says so,
-and with `--turn` that their turn will likely end the focus. When the report can't tell, the output gives a
+and for a turn focus that their turn will likely end it. When the report can't tell, the output gives a
 "couldn't check" line like a send's, under the same rule. The read changes nothing.
 
 ## A note with your own messages
