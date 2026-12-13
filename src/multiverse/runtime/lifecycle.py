@@ -917,9 +917,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             with lock(agent_dir / '.runtime.lock', create_parent=False):
                 latest = agents.runtime(agent_dir)
                 initial = {**previous, **{key: latest.get(key) for key in _ORDERED_RUNTIME_FIELDS}}
-                write(agent_dir / "runtime.json",
-                      {**_initial_runtime(launch_id, command, adapter, session, initial, resume and not fresh, _recovery),
-                       'run_directory': str(run_root)})
+                runtime_record = _initial_runtime(launch_id, command, adapter, session, initial,
+                                                  resume and not fresh, _recovery)
+                write(agent_dir / "runtime.json", {**runtime_record, 'run_directory': str(run_root)})
             if fresh:
                 # The replacement launch has now been published. If retirement
                 # crashed earlier, its next resume used spawn preparation above.
@@ -1082,6 +1082,7 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
             launch_files.write_request(agent_dir, launch_id, {**_request(
                                            argv, env, command, endpoint, None if _queue_wake else resume_message_id,
                                            family=family),
+                                           'started_at': runtime_record['started_at'],
                                            **({'weaker_limits_policy': limits_policy} if limits_policy else {}),
                                            **({'private_file': private} if private else {}),
                                            **({'successor_launch': True} if handoff else {}),

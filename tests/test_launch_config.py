@@ -15,7 +15,7 @@ from multiverse.harnesses.launch_config import merge_native_settings
 from multiverse.harnesses.types import (BridgeUnavailable, CommandSpec, LaunchRefused, ModelCheck, NativeEndpoint,
                                         SharedServiceSpec, StartupRetrySpec, WeakenedLimit)
 from multiverse.plugins import requirements
-from multiverse.runtime import launch_size, lifecycle, native, required_plugins
+from multiverse.runtime import launch_size, lifecycle, native, normalization, required_plugins
 from multiverse.store import read, write
 from multiverse.tools import doctor, inspect, resume, spawn, subverse
 from multiverse.universe import agents, mailbox, templates
@@ -127,6 +127,29 @@ class LaunchConfigTest(BaseTest):
 
     def start(self, **options):
         return lifecycle.start(self.root, harness=self.name, socket_path=self.socket, **options)
+
+    def test_launch_timestamps_survive_runtime_replacement(self):
+        """Normalization needs each launch's start after resume or wake replaces runtime.json."""
+        times = ('2026-12-12T00:00:01+00:00', '2026-12-12T00:00:02+00:00', '2026-12-12T00:00:03+00:00')
+        with patch.object(lifecycle, 'now', return_value=times[0]):
+            spawned = self.start(name='worker')
+        directory = agents.directory(self.root, spawned['id'])
+        first_request = directory / 'launches' / spawned['runtime']['launch_id'] / 'request.json'
+        self.assertEqual(read(first_request).get('started_at'), spawned['runtime']['started_at'])
+
+        message = mailbox.append_message(directory, 'saved wake', {'kind': 'person'}, delivery='steer')
+        for options, at in zip(({}, {'resume_message_id': message['id']}), times[1:]):
+            with patch.object(lifecycle, 'now', return_value=at):
+                launch = self.start(resume=spawned['id'], **options)
+            facts = launch['runtime']
+            request = read(directory / 'launches' / facts['launch_id'] / 'request.json')
+            self.assertEqual(request['started_at'], facts['started_at'])
+        self.assertEqual(normalization._launch_times(directory), times)
+
+        legacy_request = read(first_request)
+        del legacy_request['started_at']
+        write(first_request, legacy_request)
+        self.assertEqual(normalization._launch_times(directory), times[1:])
 
     def test_weaker_limits_need_fresh_confirmation_for_the_current_plan(self):
         """A yes to one warning must not cover a changed native value or a later launch."""
