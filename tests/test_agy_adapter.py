@@ -2666,10 +2666,23 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.5.25 checked version, the subscription models checked on 1.5.25, and the non-subscription models from 1.5.18.
+        # 1.5.30 checked version, the subscription models checked on 1.5.30, and the non-subscription models from 1.5.18.
         defaults = read(AgyAdapter.package / 'defaults.json')
-        self.assertEqual(defaults['checked_cli_version'], '1.5.25')
+        self.assertEqual(defaults['checked_cli_version'], '1.5.30')
         self.assertEqual(catalog.version, defaults['checked_cli_version'])
+        # 1.5.30 added `none` to --effort: known catalog models stay strict, while raw args and account listing accept `none`.
+        self.assertFalse(adapter.check_model('gemini-4-neon', effort='none', environment={}).ok)
+        self.assertTrue(adapter.check_model('gemini-future-preview', effort='none', environment={}).ok)
+        none_cmd = AgyAdapter.configured('agy', {'args': ['--effort', 'none']}).spawn(
+            LaunchContext('spawn', self._values(task='hi'), 'gemini-future-preview', {'HOME': str(self.work)}),
+        )
+        self.assertIn('--effort=none', none_cmd.argv)
+        self.assertEqual(agy._listed_efforts('gemini-future-preview', ('gemini-future-preview-none',)), ['none'])
+        self.assertIsNone(agy.account_model_problem('gemini-future-preview', 'none', ('gemini-future-preview-none',)))
+        self.assertIn(
+            'at effort none, not high',
+            agy.account_model_problem('gemini-future-preview', 'high', ('gemini-future-preview-none',)),
+        )
         self.assertEqual((by_id['claude-sonnet-4-6'].efforts, by_id['claude-opus-4-6-thinking'].efforts), ((), ()))
         self.assertIn('gemini-4-carbon', by_id)
         self.assertIn('gemini-pro-orchestrator', by_id)

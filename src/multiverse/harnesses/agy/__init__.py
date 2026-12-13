@@ -100,7 +100,7 @@ AGY_USED_FILES = ('installation_id', 'cli.log')  # agy writes these on its first
 ACCOUNT_MODELS_SECONDS = 60.0  # how long one process reuses an account's listing
 _account_models = {}
 _account_models_lock = threading.Lock()  # the dashboard launches from several threads at once
-_EFFORT_LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
+_EFFORT_LEVELS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
 _MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 

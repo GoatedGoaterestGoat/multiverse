@@ -45,7 +45,8 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("agy", FIXTURES / "agy/screens-1.5.16.json"),
            ("agy", FIXTURES / "agy/screens-1.5.23.json"),
            ("agy", FIXTURES / "agy/screens-1.5.24.json"),
-           ("agy", FIXTURES / "agy/screens-1.5.25.json"))
+           ("agy", FIXTURES / "agy/screens-1.5.25.json"),
+           ("agy", FIXTURES / "agy/screens-1.5.30.json"))
 # Screens that stay exactly as they are: dialogs, which the person answers in the pane, and screens whose end the
 # harness can't be sure is its input.
 UNCHANGED = {"model dialog", "trust dialog", "permission dialog", "question dialog", "command approval",
@@ -148,6 +149,7 @@ class PaneDisplayTest(BaseTest):
             ("stacked default and mv2 footer",
              f"{rule40}\n> Auto mode\n{rule40}\n? for shortcuts   auto · Gemini 4 Hydrogen · medium\nmv2:worker · phase working · bridge\n",
              False),
+            ("model footer with none effort", f"{rule40}\n> hello\n{rule40}\nGemini 4 Hydrogen · none\n", False),
         ):
             with self.subTest(harness="agy", screen=name):
                 full = CONVERSATION + end

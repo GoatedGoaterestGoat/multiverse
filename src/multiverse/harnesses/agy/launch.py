@@ -19,7 +19,7 @@ ADDITIVE_SETTINGS = frozenset((
     ('permissions', 'deny'),
 ))
 
-KNOWN_EFFORTS = frozenset(('low', 'medium', 'high', 'xhigh', 'max'))
+KNOWN_EFFORTS = frozenset(('none', 'low', 'medium', 'high', 'xhigh', 'max'))
 
 # Antigravity CLI 1.5.21 flags (Go flag package accepts both `--name` and `-name`).
 _BOOL_FLAGS: Mapping[str, str] = {
