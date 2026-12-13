@@ -1,5 +1,6 @@
 """mv2 plugins install, update and remove: plugins fetched from local git repositories and folders (never the
 network), shown before they're placed, pinned at their content, and removed only where the installer put them."""
+import contextlib
 import json
 import os
 import shlex
@@ -12,8 +13,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multiverse import plugins
-from multiverse.plugins import installer, loader, trust
+from multiverse.plugins import config, installer, loader, trust
 from multiverse.plugins.testing import PluginTestCase
+from multiverse.store import read
 from multiverse.tools import plugins as tool
 
 CODE = "def register(mv):\n    pass\n"
@@ -100,6 +102,32 @@ class InstallerTest(PluginTestCase):
             done = tool.run(self.root, plugin_action="install", name=str(folder), yes=True)["result"]
             self.assertEqual((done["name"], done["commit"]), ("jot", None))
 
+    def test_the_install_command_a_refusal_names_works_without_a_checkout(self):
+        """A refused launch names one install command. In a pip-installed mv2, with no submodules, it must work too."""
+        shipped = read(Path(plugins.__file__).with_name("known.json"))["plugins"]
+        modules = (Path(__file__).resolve().parents[1] / ".gitmodules").read_text()
+        for name, known in shipped.items():
+            self.assertIn(f"path = plugins/{name}\n\turl = {known['url']}\n", modules)  # what a checkout fetches
+        self.commit({"plugin.json": self.manifest(), "plugin.py": CODE}, "at the top")
+        listed = {"notes": {"families": ("claude",), "legacy": "notes.json", "url": self.url}}
+        config.set_enabled(self.root, "notes", True)
+        with mock.patch.object(loader, "CHECKOUT", None), mock.patch.object(plugins, "KNOWN", listed):
+            [problem] = [line for line in plugins.problems(self.root) if "notes" in line]
+            command = "mv2 plugins install notes"
+            self.assertIn(command, problem)
+            done = tool.run(self.root, plugin_action="install", name=command.split()[-1], yes=True)
+            self.assertEqual((done["result"]["name"], self.state()), ("notes", "on"))
+            self.assertIn("notes is already on in this universe.", tool.text("install", done))
+            self.assertEqual(plugins.problems(self.root), [])
+            with self.subTest("at a ref"):
+                shown = installer.parse("notes@v1.0#plugins/notes")
+                self.assertEqual(shown.text(), f"{self.url}@v1.0#plugins/notes")
+            with self.subTest("a folder of that name here is that folder"), contextlib.chdir(self.work):
+                (self.work / "notes").mkdir()
+                self.assertEqual(installer.parse("notes").kind, "folder")
+            with self.subTest("an unknown name"), self.assertRaisesRegex(installer.InstallError, "neither a folder"):
+                installer.parse("unheard-of")
+
     def test_an_update_asks_only_when_what_it_can_do_changes(self):
         """An update asks only when what the plugin can do changes; a wrong rule slips new powers past the person."""
         tool.run(self.root, plugin_action="install", name=f"{self.url}#plugins/notes", yes=True)
@@ -129,6 +157,19 @@ class InstallerTest(PluginTestCase):
             tool.run(self.root, plugin_action="install", name=f"{self.url}@{two[:10]}#plugins/notes", yes=True)
             with self.assertRaisesRegex(plugins.PluginError, "pinned to commit"):
                 plugins.update_preview("notes")
+        with self.subTest("a version this mv2 can't load is never taken, and the one that works stays"):
+            tool.run(self.root, plugin_action="remove", name="notes")
+            tool.run(self.root, plugin_action="install", name=f"{self.url}#plugins/notes", yes=True)
+            self.enable("notes")
+            kept = installer.Place().records()["notes"]["commit"]
+            self.commit({"plugins/notes/plugin.json": self.manifest("3.0.0", api="1.99")}, "needs a newer mv2")
+            why = "notes 3.0.0 needs plugin API 1.99; this mv2 has .*; update mv2"
+            with self.assertRaisesRegex(plugins.PluginError, f"notes was not updated: {why}"):
+                tool.run(self.root, plugin_action="update", name="notes", yes=True)
+            self.assertEqual((installer.Place().records()["notes"]["commit"], self.state()), (kept, "on"))
+            tool.run(self.root, plugin_action="remove", name="notes")
+            with self.assertRaisesRegex(plugins.PluginError, f"Nothing was installed: {why}"):
+                tool.run(self.root, plugin_action="install", name=f"{self.url}#plugins/notes", yes=True)
         self.assertEqual(self.staging(), [])
 
     def test_a_failed_install_leaves_nothing_behind(self):
@@ -439,6 +480,7 @@ class InstallerTest(PluginTestCase):
                     if picked is None:
                         text = tool.cli_run(self.root, plugin_action="install", name=path, yes=True)
                         self.assertEqual(f"{name} is on here with" in text, recorded is not None and not before, text)
+                        self.assertNotIn("Turn it on", text)  # it is on already
                     else:
                         patches = answer("y", picked)
                         with patches[0], patches[1], patches[2], patches[3] as asked:
@@ -453,7 +495,8 @@ class InstallerTest(PluginTestCase):
             on("look-none")
             patches = answer("y", "n")
             with patches[0], patches[1], patches[2], patches[3]:
-                tool.cli_run(self.root, plugin_action="install", name=path)
+                text = tool.cli_run(self.root, plugin_action="install", name=path)
+            self.assertIn("Turn it on in a universe with: mv2 plugins enable look-none", text)
             self.assertEqual((self.entry("look-none").on, self.entry("look-none").state), (False, "off"))
             self.assertNotIn("look-none", config.load(self.root).access)
         with self.subTest("not turned on: nothing is recorded"):
@@ -477,14 +520,19 @@ class InstallerTest(PluginTestCase):
             self.assertEqual((self.entry("look-high").state, config.load(self.root).access), ("missing", {}))
         with self.subTest("one of this checkout's own plugins"):
             on("sub")
-            folder = self.write_plugin("sub", {"module": "plugin", "api": "1.13", "access": {
-                "request": "act", "minimum": "observe", "why": "it looks"}}, {"plugin.py": CODE})
-            with mock.patch.object(plugins, "submodules", return_value={"sub": folder}), \
-                    mock.patch.object(plugins, "install", return_value={"name": "sub", "path": str(folder),
-                                                                        "installed": True}):
-                text = tool.cli_run(self.root, plugin_action="install", name="sub")
-            self.assertEqual(config.load(self.root).access, {"sub": "observe"})
-            self.assertIn("sub is on here with observe access. For more: mv2 plugins grant sub LEVEL", text)
+            for minimum, recorded, said in (
+                    ("act", {}, "sub is already on in this universe."),  # as compaction: nothing to choose
+                    ("observe", {"sub": "observe"},
+                     "sub is on here with observe access. For more: mv2 plugins grant sub LEVEL")):
+                folder = self.write_plugin("sub", {"module": "plugin", "api": "1.13", "access": {
+                    "request": "act", "minimum": minimum, "why": "it looks"}}, {"plugin.py": CODE})
+                loader.reset()
+                with mock.patch.object(plugins, "submodules", return_value={"sub": folder}), \
+                        mock.patch.object(plugins, "install", return_value={"name": "sub", "path": str(folder),
+                                                                            "installed": True}):
+                    text = tool.cli_run(self.root, plugin_action="install", name="sub")
+                self.assertEqual(config.load(self.root).access, recorded)
+                self.assertTrue(text.endswith(said), text)
 
     def test_an_installed_plugin_never_runs_unpinned_or_loses_what_it_replaced(self):
         """Pinning survives a lost record, a failed save puts everything back, and update/remove act only on the folder they placed; else edits run unseen or a hand-placed plugin is deleted."""

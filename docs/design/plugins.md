@@ -156,7 +156,7 @@ mv2 plugins info compaction       # manifest, permissions, what it registered, l
 mv2 plugins enable notifier       # writes plugins.json; installs default settings if none; shows permissions
 mv2 plugins settings compaction   # where its settings file is, whether it is usable, and its values
 mv2 plugins migrate [--apply]     # pre-plugin or older settings to the current version (dry run by default)
-mv2 plugins install compaction    # initialize a checkout plugin's submodule (git submodule update --init)
+mv2 plugins install compaction    # a checkout plugin's submodule, or its repository where there is no checkout
 mv2 plugins new my-plugin         # a starter plugin: plugin.json, plugin.py and a test
 mv2 plugins events [--prune]      # the event journal: size, oldest event, cursors
 mv2 plugins disable notifier
@@ -638,9 +638,10 @@ had it (apart from the plugin's own files and the missing-plugin notice), the
 plugin reaches into core.
 
 What core must still know of an optional plugin that may be missing, its
-harness families and its pre-plugin settings file, is data:
+harness families, its pre-plugin settings file and its repository, is data:
 `src/multiverse/plugins/known.json`, shipped with mv2, so core code names no
-plugin (1.13).
+plugin (1.13). The repository makes `mv2 plugins install NAME`, which a refused
+launch suggests, work in an mv2 that has no checkout.
 
 ### Versioning
 
@@ -1905,10 +1906,13 @@ multiverse-v2/
   still states its `api` version, and a plugin updated on its own (a newer
   commit checked out in the submodule) is refused with a clear reason if it
   needs a newer API than this mv2 has.
-- **Installed without a checkout.** Each plugin repository is also a Python
-  package with a `multiverse.plugins` entry point, so
-  `pip install git+https://github.com/GoatedGoaterestGoat/GOAT` works for an mv2
-  installed with pip. Both routes load the same code.
+- **Installed without a checkout.** `mv2 plugins install compaction` fetches the
+  plugin's repository (`known.json`) into the personal plugins. That is its
+  default branch, not a pinned commit, so a version that needs a newer API than
+  this mv2 has is refused, and an update to one keeps the copy that works. Each
+  plugin repository is also a Python package with a `multiverse.plugins` entry
+  point, so `pip install git+https://github.com/GoatedGoaterestGoat/GOAT` works
+  too. All routes load the same code.
 - **Updating.** `mv2 update` moves the plugins that are initialized with the
   checkout and never fetches or initializes one that is not. Before the fetch,
   again before the merge, and again before each plugin moves, mv2 checks for
