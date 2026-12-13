@@ -2010,8 +2010,10 @@ only on tagged text and shows the model the text alone:
   that no tool result took would start its own turn as a wrapped peer prompt, so
   `prompt.submit` drops it and submits it. This path goes once Claude's stable
   channel reaches 2.1.333.
-- After an interruption (a main-loop turn that ended aborted, such as Esc),
-  Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
+- After an interruption (a main-loop turn that ended aborted, such as Esc; a
+  `/compact` the person stopped, which Claude's abort signal tells whichever plugin
+  compacts; or Claude's "[Request interrupted by user]" note, all that Esc on a `!`
+  command leaves), Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
   input since") until the person types, but not a peer prompt. Until the person's
   own input at the terminal, the mod leaves each message in Claude's queue
   without its tags: it runs as Claude's own peer prompt, and `session.append`
