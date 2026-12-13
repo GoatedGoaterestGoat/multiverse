@@ -132,7 +132,7 @@ class QueueReadTest(unittest.TestCase):
                 observed = self.read(session=replace(self.session, **changes))
                 self.assertEqual(observed.state, 'unavailable')
                 self.assertEqual(self.specs, [])
-        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0'):
+        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4'):
             with self.subTest(version=version):
                 observed = self.read(session=replace(self.session, native_versions={'cli': version, 'daemon': version}),
                     overrides={'initialize': {'result': {'userAgent': 'origin/' + version}}})

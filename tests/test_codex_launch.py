@@ -126,7 +126,7 @@ class CodexLaunchTest(unittest.TestCase):
                                       ((0, 167, 0), None), ((0, 167, 1), None), ((0, 167, 2), None), ((0, 169, 0), None), ((0, 170, 0), None),
                                       ((0, 171, 0), None), ((0, 172, 0), None), ((0, 173, 0), None), ((0, 174, 0), None),
                                       ((0, 169, 1), 'older'), ((0, 170, 1), 'older'),
-                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'newer'), (None, None)):
+                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'older'), ((0, 177, 3), 'older'), ((0, 177, 4), None), ((0, 177, 5), 'newer'), (None, None)):
                 with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
                     for mode in ('spawn', 'resume'):
                         adapter = CodexAdapter.configured('codex', {})

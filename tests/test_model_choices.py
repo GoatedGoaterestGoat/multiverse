@@ -156,7 +156,7 @@ class ModelChoicesTest(BaseTest):
         for harness, known in (('codex', 'gpt-6.2-sol'), ('claude', 'claude-sonnet-5-5'),
                                ('agy', 'gemini-4-hydrogen')):
             with self.subTest(harness=harness):
-                model = 'gpt-6.3-astra' if harness == 'codex' else f'{harness}-private-model'
+                model = f'{harness}-private-model'
                 self.configure(harness, {'model': model, 'models': {model: {'efforts': ['medium', 'low']}, known: {},
                                                                   'private-with-native-efforts': {}}})
                 adapter = harnesses.load(self.root, harness)

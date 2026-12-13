@@ -37,6 +37,8 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("codex", FIXTURES / "codex/refusal-0.174.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.174.0.json"),
            ("codex", FIXTURES / "codex/screens-0.174.0.json"),
+           ("codex", FIXTURES / "codex/refusal-0.177.4.json"),
+           ("codex", FIXTURES / "codex/screens-0.177.4.json"),
            ("codex", FIXTURES / "codex/screens-0.166.0.json"),
            ("agy", FIXTURES / "agy/screens-1.5.14.json"),
            ("agy", FIXTURES / "agy/screens-1.5.16.json"),
@@ -58,6 +60,10 @@ CODEX_BUILT = {
     "a draft on the footer": ("› fix it\n  100% context left\n", None),
     "the warning count beside the status line": ("› fix it\n\n  gpt-5 default · /tmp/project      ⚠ 1 warning · "
                                                  "f2 to view\n", "• Previous conversation\n"),
+    "Astra persistent with a title and no folder": ("› fix it\n\n  GPT-6.3-Astra persistent · Work session\n",
+                                                    "• Previous conversation\n"),
+    "Astra persistent fast with a title": ("› fix it\n\n  GPT-6.3-Astra persistent fast · Work session\n",
+                                           "• Previous conversation\n"),
     "no footer": ("› Ask Codex to do anything\n", None),
     "three rows that look like footer": ("› fix it\n\n  ? for shortcuts\n  100% context left\n"
                                          "  gpt-5 default · /tmp\n", None),

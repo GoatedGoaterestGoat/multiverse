@@ -32,7 +32,7 @@ def generate(source, version):
         if default is not None and default not in efforts:
             raise ValueError('Default reasoning effort is unsupported')
         inputs = item['input_modalities']
-        if not isinstance(inputs, list) or not all(value in ('text', 'image') for value in inputs):
+        if not isinstance(inputs, list) or not all(value in ('text', 'image', 'audio') for value in inputs):
             raise ValueError('Unknown input modality')
         window = item['context_window']
         if window is not None and (type(window) is not int or window <= 0):

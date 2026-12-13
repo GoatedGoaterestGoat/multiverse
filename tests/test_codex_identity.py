@@ -89,10 +89,11 @@ class PlainRefusalTest(unittest.TestCase):
         current_release = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.172.0.json').read_text())
         offline_release = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.173.0.json').read_text())
         latest_release = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.174.0.json').read_text())
+        current_capture = json.loads((Path(__file__).parent / 'fixtures/codex/refusal-0.177.4.json').read_text())
         # Each release admits its own captured footer, including every public version representation.
         for release, frames in (('0.163.0', captures), ('0.164.0', captures),
                                 ('0.166.0', captures), ('0.167.0', previous), ('0.167.1', current), ('0.167.2', patch), ('0.169.0', retained), ('0.170.0', latest), ('0.171.0', newest), ('0.172.0', current_release),
-                                ('0.173.0', offline_release), ('0.174.0', latest_release)):
+                                ('0.173.0', offline_release), ('0.174.0', latest_release), ('0.177.4', current_capture)):
             parts = tuple(map(int, release.split('.')))
             for version in (release, 'codex-cli ' + release, parts, list(parts)):
                 for capture in frames:
@@ -175,7 +176,10 @@ class PlainStartupTest(unittest.TestCase):
 
     def test_only_checked_active_bordered_composer_settles_startup(self):
         """A 0.174 plain wake leaves its receipt pending if the lower composer rule looks like footer text."""
-        frame, = self.capture('screens-0.174.0.json')
+        frame, = self.capture('screens-0.177.4.json')
+        frame['cli_version'] = '0.177.4'
+        older, = self.capture('screens-0.174.0.json')
+        self.assertTrue(self.adapter.launch_started({**older, 'cli_version': '0.174.0'}))
         self.assertTrue(self.adapter.launch_started(frame))
         rule = '─' * frame['width']
         for name, changes in (

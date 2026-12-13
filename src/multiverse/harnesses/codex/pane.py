@@ -13,7 +13,7 @@ message in the history.
 
 FOOTER_ROWS = 2    # the most footer rows under the composer
 HINTS = (' for agents', ' for shortcuts', ' to queue message', ' to queue')
-EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')  # the effort after the model's name
+EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')  # the effort after the model's name
 
 
 def display(text):
@@ -68,6 +68,8 @@ def footer(row):
 def model(item):
     """The status line's model with its effort, as "GPT-6.1-Sol xhigh"."""
     words = item.split()
+    if words and words[-1] in ('fast', 'flex'):
+        words.pop()
     return len(words) >= 2 and words[-1] in EFFORTS
 
 

@@ -1036,6 +1036,20 @@ The private model catalog changes only its release stamp. The isolated
 one-shot fixture used a local provider and synthetic file login to verify
 empty tool inventories for fresh and copied-history requests.
 
+### Codex 0.177.4 compatibility audit
+
+The [official release](https://github.com/openai/codex/releases/tag/rust-v0.177.4) pins source `50c90d2e9294`. The arm64 macOS package matches the GitHub asset digest and the installed CLI binary. The experimental app-server export contains 495 schemas. It adds eight schemas without removing any. The additions cover temporary directories, voice settings, environment attachment, turn metadata and text previews.
+
+Codex marks `-c` (`--config`) deprecated and restricts it to a fixed list of legacy keys. The keys in mv2's launch, plugin and private-run recipes still work. A harness or plugin override that passes a newer key through `-c` can make Codex refuse to start. Codex also removes the old `cloud` and `apply` subcommands.
+
+The checked response fields still carry the complete local permission projection. A normal TUI turn sends null cwd, runtime workspace roots and environments. App-server inherits the thread's existing selection when all three are null. Native `/new`, `/clear` and `/resume` still prove their exact local environment, roots and grants before mv2 commits the selection.
+
+The generated catalog adds GPT-6.3-Astra with audio input metadata and the Persistent effort. The bundled catalog selects it by default. Both mv2 templates select GPT-6.2-Sol explicitly. Silicon23's Astra label points to GPT-6.3-Astra. The live pane recognizes the `persistent` footer label, and isolated captures cover the bordered composer and ownership refusal.
+
+The isolated macOS matrix checked the shared daemon, plain and bridged wakes, grant preservation, recovery, in-terminal switches and temporary `/btw`. The stale-view case uses bracketed paste to submit the shell draft after entering shell mode. The permission fixture waits for the existing wake receipt to settle and checks the replacement pane after the retry notice. The private-run probe captured zero tools for both copied history and a fresh GPT-6.3-Astra request at low effort.
+
+The native queue can delete an exact entry by its submission ID before dispatch. The queue probe observed successful deletion, a false result on repeat, and normal draining of the remaining entries. mv2 uses deletion for explicit stop. Focus holds mv2 delivery and an already queued native follow-up can still start. The TUI adds the feature-gated `/dot` command. Its dispatcher registers built-ins and built-in service tier commands. Skills and plugins can expose skill mentions, and the stock TUI has no per-launch custom slash registration for `/multiverse` or catalog names.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other

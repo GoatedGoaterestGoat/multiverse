@@ -27,7 +27,8 @@ class CodexPrivateNativeTest(BaseTest):
     def test_native_fresh_and_real_tool_history_requests_declare_zero_tools(self):
         """Configuration and copied native history can restore hidden tools even when the public settings look disabled."""
         binary = shutil.which('codex')
-        if not binary or codex_version(binary, str(self.work)) not in run.VERSIONS:
+        version = codex_version(binary, str(self.work)) if binary else None
+        if version not in run.VERSIONS:
             self.skipTest('Requires a separately checked Codex binary')
         source = native_safety.isolated_home(self.work / 'source-home', config='''
 cli_auth_credentials_store = "file"
@@ -110,14 +111,23 @@ command = "this-mcp-command-must-never-start"
                         {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
                             'content': [{'type': 'output_text', 'text': 'RETAINED_PLAIN_HISTORY'}]}}]),
                                prompt='Reply briefly.', system='Plain text only.', model='gpt-6-sol', effort='low')]
+        astra = version >= (0, 177, 4)
+        if astra:
+            requests.append(RunRequest(messages=(), prompt='Reply briefly.', system='Plain text only.',
+                                       model='gpt-6.3-astra', effort='low'))
         with patch.object(run, 'configuration', side_effect=local):
             for request in requests:
                 reply = runs.run_once(adapter, request, root=self.root, plugin='native-test', timeout=30,
                                      environment={'HOME': str(Path.home()), 'CODEX_HOME': str(source), 'PATH': os.environ['PATH']})
+                if request is requests[2]:
+                    self.assertTrue(reply.lost)
                 self.assertEqual(reply.text, 'PRIVATE_OK')
                 self.assertEqual(reply.usage['input'], 33)
                 self.assertFalse(list(runs.base().rglob('run.json')))
-        self.assertEqual(len(captured), 3)
+        self.assertEqual(len(captured), len(requests))
+        if astra:
+            self.assertEqual(captured[-1]['model'], 'gpt-6.3-astra')
+            self.assertEqual(captured[-1]['reasoning']['effort'], 'low')
         for request in captured:
             self.assertFalse(request.get('tools'))
             self.assertFalse(request.get('store'))
@@ -131,5 +141,4 @@ command = "this-mcp-command-must-never-start"
         self.assertIn('function_call_output', types)
         self.assertNotIn('MUST_BE_DROPPED', json.dumps(captured[2]))
         self.assertIn('RETAINED_PLAIN_HISTORY', json.dumps(captured[2]))
-        self.assertTrue(reply.lost)
         self.assertEqual(fixture.read_bytes(), original)

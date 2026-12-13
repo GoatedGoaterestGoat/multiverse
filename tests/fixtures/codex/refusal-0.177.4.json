@@ -1,0 +1,11 @@
+[
+  {
+    "name": "ownership refusal command center",
+    "source": "isolated native macOS tmux capture",
+    "text": "\n  >_ OpenAI Codex (v0.177.4)\n     /fixture/workspace\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n  🔒  This conversation is open in another app                      r to retry\n      Close it there and press R to continue here.\n\n   r retry   f fork   ←/esc command center   ⌃c/q exit   ⌃t transcript",
+    "cursor_visible": false,
+    "width": 80,
+    "cli_version": "0.177.4",
+    "shown": "\n  >_ OpenAI Codex (v0.177.4)\n     /fixture/workspace\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n  🔒  This conversation is open in another app                      r to retry\n      Close it there and press R to continue here.\n\n   r retry   f fork   ←/esc command center   ⌃c/q exit   ⌃t transcript"
+  }
+]
