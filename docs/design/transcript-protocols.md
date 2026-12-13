@@ -688,6 +688,7 @@ The question's model and effort come from the latest `turn_context` or `thread_s
 
 ## Later
 
-- **Conversation entries**: each row's content in one form for every harness.
+- **Conversation entries**: each row's content in one form for every harness
+  ([transcript normalization](transcript-normalization.md)).
 - **Pi reading, models and one-shot runs; a schema for the reply; provider routing recorded at
   launch for per-agent runs** ([future work](future-work.md)).

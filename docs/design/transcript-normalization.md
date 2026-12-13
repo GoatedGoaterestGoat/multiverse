@@ -1,0 +1,355 @@
+# Transcript normalization
+
+One harness-neutral form for an agent's conversation, how each harness's transcript is read into it, and how a resumable session of any harness is written from it. This record is the design: schema version 1. The tool catalog is its own page, [normalized tools](normalized-tools.md).
+
+It builds on the [transcript protocols](transcript-protocols.md), which read a transcript as native rows and group them into turns.
+
+## Scope
+
+- **Harnesses:** Claude Code, Codex and Antigravity CLI. Pi reports normalization unavailable until it gets its own implementation.
+- **Designed against:** Claude Code 2.1.337 to 2.1.346, Codex 0.174.0, Antigravity CLI 1.5.25 to 1.5.29.
+- **Reading:** a native transcript, whole or in part, into the normalized form.
+- **Writing:** a normalized transcript into a session the target harness can resume, returned as files.
+- **Storing:** mv2 keeps a normalized transcript for every agent.
+- **Left for later:** placing a written session in a harness's home and starting an agent on it; any `mv2` command for normalization; the commands in [Commands for later](#commands-for-later).
+
+## Principles
+
+1. **Native where the meaning matches.** A tool call or entry is written in the target's own form when the target has something that means the same. Its result is rebuilt in the target's own result text.
+2. **A faithful foreign pair where it doesn't.** Otherwise the call and its result are written as a tool pair under the normalized tool's name. No note is added to explain it.
+3. **Follow the target.** Where the right native form depends on the target's setup, the writer uses the target session's setup, never what the source history used. MCP tool names, Codex web search, Codex Code Mode and a required model value all work this way.
+4. **One copy of every payload.** A result's content lives in one place, with formatting facts beside it as typed fields.
+5. **Nothing is invented.** A writer makes up no file paths, token counts, summaries or assistant text.
+6. **Losses are recorded.** What a target cannot carry is listed in `lost`. The normalized transcript keeps it.
+7. **Same-harness round trips are exact** wherever the source stored enough.
+8. **An unknown tool never blocks a conversion** ([the fallback](normalized-tools.md#the-fallback-other_tool)).
+9. **Normalize only from native rows.** The stored transcript grows only from rows a harness itself wrote. A session mv2's own writer produced is never normalized back ([the stored transcript](#the-stored-transcript)).
+10. **The schema fixes shapes and rules.** The exact native strings each writer produces belong to that harness's implementation.
+
+## The normalized transcript
+
+A transcript is a list of turns, and a turn is a list of entries. Entries are atomic: one piece of text, one thinking block, one tool call, one tool result, or one of the kinds under [Entries](#entries). An Antigravity planner response that holds several of these is unpacked into separate entries that share a native reference and a group ID.
+
+There is no free-form per-harness field. Data that only one harness understands, and that must survive a round trip to it, is carried in a typed **opaque payload**: its format, its bytes, and the harness, model, account and provider it came from. A turn, an entry, a tool call and a tool result can each carry one, `native`, for row fields only their own harness uses. A writer for another harness ignores it, so nothing another harness needs may live there.
+
+### Envelope
+
+| Field | Holds |
+| --- | --- |
+| `schema_version` | the version of this format |
+| `catalog_version` | the version of the [tool catalog](normalized-tools.md) |
+| `partial` | whether this is a range of the conversation |
+| `session_id`, `generation` | the native session, as the transcript protocols name it |
+| `cwd`, `title`, `system` | the session's folder, title and system prompt, where stored |
+| `tip`, `gap`, `summary` | as in the [transcript protocols](transcript-protocols.md#history-and-context) |
+| `lost` | what a conversion could not carry, one line each |
+
+### Turn
+
+| Field | Holds |
+| --- | --- |
+| `id`, `kind` | the turn's ID and kind (prompt or command), from the transcript protocols |
+| `source` | who started it: person, mv2, agent, task notice, schedule, harness |
+| `source_harness`, `source_format` | the harness and format the turn was read from |
+| `started_at`, `ended_at` | times |
+| `end_state` | finished, interrupted or error |
+| `end_reason` | why, when the source says: the user, a newer turn, a budget, a shutdown |
+| `model`, `effort`, `usage` | as the source recorded them |
+| `in_context` | whether the latest compaction kept the turn |
+
+The source harness is per turn because one conversation can hold turns from several harnesses.
+
+### Entry
+
+| Field | Holds |
+| --- | --- |
+| `kind`, `role` | what the entry is, and whose it is |
+| `ref`, `part_index`, `cursor` | the native row it came from, and its position |
+| `group_id` | shared by entries unpacked from one native response |
+| `at` | its time |
+| `working_dir` | the agent's default folder at that moment, where the source records it |
+| `phase`, `stop` | an assistant entry's phase and stop reason, where stored |
+| `model`, `effort`, `usage` | for one reply, where the source records them per reply |
+| `in_context`, `abandoned` | kept by the latest compaction; off the history for this tip |
+
+`working_dir` is recorded for later use. No writer turns it into a `cd` prefix or a per-call folder.
+
+### Text and thinking
+
+A text entry is an ordered list of parts: text, image, audio, file.
+
+A thinking entry holds readable text, an optional opaque payload and a redacted flag. The opaque payload goes back only to the same harness with matching provenance. Thinking is never sent to a different harness's model; a harness may show the readable text where it can.
+
+### Tool calls and results
+
+A tool call names a tool of the [catalog](normalized-tools.md) and carries its typed arguments and a call ID. A call the transcript holds no result for is marked `unanswered`; this is separate from `abandoned`, which marks an entry off the history. A tool result is `ToolResult(content, detail)`: `content` is an ordered list of parts and is the only home of the payload, and `detail` is a typed record per tool from which each writer builds its native result text.
+
+### Roles and usage
+
+An entry's `role` is user, assistant or harness. A harness's own finer role, such as Codex's developer role, lives in the entry's `native` payload. In `usage`, `input_tokens` includes cached input, as mv2's usage figures do.
+
+### Versions
+
+`schema_version` rises when the format changes. `catalog_version` rises when a tool is added or its shape changes. A reader states the versions it produces, and a writer the versions it accepts.
+
+## Entries
+
+Beside text, thinking and tool entries, a transcript holds these.
+
+### Prompts
+
+A prompt is text given to the agent as its input. Its `source` says who gave it.
+
+- **A person's prompt** is an ordered list of parts. An attached image sits at the exact place it was pasted: the text is split at each of the harness's image markers, and the markers themselves are not stored. A writer joins the parts and adds its own markers. Only a marker matched to a stored image is a marker.
+- **A message mv2 delivered** is a prompt with source mv2, and its text is kept as delivered, including the `Message from` line. It is written as that harness stores a real delivery: Claude a user row with mv2's plugin origin, Antigravity a user input with the SDK source and no wake-up ping, Codex an ordinary user message. On every harness the model receives an ordinary user message. Nothing from the live delivery is copied: no queue rows, delivery IDs or receipts.
+- **On Codex** the transcript does not mark a delivery. The reader knows one only by joining the row's client ID to mv2's own delivery records.
+- **A reply to an asynchronous question** is a person's prompt that also holds the question's ID, the question and the answer. Codex gets its own wrapper; the others get an ordinary prompt stating both.
+
+### `user_command`
+
+A command the person typed: its `name`, `args`, `output`, `expansion` (the prompt it expanded into) and whether the model was shown it. Commands are not mapped to each other across harnesses.
+
+A writer does what its harness does for its own commands:
+
+| A command that | Claude | Codex | Antigravity |
+| --- | --- | --- | --- |
+| only changed the screen or a setting | its command record: the kind Claude sends the model when the model saw the command, and the display-only kind when it did not | nothing | nothing |
+| expanded into a prompt | the command line and the hidden expansion | the expansion as a prompt | a prompt carrying the command and its expansion |
+
+Nothing in a stored command is run again on resume, and an unknown command name is harmless on all three.
+
+### `user_shell`
+
+A shell command the person ran from the prompt: the command, its output, and the exit code where stored. Claude and Codex store these and show them to the model; Antigravity stores nothing. It is written natively into Claude and Codex, and always into Antigravity as an ordinary user message, so that its model sees what the others saw.
+
+### `session_context`
+
+Context a harness adds that describes the session it ran in: the folder and environment, the date, the model and user, instruction files, lists of skills, tools, agents and MCP servers, memory snapshots, mode notes and token reminders.
+
+It is kept with a neutral kind and the text the model was given. It is written back only into the same harness. It is never written into a different harness, which supplies its own. Codex's structural state rows belong here too.
+
+The Codex reader tells harness context from typed text by Codex's per-part provenance labels, not by the message's role.
+
+### `harness_note`
+
+A note from the harness about something that happened: a file changed on disk, a read was cut short, a hook added context, the person changed a setting, the editor's selection at prompt time. It holds its content as parts, the event it belongs to, a `topic`, and whether it started a turn.
+
+It is written into every harness in that harness's own system-note form: a Claude system reminder, a Codex developer message, an Antigravity system message.
+
+### `task_notice`
+
+Background work finished or reported.
+
+| Field | Holds |
+| --- | --- |
+| `task_id` | the task |
+| `started_by` | the tool call that started it, where recorded |
+| `task_kind` | shell, agent, mcp, workflow, monitor, script |
+| `status` | completed, failed, cancelled, stopped, unfinished_at_restart, event |
+| `summary`, content | a short summary and the result |
+| `usage`, `output_path`, `workspace` | where stored |
+| `started_turn` | whether it arrived while the agent was idle and started a turn |
+
+Claude writes its task notification, and Antigravity its "Task id ... finished" system message. Codex writes a subagent's forwarded final answer; for anything else it writes a `harness_note`.
+
+### `agent_message`
+
+A message from another agent through the harness's own messaging: `sender`, `recipient`, `relation` (a subagent reporting back, a coordinator addressing its subagent, a teammate, another session), the content, and `sent_at`, `priority`, `summary` and `started_turn` where stored. Each writer uses its harness's own form. Text Codex stored encrypted is an opaque payload.
+
+### `scheduled_prompt`
+
+A timer or cron job firing: `schedule_id` (linking to the [`schedule_prompt`](normalized-tools.md#schedule_prompt) call), `kind` (timer, cron), the prompt, `iteration`, `fired_at` and `started_turn`. Claude and Antigravity write their own forms. Codex, which has no scheduling, gets an ordinary prompt.
+
+### `compaction`
+
+A compaction: `trigger` (person, harness, plugin), `instructions`, `summary`, `covers` (the entries it replaces; empty means everything before it) and `kept` (what the harness carried across, as an ordered list of ordinary entries).
+
+- **The whole history is kept.** Entries from before a compaction stay in the normalized transcript, as they stay in every harness's own file.
+- **A message a compaction kept is in context through `kept`.** Its original, from before the compaction, is out of context like its neighbours, and so is the turn that holds it.
+- **A writer reproduces the compaction** in its harness's own form at the same point, after the older entries. The resuming model then sees what the source model saw.
+- **A compaction may have no summary of its own.** A plugin's compaction, such as mv2's tree compaction, installs summaries and compacted turns as ordinary rows. They are the `kept` entries, and the compaction is written as them alone. Original turns keep their IDs across it.
+- **A summary that follows what was kept,** as after Claude's "Summarize from here", is the last of the `kept` entries, with no `summary` of its own, so every writer keeps the order.
+- **A Codex server-side compaction has no readable summary.** It is restored as stored for the same account. Elsewhere it is a compaction whose summary says the summary is unavailable, with `lost`. The older history is not expanded in its place.
+
+### Goals
+
+Goals have no entry of their own. A typed `/goal` is a `user_command`, and the harness's goal messages are `harness_note` entries with the topic `goal`. The goal tools are in the [catalog](normalized-tools.md#set_goal-get_goal-update_goal).
+
+A goal note's `event` is one of `goal_set`, `goal_continue`, `goal_not_met`, `goal_met`, `goal_paused`, `goal_cleared`, so that a writer can tell how a goal ended without reading another harness's wording.
+
+Nothing is armed or disarmed by a conversion. What happens next is each harness's own behaviour:
+
+- **Antigravity** treats a `/goal` command in its history as active unless a later reply carries its completion marker. So a goal that was still active is written there as the `/goal` command and carries on. A goal that had ended or was paused elsewhere is written as plain prompt text.
+- **Codex** keeps goals outside its transcript, so a converted goal does not run.
+- **Claude** continues a goal from its own last goal-check record, which only a Claude transcript has.
+
+### Interruptions
+
+An interrupted turn is a fact about the turn (`end_state`, `end_reason`). The harness's marker text is not stored; each writer produces its own. What the assistant wrote before the interruption is kept, and a tool call left with no result is marked `unanswered`.
+
+### Model, effort and usage across harnesses
+
+These are kept when writing back into the harness they came from. They are left out when writing into a different one, and no zero counts are written. Where a target row requires a model, the writer uses the target session's own model.
+
+Each harness then sizes the conversation itself. Claude estimates from the text, Antigravity measures on every request, and Codex starts from zero until its first reply.
+
+## Codex Code Mode
+
+Most current Codex models call tools only by writing JavaScript for an `exec` tool. The transcript stores the script and what it printed. The calls a script makes are not stored as model-facing rows of their own; Codex records each as a display record, which is what its screen is built from.
+
+### Reading
+
+The reader follows Codex's own display rebuild.
+
+- Each script is one [`run_script`](normalized-tools.md#run_script) entry, holding the source and the printed output.
+- The actions recorded inside its span, by file order, are attached as ordinary normalized calls: a command as `shell`, an MCP call as `mcp_call`, a file change as `patch_files`, a web search as `web_search` or `web_fetch`.
+- A record outside every script stays at its recorded position as a standalone action.
+- A `wait` is [`task_control`](normalized-tools.md#task_control), marked as targeting a script.
+- A session stored without display records keeps its scripts as scripts only.
+
+### Writing it elsewhere
+
+| A script with | Claude and Antigravity get |
+| --- | --- |
+| recorded actions | those actions as native calls, each with its full recorded output |
+| no recorded action | a foreign `run_script` pair |
+| a "still running" result and exactly one command | a backgrounded shell call, which introduces the task ID a later poll uses |
+| a "still running" result and anything else | a foreign pair that keeps the "running" line and its ID |
+
+The model on the other harness sees each command's full recorded output, where the Codex model saw only what its script printed.
+
+### Writing into Codex
+
+The writer follows the target model's mode. For a model that calls tools directly it writes direct calls. For a Code Mode model it writes each call, of any tool, as a script that makes that one call. In both it writes a display record for each action.
+
+## Rich media
+
+- **The transcript is self-contained.** A media part holds its bytes, its type, and its original path when known. Claude and Codex store media inline. Antigravity stores a path, so its reader loads the file at conversion time, and its writer returns each item as a file beside the conversation.
+- **Each item is held once.**
+- **A Codex file ID** stands for media Codex keeps outside the transcript. The part holds the ID and no bytes.
+- **A file that is gone** is a part marked missing, with its path.
+- **A writer shrinks an image the way its harness does,** to that harness's own size limits, with `lost`.
+- **A type the target cannot take** is replaced in place by a short note with its path, with `lost`: audio on Claude, a PDF on Codex, video and office documents on both, and media in an assistant message on both.
+
+## Reading Antigravity
+
+The resumable conversation is `conversations/<uuid>.db`, a SQLite file of protobuf steps. The JSONL transcript beside it drops data and is not used here.
+
+- **The reader never writes to Antigravity's folder.** A closed database is opened read-only and immutable. A database in write-ahead mode is read without creating side files or triggering a checkpoint.
+- **It fails closed** on a database version or step format it does not know.
+- **A step can change in place** from running to done, so the reader does not assume an append-only file.
+- A step's index matches the JSONL transcript's step index, so one reference names the same step in both.
+
+## The stored transcript
+
+mv2 keeps a normalized transcript for every agent. A plugin with permission to read transcripts can read it.
+
+- **It grows only from native rows.** Each row a harness writes is normalized once, as soon as the row is complete.
+- **A written session is never read back.** When an agent's conversation is written into another harness, the stored transcript already holds those turns as they were first read. mv2 records where the written part of the new native session ends, and normalizes only what that harness writes after it.
+- **Losses do not add up.** A turn is converted for another harness's model without changing the stored copy.
+- **Its turns may come from several harnesses,** each marked with its own.
+
+### Where it lives
+
+`state/agents/UUID/normalized/`, a name reserved for core:
+
+| File | Holds |
+| --- | --- |
+| a transcript log | the entries in order, one per line, appended as rows are normalized |
+| a media folder | each media item as one file, named by a hash of its bytes |
+| a position record | how far each native transcript is normalized, the native row each entry came from, and where a part mv2's writer produced ends |
+
+It is as private as the native transcript, and moves and is trashed with the agent.
+
+There is one stored transcript per conversation. A fresh conversation, as after Claude's `/clear`, starts a new one in its own subfolder, and the earlier one stays readable by its generation. A conversation continued in another harness keeps the same stored transcript. So does a copy of the conversation the harness makes under the same row IDs, such as a fork or a branch: the copied rows are matched, not normalized again. Switching the agent to a different existing conversation uses that conversation's own stored transcript.
+
+### Updates
+
+- A row is normalized when the harness reports it stored, and any read first catches up with rows not yet normalized.
+- A read that names no end is refused while the agent is in a turn, whatever its page size. A read with an explicit end is served.
+- Facts that settle after a row is first seen, such as a reply's usage, a late result or a turn's end state, are appended as updates and folded in on reading. An entry keeps its place.
+- A Codex script entry is complete when its result row arrives.
+
+### Rewinds
+
+A rewind is applied only from the harness's own record of it, which names one native row:
+
+| Harness | The record |
+| --- | --- |
+| Claude | the parent of the next stored row |
+| Codex | the new transcript file's reference to the old file and the position of the cut |
+| Antigravity | the last step kept, recorded with a new conversation ID |
+
+The entry made from that row is found by its stored native row. Entries after it stay in the log, marked `abandoned`, and a normal read returns the current history. The cut is on entries, so it can fall inside a turn.
+
+The record can name a row that made no entry, or the point before the first row, so the store tracks every native row it has processed. Where a harness's links decide the history row by row, as Claude's do around the rows a compaction kept, its normalizer reports exactly which rows left the history and which returned to it, and the mark follows that report in both directions.
+
+A change the harness did not record, such as rows removed by its clean-up, is never treated as a rewind. The stored entries stay, and reading continues from the last stored row, found by its ID.
+
+## The Plugin API
+
+### Reading
+
+`agent.normalized_transcript(...)` sits beside the row and turn readers of the [transcript protocols](transcript-protocols.md), with the same range arguments and the same permission.
+
+- It returns the envelope, the turns in range, `lost`, and `next` and `previous` positions.
+- **A range is made of whole turns,** so a tool call and its result stay together.
+- **Media comes as bytes,** under the read's byte limit, with paging.
+- A harness with no normalizer reports the feature unavailable.
+
+### Writing
+
+`harness.from_normalized(transcript, model=, cwd=, settings=)` builds a session of that harness.
+
+| Returns | Holds |
+| --- | --- |
+| `native_id` | the new session's ID |
+| `files` | the session's files, each a path relative to the harness's home and its bytes: the transcript file for Claude and Codex, the conversation database and its media for Antigravity |
+| `lost` | what could not be carried |
+
+- **`model` and `settings` default per target harness:** that harness's own default model, and its own configuration.
+- **The call builds and returns.** It writes nothing to disk and needs only permission to read transcripts.
+- **It always makes a new session,** with new IDs.
+
+### One-shot runs
+
+[`run_once`](transcript-protocols.md#the-one-shot-run) accepts normalized turns as its history, beside native rows and plain messages. The harness's writer converts them. `run_options` says whether a harness accepts them and in which schema versions, and the reply's `lost` includes what the conversion could not carry.
+
+### The adapter's part
+
+A harness adapter provides one optional normalizer: a reader from its native rows and a writer to its native session. Core provides the schema, the catalog, the stored transcript and the API.
+
+## Version checks
+
+A version check of a harness covers, for this design:
+
+1. **The tool list.** Compare every model-facing tool with the last checked version. A new tool is mapped to the [catalog](normalized-tools.md) or given an entry.
+2. **Foreign pairs.** For each tool that is a foreign pair on that harness, look for a new native equivalent.
+3. **Fixed wordings.** Every sentence a reader recognises: cancel, reject, block and timeout texts, result templates, omission notes.
+4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
+5. **Media.** Image size limits and accepted types.
+6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records.
+
+## Limits
+
+- Codex gives the model no error flag for an MCP tool that reported an error.
+- A Codex server-side compaction summary, and Codex's encrypted prompts, agent messages and MCP results, can be read only by Codex on the same account.
+- A converted goal does not run on Codex, nor on Claude when it came from another harness.
+- Codex underestimates the size of a converted history until its first reply.
+- A Code Mode script with no recorded action, and most scripts still running at their result, are foreign pairs outside Codex.
+- A command Claude ran inside a worktree is written elsewhere with no folder shown.
+- Antigravity stores a failed MCP call and a server's error the same way, so the two are told apart only by known texts.
+- Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
+- A memory call that passes through Claude comes back as a regular file call.
+- After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.
+- A plugin that follows a conversation by a row's cursor can skip a row when a rewind removes that very row: the place it is told to resume from can lie past a row it never read. Ordinary and normalized reads share this. A cursor whose row stays is resumed correctly.
+
+## Commands for later
+
+A foreign pair can later become an `mv2` command the agent runs, with no change to the schema.
+
+| Normalized tool | Missing on | Command |
+| --- | --- | --- |
+| `schedule_prompt`, `cancel_schedule`, `list_schedules` | Codex | `mv2 schedule` |
+| `monitor` | Codex, Antigravity | a watch command |
+| `notify_user` | Codex, Antigravity | `mv2 notify` |
