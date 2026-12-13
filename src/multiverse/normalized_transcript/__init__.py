@@ -4,6 +4,12 @@ All public types, catalog lookup helpers and plain-data codec functions are
 re-exported from this package. It imports nothing from harnesses, runtime,
 universe or plugins.
 """
+from .images import (
+    ImageFitResult,
+    ImageProbe,
+    fit_image,
+    probe_image,
+)
 from .codec import (
     PART_TYPES,
     PATCH_OP_TYPES,
@@ -311,4 +317,6 @@ __all__ = [
     'turn_to_data', 'turn_from_data',
     'entry_to_data', 'entry_from_data',
     'part_to_data', 'part_from_data',
+    # Image helper
+    'ImageProbe', 'ImageFitResult', 'probe_image', 'fit_image',
 ]
