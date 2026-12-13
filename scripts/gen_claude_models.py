@@ -1,18 +1,23 @@
-#!/usr/bin/env python3
-"""Generate src/multiverse/harnesses/claude/models.json from the model catalog built into Claude Code.
+"""Bring src/multiverse/harnesses/claude/models.json up to date with an installed Claude Code.
 
-    python scripts/gen_claude_models.py                # from the claude on PATH
-    python scripts/gen_claude_models.py BINARY         # from that Claude Code binary
+    python scripts/gen_claude_models.py                # with the claude on PATH
+    python scripts/gen_claude_models.py BINARY         # with that Claude Code binary
     python scripts/gen_claude_models.py --check        # exit 1 when the table is stale for that binary
+    python scripts/gen_claude_models.py --catalog FILE # with a saved copy of the public catalog
 
-Claude Code has no command that lists its models, but its binary embeds two catalogs, as JavaScript object
-literals: a hand-maintained one (every model's IDs per provider, efforts and context), and a release copy of its
-downloadable model catalog, which is what its /model picker shows (default efforts it adds, the default model, and
-which models it offers at all). This reads both, converts them to JSON and keeps what mv2 uses. mv2 never reads the
-binary or Claude's own caches at run time: each Claude Code version check reruns this script and commits the table
-with the version it came from.
+Claude Code has no command that lists its models, and since 2.1.339 its binary holds no readable catalog. So this
+updates the committed table from two sources:
+- Anthropic's public model catalog, which Claude Code's /model picker shows: names, output limits, the default model, and
+  where each model is offered.
+- Claude Code itself, started with each ID and alias of the table on each provider and asked what it made of it
+  (`initialize` and `get_settings`, in an empty home with a made-up key: no model request, and nothing of the person's is
+  read): the model it would run, the efforts that model takes there, and its default effort.
+Neither says a model's IDs on other providers or whether it takes the "[1m]" suffix, so those stay as the table has them.
+For a model the table lacks, this stops and says what to add by hand. What Claude Code didn't confirm is printed, and
+keeps its old value. mv2 itself reads only the table: each Claude Code version check reruns this script and commits it.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import json
 import os
@@ -20,54 +25,29 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "src" / "multiverse" / "harnesses" / "claude" / "models.json"
-MARKER = b"Hand-maintained baked-in model catalog"
-RELEASE = b'$schema:"https://downloads.claude.ai/model-catalog/v1/schema.json"'
+CATALOG = "https://downloads.claude.ai/model-catalog/v1/catalog.json"
+IDS = "https://platform.claude.com/docs/en/models/overview"  # each model's IDs per provider
 PROVIDERS = ("first_party", "bedrock", "vertex", "foundry", "anthropic_aws", "anthropic_google_cloud", "mantle",
              "gateway")
-STRING = re.compile(r'("(?:\\.|[^"\\])*")')
-
-
-def literal(data, marker=MARKER, what="model catalog"):
-    """A catalog's object literal, from the `{` before its marker to the matching `}`."""
-    at = data.find(marker)
-    if at < 0:
-        raise SystemExit(f"no {what} in this binary: Claude Code moved or renamed it")
-    start = data.rindex(b"={", 0, at) + 1
-    depth, quote, index = 0, None, start
-    while index < len(data):
-        char = data[index:index + 1]
-        if quote:
-            if char == b"\\":
-                index += 2
-                continue
-            if char == quote:
-                quote = None
-        elif char in (b'"', b"'", b"`"):
-            quote = char
-        elif char in (b"{", b"["):
-            depth += 1
-        elif char in (b"}", b"]"):
-            depth -= 1
-            if not depth:
-                return data[start:index + 1].decode()
-        index += 1
-    raise SystemExit(f"the {what} never ends: Claude Code changed its format")
-
-
-def parse(text):
-    """JSON from the minified literal: bare keys quoted, !0 and !1 as true and false; strings left alone."""
-    parts = STRING.split(text)
-    for index in range(0, len(parts), 2):
-        part = re.sub(r"([{,])([A-Za-z_$][\w$]*):", r'\1"\2":', parts[index])
-        parts[index] = part.replace("!0", "true").replace("!1", "false")
-    try:
-        return json.loads("".join(parts))
-    except ValueError as error:
-        raise SystemExit(f"the model catalog isn't plain data any more: {error}") from None
+# What makes Claude Code use each provider. A gateway comes from its login, so it can't be asked about.
+ASKED = {
+    "first_party": {},
+    "bedrock": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "us-east-1"},
+    "vertex": {"CLAUDE_CODE_USE_VERTEX": "1", "CLOUD_ML_REGION": "global", "ANTHROPIC_VERTEX_PROJECT_ID": "x"},
+    "foundry": {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "x"},
+    "anthropic_aws": {"CLAUDE_CODE_USE_ANTHROPIC_AWS": "1", "AWS_REGION": "us-east-1", "ANTHROPIC_AWS_WORKSPACE_ID": "x"},
+    "anthropic_google_cloud": {"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "1", "ANTHROPIC_GOOGLE_CLOUD_PROJECT": "x"},
+    "mantle": {"CLAUDE_CODE_USE_MANTLE": "1", "AWS_REGION": "us-east-1"},
+}
+MADE_UP = "claude-made-up-9"  # shows what Claude Code answers for an ID it doesn't know
+LEVELS = ("low", "medium", "high", "xhigh", "max")
+SUFFIX = "[1m]"
 
 
 def shape(ok, what):
@@ -76,102 +56,143 @@ def shape(ok, what):
         raise SystemExit(f"model catalog: {what}; update scripts/gen_claude_models.py for it")
 
 
-def tokens(value, what):
-    shape(value is None or isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0, what)
-    return None if value is None else int(value)
+def newer(needed, version):
+    return [int(part) for part in needed.split(".")] > [int(part) for part in version.split(".")]
 
 
-def efforts(capabilities):
-    """Claude Code's rule: `effort` gives low, medium and high; `xhigh_effort` adds xhigh; `max_effort` adds max."""
-    if "effort" not in capabilities:
-        return []
-    return ["low", "medium", "high"] + ["xhigh"] * ("xhigh_effort" in capabilities) + ["max"] * ("max_effort" in capabilities)
-
-
-def picker(release):
-    """From the release catalog, Claude Code's (`cc`) picker: each model it offers, with its default effort and the
-    providers it is offered on, and the default model."""
+def picker(release, version):
+    """From the public catalog, Claude Code's (`cc`) picker: each model it offers to `version`, and the default model."""
     shape(isinstance(release, dict) and release.get("schema_version") == 1,
-          f"release catalog schema {release.get('schema_version') if isinstance(release, dict) else None!r}")
+          f"catalog schema {release.get('schema_version') if isinstance(release, dict) else None!r}")
     cc = (release.get("surfaces") or {}).get("cc")
-    shape(isinstance(cc, dict), "a release catalog without Claude Code's surface")
+    shape(isinstance(cc, dict), "a catalog without Claude Code's surface")
     configs, states = cc.get("model_selector_config"), cc.get("model_selector_state")
     shape(isinstance(configs, list) and len(configs) == 1 and isinstance(configs[0], dict)
-          and isinstance(configs[0].get("models"), list) and configs[0]["models"], "the release catalog's models")
+          and isinstance(configs[0].get("models"), list) and configs[0]["models"], "the catalog's models")
     shape(isinstance(states, list) and len(states) == 1 and isinstance(states[0], dict)
-          and isinstance(states[0].get("model"), str), "the release catalog's default model")
+          and isinstance(states[0].get("model"), str), "the catalog's default model")
     offered = {}
     for entry in configs[0]["models"]:
-        shape(isinstance(entry, dict) and isinstance(entry.get("id"), str), "a release model without an id")
-        runtime = entry.get("runtime", {})
-        shape(isinstance(runtime, dict), f"release model {entry['id']}'s runtime")
-        effort, places = runtime.get("default_effort"), entry.get("offered_on")
-        shape(effort is None or isinstance(effort, str), f"release model {entry['id']}'s default effort")
-        shape(isinstance(places, list) and set(places) <= set(PROVIDERS), f"release model {entry['id']}'s providers")
-        offered[entry["id"]] = (effort.strip().lower() if effort else None, sorted(places))
+        shape(isinstance(entry, dict) and isinstance(entry.get("id"), str), "a model without an id")
+        name, runtime, places = entry["id"], entry.get("runtime"), entry.get("offered_on")
+        shape(isinstance(runtime, dict), f"{name}'s runtime")
+        needed = entry.get("min_claude_code_version") or "0"
+        shape(isinstance(places, list) and set(places) <= set(PROVIDERS), f"{name}'s providers")
+        shape(all(isinstance(value, str) and value for value in (entry.get("name"), runtime.get("family"))),
+              f"{name}'s name or family")
+        shape(all(type(runtime.get(key)) is int and runtime[key] > 0 for key in ("max_input_tokens", "max_output_tokens")),
+              f"{name}'s token limits")
+        shape(isinstance(needed, str) and re.fullmatch(r"\d+(\.\d+)*", needed), f"{name}'s oldest Claude Code")
+        if not newer(needed, version):
+            offered[name] = {"name": entry["name"], "family": runtime["family"], "context": runtime["max_input_tokens"],
+                             "max_output_tokens": runtime["max_output_tokens"], "picker": sorted(places)}
     return offered, states[0]["model"]
 
 
-def model(entry, offered, default):
-    shape(isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"], "a model without an id")
-    name = entry["id"]
-    ids, capabilities = entry.get("provider_ids"), entry.get("capabilities", [])
-    shape(isinstance(ids, dict) and all(value is None or isinstance(value, str) for value in ids.values()),
-          f"{name}'s provider_ids")
-    shape(set(ids) <= set(PROVIDERS), f"{name} names an unknown provider {sorted(set(ids) - set(PROVIDERS))}")
-    shape(isinstance(capabilities, list) and all(isinstance(value, str) for value in capabilities),
-          f"{name}'s capabilities")
-    context, output = entry.get("context", {}), entry.get("max_output_tokens", {})
-    shape(isinstance(context, dict) and isinstance(output, dict), f"{name}'s context or max_output_tokens")
-    window = tokens(context.get("window"), f"{name}'s context window")
-    largest = tokens(context.get("maximum_window"), f"{name}'s maximum window") or window
-    effort = entry.get("default_effort") or offered.get(name, (None,))[0]  # the picker's, where the hand-kept one has none
-    shape(effort is None or effort in efforts(capabilities), f"{name}'s default effort {effort!r}")
-    return {
-        "id": name,
-        "name": entry.get("display_name", name),
-        "family": entry.get("family"),
-        "provider_ids": {provider: ids.get(provider) for provider in PROVIDERS},
-        "efforts": efforts(capabilities),
-        "default_effort": effort,
-        # Claude Code sends images to every model; `image_limits` only raises a model's size limits above its defaults.
-        "inputs": ["text", "image"],
-        "context_window": window,
-        # The window with the "[1m]" suffix, only where Claude Code takes the suffix for this model.
-        "long_context_window": largest if context.get("supports_1m_suffix") else None,
-        "max_output_tokens": tokens(output.get("upper") or output.get("default"), f"{name}'s max output"),
-        "default": name == default,
-        # The providers whose picker lists it; on others it is hidden (older or gated), though --model may take it.
-        "picker": offered.get(name, (None, []))[1],
-    }
+def efforts(reply, name):
+    """The efforts Claude Code lists for the model `name` (None when it lists no such model), and whether it knows the
+    name: it shows an ID it doesn't know as typed. An ID that has an alias is listed under the alias."""
+    rows = reply["models"]
+    row = (next((row for row in rows if row["value"] == name), None)
+           or next((row for row in rows if row["resolvedModel"].removesuffix(SUFFIX) == name), None))
+    if row is None:
+        return None, False
+    found = list(row.get("supportedEffortLevels") or [])
+    shape(set(found) <= set(LEVELS), f"effort levels {found}")
+    return found, row["displayName"] != name
 
 
-def table(catalog, version, release):
-    shape(isinstance(catalog, dict) and catalog.get("schema_version") == 1,
-          f"schema {catalog.get('schema_version') if isinstance(catalog, dict) else None!r}")
-    shape(isinstance(catalog.get("models"), list) and catalog["models"], "no models list")
-    shape(all(isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"] for entry in catalog["models"]),
-          "a model without an id")
-    # The release catalog names a model by its first-party ID, which is often dated ("claude-haiku-4-5-20251001").
-    names = {}
-    for entry in catalog["models"]:
-        for name in (entry["id"], (entry.get("provider_ids") or {}).get("first_party")):
-            if isinstance(name, str):
-                names.setdefault(name, entry["id"])
-    shown, default = picker(release)
-    unknown = sorted(set(shown) - set(names)) + ([] if default in names else [default])
-    shape(not unknown, f"the release catalog names models the hand-maintained one lacks: {unknown}")
+def updated(table, release, version, ask):
+    """The table for Claude Code `version`, and what it didn't confirm. `ask(provider, name)` gives its answer: the
+    `models` it lists, and the `model` and default `effort` it would run `name` with on that `provider`."""
+    # The catalog names a model by its first-party ID, which is often dated ("claude-haiku-4-5-20251001").
+    names = {name: item["id"] for item in table["models"]
+             for name in (item["id"], item["provider_ids"].get("first_party")) if name}
+    shown, default = picker(release, version)
+    lacking = sorted({*shown, default} - set(names))
+    if lacking:
+        raise SystemExit(f"models.json lacks {', '.join(lacking)}. Add an entry for each by hand, shaped like the others: its "
+                         f"IDs ({IDS}), its context_window, and long_context_window, null unless it takes {SUFFIX}. Then rerun.")
     offered = {names[name]: facts for name, facts in shown.items()}
-    models = [model(entry, offered, names[default]) for entry in catalog["models"]]
-    known = {item["id"] for item in models}
+    asked = [(key, name) for key in ASKED for name in
+             (MADE_UP, *table["aliases"], *filter(None, (item["provider_ids"].get(key) for item in table["models"])))]
+    with ThreadPoolExecutor(6) as pool:
+        replies = dict(zip(asked, pool.map(lambda pair: ask(*pair), asked)))
+    for (key, name), reply in replies.items():
+        shape(reply.get("models") and reply.get("model"), f"no answer from Claude Code for {name} on {key}")
+        shape(reply["provider"].lower() == key.replace("_", ""), f"Claude Code answered for {reply['provider']}, not {key}")
+    unsure, models = [], []
+    for item in table["models"]:
+        facts, default_effort = offered.get(item["id"], {}), item["default_effort"]
+        takes = {key: found for key, found in item.get("efforts_on", {}).items() if key not in ASKED}
+        for key in ASKED:
+            ident = item["provider_ids"].get(key)
+            if not ident:
+                continue
+            takes[key], reply = item.get("efforts_on", {}).get(key, item["efforts"]), replies[key, ident]
+            found, known = efforts(reply, ident)
+            if reply["model"].removesuffix(SUFFIX) != ident:
+                unsure.append(f"{ident} on {key} (it runs {reply['model']})")
+                continue
+            if not known:
+                unsure.append(f"{ident} on {key}")
+            # Some of its rules go by the name, also for an ID it doesn't know.
+            if known or found is not None and found != efforts(replies[key, MADE_UP], MADE_UP)[0]:
+                takes[key] = found
+                if key == "first_party":
+                    default_effort = reply["effort"]
+        usual = takes.get("first_party", item["efforts"])
+        shape(default_effort is None or default_effort in usual, f"{item['id']}'s default effort {default_effort!r}")
+        shape(not facts or facts["context"] in (item["context_window"], item["long_context_window"]),
+              f"{item['id']}'s context, now {facts.get('context')} tokens: correct models.json, or")
+        other = {key: found for key, found in takes.items() if found != usual}
+        models.append({
+            "id": item["id"], "name": facts.get("name") or item["name"], "family": facts.get("family") or item["family"],
+            "provider_ids": item["provider_ids"], "efforts": usual,
+            **({"efforts_on": other} if other else {}),  # the providers where it takes other efforts
+            "default_effort": default_effort, "inputs": item["inputs"], "context_window": item["context_window"],
+            # The window with the "[1m]" suffix, only where Claude Code takes the suffix for this model.
+            "long_context_window": item["long_context_window"],
+            "max_output_tokens": facts.get("max_output_tokens") or item["max_output_tokens"],
+            "default": item["id"] == names[default],
+            # The providers whose picker lists it; on others it is hidden (older or gated), though --model may take it.
+            "picker": facts.get("picker", [])})
     aliases = {}
-    for name, alias in (catalog.get("aliases") or {}).items():
-        shape(isinstance(alias, dict) and isinstance(alias.get("per_provider", {}), dict), f"alias {name}")
-        targets = {"default": alias.get("default"), "per_provider": dict(alias.get("per_provider") or {})}
-        shape(targets["default"] in known and set(targets["per_provider"]) <= set(PROVIDERS)
-              and set(targets["per_provider"].values()) <= known, f"alias {name} names an unknown model or provider")
-        aliases[name] = targets
-    return {"schema": 1, "claude_code": version, "models": models, "aliases": aliases}
+    for name, alias in table["aliases"].items():
+        means = {"first_party": alias["default"], **alias["per_provider"]}
+        for key in ASKED:
+            served = replies[key, name]["model"].removesuffix(SUFFIX)
+            target = next((item["id"] for item in models if item["provider_ids"].get(key) == served), None)
+            shape(target, f"{name} means {served} on {key}, which models.json lacks: add its ID there, or")
+            means[key] = target
+        usual = means.pop("first_party")
+        aliases[name] = {"default": usual, "per_provider": {
+            key: target for key, target in means.items() if target != usual or key in alias["per_provider"]}}
+    return {"schema": 1, "claude_code": version, "models": models, "aliases": aliases}, unsure
+
+
+def asking(binary):
+    """`ask` for this Claude Code binary, each time in an empty home with only these variables set."""
+    asks = "".join(json.dumps({"type": "control_request", "request_id": what, "request": {"subtype": what}}) + "\n"
+                   for what in ("initialize", "get_settings"))
+
+    def ask(key, name):
+        with tempfile.TemporaryDirectory() as home:
+            environment = {var: os.environ[var] for var in ("PATH", "TMPDIR", "LANG", "USER") if var in os.environ}
+            environment.update(HOME=home, CLAUDE_CONFIG_DIR=home + "/.claude", ANTHROPIC_API_KEY="x", DISABLE_AUTOUPDATER="1",
+                               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", **ASKED[key])
+            reply = subprocess.run(
+                [binary, "-p", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--verbose",
+                 "--input-format", "stream-json", "--output-format", "stream-json", "--model", name],
+                input=asks, cwd=home, env=environment, capture_output=True, text=True, timeout=90)
+        found = {}
+        for message in map(json.loads, reply.stdout.splitlines()):
+            if message.get("type") == "control_response":
+                found[message["response"].get("request_id")] = message["response"].get("response") or {}
+        applied = found.get("get_settings", {}).get("applied") or {}
+        return {"models": found.get("initialize", {}).get("models"), "model": applied.get("model"),
+                "effort": applied.get("effort"), "provider": applied.get("apiProvider") or ""}
+    return ask
 
 
 def binary_version(binary):
@@ -185,23 +206,25 @@ def binary_version(binary):
     return found.group(0)
 
 
-def render(binary):
-    data = Path(binary).read_bytes()
-    release = parse(literal(data, RELEASE, "release model catalog"))
-    return json.dumps(table(parse(literal(data)), binary_version(binary), release), indent=2) + "\n"
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binary", nargs="?", help="a Claude Code binary (default: the claude on PATH)")
+    parser.add_argument("--catalog", metavar="FILE", help=f"a saved copy of {CATALOG}")
     parser.add_argument("--check", action="store_true", help="exit 1 when models.json differs")
     args = parser.parse_args()
     binary = args.binary or shutil.which("claude")
     if not binary:
         raise SystemExit("no claude on PATH: name a Claude Code binary")
     binary = os.path.realpath(binary)
-    text = render(binary)
-    old = TARGET.read_text() if TARGET.exists() else ""
+    if args.catalog:
+        release = json.loads(Path(args.catalog).read_text())
+    else:
+        with urlopen(CATALOG, timeout=30) as reply:
+            release = json.load(reply)
+    old = TARGET.read_text()
+    table, unsure = updated(json.loads(old), release, binary_version(binary), asking(binary))
+    text = json.dumps(table, indent=2) + "\n"
+    print(f"public catalog {release.get('version')}; Claude Code {table['claude_code']} did not confirm: {', '.join(unsure) or 'nothing'}")
     if args.check:
         if text != old:
             sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), text.splitlines(True),
@@ -210,7 +233,7 @@ def main():
         print("models.json matches", binary)
         return 0
     TARGET.write_text(text)
-    print(f"wrote {TARGET.relative_to(ROOT)} from Claude Code {json.loads(text)['claude_code']}")
+    print(f"wrote {TARGET.relative_to(ROOT)} from Claude Code {table['claude_code']}")
     return 0
 
 

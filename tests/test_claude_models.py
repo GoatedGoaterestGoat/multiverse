@@ -1,4 +1,4 @@
-"""Claude's models: mv2's table of the catalog built into Claude Code, and the check (harnesses/claude/models.py)."""
+"""Claude's models: mv2's table, the script that updates it, and the check (harnesses/claude/models.py)."""
 import importlib.util
 import json
 from pathlib import Path
@@ -26,6 +26,7 @@ TABLE = {'schema': 1, 'claude_code': '9.9.9', 'models': [
           name='Old'),
     model('claude-plain', bedrock='us.claude-plain', name='Plain'),
     model('claude-direct', ['low', 'medium', 'high'], name='Direct'),  # not offered on Bedrock
+    {**model('claude-split', ['low', 'high'], 'high', bedrock='us.claude-split', name='Split'), 'efforts_on': {'bedrock': []}},
     model('claude-opus-4-1', name='Opus 4.1'),  # an ID Claude remaps to the current Opus; its label stays the table's
 ], 'aliases': {'sonnet': {'default': 'claude-new', 'per_provider': {'bedrock': 'claude-plain'}},
                'direct': {'default': 'claude-direct', 'per_provider': {}}}}
@@ -70,7 +71,7 @@ class ClaudeModelsTest(unittest.TestCase):
                          ('bedrock', 'table', '9.9.9', True))
         self.assertEqual([(item.id, item.aliases, item.default, item.hidden) for item in catalog.models],
                          [('us.claude-new', (), True, False), ('us.claude-old', (), False, False),
-                          ('us.claude-plain', ('sonnet',), False, False)])
+                          ('us.claude-plain', ('sonnet',), False, False), ('us.claude-split', (), False, False)])
         # Hidden where that provider's picker doesn't list it.
         self.assertEqual([item.id for item in m.catalog({}).models if item.hidden], ['claude-old'])
         for spelling, environment, expected in [
@@ -89,6 +90,14 @@ class ClaudeModelsTest(unittest.TestCase):
         ]:
             with self.subTest(names=spelling, provider=m.provider(environment)):
                 self.assertEqual(m.names(environment).get(spelling), expected)
+
+        with self.subTest('a model that takes an effort only on some providers'):
+            found = m.check('claude-split', 'high', bedrock)
+            self.assertEqual((found.ok, found.reason), (False, 'claude-split does not take an effort on Amazon Bedrock'))
+            self.assertEqual([m.check('claude-split', None, place).effort for place in ({}, bedrock)], ['high', None])
+            self.assertEqual([(item.efforts, item.default_effort) for place in ({}, bedrock) for item in m.catalog(place).models if item.name == 'Split'],
+                             [(('low', 'high'), 'high'), ((), None)])
+            self.assertEqual([m.takes_effort(name, 'high') for name in ('claude-split', 'us.claude-split', 'claude-split[1m]')], [True, False, True])
 
     def test_the_check_refuses_what_claude_code_would_quietly_change(self):
         """Claude Code never refuses an effort or a suffix itself (it falls back), so a wrong one in a setting would
@@ -109,52 +118,71 @@ class ClaudeModelsTest(unittest.TestCase):
         self.assertEqual((unknown.ok, unknown.verified, unknown.model, unknown.effort), (True, False, 'claude-next', 'high'))
         self.assertIn("isn't in mv2's table of Claude Code 9.9.9's models", unknown.reason)
 
-    def test_the_generator_fails_loudly_on_a_catalog_it_does_not_know(self):
-        """Claude Code's two built-in catalogs are internal and may change shape in any release; a partial table
-        written quietly would refuse or pass the wrong models, or the wrong default effort, until someone noticed."""
+    def test_the_generator_takes_only_what_the_catalog_and_claude_code_say(self):
+        """Its two sources are Anthropic's and may change shape in any release; a wrong or partial table written quietly
+        would refuse or pass the wrong models or efforts until someone noticed."""
         gen = generator()
-        release = ('var py={$schema:"https://downloads.claude.ai/model-catalog/v1/schema.json",schema_version:1,'
-                   'surfaces:{cc:{model_selector_state:[{id:"cc",model:"claude-a-1"}],model_selector_config:[{id:"cc",'
-                   'models:[{id:"claude-b",runtime:{default_effort:"high"},offered_on:["first_party"]},'
-                   '{id:"claude-a-1",runtime:{},offered_on:["bedrock"]}]}]}}};')
-        good = ('var x={"//":"Hand-maintained baked-in model catalog","schema_version":1,models:[{id:"claude-a",'
-                'family:"sonnet",display_name:"A",provider_ids:{first_party:"claude-a-1",bedrock:null},'
-                'capabilities:["effort","max_effort"],default_effort:"high",context:{window:2e5,maximum_window:1e6,'
-                'supports_1m_suffix:!0},max_output_tokens:{default:64000,upper:128000}}],'
-                'aliases:{sonnet:{default:"claude-a",per_provider:{}}}};')
-        good = good.replace('max_output_tokens:{default:64000,upper:128000}}]', 'max_output_tokens:{default:64000,'
-                            'upper:128000}},{id:"claude-b",family:"sonnet",display_name:"B",provider_ids:{first_party:'
-                            '"claude-b"},capabilities:["effort"]}]')
+        old = {'schema': 1, 'claude_code': '1.0.0', 'models': [
+            {**model('claude-a', ['low'], 'low', long=1000000, default=False), 'efforts_on': {'gateway': ['max']}, 'provider_ids': {'first_party': 'claude-a-1', 'bedrock': 'us.a', 'gateway': 'a'}},
+            {**model('claude-b', default=True), 'efforts_on': {'bedrock': ['high']}, 'provider_ids': {'first_party': 'claude-b', 'bedrock': 'us.b'}},
+            model('claude-gone', ['low'], 'low')],
+            'aliases': {'sonnet': {'default': 'claude-b', 'per_provider': {'gateway': 'claude-a', 'bedrock': 'claude-b'}}}}
 
-        def build(text):
-            data = text.encode()
-            return gen.table(gen.parse(gen.literal(data)), '1.0.0',
-                             gen.parse(gen.literal(data, gen.RELEASE, 'release model catalog')))
+        def entry(ident, **changes):
+            return {'id': ident, 'name': ident.title(), 'runtime': {'family': 'sonnet', 'max_input_tokens': 200000, 'max_output_tokens': 9},
+                    'offered_on': ['vertex', 'bedrock'], 'min_claude_code_version': '2.0.0', **changes}
 
-        table = build(good + release)
-        first, second = table['models']
-        self.assertEqual({key: first[key] for key in ('efforts', 'long_context_window', 'context_window', 'default', 'picker')},
-                         {'efforts': ['low', 'medium', 'high', 'max'], 'long_context_window': 1000000,
-                          'context_window': 200000, 'default': True, 'picker': ['bedrock']})  # named by its dated ID
-        self.assertEqual((second['default_effort'], second['picker']), ('high', ['first_party']))  # the picker's default
-        for name, old, new in [
-            ('a new schema', '"schema_version":1', '"schema_version":2'),
-            ('a model without an id', 'id:"claude-a",', ''),
-            ('an unknown provider', 'bedrock:null', 'moon:null'),
-            ('capabilities that are not a list', 'capabilities:["effort","max_effort"]', 'capabilities:"effort"'),
-            ('an alias to an unknown model', 'default:"claude-a"', 'default:"claude-zz"'),
-            ('a default effort the model lacks', 'default_effort:"high"', 'default_effort:"xhigh"'),
-            ('no catalog at all', 'Hand-maintained baked-in model catalog', 'something else'),
-            ('no release catalog', 'downloads.claude.ai/model-catalog/v1/schema.json', 'elsewhere'),
-            ('a release model the hand-kept catalog lacks', 'id:"claude-b",runtime', 'id:"claude-c",runtime'),
-            ('a default model it lacks', 'model:"claude-a-1"', 'model:"claude-z"'),
-            ('an unknown provider in the picker', 'offered_on:["bedrock"]', 'offered_on:["moon"]'),
-            ("the picker's default effort the model lacks", 'default_effort:"high"', 'default_effort:"xhigh"'),
-            ('no Claude Code surface', 'surfaces:{cc:', 'surfaces:{chat:'),
-        ]:
-            with self.subTest(name), self.assertRaises(SystemExit):
-                self.assertIn(old, good + release)
-                build((good + release).replace(old, new))
+        def build(change=lambda catalog, replies: None, table=old):
+            cc = {'model_selector_state': [{'model': 'claude-a-1'}],
+                  'model_selector_config': [{'models': [entry('claude-a-1'), entry('claude-next', min_claude_code_version='2.0.10')]}]}
+            # What Claude makes of each name: the model it runs, its efforts, its default, and whether it knows the name.
+            replies = {('first_party', 'claude-a-1'): ('claude-a-1', ['low', 'high'], 'high', True), ('bedrock', 'us.a'): ('us.a', [], None, True),
+                       ('first_party', 'claude-b'): ('claude-b', ['low'], 'low', False),    # shown as typed, with efforts of its own
+                       ('bedrock', 'us.b'): ('us.b', ['low', 'max'], 'low', False),         # shown as typed, like a made-up name
+                       ('first_party', 'claude-gone'): ('claude-a-1', ['high'], 'high', True),  # runs another model
+                       ('first_party', 'sonnet'): ('claude-a-1', [], None, True), ('bedrock', 'sonnet'): ('us.a[1m]', [], None, True)}
+            catalog = {'schema_version': 1, 'surfaces': {'cc': cc}}
+            change(catalog, replies)
+
+            def ask(key, name):
+                runs, efforts, effort, known = replies.get((key, name), ('us.a' if name == 'sonnet' else name, ['low', 'max'], 'low', False))
+                return {'models': [{'value': name, 'resolvedModel': runs, 'displayName': 'Known' if known else name, 'supportedEffortLevels': efforts}],
+                        'model': runs, 'effort': effort, 'provider': replies.get('provider') or key.title().replace('_', '')}
+            return gen.updated(table, catalog, '2.0.9', ask)
+
+        with patch.object(gen, 'ASKED', dict.fromkeys(('first_party', 'bedrock'), {})):
+            table, unsure = build()
+            first, second, gone = table['models']
+            self.assertEqual(tuple(first[key] for key in ('name', 'efforts', 'efforts_on', 'default_effort', 'default', 'picker', 'max_output_tokens')),
+                             ('Claude-A-1', ['low', 'high'], {'gateway': ['max'], 'bedrock': []}, 'high', True, ['bedrock', 'vertex'], 9))  # named by its dated ID
+            self.assertEqual((first['context_window'], first['long_context_window'], first['provider_ids']), (200000, 1000000, old['models'][0]['provider_ids']))
+            # An ID Claude doesn't know, or runs as another model, is named. It keeps what the table had, unless Claude
+            # answers for it otherwise than for a made-up name: some of its effort rules go by the name.
+            self.assertEqual((second['efforts'], second['efforts_on'], second['picker'], second['default']), (['low'], {'bedrock': ['high']}, [], False))
+            self.assertEqual((gone['efforts'], gone['default_effort']), (['low'], 'low'))
+            self.assertEqual(unsure, ['claude-b on first_party', 'us.b on bedrock', 'claude-gone on first_party (it runs claude-a-1)'])
+            self.assertEqual(table['aliases'], {'sonnet': {'default': 'claude-a', 'per_provider': {'gateway': 'claude-a', 'bedrock': 'claude-a'}}})
+            self.assertEqual((table['claude_code'], build(table=table)[0]), ('2.0.9', table))  # run again, it changes nothing
+
+            def of(catalog):
+                return catalog['surfaces']['cc']['model_selector_config'][0]['models'][0]
+            for name, change in {
+                'a new schema': lambda c, r: c.update(schema_version=2),
+                'no Claude Code surface': lambda c, r: c.update(surfaces={'chat': {}}),
+                'a model without an id': lambda c, r: of(c).pop('id'),
+                'a model without its limits': lambda c, r: of(c)['runtime'].pop('max_output_tokens'),
+                'another context size': lambda c, r: of(c)['runtime'].update(max_input_tokens=300000),
+                'an unknown provider': lambda c, r: of(c).update(offered_on=['moon']),
+                'a model the table lacks': lambda c, r: of(c).update(id='claude-c'),
+                'a default model it lacks': lambda c, r: c['surfaces']['cc'].update(model_selector_state=[{'model': 'claude-z'}]),
+                'an alias for a model it lacks': lambda c, r: r.update({('bedrock', 'sonnet'): ('us.z', [], None, True)}),
+                'an unknown effort': lambda c, r: r.update({('bedrock', 'us.a'): ('us.a', ['extreme'], None, True)}),
+                'a default effort the model lacks': lambda c, r: r.update({('first_party', 'claude-a-1'): ('claude-a-1', ['low'], 'max', True)}),
+                'an answer for another provider': lambda c, r: r.update(provider='vertex'),
+                'no answer': lambda c, r: r.update({('bedrock', 'us.a'): (None, [], None, True)}),
+            }.items():
+                with self.subTest(name), self.assertRaises(SystemExit):
+                    build(change)
 
     def test_the_table_is_from_the_tested_claude_code(self):
         """A version check that bumps the tested version but forgets to regenerate the table would go unnoticed."""

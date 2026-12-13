@@ -392,8 +392,16 @@
         "mantle": null,
         "gateway": "claude-opus-4-5-20251101"
       },
-      "efforts": [],
-      "default_effort": null,
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "efforts_on": {
+        "bedrock": [],
+        "vertex": []
+      },
+      "default_effort": "high",
       "inputs": [
         "text",
         "image"
@@ -736,8 +744,14 @@
         "mantle": null,
         "gateway": null
       },
-      "efforts": [],
-      "default_effort": null,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
       "inputs": [
         "text",
         "image"
