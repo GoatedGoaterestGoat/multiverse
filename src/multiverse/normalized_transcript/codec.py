@@ -48,6 +48,7 @@ PATCH_OP_TYPES: dict[str, type] = {
 
 _PART_CLASSES = frozenset(PART_TYPES.values())
 _PATCH_OP_CLASSES = frozenset(PATCH_OP_TYPES.values())
+_ENTRY_BODY_CLASSES = frozenset(ENTRY_BODY_TYPES.values())
 
 _TYPE_NAMESPACE: dict[str, Any] = {
     **vars(core),
@@ -362,7 +363,9 @@ def _encode_dataclass(obj: Any, path: str) -> dict[str, Any]:
     for f in dataclass_fields(cls):
         value = getattr(obj, f.name)
         if value is None:
-            continue
+            if f.default is None:
+                continue
+            raise ValueError(f'{path}.{f.name}: None is not allowed')
         out[f.name] = _encode_value(value, hints[f.name], f'{path}.{f.name}')
     return out
 
@@ -406,6 +409,8 @@ def _decode_dataclass(data: Any, cls: type, path: str) -> Any:
 
 
 def _encode_entry(entry: Entry, path: str) -> dict[str, Any]:
+    if type(entry.body) not in _ENTRY_BODY_CLASSES:
+        raise TypeError(f'{path}.body: expected entry body, got {type(entry.body).__name__}')
     hints = _hints(Entry)
     out: dict[str, Any] = {'kind': entry.kind}
     for f in dataclass_fields(Entry):
@@ -414,7 +419,9 @@ def _encode_entry(entry: Entry, path: str) -> dict[str, Any]:
             continue
         value = getattr(entry, f.name)
         if value is None:
-            continue
+            if f.default is None:
+                continue
+            raise ValueError(f'{path}.{f.name}: None is not allowed')
         out[f.name] = _encode_value(value, hints[f.name], f'{path}.{f.name}')
     return out
 

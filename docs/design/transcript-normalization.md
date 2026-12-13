@@ -290,21 +290,21 @@ A change the harness did not record, such as rows removed by its clean-up, is ne
 
 ### Reading
 
-`agent.normalized_transcript(...)` sits beside the row and turn readers of the [transcript protocols](transcript-protocols.md), with the same range arguments and the same permission.
+`agent.normalized_transcript(*, after=None, before=None, limit=50, max_bytes=1 << 20, tip=None, generation=None, include_media=True)` sits beside the row and turn readers of the [transcript protocols](transcript-protocols.md), with the same range arguments and the same permission (`transcripts.read`, observe).
 
-- It returns the envelope, the turns in range, `lost`, and `next` and `previous` positions.
+- It returns an `api.NormalizedTranscriptPage` holding `transcript` (an `api.normalized.NormalizedTranscript` with the envelope, turns in range and `lost`), `next`, `previous`, `at_end`, `generation` and `remaining`.
 - **A range is made of whole turns,** so a tool call and its result stay together.
 - **Media comes as bytes,** under the read's byte limit, with paging.
-- A harness with no normalizer reports the feature unavailable.
+- A harness with no normalizer raises `api.TranscriptUnavailable`.
 
 ### Writing
 
-`harness.from_normalized(transcript, model=, cwd=, settings=)` builds a session of that harness.
+`harness.from_normalized(transcript, *, model=None, cwd=None, settings=None, home=None, provenance=None, native_id=None)` builds a session of that harness, and `harness.normalization_options()` reports the schema and catalog versions supported per direction.
 
 | Returns | Holds |
 | --- | --- |
 | `native_id` | the new session's ID |
-| `files` | the session's files, each a path relative to the harness's home and its bytes: the transcript file for Claude and Codex, the conversation database and its media for Antigravity |
+| `files` | tuple of `api.NormalizedFile(path, content)`, each a POSIX path relative to the harness's home and its bytes: the transcript file for Claude and Codex, the conversation database and its media for Antigravity |
 | `lost` | what could not be carried |
 
 - **`model` and `settings` default per target harness:** that harness's own default model, and its own configuration.
@@ -313,11 +313,11 @@ A change the harness did not record, such as rows removed by its clean-up, is ne
 
 ### One-shot runs
 
-[`run_once`](transcript-protocols.md#the-one-shot-run) accepts normalized turns as its history, beside native rows and plain messages. The harness's writer converts them. `run_options` says whether a harness accepts them and in which schema versions, and the reply's `lost` includes what the conversion could not carry.
+[`run_once`](transcript-protocols.md#the-one-shot-run) accepts `api.normalized.Turn` values in `messages` as its history, beside native `api.Row` and plain `api.Message` items. The harness's writer converts them. `run_options` reports `normalized_schemas` (the schema versions accepted) and `normalized_media`, and the reply's `lost` includes what the conversion could not carry.
 
 ### The adapter's part
 
-A harness adapter provides one optional normalizer: a reader from its native rows and a writer to its native session. Core provides the schema, the catalog, the stored transcript and the API.
+A harness adapter optionally implements `NormalizerProvider` in `harnesses/types.py` (`normalization_options`, `to_normalized`, `from_normalized`, all observe in `EFFECTS`). Core provides the schema (`multiverse.normalized_transcript`), the catalog, the shared image helper, the orchestration and the API.
 
 ## Version checks
 

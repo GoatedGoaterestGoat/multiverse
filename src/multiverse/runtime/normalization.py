@@ -331,8 +331,8 @@ def write_normalized(
         raise ValueError('transcript must be a NormalizedTranscript')
     if model is not None and (not isinstance(model, str) or not model.strip() or '\0' in model):
         raise ValueError('model must be a non-empty model name or None')
-    if cwd is not None and (not isinstance(cwd, str) or not cwd.strip() or '\0' in cwd):
-        raise ValueError('cwd must be a non-empty path or None')
+    if cwd is not None and (not isinstance(cwd, str) or not cwd.strip() or '\0' in cwd or not os.path.isabs(cwd)):
+        raise ValueError('cwd must be an absolute path or None')
     if home is not None and (not isinstance(home, str) or not home.strip() or '\0' in home):
         raise ValueError('home must be a non-empty path or None')
     if settings is not None and not isinstance(settings, Mapping):
@@ -349,10 +349,12 @@ def write_normalized(
         raise transcripts.Unavailable(f'Transcript normalization is not implemented for {adapter.name} yet')
 
     base_env = dict(environment) if environment is not None else run_environment.launch(adapter)
+    resolved_home = None
     if home is not None:
+        resolved_home = home if os.path.isabs(home) else os.path.normpath(os.path.join(os.getcwd(), home))
         storage_keys = tuple(getattr(adapter, 'storage_env', ()) or ())
         if storage_keys:
-            base_env[storage_keys[0]] = home
+            base_env[storage_keys[0]] = resolved_home
     env = _scrub_environment(run_environment.absolute_storage(adapter, base_env, os.getcwd()) or {})
     opts = options(adapter, environment=env)
     if (transcript.schema_version not in opts.write_schema_versions
@@ -374,7 +376,7 @@ def write_normalized(
         transcript=transcript,
         model=resolved_model,
         cwd=resolved_cwd,
-        home=home,
+        home=resolved_home,
         settings=dict(settings) if settings is not None else None,
         environment=env,
         provenance=provenance,

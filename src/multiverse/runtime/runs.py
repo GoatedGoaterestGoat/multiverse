@@ -24,7 +24,6 @@ from uuid import uuid4
 from ..harnesses.base import PARENT_AGY, PARENT_CLAUDE
 from ..harnesses.types import (CommandSpec, ModelCheck, RunDirectory, RunFailure, RunFile, RunImage, RunLink,
                               RunMessage, RunOptions, RunOutcome, RunPlan, RunReply, RunRequest, RunRow, RunText)
-from ..normalized_transcript import SCHEMA_VERSION as NORMALIZED_SCHEMA_VERSION, Turn as NormalizedTurn
 from ..plugins import access, agent_files
 from ..store import is_file_replaced
 from . import effects, run_files, run_supervisor
@@ -140,12 +139,21 @@ def _request(request, supported):
                     size += len(block.data) * 4 // 3 + 128
                 else:
                     raise RunFailure('invalid_request', 'Invalid run content block')
-        elif isinstance(message, NormalizedTurn):
+        else:
+            from ..normalized_transcript import (
+                SCHEMA_VERSION as NORMALIZED_SCHEMA_VERSION,
+                Turn as NormalizedTurn,
+                turn_to_data,
+            )
+            if not isinstance(message, NormalizedTurn):
+                raise RunFailure('invalid_request', 'Invalid run message')
             if NORMALIZED_SCHEMA_VERSION not in (supported.normalized_schemas or ()):
                 raise RunFailure('invalid_request', 'This harness does not accept normalized turns in run_once')
+            try:
+                turn_to_data(message)
+            except (TypeError, ValueError) as error:
+                raise RunFailure('invalid_request', str(error)) from None
             size += _normalized_size(message, INPUT_BYTES - size + 1)
-        else:
-            raise RunFailure('invalid_request', 'Invalid run message')
         if size > INPUT_BYTES:
             raise RunFailure('too_long', 'The run input exceeds 32 MiB')
     if size > INPUT_BYTES:

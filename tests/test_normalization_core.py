@@ -263,6 +263,15 @@ class NormalizationCoreTests(BaseTest):
         normalization.write_normalized(self.root, adapter, transcript, settings={'profile': 'fast'})
         self.assertIsNone(adapter.seen_writes[-1].model)
 
+        # Relative cwd is rejected; relative home is resolved consistently on both request.home and environment.
+        with self.assertRaises(ValueError):
+            normalization.write_normalized(self.root, adapter, transcript, cwd='relative/dir')
+        normalization.write_normalized(self.root, adapter, transcript, home='relative-home')
+        rel_seen = adapter.seen_writes[-1]
+        expected_home = os.path.normpath(os.path.join(os.getcwd(), 'relative-home'))
+        self.assertEqual(rel_seen.home, expected_home)
+        self.assertEqual(rel_seen.environment['CODEX_HOME'], expected_home)
+
     def test_run_once_request_validates_normalized_turns_and_size_limit(self):
         """runs._request must accept NormalizedTurn only when normalized_schemas allows schema v1 and enforce the 32 MiB cap."""
         turn = nt.Turn(id='t1', entries=(nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='hi'),)), role='user'),))
@@ -274,6 +283,13 @@ class NormalizationCoreTests(BaseTest):
         with self.assertRaises(RunFailure) as refused:
             runs._request(req, RunOptions(supported=True, normalized_schemas=()))
         self.assertEqual(refused.exception.kind, 'invalid_request')
+
+        with self.assertRaises(RunFailure) as bad_turn:
+            runs._request(
+                RunRequest(messages=(nt.Turn(id='t-bad', entries=('x',)),), prompt='next', system='sys', model='m1'),
+                RunOptions(supported=True, normalized_schemas=(1,)),
+            )
+        self.assertEqual(bad_turn.exception.kind, 'invalid_request')
 
         huge_turn = nt.Turn(
             id='t-big',

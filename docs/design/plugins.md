@@ -645,8 +645,10 @@ launch suggests, work in an mv2 that has no checkout.
 
 ### Versioning
 
-- `api.VERSION` is `(1, 26)` today. Adding something raises the minor version.
-  1.26 adds renaming and retiring agents ([design](rename-retire.md#plugin-api-and-journal)).
+- `api.VERSION` is `(1, 27)` today. Adding something raises the minor version.
+  1.26 adds renaming and retiring agents ([design](rename-retire.md#plugin-api-and-journal));
+  1.27 adds normalized transcripts, in-memory session conversion and normalized
+  turns in one-shot runs ([design](transcript-normalization.md#the-plugin-api)).
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,
@@ -666,7 +668,10 @@ launch suggests, work in an mv2 that has no checkout.
 
   It does not cover names starting with `_`, a result's `.record` (the tool's
   full record), or anything else in `multiverse`, which a plugin does not
-  import.
+  import. `api.normalized` follows versions of its own, `SCHEMA_VERSION` and
+  `CATALOG_VERSION`: a shape may change when one of them rises, which a minor
+  version may do. Check `page.schema_version` and `page.catalog_version` before
+  you rely on a shape, and expect entry kinds and tools you don't know.
 
   1.13 makes two documented changes to it, both the user's decisions: the
   access levels (a call where the plugin is off, or one above its level, is

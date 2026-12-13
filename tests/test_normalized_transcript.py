@@ -861,6 +861,12 @@ class NormalizedTranscriptSchemaTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             nt.to_data(nt.Entry(body=nt.ToolCall(call_id='1', arguments=nt.StructuredOutputArgs(output=math.inf))))
+        with self.assertRaises(TypeError):
+            nt.to_data(nt.Entry(body='hello'))  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            nt.to_data(nt.TextPart(text=None))  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            nt.turn_to_data(nt.Turn(entries=None))  # type: ignore[arg-type]
 
     def test_normalizer_protocol_effects_and_relative_file_paths(self):
         """NormalizerProvider hooks must be observe in EFFECTS and NormalizedFile must reject paths escaping the harness home."""
