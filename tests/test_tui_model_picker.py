@@ -453,6 +453,10 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 widget = d.app.query_one("#draft-menu", OptionList)
                 return [str(widget.get_option_at_index(i).prompt) for i in range(widget.option_count)] if widget.display else []
 
+            def drawn():
+                return "\n".join("".join(part.text for part in strip)
+                                 for strip in d.app.screen._compositor.render_strips())
+
             async def draft():
                 if d.app.draft:
                     await d.press("escape")
@@ -515,6 +519,7 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await draft()
                 self.assertEqual(menu(), ["default (Team model · unverified)", "Haiku 5.5 (claude-haiku-5-5)",
                                           "Team model · unverified (claude-private)"])
+                self.assertIn("Team model · unverified (claude-private)", drawn())  # the longest, with no row cut off
                 await d.press("up", "tab")
                 await d.settle()
                 self.assertEqual(menu(), ["low", "medium"])
@@ -524,14 +529,13 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                                  {"model": "claude-private", "effort": "low"})
             with self.subTest("a long unlisted ID wraps, and the list still shows its mark and every option"):
                 long = "claude-sonnet-6-20270115-preview"
-                write(settings, {**base, "settings": {"models": {"haiku": {}, long: {}, "claude-private": {}},
+                exact = "claude-private-20270115"  # with its mark, as wide as the list at 40 columns with no bar
+                write(settings, {**base, "settings": {"models": {"haiku": {}, long: {}, exact: {}},
                                                       "model_names": {long: "Sonnet 6 preview"}}})
                 await d.pilot.resize_terminal(40, 30)
                 await draft()
-                drawn = "\n".join("".join(part.text for part in strip)
-                                  for strip in d.app.screen._compositor.render_strips())
-                for shown in ("Sonnet 6 preview · unverified", f"({long})", "claude-private · unverified"):
-                    self.assertIn(shown, drawn)
+                for shown in ("Sonnet 6 preview · unverified", f"({long})", f"{exact} · unverified"):
+                    self.assertIn(shown, drawn())
                 self.assertLessEqual(d.app.query_one("#draft-menu", OptionList).region.right, d.app.size.width)
                 await d.pilot.resize_terminal(130, 30)
             with self.subTest("a stale effort: no list, and the line names the settings file"):

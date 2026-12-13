@@ -183,8 +183,10 @@ class FleetView:
         if not table.content_region.y + table.header_height <= row_y < table.content_region.bottom:
             menu.display = False
             return
-        width = min(48, self.size.width, max(16, max(cell_len(label) for label in labels) + 4))
-        rows = sum(len(Text(label).wrap(self.console, max(1, width - 4))) for label in labels)
+        # The border and padding take 4 columns, and a scroll bar 1: without room for it the longest label wraps
+        # beside the bar, and the wrapped line then keeps the bar there and hides the last row's text.
+        width = min(48, self.size.width, max(16, max(cell_len(label) for label in labels) + 5))
+        rows = sum(len(Text(label).wrap(self.console, max(1, width - 5))) for label in labels)
         height = min(10, rows + 2)
         x = max(0, min(x, self.size.width - width))
         y = row_y + 1
