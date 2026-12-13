@@ -400,6 +400,45 @@ class CodexPluginsTest(PluginTestCase):
             unrelated = {'id': 2, 'method': 'other/request', 'params': {'config': {}}}
             self.assertIs(LaunchProtocol(settings).outgoing(unrelated), unrelated)
 
+    def test_checked_bridge_spawn_omits_mcp_operands_carried_by_the_relay(self):
+        """MCP argv depends on the final bridge plan, so moving it earlier can lose config or leak it across modes."""
+        version = (0, 177, 4)
+        self.add_plugin(entries=[{'min_version': '0.177.4',
+            'mcp_servers': {'tools': {'command': 'python3', 'args': ['plugin']}}}])
+        flags = ['-c', 'mcp_servers.mv2_demo_tools.args=["explicit"]', '-c', 'mcp_servers.another.command="tool"']
+        settings = {'inbox_bridge': None, 'args': flags}
+        with patch.object(codex, 'codex_version', return_value=version):
+            bridge = self.command(settings, daemon=version)
+            self.assertNotIn('mcp_servers', self.config(bridge))
+            self.assertEqual(bridge.argv[-2:], ('--', '--literal prompt'))
+            wire = LaunchProtocol(bridge.rpc_proxy.settings).outgoing({'id': 1, 'method': 'thread/start',
+                'params': {'cwd': self.values['workspace'],
+                           'config': {'mcp_servers.mv2_demo_tools.args': ['native']}}})
+            servers = wire['params']['config']['mcp_servers']
+            self.assertEqual(servers['mv2_demo_tools']['command'], 'python3')
+            self.assertEqual(servers['mv2_demo_tools']['args'], ['explicit'])
+            self.assertEqual(servers['another'], {'command': 'tool'})
+            self.assertEqual(self.config(bridge.fallback)['mcp_servers'], servers)
+
+            early = self.command(settings, final=False)
+            self.assertEqual(self.config(early)['mcp_servers'], servers)
+            resume = self.command(settings, daemon=version, mode='resume')
+            self.assertEqual(self.config(resume)['mcp_servers'],
+                             {'mv2_demo_tools': {'args': ['explicit']}, 'another': {'command': 'tool'}})
+            for config in ('plugin_config', 'plugin_user_config'):
+                self.assertNotIn('mcp_servers', resume.rpc_proxy.settings[config])
+
+            dropped = self.command(settings, daemon=(0, 174, 0))
+            self.assertNotIn('mcp_servers', dropped.rpc_proxy.settings['plugin_config'])
+            self.assertEqual(self.config(dropped)['mcp_servers'], self.config(resume)['mcp_servers'])
+            self.assertEqual(dropped.rpc_proxy.settings['plugin_user_config']['mcp_servers'],
+                             self.config(dropped)['mcp_servers'])
+
+        with patch.object(codex, 'codex_version', return_value=(0, 174, 0)):
+            older_cli = self.command(settings, daemon=version)
+            self.assertIsNotNone(older_cli.rpc_proxy)
+            self.assertEqual(self.config(older_cli).get('mcp_servers'), self.config(resume)['mcp_servers'])
+
     def test_plugin_entries_apply_only_within_tested_versions(self):
         """A plugin entry applies only within the tested versions of whichever component reads it, CLI or shared
         daemon, read from the initialize reply alone; fragile because the two versions drift independently, and a break

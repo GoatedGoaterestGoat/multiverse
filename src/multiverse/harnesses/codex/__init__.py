@@ -446,15 +446,22 @@ class CodexAdapter(ConfiguredAdapter):
         storage = storage_environment(context)
         tool_context = replace(context, environment={
             **{key: value for key, value in context.environment.items() if not key.startswith('MV2_')}, **stable})
-        from .plugins import prepare, merge_config, config_tree
+        from .plugins import prepare, merge_config, config_tree, toml_value
         from .launch_flags import prove_tool_identity
         bridge_inputs = {**inputs, 'binding_bootstrap': self.bootstrap}
+        daemon_version = native_settings.get('daemon_version')
         additions = prepare(tool_context, command, flags=bridge_inputs, cli=cli_version, bridge=True,
-                            daemon=native_settings.get('daemon_version'), final=context.executor is not None,
-                            harness_name=self.name)
+                            daemon=daemon_version, final=context.executor is not None, harness_name=self.name)
         command = additions.apply(command)
-        argv = list(command.argv)
-        argv, bootstrap, roots, permissions = remote_arguments(argv, context, retain_roots=retain_roots)
+        rpc_mcp = set()
+        if context.mode == 'spawn' and cli_version == daemon_version == (0, 177, 4):
+            # This TUI's LaunchOverrides omits mcp_servers. The final plan
+            # supplies these exact operands through the initial thread/start.
+            rpc_mcp = {f'{key}={toml_value(value)}'
+                       for config in (additions.defaults, inputs['config']) for key, value in config.items()
+                       if key.split('.', 1)[0] == 'mcp_servers'}
+        argv, bootstrap, roots, permissions = remote_arguments(
+            command.argv, context, retain_roots=retain_roots, rpc_mcp=rpc_mcp)
         # Bridge registration is the generation-owned relay's job. Cached old
         # bootstrap instructions are handled by core's already-bound verifier.
         position = argv.index('--') if '--' in argv else len(argv)

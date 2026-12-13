@@ -1050,6 +1050,14 @@ The isolated macOS matrix checked the shared daemon, plain and bridged wakes, gr
 
 The native queue can delete an exact entry by its submission ID before dispatch. The queue probe observed successful deletion, a false result on repeat, and normal draining of the remaining entries. mv2 uses deletion for explicit stop. Focus holds mv2 delivery and an already queued native follow-up can still start. The TUI adds the feature-gated `/dot` command. Its dispatcher registers built-ins and built-in service tier commands. Skills and plugins can expose skill mentions, and the stock TUI has no per-launch custom slash registration for `/multiverse` or catalog names.
 
+mv2 still uses accepted legacy overrides for plain startup instructions, tool
+environment restoration and shell policy, reasoning effort, granular approvals
+and workspace permissions, startup update checks, other TUI settings, and plugin
+settings that need to reach the frontend. Named profiles read from your existing
+Codex home. The private runner's app-server accepts its configuration overrides
+on 0.177.4. A version check must requalify any of these paths if Codex rejects a
+needed key, changes which layer wins, or restricts app-server overrides.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other

@@ -117,6 +117,8 @@ therefore does not establish a bridge contribution. This launch transform is
 part of the harness-side phase; it does not introduce plugin middleware or
 import plugin Python into the runner.
 
+On the [checked Codex 0.177.4 pair](harness-adapters.md#codex-01774-compatibility-audit), bridge spawn sends the final plugin MCP defaults and explicit MCP settings in `thread/start.config`. The frontend argv omits those same operands after daemon qualification. Plain mode and its fallback pass MCP settings as native CLI overrides.
+
 Sources: [0.159.3 TUI request construction](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/tui/src/app_server_session.rs),
 [0.162.1 TUI request construction](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/tui/src/app_server_session.rs).
 The isolated 0.162.1 probe passed a namespaced local MCP server in
@@ -133,8 +135,8 @@ service to force plugin config through.
 
 **Merge and precedence.** Resolve core-owned launch settings separately. Conflicting
 non-additive defaults from enabled plugins refuse the launch and name the
-plugins and settings to fix. Distinct MCP namespaces compose. Insert remaining plugin defaults before the user's
-applicable `args` and `spawn_args`/`resume_args`, never after `--`. Recognize
+plugins and settings to fix. Distinct MCP namespaces compose. Insert plugin defaults rendered as CLI overrides
+before the user's applicable `args` and `spawn_args`/`resume_args`, never after `--`. Recognize
 `-c KEY=VALUE`, attached `-cKEY=VALUE`, `--config KEY=VALUE`, `--config=KEY=VALUE`
 and native feature aliases. A user override of an ancestor, descendant or the
 same key suppresses the overlapping plugin default. Interpret paths the way

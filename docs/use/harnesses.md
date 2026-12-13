@@ -169,14 +169,6 @@ The live connection runs through Codex's shared app-server daemon. There is one 
 
 **Launch configuration.** Codex 0.175.0 and newer restrict `-c` (`--config`) to legacy keys. mv2 passes simple Boolean feature settings through Codex's `--enable` and `--disable` flags and uses `--no-alt-screen` for `tui.alternate_screen="never"`. Use your native `config.toml` for newer keys that have no dedicated flag.
 
-mv2 still uses accepted legacy overrides for plain startup instructions, tool
-environment restoration and shell policy, reasoning effort, granular approvals
-and workspace permissions, startup update checks, other TUI settings, and plugin
-settings that need to reach the frontend. Named profiles read from your existing
-Codex home. The private runner's app-server accepts its configuration overrides
-on 0.177.4. A version check must requalify any of these paths if Codex rejects a
-needed key, changes which layer wins, or restricts app-server overrides.
-
 **Plugins.** When an enabled plugin has invalid settings for this launch, mv2 refuses to start and tells you what to fix. In auto mode a valid connected plan can still start when its plain fallback is refused. If an enabled plugin needs the live connection, mv2 refuses automatic fallback and explains why. Choose plain mode with `settings.inbox_bridge` set to `false` or with `--no-daemon` in auto mode. If this leaves out an enabled plugin or part of its contribution, the launch names the plugin and the setting or flag that turned the connection off. Codex adds plugin MCP servers on spawn only. Resume skips those definitions and still checks the plugin's other settings.
 
 **Permissions.** Put sandbox and approval flags that must hold on spawn and resume in `args`. An explicit read-only launch omits mv2's writable-root flag for the agent folder and explains which agent commands need approval. Native approval settings such as `-c approval_policy="untrusted"` and granular policies stay in effect in launch-only mode. Automatic bridge selection explains when it needs that mode to preserve the policy. Double braces in inline TOML tables in the argument arrays so mv2 reads them as literal braces.

@@ -83,7 +83,7 @@ class CodexLaunchTest(unittest.TestCase):
         adapter = CodexAdapter.configured('codex', settings)
         session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
         prior_settings = {}
-        for version, native in (((0, 174, 0), False), ((0, 177, 4), True)):
+        for version, native in (((0, 174, 0), False), ((0, 177, 4), True), (None, False)):
             with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
                 for mode in ('spawn', 'resume', 'wake'):
                     with self.subTest(version=version, mode=mode):
@@ -114,6 +114,25 @@ class CodexLaunchTest(unittest.TestCase):
                                 self.assertIn('tui.alternate_screen="never"', argv)
                             if mode == 'wake':
                                 self.assertEqual(candidate.argv[end:], ('--', self.native_id, '--enable literal task'))
+
+        with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=(0, 177, 4)):
+            always = CodexAdapter.configured('codex', {'args': ['-c', 'tui.alternate_screen="always"']})
+            command = always.spawn(self.context)
+            for candidate in (command, command.fallback):
+                argv = candidate.argv[:candidate.argv.index('--')]
+                self.assertNotIn('--no-alt-screen', argv)
+                self.assertIn('tui.alternate_screen="always"', argv)
+
+            # A literal dot in a table key would be reinterpreted as a path by --enable.
+            features = 'features={{shell_snapshot=true,"legacy.option"=false}}'
+            literal = CodexAdapter.configured('codex', {'args': ['-c', features]})
+            command = literal.spawn(self.context)
+            for candidate in (command, command.fallback):
+                argv = candidate.argv[:candidate.argv.index('--')]
+                self.assertNotIn('--enable', argv)
+                self.assertNotIn('--disable', argv)
+                self.assertEqual(config_tree(overrides(argv))['features'],
+                                 {'shell_snapshot': True, 'legacy.option': False})
 
     def test_update_check_is_off_on_every_launch_path_unless_set(self):
         """Every launch path passes check_for_update_on_startup=false exactly once unless the user set it; fragile
