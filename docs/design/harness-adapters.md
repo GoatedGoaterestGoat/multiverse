@@ -1146,7 +1146,10 @@ and their notes folder), and the `CLAUDE_CODE_PROJECT_DIR_NAME` and
 the parent's scratchpad. Also its `CLAUDE_CODE_CHROME_MCP_ORG_DENIED` (that its
 organization denied the Chrome tools), and since 2.1.330 the
 `CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE` Claude sets for its own tool shells
-when its host holds connector downloads, and since 2.1.332
+when its host holds connector downloads, with two more such marks of the session that
+started a Claude (`CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`,
+`CLAUDE_CODE_STARTER_SAVES_NOTHING`; Claude 2.1.337 reads them only beside
+`CLAUDE_CODE_CHILD_SESSION`, so on their own they do nothing), and since 2.1.332
 `CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO` (Remote Control's hold on a session it
 starts: any permission mode but auto is dropped, so an agent spawned from inside
 such a session would lose its harness's mode), beside `CLAUDE_PID` and `CLAUDE_EFFORT`.
@@ -1751,7 +1754,8 @@ nothing on the person's behalf. A harness with its own launch recipe (schema 1)
 passes exactly the flags its recipe names.
 
 `claude/launch.py` reads the definition's flags as Claude's own parser does, from
-the unexpanded `args` and mode arguments, with Claude 2.1.337's whole option table.
+the unexpanded `args` and mode arguments, with Claude 2.1.346's option table and
+most of its hidden options.
 mv2's command comes from its recipe alone, and the kept flags follow it, so order
 decides nothing. A flag the table lacks is passed on. If it is the last word, the
 name follows once more as `--name=NAME`, so a flag that takes a value can swallow
@@ -1820,8 +1824,10 @@ Anthropic's side that is off by default, Claude saves where it first found 66 pr
 Linux it turns the sandbox off when `PATH` finds `bwrap` or `socat` somewhere else, until a
 person runs `claude accept-program` (read in 2.1.337, not run). The check has its own home
 with no saved paths, so it can't see that. Only `sandbox.failIfUnavailable: true` makes such
-a start refuse. So on Linux, a launch with a required plugin that turns a sandbox on without
-it, in the plugin's settings or the person's, carries a note saying so (`plugin_checks.check`).
+a start refuse. From 2.1.346 Claude starts the system's own `bwrap` and `socat`, whatever
+comes first on `PATH` (its changelog, not run). So on Linux, a launch with a required
+plugin that turns a sandbox on without `failIfUnavailable`, in the plugin's settings or the
+person's, carries a note saying so (`plugin_checks.check`).
 On macOS and Windows that check leaves the sandbox alone. One launch has 30 s for all its
 checks, the person's settings first.
 
@@ -1898,7 +1904,7 @@ What it doesn't show: a flag of the person's, such as `--permission-mode`, can o
 plugin's mode. Managed settings can also come from device management or a server, which
 mv2 doesn't read. And a project's `.claude/settings.json` can loosen a sandbox, unless
 `allowUnsandboxedCommands` is false in `--settings`. Claude's
-[docs](https://code.claude.com/docs/en/sandboxing) say that it then ignores what loosens
+[docs](https://code.claude.com/docs/en/sandbox-admin-config) say that it then ignores what loosens
 one in a repository's files. Claude's file tools can write such a file.
 
 `claude/weaker.py` reports what weakens a plugin's sandbox or permission mode, in
@@ -1939,19 +1945,21 @@ force already:
 | Added by the plugin | The sandbox | From |
 | --- | --- | --- |
 | `Edit(//path/**)`, `additionalDirectories`, `filesystem.allowRead`, `WebFetch(domain:...)` | opened | runs |
-| A rule for `Bash`, `PowerShell` or `Monitor` | opened, unless leaving is forbidden | docs: "if an allow rule such as `Bash(curl *)` matches the command, it also approves the retry, so the command runs outside the sandbox with no prompt" |
-| `defaultMode: bypassPermissions` or `acceptEdits` | counted as opened | Claude's file tools run outside the sandbox and would write without asking. In the first, also: "the retry runs without a prompt" |
-| `defaultMode: dontAsk` | closed | docs: "Claude Code denies the retry" |
-| `defaultMode: default` | closed | docs: "you get a prompt" |
+| A rule for `Bash`, `PowerShell` or `Monitor` | opened, unless leaving is forbidden | docs: among the commands that "can skip approval" are "Unsandboxed retries and excluded commands that match an allow rule such as `Bash(curl *)`" |
+| `defaultMode: bypassPermissions` or `acceptEdits` | counted as opened | Claude's file tools run outside the sandbox and would write without asking. In the first, also, for an unsandboxed command: "The command can run with no prompt" |
+| `defaultMode: dontAsk` | closed | docs: an unsandboxed command that needs approval is "Denied" |
+| `defaultMode: default` | closed | docs: "In the Manual permission mode, you see a prompt" |
 | `WebSearch` | closed | docs: "runs a query against Anthropic's web search backend and returns result titles and URLs" |
 | `WebFetch` without a site | closed | docs: "Doesn't change which hosts sandboxed commands can reach" |
-| `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "The sandbox covers shell commands only." These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
-| `Read`, or an MCP tool | passes | docs: "Claude's file tools, MCP servers, and hooks run outside it." |
+| `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "Claude's file and web tools, such as Read, Edit, Write, WebFetch, and WebSearch, run outside the sandbox". These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
+| `Read`, or an MCP tool | passes | docs: the same sentence, and "Local MCP servers" are listed among what runs with your access |
 
-Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores the
-`dangerouslyDisableSandbox` parameter." The sandbox covers `Bash`, `PowerShell` and
+Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores that
+parameter" (`dangerouslyDisableSandbox`). The sandbox covers `Bash`, `PowerShell` and
 `Monitor` commands. The quotes are from Claude's pages on
-[sandboxing](https://code.claude.com/docs/en/sandboxing),
+[sandboxing](https://code.claude.com/docs/en/sandbox-reference), its
+[setup](https://code.claude.com/docs/en/sandbox-setup), the
+[settings](https://code.claude.com/docs/en/settings-reference),
 [permissions](https://code.claude.com/docs/en/permissions) and
 [tools](https://code.claude.com/docs/en/tools-reference).
 
@@ -2526,7 +2534,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.337; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.346; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

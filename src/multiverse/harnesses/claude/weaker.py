@@ -25,7 +25,8 @@ HELD = ('sandbox.filesystem.allowRead', 'permissions.defaultMode')
 OFF = tuple(f'sandbox.{key}' for key in (
     'excludedCommands', 'filesystem.allowWrite', 'filesystem.allowRead', 'network.allowedDomains', 'network.allowUnixSockets',
     'network.allowMachLookup', 'network.allowAllUnixSockets', 'network.allowLocalBinding', 'enableWeakerNestedSandbox',
-    'enableWeakerNetworkIsolation', 'filesystem.allowGitConfig', 'allowAppleEvents', 'autoAllowBashIfSandboxed'))
+    'enableWeakerNetworkIsolation', 'filesystem.allowGitConfig', 'allowAppleEvents', 'autoAllowBashIfSandboxed',
+    'allowNewRepositories'))
 FORBID = ("Or set sandbox.allowUnsandboxedCommands to false in the plugin, or in the harness definition's native_settings. "
           'It holds even when a project says true.')
 

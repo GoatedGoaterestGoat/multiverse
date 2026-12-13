@@ -87,12 +87,13 @@ class LaunchChecks(plugins.LaunchChecks):
                 raise plugins.Omit(f'it may open the sandbox set here ({", ".join(_few(found))}). mv2 accepts beside a sandbox only what is '
                                    'known to keep it closed')
         self.names.update(dict.fromkeys(names, offer.name))  # only an accepted offer's names count against later ones
-        # Claude 2.1.337 runs commands without a sandbox it can't start on Linux (bwrap or socat missing, or moved until
-        # `claude accept-program`), and mv2's check can't see it: only failIfUnavailable makes Claude refuse instead.
+        # Claude runs commands without a sandbox it can't start on Linux: bwrap or socat is missing or, from 2.1.337 to
+        # 2.1.345, moved until `claude accept-program`. mv2's check can't see that; only failIfUnavailable makes Claude
+        # refuse instead.
         if (sys.platform.startswith('linux') and offer.name in self.required and (offer.claude_settings.get('sandbox') or {}).get('enabled') is True
                 and (self._with(offer).get('sandbox') or {}).get('failIfUnavailable') is not True):
             self.notes.append(f'plugin {offer.name} turns on a sandbox without failIfUnavailable, so on Linux Claude runs '
-                              'commands outside it if bwrap or socat is missing or has moved. Set sandbox.failIfUnavailable '
+                              "commands outside it if bwrap or socat is missing or can't be used. Set sandbox.failIfUnavailable "
                               "to true, in the plugin's settings or this harness definition's native_settings")
         return offer
 

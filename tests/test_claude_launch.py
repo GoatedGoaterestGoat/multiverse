@@ -777,7 +777,9 @@ class ClaudeLaunchTest(PluginTestCase):
                                  ('filesystem.allowRead', {'filesystem': {'allowRead': ['/secret-place']}}), ('enableWeakerNestedSandbox', {'enableWeakerNestedSandbox': True}),
                                  ('enableWeakerNetworkIsolation', {'enableWeakerNetworkIsolation': True}))),
             ('commands outside it, strict', strict, {'native_settings': {'sandbox': {'excludedCommands': ['git']}}}, {}, [('sandbox.excludedCommands', 'settings.native_settings')]),
-            ('left off or empty', box, {'native_settings': {'sandbox': {'excludedCommands': [], 'network': {'allowAllUnixSockets': False, 'allowLocalBinding': False}}}}, {}, []),
+            ('left off or empty', box, {'native_settings': {'sandbox': {'excludedCommands': [], 'network': {'allowAllUnixSockets': False, 'allowLocalBinding': False},
+                                                                          'allowNewRepositories': False}}}, {}, []),
+            ('new repositories', box, {'native_settings': {'sandbox': {'allowNewRepositories': True}}}, {}, [('sandbox.allowNewRepositories', 'settings.native_settings')]),
             *((f'a loose false: {key}', box, {'native_settings': {'sandbox': value}}, {}, [(f'sandbox.{key}', 'settings.native_settings')]) for key, value in (
                 ('failIfUnavailable', {'failIfUnavailable': False}), ('network.strictAllowlist', {'network': {'strictAllowlist': False}}), ('newKey', {'newKey': False}), ('other', {'other': []}))),
             ('managed: turned off', box, {}, {managed: {'sandbox': {'enabled': False}}}, None),
@@ -904,7 +906,7 @@ class ClaudeLaunchTest(PluginTestCase):
             self.assertEqual(self.run_one(self.configure(inbox_bridge=False)).weakened_limits, ())
             local.unlink()
         with self.subTest("on Linux, a required plugin's sandbox without failIfUnavailable is noted"):
-            # Claude 2.1.337 runs commands without a sandbox it can't start there, and no check of mv2's sees that.
+            # Claude runs commands without a sandbox it can't start there, and no check of mv2's sees that.
             from multiverse.harnesses.claude import plugin_checks
             sure = {'sandbox': {'failIfUnavailable': True}}
             for platform, required, plugin, config, noted in (
