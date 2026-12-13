@@ -46,6 +46,26 @@ HOOKED = """──────────────────────�
  Enter to confirm · Esc to cancel
 """
 
+# Claude Code 2.1.346's trust dialog, its key hints in lower case since 2.1.341.
+LOWER_CASE = """────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/new
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a
+ well-known open source project, or work from your team). If not, take a moment to review what's in
+ this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+"""
+
 
 class ClaudeScreenTest(unittest.TestCase):
     def test_a_startup_prompt_is_named_and_a_dialog_inside_the_session_is_not_one(self):
@@ -54,6 +74,7 @@ class ClaudeScreenTest(unittest.TestCase):
         while the agent waits for good."""
         found = {item['name']: item['text'] for item in json.loads(SCREENS.read_text())}
         found['add-dir dialog'], found['hooked trust dialog'] = ADD_DIR, HOOKED
+        found['lower-case trust dialog'] = LOWER_CASE
         # Output above the dialog's own rule, another section of the screen, never names it.
         found['trust dialog under another section'] = '─' * 50 + '\n  Boot checks\n  /work/old\n' + found['trust dialog']
         found['trust dialog under another selection'] = ('─' * 50 + '\n  Earlier selection:\n  /work/old\n  ❯ Previous choice\n'
@@ -61,6 +82,7 @@ class ClaudeScreenTest(unittest.TestCase):
         prompts = {'trust dialog': {'title': 'Accessing workspace', 'detail': '/private/tmp/mv2-pane-try'},
                    'add-dir dialog': {'title': 'Adding a new directory', 'detail': '/work/agent'},
                    'hooked trust dialog': {'title': 'Accessing workspace', 'detail': '/work/hooked'},
+                   'lower-case trust dialog': {'title': 'Accessing workspace', 'detail': '/work/new'},
                    'trust dialog under another section': {'title': 'Accessing workspace',
                                                           'detail': '/private/tmp/mv2-pane-try'},
                    'trust dialog under another selection': {'title': 'Accessing workspace',

@@ -1458,8 +1458,8 @@ launch's pane. Raw screen text never leaves the observer.
 
 Claude implements both hooks from its screen (`harnesses/claude/screen.py`), since its plugin can't report these:
 Claude runs a plugin's calls only once a session has started. A startup prompt is a selection list (one row marked
-`❯`) with an "Enter to confirm" footer and no input box, named by the first line under the rule that opens the
-block ending in that footer (output above it, another section of the screen, never names it): the folder-trust
+`❯`) with an "enter to confirm" footer (capitalized before Claude 2.1.341) and no input box, named by the first line
+under the rule that opens the block ending in that footer (output above it, another section of the screen, never names it): the folder-trust
 question ("Accessing workspace", with the folder), its variant for a folder whose settings declare hooks, and the
 `--add-dir` question ("Adding a new directory"). A dialog inside a session (a tool's approval, a question, `/model`)
 has another footer, and the plugin reports those itself. Claude has started once its input box shows: a rule, a row
