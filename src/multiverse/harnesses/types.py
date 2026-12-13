@@ -794,6 +794,9 @@ class TranscriptView:
     summary: str | None = None
     # Alternate native position tokens this view can prove name the same stored rows.
     position_aliases: tuple[tuple[str, int], ...] = ()
+    # Optional native row IDs (matching NormalizedRowRecord.native_row), one per row in `rows`.
+    # When non-empty, len(row_ids) == len(rows), non-None IDs are unique, and None marks rows that never emit entries.
+    row_ids: tuple[str | None, ...] = ()
 
 
 class TranscriptRowsChanged(ValueError):
@@ -959,6 +962,8 @@ class NormalizedRewind:
     - Explicit-row mode (Claude's link walk): set `off_rows` and/or `on_rows` (native row IDs
       that left or returned to the current history); core sets or clears `abandoned` on every
       entry (including matching compaction `kept` entries) made from those rows.
+
+    A copy takes over a rewind only if it names `cut_by_row`, so a reader should always give it.
     """
     cut_after_row: str | None = None
     cut_before_first: bool = False
@@ -987,17 +992,22 @@ class NormalizedRowRecord:
 
 @dataclass(frozen=True, kw_only=True)
 class NormalizedEntryUpdate:
-    """Update or late insertion of an entry for an earlier native row, preserving its original position.
+    """Update, unanswered-only patch, or late insertion of an entry for an earlier native row.
 
     `part_index=None` counts as 0. An update never changes an entry's `abandoned` mark.
-    When `caused_by_row` names the native row that contributed this revision (e.g. a later tool
-    result clearing `unanswered`), a rewind cutting `caused_by_row` automatically reverts it.
+    Provide either `entry` (full replacement or late insertion at the row's original position)
+    or `entry=None` with `unanswered` set (to toggle `ToolCall.unanswered` on an existing stored
+    entry without overwriting original cross-harness fields).
+    When `caused_by_row` names the native row that contributed this revision or late insertion
+    (e.g. a later tool result clearing `unanswered` or completing a held script), a rewind cutting
+    `caused_by_row` automatically reverts it.
     """
     native_row: str
-    entry: Any                            # NormalizedEntry
+    entry: Any = None                     # NormalizedEntry | None (None allowed with unanswered patch)
     part_index: int | None = 0
     native_id: str | None = None          # defaults to request.session.native_id
     turn_id: str | None = None            # needed if inserting into a previously zero-entry row
+    unanswered: bool | None = None        # unanswered-only patch for an existing ToolCall entry
     caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
     pending: bool = False
 
@@ -1009,7 +1019,8 @@ class NormalizedTurnMeta:
     `started_at` and `ended_at` fold independently so later updates never overwrite either.
     `clear` names optional turn metadata fields to unset back to None (e.g. after an API error
     whose reply continues, or a mid-turn rewind). `caused_by_row` ties a patch to its contributing
-    native row so a rewind cutting that row automatically reverts the patch.
+    native row so a rewind cutting that row automatically reverts the patch. A turn detail that
+    settles later, such as `end_state`, needs `caused_by_row`, or a rewind can't take it back.
     """
     id: str                               # turn ID scoped to native_id (or a written native row ID)
     native_id: str | None = None          # defaults to request.session.native_id
@@ -1059,11 +1070,15 @@ class NormalizeIncrementalResult:
     updates: tuple[NormalizedEntryUpdate, ...] = ()
     turns: tuple[NormalizedTurnMeta, ...] = ()
     matched_rows: tuple[str, ...] = ()    # copied row IDs matched against request.known_rows without re-normalizing
+    # Optional (alias_row_id, existing_row_id) pairs for in-place ID rotation (e.g. Antigravity double rewind).
+    row_aliases: tuple[tuple[str, str], ...] = ()
     schema_version: int = 1
     catalog_version: int = 1
     cwd: str | None = None
     title: str | None = None
     system: str | None = None
+    gap: str | None = None                # fallback gap ref when the native transcript is later deleted
+    summary: str | None = None            # fallback compaction summary ref when the native transcript is deleted
     lost: tuple[str, ...] = ()
     state: Mapping[str, Any] | None = None  # plain JSON-safe adapter resume state
     has_more: bool = False

@@ -932,7 +932,7 @@ def mutate_runtime(agent_dir, launch_id, changes_for, *, create_parent=False, bl
     from ..runtime import prompt_events
 
     ended = status_event = None
-    journal_status = False
+    journal_status = turn_end = False
     with lock(agent_dir / ".runtime.lock", create_parent=create_parent, blocking=blocking):
         data = runtime(agent_dir)
         if data.get("launch_id") != launch_id:
@@ -1020,7 +1020,7 @@ def mutate_runtime(agent_dir, launch_id, changes_for, *, create_parent=False, bl
                 ended = focus.turn_ended(agent_dir)
         elif deferred:
             write(agent_dir / "runtime.json", data)
-    if journal_status or deferred or prompt_batch and prompt_batch[1] or turn_batch and turn_batch[2]:
+    if journal_status or deferred or prompt_batch and prompt_batch[1] or turn_batch and turn_batch[2] or turn_end:
         from ..plugins import events, projection_wake
 
         if (root := events.root_of(agent_dir)) is not None:

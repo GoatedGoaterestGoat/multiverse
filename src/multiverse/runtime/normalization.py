@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 from types import MappingProxyType
@@ -32,10 +33,11 @@ from ..normalized_transcript import (
 )
 from ..plugins.access import Denied
 from ..plugins.agent_files import AgentGone
-from ..store import read as read_json, retry_missing
+from ..store import open_regular, read as read_json, retry_missing
 from . import effects, model_choices, native, run_environment, transcripts
 
 ENV_BYTES = 1 << 20
+_LAUNCH_REQUEST_MAX_BYTES = 8 * 1024 * 1024  # matches mailbox ledger cap; valid launch requests with argv/env can exceed 256 KiB
 IDENTITY = frozenset((*PARENT_CLAUDE, *PARENT_AGY, 'CLAUDE_CODE_ENABLE_FUNCTION_HOOKS', 'CODEX_THREAD_ID'))
 
 
@@ -98,8 +100,10 @@ def options(adapter, *, environment=None) -> NormalizationOptions:
     return value
 
 
-def _delivered_ids(directory: Path, native_id: str | None) -> frozenset[str]:
+def _delivered_ids(directory: Path, native_id: str | None, *, reader=None) -> frozenset[str]:
     """Wire message/attempt IDs submitted to `native_id` in this agent's delivery ledger."""
+    if reader is not None:
+        reader.check()
     if not native_id:
         return frozenset()
     try:
@@ -108,7 +112,9 @@ def _delivered_ids(directory: Path, native_id: str | None) -> frozenset[str]:
     except (OSError, ValueError, KeyError):
         return frozenset()
     found: set[str] = set()
-    for logical, state in (snapshot or {}).items():
+    for idx, (logical, state) in enumerate((snapshot or {}).items()):
+        if reader is not None and idx % 64 == 0:
+            reader.check()
         if not isinstance(state, dict):
             continue
         for attempt in state.get('attempts') or ():
@@ -118,7 +124,7 @@ def _delivered_ids(directory: Path, native_id: str | None) -> frozenset[str]:
                 continue
             if attempt.get('mode') not in ('follow-up', 'steer', 'resume_prompt', None):
                 continue
-            if attempt.get('state') in ('failed', 'cancelled', 'refused'):
+            if attempt.get('state') in ('error', 'unavailable', 'failed', 'cancelled', 'refused'):
                 continue
             wire = attempt.get('native_message_id') or logical
             if isinstance(wire, str) and wire:
@@ -132,19 +138,34 @@ def _delivered_ids(directory: Path, native_id: str | None) -> frozenset[str]:
     return frozenset(found)
 
 
-def _launch_times(directory: Path) -> tuple[str, ...]:
-    """Sorted aware ISO timestamps of launches recorded under `directory/launches`."""
+def _launch_times(directory: Path, *, reader=None) -> tuple[str, ...]:
+    """Sorted aware ISO timestamps of launches recorded under `directory/launches` (nonblocking regular files only)."""
+    if reader is not None:
+        reader.check()
     launches = Path(directory) / 'launches'
     try:
-        if not launches.is_dir():
-            return ()
+        dir_fd = os.open(launches, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return ()
+    try:
         times: list[str] = []
-        for child in launches.iterdir():
-            req = child / 'request.json'
+        for name in os.listdir(dir_fd):
+            if reader is not None:
+                reader.check()
             try:
-                data = retry_missing(lambda p=req: read_json(p))
+                child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                with open_regular('request.json', 'rb', follow=False, dir_fd=child_fd) as handle:
+                    raw = handle.read(_LAUNCH_REQUEST_MAX_BYTES + 1)
+                    if len(raw) > _LAUNCH_REQUEST_MAX_BYTES:
+                        continue
+                    data = json.loads(raw.decode('utf-8'))
             except (OSError, ValueError):
                 continue
+            finally:
+                os.close(child_fd)
             if isinstance(data, dict):
                 at = data.get('created_at') or data.get('started_at')
                 if isinstance(at, str) and at:
@@ -153,6 +174,91 @@ def _launch_times(directory: Path) -> tuple[str, ...]:
         return tuple(times)
     except OSError:
         return ()
+    finally:
+        os.close(dir_fd)
+
+
+def _launch_proven_dead(rt: Mapping[str, Any]) -> bool:
+    """Return True only when this launch's local processes are positively proven gone (absent/zombie/reused).
+
+    Follows attachments._gone's absent vs unknown distinction: an unavailable process_snapshot
+    (timeout or inspection error) is unknown (returns False), never proof of exit. Never decides
+    foreign-host or foreign-PID-namespace liveness from local PIDs or local boot time.
+    """
+    import socket
+    import sys
+    from . import attachments, listen_proof
+
+    recorded_host = rt.get('host')
+    if recorded_host is not None:
+        if not isinstance(recorded_host, str) or not recorded_host or recorded_host != socket.gethostname():
+            return False
+    recorded_ns = rt.get('runner_pid_namespace')
+    if recorded_ns is not None:
+        if sys.platform.startswith('linux'):
+            if not listen_proof.direct_checks_ok(rt):
+                return False
+        else:
+            local_ns = listen_proof.pid_namespace()
+            if local_ns is None or local_ns != recorded_ns:
+                return False
+    recorded_pids = [
+        (rt.get(pk), rt.get(sk))
+        for pk, sk in (('pid', 'pid_started'), ('runner_pid', 'runner_started'))
+        if type(rt.get(pk)) is int and rt.get(pk) > 0
+    ]
+    if not recorded_pids:
+        return False
+    before_boot = attachments._before_boot(rt)
+    observations: dict[int, tuple[bool, Any]] = {}
+    return all(
+        attachments._gone(
+            pid,
+            started,
+            recorded_at=rt.get('started_at'),
+            before_boot=before_boot,
+            observations=observations,
+        )
+        for pid, started in recorded_pids
+    )
+
+
+def _is_current_in_turn(directory: Path, generation: str | None, snapshot) -> bool:
+    """Whether `directory` is currently in a live turn on the conversation being read.
+
+    An explicit `generation` naming a finished earlier generation is never in a turn, and
+    stale runtime state whose recorded launch processes are positively proven dead is never
+    treated as live.
+    """
+    if generation is not None:
+        session = snapshot.session
+        if session.native_id is None:
+            return False
+        if session.home is not None:
+            if generation != transcripts._generation(session):
+                return False
+        else:
+            # Home not recorded on properties yet: check if generation names a different native_id.
+            try:
+                parsed = transcripts._unpack(generation, transcripts.GENERATION_PREFIX)
+            except ValueError:
+                return False
+            if parsed.get('n') != session.native_id or parsed.get('h') != session.harness:
+                return False
+    try:
+        from ..universe import records
+        rt = records.runtime(Path(directory) / 'runtime.json')
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rt, Mapping):
+        return False
+    if rt.get('state') in ('stopped', 'failed', 'dormant'):
+        return False
+    if not (rt.get('in_turn') is True or rt.get('status') == 'working'):
+        return False
+    if _launch_proven_dead(rt):
+        return False
+    return True
 
 
 def read_normalized(
@@ -175,7 +281,20 @@ def read_normalized(
     if after is not None and before is not None:
         raise ValueError('Use either after or before, not both')
 
-    loaded = transcripts._load(root, directory, generation=generation, tip=tip, for_normalization=True)
+    snapshot = transcripts._snapshot(root, directory, allow_navigation=generation is not None)
+    if before is None and tip is None and _is_current_in_turn(snapshot.directory, generation, snapshot):
+        raise transcripts.Retry(
+            'The agent is in a turn; retry when it finishes or pass an explicit end (before or tip)',
+            in_turn=True,
+        )
+    if native.adapter_hook(snapshot.adapter, 'normalize_incremental') is not None:
+        from . import normalized_store
+        return normalized_store.read_stored(
+            root, directory, after=after, before=before, limit=limit, max_bytes=max_bytes,
+            tip=tip, generation=generation, include_media=include_media, snapshot=snapshot,
+        )
+
+    loaded = transcripts._load(root, directory, generation=generation, tip=tip, snapshot=snapshot, for_normalization=True)
     adapter = loaded.snapshot.adapter
     effects.require('to_normalized', getattr(adapter, 'name', 'harness'))
     if native.adapter_hook(adapter, 'to_normalized') is None:
@@ -306,6 +425,25 @@ def read_normalized(
     )
 
 
+def _settings_model(settings) -> str | None:
+    """Return any model explicitly chosen inside target `settings` (or its selected `profile`)."""
+    if not isinstance(settings, Mapping):
+        return None
+    profile = settings.get('profile')
+    if isinstance(profile, str) and profile:
+        profiles = settings.get('profiles')
+        if isinstance(profiles, Mapping):
+            selected = profiles.get(profile)
+            if isinstance(selected, Mapping):
+                prof_model = selected.get('model')
+                if isinstance(prof_model, str) and prof_model.strip():
+                    return prof_model.strip()
+    explicit = settings.get('model')
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return None
+
+
 def _configured_default_model(adapter, settings) -> str | None:
     """Return the universe-configured default model unless explicit target settings choose model/profile."""
     if isinstance(settings, Mapping) and ('model' in settings or 'profile' in settings):
@@ -367,10 +505,11 @@ def write_normalized(
         )
 
     resolved_model = model.strip() if model is not None else _configured_default_model(adapter, settings)
-    if resolved_model is not None and model_choices.restricted(adapter):
-        checked = model_choices.check(root, adapter, resolved_model, environment=env)
+    if model_choices.restricted(adapter):
+        candidate = resolved_model if resolved_model is not None else _settings_model(settings)
+        checked = model_choices.check(root, adapter, candidate, environment=env)
         if not checked.ok:
-            raise ValueError(checked.reason or f'Model {resolved_model!r} is not allowed for {adapter.name}')
+            raise ValueError(checked.reason or f'Model {candidate!r} is not allowed for {adapter.name}')
         resolved_model = checked.model
 
     resolved_cwd = cwd if cwd is not None else transcript.cwd

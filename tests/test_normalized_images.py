@@ -162,6 +162,32 @@ class NormalizedImagesTests(unittest.TestCase):
         self.assertFalse(impossible.ok)
         self.assertEqual(impossible.error, 'too_large')
 
+        # Extreme aspect ratios that exceed JPEG/WebP dimension limits must return typed failures, never raise.
+        tall_webp = fit_image(_png_bytes(30, 17_000), allowed_mimes=('image/webp',))
+        self.assertFalse(tall_webp.ok)
+        self.assertEqual(tall_webp.error, 'invalid_image')
+
+        tall_jpeg = fit_image(_png_bytes(40, 70_000), max_bytes=100, allowed_mimes=('image/jpeg',))
+        self.assertFalse(tall_jpeg.ok)
+        self.assertIn(tall_jpeg.error, ('invalid_image', 'too_large'))
+
+    @unittest.skipIf(Image is None, 'Pillow is not installed')
+    def test_fit_flattens_animated_gif_to_first_frame(self):
+        """Animated GIFs must be detected, reported animated=True, and flattened to a non-animated first-frame PNG."""
+        f1 = Image.new('RGB', (24, 24), (200, 10, 10))
+        f2 = Image.new('RGB', (24, 24), (10, 10, 200))
+        buf = io.BytesIO()
+        f1.save(buf, format='GIF', save_all=True, append_images=[f2], duration=50, loop=0)
+        anim_gif = buf.getvalue()
+
+        res = fit_image(anim_gif, allowed_mimes=('image/png', 'image/gif'), flatten_animated=True)
+        self.assertTrue(res.ok and res.changed and res.animated)
+        self.assertEqual(res.mime_type, 'image/png')
+        probed = probe_image(res.data)
+        self.assertIsNotNone(probed)
+        self.assertEqual(probed.mime_type, 'image/png')
+        self.assertFalse(probed.animated)
+
 
 if __name__ == '__main__':
     unittest.main()

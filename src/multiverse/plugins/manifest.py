@@ -18,7 +18,7 @@ NAME_LENGTH = 40
 # name an agent directory already uses, or one core keeps for itself.
 RESERVED_NAMES = frozenset({
     "launches", "claude-asks", "claude-receipts", "claude-commands", "slash", "prompts", "claude-prompts",
-    "codex-prompts", "status-items", "events", "plugins", "host",
+    "codex-prompts", "normalized", "status-items", "events", "plugins", "host",
     "state", "inbox", "properties", "runtime", "session", "mv2", "multiverse", "core",
 })
 # Extension points of this mv2's plugin API; a later minor version adds more.

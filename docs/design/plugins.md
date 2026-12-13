@@ -265,7 +265,7 @@ where to look, and core can check, edit and refresh them the same way:
   `state/agents/<id>/NAME/`, set through the plugin's own command or screen.
 - **Reserved names.** A plugin may not be named after something an agent
   directory already holds (`launches`, `claude-asks`, `claude-receipts`,
-  `claude-commands`, `slash`, `prompts`, `claude-prompts`, `codex-prompts`, `status-items`, `events`, …), so `state/agents/<id>/NAME/` never collides.
+  `claude-commands`, `slash`, `prompts`, `claude-prompts`, `codex-prompts`, `normalized`, `status-items`, `events`, …), so `state/agents/<id>/NAME/` never collides.
   Compaction's existing `state/agents/<id>/compaction/` already fits this rule,
   so it needs no move.
 

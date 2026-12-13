@@ -267,7 +267,8 @@ There is one stored transcript per conversation. A fresh conversation, as after 
 
 ### Updates
 
-- A row is normalized when the harness reports it stored, and any read first catches up with rows not yet normalized.
+- When the plugin host is running, its background lane keeps the stored transcript caught up after turns and stored-row reports, and any read first catches up with rows not yet normalized.
+- Without a running plugin host, a running agent's newest turns are stored only on a read or when the launch ends — caught up once by the agent's own runner outside locks in bounded, resumable steps (5 s) covering both its final conversation and any earlier ones that launch switched away from, so callbacks, running memory and shutdown are never held up. Each committed batch is kept on disk so the next attempt or read continues from where it stopped; without a host, a long conversation may be only partly stored until it is read. Because Antigravity deletes rewound steps in place, Antigravity turns rewound away before any sync are then not stored.
 - A read that names no end is refused while the agent is in a turn, whatever its page size. A read with an explicit end is served.
 - Facts that settle after a row is first seen, such as a reply's usage, a late result or a turn's end state, are appended as updates and folded in on reading. An entry keeps its place.
 - A Codex script entry is complete when its result row arrives.

@@ -273,6 +273,26 @@ class NormalizationCoreTests(BaseTest):
         self.assertEqual(rel_seen.home, expected_home)
         self.assertEqual(rel_seen.environment['CODEX_HOME'], expected_home)
 
+        # Restricted settings.models policy cannot be bypassed via settings['model'], settings['profile'] or model=None.
+        adapter.default_model = None
+        adapter.settings = {'models': {'model-a': {}}}
+        with self.assertRaises(ValueError):
+            normalization.write_normalized(self.root, adapter, transcript)
+        with self.assertRaises(ValueError):
+            normalization.write_normalized(self.root, adapter, transcript, settings={'model': 'model-default'})
+        with self.assertRaises(ValueError):
+            normalization.write_normalized(
+                self.root, adapter, transcript,
+                settings={'profile': 'p1', 'profiles': {'p1': {'model': 'model-default'}}},
+            )
+        with self.assertRaises(ValueError):
+            normalization.write_normalized(self.root, adapter, transcript, settings={'profile': 'opaque-profile'})
+        normalization.write_normalized(
+            self.root, adapter, transcript,
+            settings={'profile': 'p2', 'profiles': {'p2': {'model': 'model-a'}}},
+        )
+        self.assertEqual(adapter.seen_writes[-1].model, 'model-a')
+
     def test_run_once_request_validates_normalized_turns_and_size_limit(self):
         """runs._request must accept NormalizedTurn only when normalized_schemas allows schema v1 and enforce the 32 MiB cap."""
         turn = nt.Turn(id='t1', entries=(nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='hi'),)), role='user'),))
@@ -395,6 +415,167 @@ class NormalizationCoreTests(BaseTest):
                 )
                 with self.assertRaises(transcripts.Unavailable):
                     transcripts._validate_view(bad_view)
+
+        # Invalid row_ids also fail closed with Unavailable.
+        for bad_row_ids in (
+            ['r0'],                      # not a tuple
+            ('r0', 'r1'),                # length mismatch
+            ('',),                       # empty string
+            ('dup', 'dup'),              # duplicate ID (tested on 2-row view below)
+        ):
+            rows_n = (
+                RowFact(position='db-0', ref='r0', kind='user', label='prompt'),
+                RowFact(position='db-1', ref='r1', kind='assistant', label='response'),
+            ) if bad_row_ids == ('dup', 'dup') else (
+                RowFact(position='db-0', ref='r0', kind='user', label='prompt'),
+            )
+            bad_view = TranscriptView(
+                source=TranscriptSource(state='supported', home=str(self.work / 'store'), format='rich-db'),
+                rows=rows_n,
+                history=tuple(range(len(rows_n))),
+                context_from=0,
+                tip='r0',
+                gap=None,
+                history_version=1,
+                row_ids=bad_row_ids,  # type: ignore[arg-type]
+            )
+            with self.assertRaises(transcripts.Unavailable):
+                transcripts._validate_view(bad_view)
+
+    def test_stateless_in_turn_refusal_earlier_generation_and_second_view_diverged_resume(self):
+        """Stateless normalized reads refuse an active turn without an explicit end (while serving finished earlier generations), preserve resume on normalization_view rewinds, and sort compaction kept rows in stored order."""
+        from multiverse.universe import agents
+        agent_dir, nid = self._make_agent()
+        second_nid = str(uuid4())
+
+        class RewindViewAdapter(FakeNormalizerAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.rewound = False
+                self.compaction_mode = False
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='jsonl', version='1'),
+                    rows=self.rows,
+                    history=(0, 1) if self.rewound else tuple(range(len(self.rows))),
+                    context_from=0,
+                    tip='r1' if self.rewound else 'r5',
+                    gap=None,
+                    history_version=1,
+                )
+
+            def normalization_view(self, session, *, tip=None, reader=None):
+                if self.compaction_mode:
+                    rows = (
+                        RowFact(position='db-0', ref='p1', kind='user', label='prompt'),
+                        RowFact(position='db-1', ref='a1', kind='assistant', label='response', ends_turn=True),
+                        RowFact(position='db-2', ref='p2', kind='user', label='prompt'),
+                        RowFact(position='db-3', ref='a2', kind='assistant', label='response', ends_turn=True),
+                        RowFact(position='db-4', ref='b4', kind='system', label='compaction'),
+                        RowFact(position='db-5', ref='p3', kind='user', label='prompt'),
+                        RowFact(position='db-6', ref='a3', kind='assistant', label='response', ends_turn=True),
+                    )
+                    # Ordinary view order places kept p2/a2 after b4; context_from=2 points to b4 (row index 4).
+                    return TranscriptView(
+                        source=TranscriptSource(state='supported', home=self.home, format='rich-db', version='1'),
+                        rows=rows,
+                        history=(0, 1, 4, 2, 3, 5, 6),
+                        context_from=2,
+                        tip='a3',
+                        gap=None,
+                        history_version=1,
+                    )
+                db_rows = tuple(
+                    RowFact(position=f'db-{i}', ref=r.ref, kind=r.kind, label=r.label,
+                            source=r.source, at=r.at, size=r.size, ends_turn=r.ends_turn)
+                    for i, r in enumerate(self.rows)
+                )
+                hist = tuple(range(len(db_rows))) if tip == 'r5' or not self.rewound else (0, 1)
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='rich-db', version='1'),
+                    rows=db_rows,
+                    history=hist,
+                    context_from=0,
+                    tip='r5' if hist == tuple(range(len(db_rows))) else 'r1',
+                    gap=None,
+                    history_version=1,
+                    position_aliases=tuple((r.position, i) for i, r in enumerate(self.rows)),
+                )
+
+        adapter = RewindViewAdapter(self.work / 'store')
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            p_full = normalization.read_normalized(self.root, agent_dir)
+            gen_first = p_full.generation
+
+            # 1. Rewind on normalization_view raises diverged WITH a valid resume cursor.
+            adapter.rewound = True
+            with self.assertRaises(transcripts.Changed) as div:
+                normalization.read_normalized(self.root, agent_dir, after=p_full.next)
+            self.assertEqual(div.exception.reason, 'diverged')
+            self.assertIsNotNone(div.exception.resume)
+            adapter.rewound = False
+
+            # 2. Stateless read refuses current conversation during an active turn (in_turn=True),
+            #    while serving explicit tip/before AND serving an explicit finished earlier generation.
+            agents.rebind_session(self.root, agent_dir.name, nid, second_nid, 'clear', 'launch-1', home=adapter.home)
+            write_json(agent_dir / 'runtime.json', {'launch_id': 'launch-1', 'state': 'running', 'status': 'working', 'in_turn': True})
+            with self.assertRaises(transcripts.Unavailable) as busy:
+                normalization.read_normalized(self.root, agent_dir)
+            self.assertTrue(busy.exception.retry)
+            self.assertTrue(busy.exception.in_turn)
+            # Explicit tip is served even during a turn.
+            self.assertEqual(len(normalization.read_normalized(self.root, agent_dir, tip='r1').transcript.turns), 3)
+            # Explicit finished earlier generation is served even while the current conversation is in a turn.
+            earlier = normalization.read_normalized(self.root, agent_dir, generation=gen_first)
+            self.assertEqual(earlier.generation, gen_first)
+
+            # 3. Stored-order compaction on stateless paged reads keeps b4 in its page and marks kept originals out of context.
+            write_json(agent_dir / 'runtime.json', {'launch_id': 'launch-1', 'state': 'running', 'status': 'idle'})
+            adapter.compaction_mode = True
+            loaded = transcripts._load(self.root, agent_dir, for_normalization=True)
+            self.assertEqual(loaded.view.history, (0, 1, 2, 3, 4, 5, 6))
+            self.assertEqual(loaded.view.context_from, 4)
+            groups = transcripts._groups(loaded)
+            self.assertEqual([(t.id, t.in_context, idxs) for t, idxs in groups], [
+                ('p1', False, (0, 1)),
+                ('p2', True, (2, 3, 4)),
+                ('p3', True, (5, 6)),
+            ])
+
+    def test_backwards_read_truncated_on_max_bytes_uses_last_turns_for_cursors(self):
+        """A backwards (before=) read truncated on max_bytes must build cursors and remaining from the newest fitting turns, not the oldest."""
+        agent_dir, _ = self._make_agent()
+
+        class TruncatingBackwardsAdapter(FakeNormalizerAdapter):
+            def to_normalized(self, request: NormalizeReadRequest, *, reader=None) -> NormalizeReadResult:
+                full = super().to_normalized(request, reader=reader)
+                if request.from_end and len(full.turns) > 1:
+                    # Simulate hitting max_bytes after keeping only the newest 1 turn.
+                    return NormalizeReadResult(turns=(full.turns[-1],), truncated_turns=True, cwd=full.cwd)
+                return full
+
+        adapter = TruncatingBackwardsAdapter(self.work / 'store')
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            page = normalization.read_normalized(self.root, agent_dir, before='r4', limit=2)
+            self.assertEqual([t.id for t in page.transcript.turns], ['r2'])
+            self.assertEqual(page.remaining, 1)
+            self.assertFalse(page.at_end)
+            # Walking further backwards with page.previous must return turn r0 (not repeat or skip).
+            prev_page = normalization.read_normalized(self.root, agent_dir, before=page.previous, limit=2)
+            self.assertEqual([t.id for t in prev_page.transcript.turns], ['r0'])
+            self.assertTrue(prev_page.at_end)
+
+    def test_launch_times_reads_started_at_and_ignores_legacy_requests_without_timestamp(self):
+        """_launch_times reads started_at from request.json and must not fall back to mtime for old requests without a timestamp."""
+        agent_dir, _ = self._make_agent()
+        l1 = agent_dir / 'launches' / 'launch-with-time'
+        l2 = agent_dir / 'launches' / 'launch-legacy-no-time'
+        l1.mkdir(parents=True)
+        l2.mkdir(parents=True)
+        write_json(l1 / 'request.json', {'argv': ['claude'], 'started_at': '2026-06-01T12:00:00Z'})
+        write_json(l2 / 'request.json', {'argv': ['claude']})
+        self.assertEqual(normalization._launch_times(agent_dir), ('2026-06-01T12:00:00Z',))
 
 
 if __name__ == '__main__':

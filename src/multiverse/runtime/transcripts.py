@@ -44,14 +44,14 @@ class Changed(ValueError):
 
 
 class Unavailable(ValueError):
-    def __init__(self, reason, *, retry=False, state='unavailable'):
-        self.retry, self.state = retry, state
+    def __init__(self, reason, *, retry=False, state='unavailable', in_turn=False):
+        self.retry, self.state, self.in_turn = retry, state, bool(in_turn)
         super().__init__(reason)
 
 
 class Retry(Unavailable):
-    def __init__(self, reason='Transcript identity is changing; retry shortly'):
-        super().__init__(reason, retry=True)
+    def __init__(self, reason='Transcript identity is changing; retry shortly', *, in_turn=False):
+        super().__init__(reason, retry=True, in_turn=in_turn)
 
 
 class _OwnershipBusy(Retry):
@@ -401,6 +401,7 @@ class _Loaded:
     history_places: dict
     history_nearest: tuple
     analysis: object
+    view_method: str = 'transcript_view'
 
 
 # Only native metadata is cached, never a snapshot, session claim or row body.
@@ -446,6 +447,16 @@ def _validate_view(view):
                 or type(index) is not int or not 0 <= index < len(view.rows)):
             raise Unavailable('The harness returned invalid transcript positions', state='error')
         positions.add(position)
+    if not isinstance(view.row_ids, tuple) or (view.row_ids and len(view.row_ids) != len(view.rows)):
+        raise Unavailable('The harness returned invalid transcript row IDs', state='error')
+    if view.row_ids:
+        seen_row_ids = set()
+        for row_id in view.row_ids:
+            if row_id is None:
+                continue
+            if not isinstance(row_id, str) or not row_id or row_id in seen_row_ids:
+                raise Unavailable('The harness returned invalid transcript row IDs', state='error')
+            seen_row_ids.add(row_id)
     if (any(type(i) is not int or i < 0 or i >= len(view.rows) for i in view.history)
             or len(set(view.history)) != len(view.history) or type(view.context_from) is not int
             or not 0 <= view.context_from <= len(view.history)):
@@ -486,6 +497,15 @@ def _load(root, directory, *, generation=None, tip=None, snapshot=None, for_norm
     if for_normalization and native.adapter_hook(snapshot.adapter, 'normalization_view') is not None:
         method = 'normalization_view'
     view = _provider(snapshot, method, session, tip=tip)
+    if for_normalization:
+        # The normalized form holds a compaction's kept messages inside the compaction entry, so their originals stay
+        # where they were stored, before it: the history's rows in stored order, in context from the latest
+        # compaction's row on.
+        _validate_view(view)
+        order = tuple(sorted(view.history))
+        start = order.index(view.history[view.context_from]) if view.context_from < len(order) else len(order)
+        if (order, start) != (view.history, view.context_from):
+            view = replace(view, history=order, context_from=start)
     analysis = _analyze(view)
     home = view.source.home
     if not isinstance(home, str) or not Path(home).is_absolute():
@@ -513,7 +533,7 @@ def _load(root, directory, *, generation=None, tip=None, snapshot=None, for_norm
     if generation is not None and selected_generation != generation:
         raise Unavailable('Unknown transcript generation')
     return _Loaded(snapshot=snapshot, session=session, view=view, generation=selected_generation,
-                   explicit=generation is not None, analysis=analysis, **analysis.maps)
+                   explicit=generation is not None, analysis=analysis, view_method=method, **analysis.maps)
 
 
 def _analyze(view):
@@ -604,7 +624,7 @@ def _resolve(loaded, value, *, history=False):
         resume = None
         nearest = saved['r'] if saved else loaded.view.rows[index].ref
         if nearest is not None:
-            old_view = _provider(loaded.snapshot, 'transcript_view', loaded.session, tip=nearest)
+            old_view = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=nearest)
             _validate_view(old_view)
             # The provider can reconstruct the old branch, including preserved
             # rows whose history order differs from their storage order.

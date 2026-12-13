@@ -455,86 +455,98 @@ def fit_image(
     except Exception as error:
         return ImageFitResult(ok=False, error='invalid_image', reason=f'Could not decode image: {error}')
 
-    if auto_orient:
-        try:
-            img = ImageOps.exif_transpose(img)
-        except Exception:
-            pass
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            if auto_orient:
+                try:
+                    img = ImageOps.exif_transpose(img)
+                except Exception:
+                    pass
 
-    tw, th = _compute_target_size(
-        img.width, img.height,
-        target_size=target_size, size_fn=size_fn, max_side=max_side, max_pixels=max_pixels,
-    )
-    resampling = Image.Resampling.BILINEAR if resample == 'bilinear' else Image.Resampling.LANCZOS
-    if (tw, th) != img.size:
-        img = img.resize((tw, th), resampling)
+            tw, th = _compute_target_size(
+                img.width, img.height,
+                target_size=target_size, size_fn=size_fn, max_side=max_side, max_pixels=max_pixels,
+            )
+            resampling = Image.Resampling.BILINEAR if resample == 'bilinear' else Image.Resampling.LANCZOS
+            if (tw, th) != img.size:
+                img = img.resize((tw, th), resampling)
 
-    if src_mime == 'image/gif' and (convert_gif_to_png or animated or 'image/gif' not in allowed):
-        out_mime = 'image/png' if 'image/png' in allowed else ('image/jpeg' if 'image/jpeg' in allowed else allowed[0])
-    elif src_mime in allowed:
-        out_mime = src_mime
-    elif _has_alpha(img) and 'image/png' in allowed:
-        out_mime = 'image/png'
-    elif 'image/jpeg' in allowed:
-        out_mime = 'image/jpeg'
-    else:
-        out_mime = allowed[0]
+            if src_mime == 'image/gif' and (convert_gif_to_png or animated or 'image/gif' not in allowed):
+                out_mime = (
+                    'image/png' if 'image/png' in allowed
+                    else ('image/jpeg' if 'image/jpeg' in allowed else allowed[0])
+                )
+            elif src_mime in allowed:
+                out_mime = src_mime
+            elif _has_alpha(img) and 'image/png' in allowed:
+                out_mime = 'image/png'
+            elif 'image/jpeg' in allowed:
+                out_mime = 'image/jpeg'
+            else:
+                out_mime = allowed[0]
 
-    out = _save_image(img, out_mime, Image, quality=jpeg_quality, webp_lossless=webp_lossless,
-                      exif=exif_bytes, icc=icc_bytes)
+            out = _save_image(img, out_mime, Image, quality=jpeg_quality, webp_lossless=webp_lossless,
+                              exif=exif_bytes, icc=icc_bytes)
 
-    if max_bytes is not None and len(out) > max_bytes:
-        cur = img
-        if 'image/jpeg' in allowed:
-            qualities = tuple(dict.fromkeys([jpeg_quality, 75, 65, 55, 45, 35, 25]))
-            qualities = tuple(q for q in qualities if q <= jpeg_quality)
-            for q in qualities:
-                candidate = _save_image(cur, 'image/jpeg', Image, quality=q, webp_lossless=False,
-                                        exif=exif_bytes, icc=icc_bytes)
-                if len(candidate) <= max_bytes:
-                    return ImageFitResult(
-                        ok=True, data=candidate, mime_type='image/jpeg',
-                        width=cur.width, height=cur.height,
-                        original_width=orig_w, original_height=orig_h,
-                        changed=True, animated=animated,
-                    )
-            for _ in range(8):
-                if max(cur.width, cur.height) <= 16:
-                    break
-                cur = cur.resize((max(1, int(cur.width * 0.85)), max(1, int(cur.height * 0.85))), resampling)
-                for q in (75, 55, 35, 25):
-                    candidate = _save_image(cur, 'image/jpeg', Image, quality=q, webp_lossless=False,
-                                            exif=exif_bytes, icc=icc_bytes)
-                    if len(candidate) <= max_bytes:
-                        return ImageFitResult(
-                            ok=True, data=candidate, mime_type='image/jpeg',
-                            width=cur.width, height=cur.height,
-                            original_width=orig_w, original_height=orig_h,
-                            changed=True, animated=animated,
-                        )
-        else:
-            for _ in range(8):
-                if max(cur.width, cur.height) <= 16:
-                    break
-                cur = cur.resize((max(1, int(cur.width * 0.85)), max(1, int(cur.height * 0.85))), resampling)
-                candidate = _save_image(cur, out_mime, Image, quality=jpeg_quality, webp_lossless=webp_lossless,
-                                        exif=exif_bytes, icc=icc_bytes)
-                if len(candidate) <= max_bytes:
-                    return ImageFitResult(
-                        ok=True, data=candidate, mime_type=out_mime,
-                        width=cur.width, height=cur.height,
-                        original_width=orig_w, original_height=orig_h,
-                        changed=True, animated=animated,
-                    )
+            if max_bytes is not None and len(out) > max_bytes:
+                cur = img
+                if 'image/jpeg' in allowed:
+                    qualities = tuple(dict.fromkeys([jpeg_quality, 75, 65, 55, 45, 35, 25]))
+                    qualities = tuple(q for q in qualities if q <= jpeg_quality)
+                    for q in qualities:
+                        candidate = _save_image(cur, 'image/jpeg', Image, quality=q, webp_lossless=False,
+                                                exif=exif_bytes, icc=icc_bytes)
+                        if len(candidate) <= max_bytes:
+                            return ImageFitResult(
+                                ok=True, data=candidate, mime_type='image/jpeg',
+                                width=cur.width, height=cur.height,
+                                original_width=orig_w, original_height=orig_h,
+                                changed=True, animated=animated,
+                            )
+                    for _ in range(8):
+                        if max(cur.width, cur.height) <= 16:
+                            break
+                        cur = cur.resize((max(1, int(cur.width * 0.85)), max(1, int(cur.height * 0.85))), resampling)
+                        for q in (75, 55, 35, 25):
+                            candidate = _save_image(cur, 'image/jpeg', Image, quality=q, webp_lossless=False,
+                                                    exif=exif_bytes, icc=icc_bytes)
+                            if len(candidate) <= max_bytes:
+                                return ImageFitResult(
+                                    ok=True, data=candidate, mime_type='image/jpeg',
+                                    width=cur.width, height=cur.height,
+                                    original_width=orig_w, original_height=orig_h,
+                                    changed=True, animated=animated,
+                                )
+                else:
+                    for _ in range(8):
+                        if max(cur.width, cur.height) <= 16:
+                            break
+                        cur = cur.resize((max(1, int(cur.width * 0.85)), max(1, int(cur.height * 0.85))), resampling)
+                        candidate = _save_image(cur, out_mime, Image, quality=jpeg_quality, webp_lossless=webp_lossless,
+                                                exif=exif_bytes, icc=icc_bytes)
+                        if len(candidate) <= max_bytes:
+                            return ImageFitResult(
+                                ok=True, data=candidate, mime_type=out_mime,
+                                width=cur.width, height=cur.height,
+                                original_width=orig_w, original_height=orig_h,
+                                changed=True, animated=animated,
+                            )
+                return ImageFitResult(
+                    ok=False, original_width=orig_w, original_height=orig_h,
+                    animated=animated, error='too_large',
+                    reason=f'Image still exceeds {max_bytes} bytes after shrinking',
+                )
+
+            return ImageFitResult(
+                ok=True, data=out, mime_type=out_mime,
+                width=img.width, height=img.height,
+                original_width=orig_w, original_height=orig_h,
+                changed=True, animated=animated,
+            )
+    except Exception as error:
         return ImageFitResult(
             ok=False, original_width=orig_w, original_height=orig_h,
-            animated=animated, error='too_large',
-            reason=f'Image still exceeds {max_bytes} bytes after shrinking',
+            animated=animated, error='invalid_image',
+            reason=f'Could not encode image: {error}',
         )
-
-    return ImageFitResult(
-        ok=True, data=out, mime_type=out_mime,
-        width=img.width, height=img.height,
-        original_width=orig_w, original_height=orig_h,
-        changed=True, animated=animated,
-    )
