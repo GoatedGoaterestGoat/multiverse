@@ -1342,7 +1342,7 @@ class Model:
     aliases: tuple = ()              # names that resolve to it for this provider ("sonnet")
     efforts: tuple = ()              # the efforts it takes, low to high; () when it takes none, or when mv2 doesn't
                                      # know them (an unverified model the person's list names: ModelCheck.verified)
-    default_effort: str | None = None
+    default_effort: str | None = None   # the person's for it (harness.json), else the harness's, where known
     inputs: tuple = ("text",)        # "text", plus "image" where it takes images; () when mv2 doesn't know
     context_window: int | None = None
     long_context_window: int | None = None   # with the "[1m]" suffix, where the model supports it
@@ -1368,7 +1368,8 @@ class ModelCheck:
     ok: bool
     model: str | None = None         # the resolved ID, when it resolves
     effort: str | None = None        # the effort a run would use: the given one when the model takes it, the
-                                     # model's default_effort when none was given, None when it takes none
+                                     # model's default_effort when none was given, None when it takes none or, under
+                                     # the person's list of models, when that leaves it to the harness
     verified: bool = False           # True when the model is in mv2's table; False when ok only because the harness
                                      # also takes others, or the person's list names this one (reason says so)
     reason: str | None = None        # why not ok, or why ok is unverified
@@ -1816,7 +1817,8 @@ class Harness:
                 if method == "models":
                     result = model_choices.catalog(root, adapter, environment=environment)
                 else:
-                    result = model_choices.check(root, adapter, *args, environment=environment, **kwargs)
+                    result = model_choices.check(root, adapter, *args, environment=environment, use_default=True,
+                                                 **kwargs)
             except model_choices.ModelChoicesError as error:  # the person's own setting, its file named: shown
                 reason = str(error).strip().splitlines()[0][:500] if str(error).strip() else ""
                 raise ModelsUnavailable(reason or f"{self.name}'s model choices can't be used") from None

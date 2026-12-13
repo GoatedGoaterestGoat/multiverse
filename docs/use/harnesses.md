@@ -395,21 +395,17 @@ In this universe's `harnesses/NAME/harness.json`, add `settings.models` to allow
 }
 ```
 
-For a model mv2 knows, `{}` allows all offered efforts and lets the harness choose its default. An `efforts` list requires an explicit effort from the list and follows the model's table order. mv2 resolves known aliases to canonical IDs for the launch environment. If you omit a required choice or give an excluded model, mv2 lists the allowed keys as you wrote them.
+The dashboard dropdowns show these models and efforts. The lists also govern new choices made by agents, plugins and mv2 itself. You can type another model ID or effort in the dashboard or give it to `mv2 spawn`, `mv2 resume` or `mv2 set-model`. The harness still decides what it can run.
 
-You can list a new model ID before it appears in mv2's table. The dashboard picker marks it **unverified**. `mv2 set-model`, `mv2 spawn` and `mv2 resume` show a notice when you select it. The Model column uses the ID or a name you set in `model_names`. The harness decides if it can use the model and effort.
+For a known model, `{}` offers every effort in its catalog. An `efforts` list narrows those offers and keeps the catalog's order. For an unverified model, the list keeps the order you wrote. Use distinct level names without whitespace or control characters. mv2 resolves offered aliases to canonical IDs for the launch environment.
 
-`mv2 doctor` names unverified IDs and their definitions so you can check their spelling. If a message wakes an agent with an unverified model, `mv2 inspect AGENT` shows the notice.
+An effort is optional. Set `"default_effort": "medium"` beside the model's `efforts` list to use an offered level when no effort was chosen, saved or supplied in the harness arguments. Without that setting, mv2 leaves the effort to the harness. Resume and wake reuse saved choices, including choices the person made outside the list. A configured default applies to a launch without becoming a saved override. Use `mv2 resume NAME --effort default` to clear a saved effort and leave that launch's effort to the harness.
 
-For an unverified ID, `{}` leaves effort to the harness unless you give one. An `efforts` list limits the choice to those levels, in the order you wrote them, and requires you to choose one. Use distinct, nonempty level names without whitespace or control characters. The CLI reserves `default` for clearing the effort.
+With `models`, an omitted model needs an offered harness `model` setting or a model already saved on the agent. A harness without a catalog can take a typed model but cannot define offers. `mv2 doctor` reports invalid lists, such as duplicate aliases, stale effort levels and defaults outside the offered choices.
 
-Spawn, resume and plugin runs all check this setting, including plugins such as GOAT that select a builder model. If a saved choice falls outside the subset, give an allowed `--model` or `--effort` to resume. If the subset lists an effort a known model no longer offers or names the same model twice, mv2 names the settings file and refuses to proceed.
+You can list a new model ID before it appears in mv2's catalog. The dashboard marks it **unverified**. The Model column uses its ID or its `model_names` label. `mv2 doctor` names unverified entries and their files so you can check their spelling. `mv2 set-model`, `mv2 spawn` and `mv2 resume` show a notice for an unverified choice. For a wake, the notice appears in `mv2 inspect AGENT`.
 
-With a subset, an omitted model needs an allowed harness `model` setting or a recorded model on resume. The bundled table's default cannot prove what native account or session settings would select. Likewise, `--effort default` is refused where an explicit effort list requires a choice. In the dashboard, `n` offers only the permitted choices and leaves required fields unselected. An allowed configured model can stay at `default` while you choose its required effort separately.
-
-Without `models`, the built-in tables remain unchanged, native defaults remain available, and unlisted IDs can still be typed. Known models are checked for supported efforts. A harness without a catalog still accepts a typed model, but cannot have a model subset. Remove `models` to restore this behavior; an empty object is a configuration error. `mv2 doctor` reports invalid subsets and a configured `model` outside its subset.
-
-The subset limits choices mv2 submits. Native account policies, model remapping, environment overrides and effort clamps can still affect the settings actually served; it does not police later in-terminal changes. For Claude, `default`, `best` and `opusplan` are choices it computes itself, distinct from omitting `--model`, so a subset can't use them. A subset also refuses a known Claude model written in other letter case or with another provider's ID.
+Claude computes `default`, `best` and `opusplan` itself, so use a canonical ID or alias in the offer list. A known Claude model in the list also needs the spelling and ID for its provider. The model or effort the native session ends up using can differ from the request due to account policy or changes made inside the harness.
 
 The bundled base and Silicon23 templates default new Codex agents to `gpt-6.2-sol`.
 Silicon23 allows `gpt-6.3-astra` (Astra), `gpt-6.2-sol` (Sol), `gpt-6.1-terra` (Terra)
@@ -423,8 +419,6 @@ follow-up behavior. If verification times out and the follow-up queues behind a
 running turn, mv2 tells the sender it may wait for the turn to end.
 
 Changing a default or a display name leaves the agent's recorded model in place.
-If a Silicon23 refresh removes the saved model from the allowed subset, resume
-with an allowed model, for example `mv2 resume NAME --model gpt-6.2-sol`.
 
 ### Model display names
 

@@ -309,9 +309,10 @@ class LocalBackend:
             name(default) if default else None)
         return {"models": [{"id": m["id"], "name": name(m), "efforts": list(m.get("efforts") or ()),
                             "aliases": list(m.get("aliases") or ()), "effort_unset": m["effort_unset"],
-                            "verified": m["verified"]}
+                            "verified": m["verified"], "configured_effort": m["configured_effort"]}
                            for m in found["models"]],
-                "free_form": found["free_form"], "narrowed": found["narrowed"], "unset": found["unset"],
+                "free_form": found["free_form"], "effort_free_form": found["effort_free_form"],
+                "narrowed": found["narrowed"], "unset": found["unset"],
                 "default_model": found["default_model"], "default_label": default_label,
                 "problems": list(found["problems"])}
 

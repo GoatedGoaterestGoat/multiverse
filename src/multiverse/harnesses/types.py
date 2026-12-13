@@ -28,7 +28,7 @@ EFFECTS: Mapping[str, Effect] = {
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
         'normalization_options', 'normalization_view', 'to_normalized', 'normalize_incremental', 'from_normalized',
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
-        'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
+        'models', 'model_names', 'check_model', 'check_offered_model', 'validate_launch', 'select_launch_options',
         'run_options', 'display_pane', 'slash_commands', 'slash_result',
         'waiting_prompts', 'prompt_outcome', 'queued_prompts', 'follow_up_steer',
     ), 'observe'),

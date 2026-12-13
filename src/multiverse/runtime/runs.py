@@ -482,12 +482,13 @@ def run_once(adapter, request, *, root, plugin, environment, agent_directory=Non
         if not callable(getattr(adapter, 'check_model', None)):
             raise RunFailure('unavailable', 'The harness cannot check a run model')
         from . import model_choices
-        checked = model_choices.check(root, adapter, request.model, effort=request.effort, environment=environment)
+        checked = model_choices.check(root, adapter, request.model, effort=request.effort, environment=environment,
+                                      use_default=True)
         executor.check()
         if not isinstance(checked, ModelCheck) or checked.ok is not True:
             raise RunFailure('invalid_request', checked.reason if isinstance(checked, ModelCheck) else 'Invalid model check')
         if model_choices.restricted(adapter):
-            request = replace(request, model=checked.model)
+            request = replace(request, model=checked.model, effort=checked.effort)
         plan = effects.call(adapter, 'run_plan', request, environment=environment, run=directory)
         executor.check()
         payload = _plan(plan, directory, environment, adapter)

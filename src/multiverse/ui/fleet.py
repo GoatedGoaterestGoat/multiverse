@@ -244,16 +244,19 @@ class FleetView:
         if draft.active == "model" and draft.reading():
             return label + Text(f"reading {clean(draft.values['harness'])}'s models… · Tab {after}", style=HINT)
         found = draft.choices.get(draft.values["harness"])
-        if (draft.active == "model" and draft.typed() and draft.values["model"]
-                and (draft.model() is None or not draft.select_all)):
+        if draft.typing(draft.active):
             return None  # being typed: the line shows it with the cursor
         if draft.options() is None:
+            if draft.active == "effort" and not draft.values["effort"]:  # a model mv2 can't list efforts for
+                return label + Text("default") + Text(
+                    f" · type an effort · Enter {draft.saves} · Tab {after}", style=HINT)
             if isinstance(found, dict) and found.get("error"):  # typed, with why there's no list to pick from
                 return label + Text(clean(draft.values["model"]) or "default") + Text(
                     f" · couldn't read its models: {clean(found['error'])}", style=HINT)
             return None
         label.append(draft.option_label(draft.active, draft.values[draft.active]) + " ▾")
-        label.append(f" · ↑↓ choose{' or type a model ID' if draft.active == 'model' and draft.typed() else ''}"
+        typed = {"model": " or type a model ID", "effort": " or type an effort"}[draft.active]
+        label.append(f" · ↑↓ choose{typed if draft.typed(draft.active) else ''}"
                      f" · Enter {draft.saves} · Tab {after}", style=HINT)
         if draft.active == "model" and isinstance(found, dict):
             if found.get("narrowed"):

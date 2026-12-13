@@ -2472,8 +2472,12 @@ class ClaudeAdapter(ConfiguredAdapter):
 
     def check_model(self, model, *, effort=None, environment):
         """Whether a launch with `environment` can use `model` at `effort` (models.py)."""
-        checked = model_table.check(model, effort, environment)
-        if checked.ok and not checked.verified and 'models' in (getattr(self, 'settings', None) or {}):
+        return model_table.check(model, effort, environment)
+
+    def check_offered_model(self, model, *, effort=None, environment):
+        """Require an exact, provider-specific choice when mv2 checks an offer list."""
+        checked = self.check_model(model, effort=effort, environment=environment)
+        if checked.ok and not checked.verified:
             # Claude reads names in any case. A known one must not pass as an ID mv2 hasn't heard of.
             name = checked.model.lower().removesuffix(model_table.SUFFIX).strip()
             if name in model_table.COMPUTED:

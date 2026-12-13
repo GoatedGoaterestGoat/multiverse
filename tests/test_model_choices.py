@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from multiverse import harnesses
 from multiverse.harnesses.types import (CommandSpec, ModelCatalog, ModelCheck, ModelInfo, NativeEndpoint, RunFailure,
                                        RunReply, SharedServiceSpec)
+from multiverse.plugins import access
 from multiverse.runtime import lifecycle, model_choices, native, runs
 from multiverse.store import read, write
 from multiverse.tools import doctor, resume, send, set_model, spawn
@@ -81,14 +82,22 @@ class ModelChoicesTest(BaseTest):
                 chosen = lifecycle.model_choices(self.root, name)
                 expected_order = [item['id'] for item in original['models'] if item['id'] in (first['id'], second['id'])]
                 self.assertEqual([item['id'] for item in chosen['models']], expected_order)
-                self.assertFalse(chosen['free_form'])
+                self.assertTrue(chosen['free_form'])
+                self.assertTrue(chosen['effort_free_form'])
+                with access.within('observe', 'catalog fixture'):
+                    agent_choices = lifecycle.model_choices(self.root, name)
+                self.assertFalse(agent_choices['free_form'])
+                self.assertFalse(agent_choices['effort_free_form'])
+                with patch.dict(os.environ, {'MV2_AGENT_ID': 'incomplete'}):
+                    unverified_caller = lifecycle.model_choices(self.root, name)
+                self.assertEqual(unverified_caller, agent_choices)
                 self.assertFalse(chosen['unset'])
                 self.assertTrue(chosen['narrowed'])
                 self.assertEqual(chosen['models'][0]['efforts'], (first['efforts'][0],))
-                self.assertFalse(chosen['models'][0]['effort_unset'])
+                self.assertTrue(chosen['models'][0]['effort_unset'])
                 self.assertTrue(chosen['models'][1]['effort_unset'])
                 adapter = harnesses.load(self.root, name)
-                for model, effort, ok in ((first['id'], first['efforts'][0], True), (first['id'], None, False),
+                for model, effort, ok in ((first['id'], first['efforts'][0], True), (first['id'], None, True),
                                           (first['id'], first['efforts'][-1], len(first['efforts']) == 1),
                                           ('unlisted-private-model', None, False), ('default', None, False),
                                           (second['id'], None, True), (None, None, False)):
@@ -100,9 +109,9 @@ class ModelChoicesTest(BaseTest):
                 self.configure(name, {'model': second['id'],
                                       'models': {second['id']: {'efforts': [second['efforts'][0]]}}})
                 configured = lifecycle.model_choices(self.root, name)
-                self.assertTrue(configured['unset'])  # The model can be omitted even though the effort cannot.
+                self.assertTrue(configured['unset'])
                 self.assertEqual(configured.get('default_model'), second['id'])
-                self.assertFalse(configured['models'][0]['effort_unset'])
+                self.assertTrue(configured['models'][0]['effort_unset'])
                 self.configure(name, {'model': 'unlisted-default', 'models': {second['id']: {}}})
                 configured = lifecycle.model_choices(self.root, name)
                 self.assertFalse(configured['unset'])
@@ -129,7 +138,9 @@ class ModelChoicesTest(BaseTest):
                      for level in ('very high', ' high', 'very\thigh', 'default', '\x1bhigh')),
                    {'sonnet': {}, 'claude-sonnet-5-5': {}},
                    {'sonnet': {'efforts': []}}, {'sonnet': {'efforts': ['low', 'low']}},
-                   {'sonnet': {'efforts': 'low'}}, {'sonnet': {'unknown': []}}, {'sonnet': None})
+                   {'sonnet': {'efforts': 'low'}},
+                   {'sonnet': {'efforts': ['low'], 'default_effort': 'high'}},
+                   {'sonnet': {'default_effort': None}}, {'sonnet': {'unknown': []}}, {'sonnet': None})
         for setting in invalid:
             with self.subTest(setting=setting):
                 self.configure('claude', {'models': setting})
@@ -170,9 +181,9 @@ class ModelChoicesTest(BaseTest):
                                  [(known, True), (model, False), ('private-with-native-efforts', False)])
                 self.assertEqual(choices['default_model'], model)
                 self.assertEqual(choices['models'][1]['efforts'], ('medium', 'low'))
-                self.assertFalse(choices['free_form'])
+                self.assertTrue(choices['free_form'])
                 for name, effort, ok, verified in (
-                    (known, None, True, True), (model, None, False, False), (model, 'high', False, False),
+                    (known, None, True, True), (model, None, True, False), (model, 'high', False, False),
                     (model, 'medium', True, False), ('private-with-native-efforts', None, True, False),
                     ('private-with-native-efforts', 'high', True, False), ('another-unknown', None, False, False),
                 ):
@@ -202,7 +213,7 @@ class ModelChoicesTest(BaseTest):
                     lifecycle.model_choices(self.root, 'claude')
 
     def test_launch_and_resume_recheck_choices_before_publishing_or_starting(self):
-        """Excluding a recorded choice must refuse a resume without changing its records or quietly dropping effort."""
+        """Caller policy must gate new choices before publication while preserving deliberate saved choices."""
         def accepted(call, **options):
             try:
                 return call(self.root, **options)
@@ -224,26 +235,44 @@ class ModelChoicesTest(BaseTest):
         directory = agents.directory(self.root, agent['id'])
         adapter.settings = {'models': {'fast': {'efforts': ['low']}, 'steady': {'efforts': ['low']}, 'plain': {}}}
         before = {path.name: path.read_bytes() for path in directory.glob('*.json')}
-        for options in ({}, {'model': 'steady'}, {'model': 'plain'}, {'effort': 'default'},
-                        {'model': 'outside'}, {'effort': 'high'}):
-            with self.subTest(options=options):
-                terminal.reset_mock()
-                with self.assertRaises(ValueError) as refusal:
-                    resume.run(self.root, agent=agent['id'], **options)
-                self.assertNotIn('--effort default', str(refusal.exception))
-                if options == {}:
-                    self.assertIn('choose an effort from low', str(refusal.exception))
-                terminal.create.assert_not_called()
-                self.assertEqual({path.name: path.read_bytes() for path in directory.glob('*.json')}, before)
+        caller = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent['id'], 'MV2_AGENT_DIR': str(directory),
+                  'MV2_LAUNCH_ID': agents.runtime(directory)['launch_id']}
+        with patch.dict(os.environ, caller):
+            for options in ({'model': 'steady'}, {'model': 'outside'}, {'effort': 'high'}):
+                with self.subTest(options=options):
+                    terminal.reset_mock()
+                    with self.assertRaisesRegex(ValueError, 'not allowed'):
+                        resume.run(self.root, agent=agent['id'], **options)
+                    terminal.create.assert_not_called()
+                    self.assertEqual({path.name: path.read_bytes() for path in directory.glob('*.json')}, before)
+            with self.assertRaisesRegex(ValueError, 'not allowed'):
+                spawn.run(self.root, name='agent-refused', harness='fourth', model='outside')
+            with self.assertRaisesRegex(ValueError, 'not allowed'):
+                set_model.run(self.root, agent=agent['id'], model='outside')
+            self.assertEqual({path.name: path.read_bytes() for path in directory.glob('*.json')}, before)
+        with patch.object(model_choices.agent_identity, 'runs_in_agent', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'not allowed'):
+                spawn.run(self.root, name='agent-pane-refused', harness='fourth', model='outside')
+        with access.within('act', 'plugin fixture'):
+            with self.assertRaisesRegex(ValueError, 'not allowed'):
+                spawn.run(self.root, name='plugin-refused', harness='fourth', model='fast', effort='high')
+        self.assertEqual(resume.run(self.root, agent=agent['id'])['effort'], 'high')
+        for call in (resume.run, set_model.run):
+            with self.subTest(same_model_by_alias=call.__module__):
+                same = call(self.root, agent=agent['id'], model='quick')
+                self.assertEqual((same['model'], same['effort']), ('fast', 'high'))
+                self.assertFalse(any('Dropped recorded effort' in notice for notice in same.get('notices', [])))
+        changed = accepted(resume.run, agent=agent['id'], model='steady')
+        self.assertIsNone(changed.get('effort'))
+        self.assertTrue(any('Dropped recorded effort' in note and 'not allowed' in note for note in changed['notices']))
         fixed = accepted(resume.run, agent=agent['id'], model='quick', effort='low')
         self.assertEqual((fixed['model'], fixed['effort']), ('fast', 'low'))
         self.assertEqual((adapter.calls[-1][-1].model, adapter.calls[-1][-1].effort), ('fast', 'low'))
         self.assertEqual(resume.run(self.root, agent=agent['id'])['effort'], 'low')
         adapter.settings = {'models': {'steady': {}}}
-        with self.assertRaisesRegex(ValueError, 'not allowed'):
-            resume.run(self.root, agent=agent['id'])
+        self.assertEqual(resume.run(self.root, agent=agent['id'])['model'], 'fast')
         self.assertEqual(resume.run(self.root, agent=agent['id'], model='steady', effort='default')['model'], 'steady')
-        for options in ({}, {'model': 'outside'}, {'model': 'steady', 'effort': 'wrong'}):
+        for options in ({}, {'model': 'steady', 'effort': 'wrong'}):
             with self.subTest(spawn=options):
                 with self.assertRaises(ValueError):
                     spawn.run(self.root, name='refused', harness='fourth', **options)
@@ -254,8 +283,18 @@ class ModelChoicesTest(BaseTest):
         adapter.settings = {'models': {'steady': {'efforts': ['low']}}}
         configured = accepted(spawn.run, name='configured-with-effort', harness='fourth', effort='low')
         self.assertEqual((configured['model'], configured['effort']), ('steady', 'low'))
-        with self.assertRaisesRegex(ValueError, 'Choose an effort'):
-            spawn.run(self.root, name='configured-needs-effort', harness='fourth')
+        native_default = accepted(spawn.run, name='native-default', harness='fourth')
+        self.assertIsNone(adapter.calls[-1][-1].effort)
+        adapter.settings['models']['steady']['default_effort'] = 'low'
+        self.assertEqual(lifecycle.model_choices(self.root, 'fourth')['models'][0]['default_effort'], 'low')
+        for call, options in ((spawn.run, {'name': 'offered-default', 'harness': 'fourth'}),
+                              (resume.run, {'agent': native_default['id']})):
+            result = accepted(call, **options)
+            self.assertIsNone(result.get('effort'))
+            self.assertEqual(adapter.calls[-1][-1].effort, 'low')
+        self.assertEqual(resume.run(self.root, agent=native_default['id'], effort='high')['effort'], 'high')
+        self.assertIsNone(resume.run(self.root, agent=native_default['id'], effort='default').get('effort'))
+        self.assertIsNone(adapter.calls[-1][-1].effort)
         adapter.settings = {'models': {'quick': {}}}
         prepared = adapter.spawn
         with patch.object(adapter, 'spawn', side_effect=lambda context:
@@ -274,7 +313,7 @@ class ModelChoicesTest(BaseTest):
                                        environment={'TEST_CATALOG_SUFFIX': '-cloud'} if context.executor else {})
                     return replace(command, fallback=replace(command, environment={'TEST_CATALOG_SUFFIX': '-cloud'}))
 
-                with patch.object(adapter, 'spawn', side_effect=changed), \
+                with access.within('act', 'plugin fixture'), patch.object(adapter, 'spawn', side_effect=changed), \
                         patch.object(native, 'start_shared_service', return_value=NativeEndpoint('unix-websocket', '/fake')):
                     with self.assertRaisesRegex((RuntimeError, ValueError), 'not allowed'):
                         spawn.run(self.root, name='changed-final' if late else 'changed-fallback', harness='fourth', model='quick')
@@ -285,8 +324,7 @@ class ModelChoicesTest(BaseTest):
                     self.assertEqual(agents.runtime(failed)['state'], 'failed')
                     self.assertEqual(list(failed.glob('launches/*/request.json')), [])
         adapter.settings = {'models': {'gone-model': {}}}
-        with self.assertRaisesRegex(ValueError, 'not allowed'):
-            resume.run(self.root, agent=agent['id'], model='steady')
+        self.assertEqual(resume.run(self.root, agent=agent['id'], model='steady')['model'], 'steady')
         saved = set_model.run(self.root, agent=agent['id'], model='gone-model')
         self.assertEqual(saved['model'], 'gone-model')
         self.assertTrue(any('could not verify' in note for note in saved['notices']), saved)
@@ -346,6 +384,46 @@ class ModelChoicesTest(BaseTest):
                 if action == 'wake':
                     self.assertIn('wake input', argv[-1])
 
+        with self.subTest('wake applies the offered default without pinning it'):
+            self.configure('claude', {'executable': sys.executable, 'inbox_bridge': False, 'model': 'sonnet',
+                                      'models': {'sonnet': {'efforts': ['low', 'high'], 'default_effort': 'high'}}})
+            agent = spawn.run(self.root, name='default-effort-wake', harness='claude')
+            directory = agents.directory(self.root, agent['id'])
+            result = send.run(self.root, agent=agent['id'], text='wake input', delivery='follow-up')
+            self.assertTrue(result['ok'], result)
+            launch = agents.runtime(directory)['launch_id']
+            argv = read(directory / 'launches' / launch / 'request.json')['argv']
+            self.assertEqual(argv[argv.index('--effort') + 1], 'high')
+            self.assertIsNone(read(directory / 'properties.json').get('effort'))
+
+            recipient = spawn.run(self.root, name='manual-choice-wake', harness='claude',
+                                  model='claude-outside-offers', effort='medium')
+            sender = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent['id'], 'MV2_AGENT_DIR': str(directory),
+                      'MV2_LAUNCH_ID': launch}
+            with patch.dict(os.environ, sender):
+                result = send.run(self.root, agent=recipient['id'], text='wake input', delivery='follow-up')
+            self.assertTrue(result['ok'], result)
+            target = agents.directory(self.root, recipient['id'])
+            request = read(target / 'launches' / agents.runtime(target)['launch_id'] / 'request.json')
+            self.assertEqual(request['argv'][request['argv'].index('--model') + 1], 'claude-outside-offers')
+            self.assertEqual(request['argv'][request['argv'].index('--effort') + 1], 'medium')
+
+        with self.subTest('a harness argument supplies effort for an allowed outside model'):
+            raw_wake = spawn.run(self.root, name='raw-effort-wake', harness='claude', model='opus')
+            target = agents.directory(self.root, raw_wake['id'])
+            self.assertIsNone(read(target / 'properties.json').get('effort'))
+            self.configure('claude', {'executable': sys.executable, 'inbox_bridge': False,
+                                      'args': ['--effort', 'high'], 'models': {'sonnet': {}}})
+            self.assertFalse(any('raw-effort-wake' in problem and 'not offered' in problem
+                                 for problem in doctor.run(self.root)['problems']))
+            started = spawn.run(self.root, name='raw-effort-spawn', harness='claude', model='opus')
+            self.assertEqual(started['effort'], 'high')
+            result = send.run(self.root, agent=raw_wake['id'], text='wake with harness effort', delivery='follow-up')
+            self.assertTrue(result['ok'], result)
+            request = read(target / 'launches' / agents.runtime(target)['launch_id'] / 'request.json')
+            self.assertEqual(request['argv'][request['argv'].index('--effort') + 1], 'high')
+            self.assertEqual(resume.run(self.root, agent=raw_wake['id'])['effort'], 'high')
+
         with self.subTest('an unverified wake saves its model notice and tells the sender only other notices'):
             model = 'claude-private'
             self.configure('claude', {'executable': sys.executable, 'inbox_bridge': False, 'models': {model: {}}})
@@ -378,7 +456,7 @@ class ModelChoicesTest(BaseTest):
         adapter = RunAdapter()
         adapter.settings = {'models': {'quick': {'efforts': ['low']}}}
         environment = {'HOME': str(self.work / 'home'), 'STORE': str(self.work / 'store'), 'PATH': os.environ['PATH']}
-        for model, effort in (('fast', None), ('fast', 'high'), ('steady', 'low'), ('outside', None)):
+        for model, effort in (('fast', 'high'), ('steady', 'low'), ('outside', None)):
             with self.subTest(model=model, effort=effort):
                 with self.assertRaises(RunFailure) as error:
                     runs.run_once(adapter, replace(REQUEST, model=model, effort=effort), root=self.root,
@@ -390,9 +468,9 @@ class ModelChoicesTest(BaseTest):
                                    plugin='fixture', environment=environment, timeout=5)
         self.assertEqual(plan.call_args.args[0].model, 'fast')
         self.assertEqual(result.text.strip(), 'answer')
-        adapter.settings['models']['private'] = {'efforts': ['new-level']}
+        adapter.settings['models']['private'] = {'efforts': ['new-level'], 'default_effort': 'new-level'}
         with patch.object(adapter, 'run_plan', wraps=adapter.run_plan) as plan:
-            runs.run_once(adapter, replace(REQUEST, model='private', effort='new-level'), root=self.root,
+            runs.run_once(adapter, replace(REQUEST, model='private', effort=None), root=self.root,
                           plugin='fixture', environment=environment, timeout=5)
         self.assertEqual((plan.call_args.args[0].model, plan.call_args.args[0].effort), ('private', 'new-level'))
 

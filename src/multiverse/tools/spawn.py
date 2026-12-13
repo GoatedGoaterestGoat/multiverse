@@ -14,8 +14,8 @@ def configure(parser):
     task = parser.add_mutually_exclusive_group()
     task.add_argument("--task", "--prompt", help="Initial prompt sent to the new agent")
     task.add_argument("--task-file", type=Path)
-    parser.add_argument("--model", help="Model ID or alias; passed to the harness unless a subset or effort requires validation")
-    parser.add_argument("--effort", help="Effort for this agent only, from its model's allowed levels; default leaves it unset when permitted")
+    parser.add_argument("--model", help="Model ID or alias for the new agent")
+    parser.add_argument("--effort", help="Effort for this agent only; default leaves the effort to the harness")
     parser.add_argument("--successor", action="store_true",
                         help="Spawn your successor in this universe, then retire yourself once it is ready")
     add_wait(parser)

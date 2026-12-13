@@ -77,9 +77,9 @@ class SetModelTest(BaseTest):
             ({'model': 'steady'}, {'model': None, 'effort': None}, {'effort': 'low'}, (None, 'low')),
             ({'models': {'quick': {}, 'steady': {}}}, {}, {'model': 'quick'}, ('fast', 'high')),
             ({'models': {'plain': {}}}, {}, {'model': 'plain'}, ('plain', None)),
-            ({'models': {'steady': {'efforts': ['low']}}}, {}, {'model': 'steady'}, None),
+            ({'models': {'steady': {'efforts': ['low']}}}, {}, {'model': 'steady'}, ('steady', None)),
             ({'models': {'steady': {'efforts': ['low']}}}, {}, {'model': 'steady', 'effort': 'low'}, ('steady', 'low')),
-            ({'models': {'steady': {}}}, {}, {'model': 'outside'}, None),
+            ({'models': {'steady': {}}}, {}, {'model': 'outside'}, ('outside', None)),
             ({'models': {'steady': {}}}, {}, {'model': '', 'effort': ''}, None),
             ({'model': 'steady', 'models': {'steady': {}}}, {}, {'model': '', 'effort': ''}, (None, None)),
             ({}, {}, {'model': 'plain', 'effort': 'high'}, None),
@@ -99,6 +99,9 @@ class SetModelTest(BaseTest):
                     self.assertEqual((result['model'], result['effort']), expected)
                     if options == {'model': 'plain'}:
                         self.assertTrue(any('Dropped recorded effort' in note for note in result['notices']))
+                    if expected == ('steady', None):
+                        self.assertTrue(any('Dropped recorded effort' in note and 'not allowed' in note
+                                            for note in result['notices']))
 
     def test_permission_pending_commands_and_invalid_records_refuse_before_writing(self):
         """A saved-choice edit must keep resume's access guard and never race an unresolved settings command."""

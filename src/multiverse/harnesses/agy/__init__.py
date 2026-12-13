@@ -1676,7 +1676,6 @@ class AgyAdapter(ConfiguredAdapter):
             requested_effort=asked_effort,
             explicit_effort=explicit_effort,
             default_model=check.model,
-            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
         )
         return parsed.model, parsed.effort
 
@@ -1692,7 +1691,6 @@ class AgyAdapter(ConfiguredAdapter):
             session_id=check.session.native_id if check.session else None,
             requested_model=check.model,
             requested_effort=check.effort,
-            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
         )
         str_env = _safe_str_env(check.environment)
         home_dir = _safe_home_dir(str_env)
@@ -1850,7 +1848,6 @@ class AgyAdapter(ConfiguredAdapter):
             session_id=session.native_id if session is not None else None,
             requested_model=context.model,
             requested_effort=getattr(context, 'effort', None),
-            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
         )
         base_command = self._launch_command(
             replace(context, model=parsed.model),

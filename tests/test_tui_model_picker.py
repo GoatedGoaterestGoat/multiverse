@@ -11,6 +11,7 @@ from textual import events
 from textual.widgets import OptionList, Static
 
 from multiverse.plugins.testing import PluginTestCase
+from multiverse.runtime import model_choices
 from multiverse.store import read, write
 from multiverse.ui.app import MultiverseApp
 from multiverse.ui.tree import agent_key, group_key
@@ -199,6 +200,46 @@ class ModelPickerTests(PickerCase):
                     self.assertEqual(len(self.backend.agents), agents + 1)
                     self.assertEqual((self.backend.agents[-1]["model"], self.backend.agents[-1]["effort"]),
                                      ("claude-pasted", None))
+                finally:
+                    self.backend.model_choices = real
+            with self.subTest("an effort can be typed too: for a model picked or typed, never for one that takes none"):
+                real = self.backend.model_choices
+                self.backend.model_choices = lambda root, harness: {
+                    **real(root, harness), "free_form": True, "effort_free_form": True,
+                    "models": [{**model, "configured_effort": "high" if model["efforts"] else None}
+                               for model in real(root, harness)["models"]]}
+                try:
+                    await self.draft(pilot, "claude")
+                    self.assertNotIn("effort", self.app.draft.fields)  # no model is named, so core takes no effort
+                    await pilot.press("down", "tab")
+                    await self.settle(pilot)
+                    self.assertEqual(self.menu(), ["default (high)", "low", "medium", "high", "xhigh"])  # only offers
+                    self.assertIn("or type an effort", self.selection())
+                    await pilot.press(*"ultra")
+                    self.assertEqual(self.app.draft.values["effort"], "ultra")
+                    self.assertIn("Effort: ultra", self.selection())
+                    self.assertNotIn("▾", self.selection())  # text being typed, not a pick
+                    await pilot.press("shift+tab", "down")  # Haiku takes none
+                    self.assertNotIn("effort", self.app.draft.fields)
+                    self.assertEqual(self.app.draft.values["effort"], "")
+                    await pilot.press("up", "tab", *"ultra", "shift+tab", *"opus")  # typed by its alias: Opus's efforts
+                    self.assertEqual(self.app.draft.efforts(), ("low", "medium", "high", "xhigh"))
+                    await pilot.press("ctrl+u", *"claude-next")  # no list for it: the effort is only typed
+                    self.assertIn("effort", self.app.draft.fields)
+                    await pilot.press("tab", "ctrl+u")
+                    await self.settle(pilot)
+                    self.assertEqual(self.menu(), [])
+                    self.assertIn("type an effort", self.selection())
+                    self.app.query_one("#agents").post_message(events.Paste("max"))
+                    await pilot.pause()
+                    await pilot.press("enter")
+                    await self.settle(pilot)
+                    self.assertEqual((self.backend.agents[-1]["model"], self.backend.agents[-1]["effort"]),
+                                     ("claude-next", "max"))
+                    await self.draft(pilot, "claude")
+                    await pilot.press(*"claude-next", "tab", *"ultra", "shift+tab", "down", "down")  # then Opus
+                    self.assertEqual(self.app.draft.values["model"], "claude-opus-5-5")
+                    self.assertEqual(self.app.draft.values["effort"], "")  # typed for the other model
                 finally:
                     self.backend.model_choices = real
             with self.subTest("a harness with no list takes a typed model"):
@@ -474,28 +515,49 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await draft()
                 self.assertEqual(menu(), ["Haiku 5.5 (claude-haiku-5-5)", "Sonnet 5.5 (claude-sonnet-5-5)"])
                 self.assertIn("narrowed in this universe's harness settings", str(d.app.query_one("#selection").render()))
+                await d.press("enter")  # none picked, and the settings name no default
+                await d.settle()
+                self.assertIn("Choose or type a model: this harness's settings name no default one",
+                              str(d.app.query_one("#status").render()))
+            with self.subTest("a person types a model and effort the subset doesn't offer; the lists stay the offers"):
+                await d.press(*"claude-opus-5-5", "tab", *"max")
+                await d.settle()
+                self.assertEqual(menu(), [])  # no efforts are offered for it
+                await d.press("enter")
+                await d.settle()
+                self.assertEqual({k: created[-1][k] for k in ("model", "effort")},
+                                 {"model": "claude-opus-5-5", "effort": "max"})
+            with self.subTest("in a dashboard an agent runs, only the offers are taken"):
+                with patch.object(model_choices, "operator_choice", return_value=False):
+                    await draft()
                 await d.press(*"claude-opus-5-5")
                 self.assertEqual(d.app.draft.values["model"], "")
-            with self.subTest("each model's efforts as narrowed: a list must be chosen from, {} leaves it to the harness"):
+                await d.press("down", "down", "tab", *"max")  # Sonnet
+                self.assertEqual((d.app.draft.values["model"], d.app.draft.values["effort"]), ("claude-sonnet-5-5", ""))
+            with self.subTest("each model's efforts as narrowed, or all of them with {}; default is always there"):
+                await draft()
                 await d.press("down", "down", "tab")  # Sonnet
                 await d.settle()
-                self.assertEqual(menu(), ["low", "medium"])
+                self.assertEqual(menu(), ["default", "low", "medium"])
                 await d.press("shift+tab", "up", "tab")  # Haiku
                 await d.settle()
                 self.assertEqual(menu(), ["default", "low", "medium", "high", "xhigh", "max"])
+                await d.press(*"ultra", "shift+tab", "down")  # typed for Haiku, so Sonnet drops it
+                self.assertEqual((d.app.draft.values["model"], d.app.draft.values["effort"]), ("claude-sonnet-5-5", ""))
+                await d.press("up", "tab")
             with self.subTest("Enter sends exactly the picked model and effort to spawn"):
                 await d.press("shift+tab", "down", "tab", "down", "down", "enter")  # Sonnet, medium
                 await d.settle()
                 self.assertEqual({k: created[-1][k] for k in ("harness", "model", "effort")},
                                  {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
-            with self.subTest("settings.model in the subset: default leaves it unset, its effort still chosen"):
+            with self.subTest("settings.model in the subset: default leaves it unset, its effort follows it"):
                 write(settings, {**base, "settings": {"model": "sonnet", "models": {"sonnet": {"efforts": ["low"]}},
                                                       "model_names": {"claude-sonnet-5-5": "Sonnet (team)"}}})
                 await draft()  # named as the Model column names it: the universe's own name, else mv2's
                 self.assertEqual(menu(), ["default (Sonnet (team))", "Sonnet (team) (claude-sonnet-5-5)"])
                 await d.press("tab")
                 await d.settle()
-                self.assertEqual(menu(), ["low"])
+                self.assertEqual(menu(), ["default", "low"])
                 await d.press("down", "enter")
                 await d.settle()
                 self.assertEqual({k: created[-1][k] for k in ("model", "effort")}, {"model": "", "effort": "low"})
@@ -522,7 +584,7 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Team model · unverified (claude-private)", drawn())  # the longest, with no row cut off
                 await d.press("up", "tab")
                 await d.settle()
-                self.assertEqual(menu(), ["low", "medium"])
+                self.assertEqual(menu(), ["default", "low", "medium"])
                 await d.press("down", "enter")
                 await d.settle()
                 self.assertEqual({k: created[-1][k] for k in ("model", "effort")},
@@ -553,9 +615,10 @@ if __name__ == "__main__":
 
 class SetModelSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_e_offers_the_subset_and_saves_through_core(self):
-        """On a real universe with a model subset, e picks a saved alias as its listed ID, names a saved model the
-        subset no longer allows and makes it chosen again, and saves through core's set-model to the record; fragile
-        because the saved spelling, the subset and the record meet across core and the dashboard."""
+        """On a real universe with a model subset, e picks a saved alias as its listed ID, lets a person keep or type
+        a model and effort outside the subset, makes an agent choose again from it, and saves through core's set-model
+        to the record; fragile because the saved spelling, the subset and the record meet across core and the
+        dashboard."""
         settings = self.root / "harnesses" / "claude" / "harness.json"
         subset = {"sonnet": {"efforts": ["low", "medium"]}, "haiku": {}}
         write(settings, {**read(settings), "settings": {"models": subset}})
@@ -588,8 +651,33 @@ class SetModelSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.settle()
                 self.assertIsNone(d.app.draft)
                 self.assertEqual(saved(aliased), ("claude-sonnet-5-5", "medium"))
-            with self.subTest("a saved model outside the subset is named, nothing is picked, and Enter asks for one"):
+            with self.subTest("a person keeps a saved choice outside the subset, or types another, through core"):
                 await edit("outside")
+                kept = (d.app.draft.values["model"], d.app.draft.values["effort"])
+                self.assertEqual(kept, ("claude-opus-5-5", "xhigh"))
+                await d.press("enter")
+                await d.settle()
+                self.assertIn("unchanged", str(d.app.query_one("#status").render()))
+                await edit("outside")
+                await d.press("tab", *"max", "enter")
+                await d.settle()
+                self.assertEqual(saved(outside), ("claude-opus-5-5", "max"))
+                await edit("aliased")
+                await d.press(*"claude-next", "tab", "ctrl+u", *"ultra", "enter")
+                await d.settle()
+                self.assertIsNone(d.app.draft, str(d.app.query_one("#status").render()))
+                self.assertEqual(saved(aliased), ("claude-next", "ultra"))
+            with self.subTest("an effort the model doesn't take: core refuses, and what was typed stays"):
+                await edit("outside")
+                await d.press("tab", "ctrl+u", *"ultra", "enter")
+                await d.settle()
+                self.assertEqual(d.app.draft.values["effort"], "ultra")
+                self.assertEqual(saved(outside), ("claude-opus-5-5", "max"))
+                await d.press("escape")
+            with self.subTest("for an agent a saved model outside the subset is named, nothing is picked, Enter asks"):
+                write(outside / "properties.json", {**read(outside / "properties.json"), "effort": "xhigh"})
+                with patch.object(model_choices, "operator_choice", return_value=False):
+                    await edit("outside")
                 self.assertEqual(d.app.draft.values["model"], "")
                 self.assertIn("claude-opus-5-5: not allowed here", str(d.app.query_one("#selection").render()))
                 await d.press("enter")

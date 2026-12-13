@@ -79,7 +79,9 @@ def set_model(root, reference, *, model=None, effort=None):
             if any(properties.get(key) != original.get(key) for key in ('id', 'universe_id')):
                 raise ValueError('Agent identity changed before saving its model; try again')
             adapter = harnesses.load(root, properties['harness'])
-            chosen, level, notices = model_policy.saved_choice(root, adapter, properties, model=model, effort=effort)
+            operator = model_policy.restricted(adapter) and model_policy.operator_choice(root)
+            chosen, level, notices = model_policy.saved_choice(root, adapter, properties, model=model, effort=effort,
+                                                               operator=operator)
             before_edit = properties.get('model_before_edit')
             if (facts.get('launch_id') and facts.get('state') not in ('stopped', 'dormant')
                     and (not isinstance(before_edit, dict) or before_edit.get('launch_id') != facts['launch_id'])):
@@ -599,7 +601,6 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                 resume_prompt = None
         effort_notices = []
         effort_record = {'name': properties['name'], 'effort': properties.get('effort')}
-        model_changed = resume and requested_model is not None and requested_model != properties.get('model')
         if effort == 'default':
             if properties.get('effort') is not None:
                 effort_notices.append(f"Cleared recorded effort {properties['effort']!r}; using the harness default.")
@@ -711,6 +712,16 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                                     fresh_start=not any(item.fresh_start for item in storage_notices)) if resume and session else [])
         explicit_model = requested_model or (properties.get('model') if resume else None)
         explicit_effort = effort if effort is not None else effort_record['effort']
+        model_changed = (resume and requested_model is not None
+                         and not model_policy.same_model(adapter, properties.get('model') or adapter.default_model,
+                                                         requested_model, check_environment))
+        operator = (model_policy.restricted(adapter) and bool(requested_model or effort not in (None, 'default'))
+                    and model_policy.operator_choice(root))
+        choices = {'allow_model': bool(requested_model and operator or not requested_model and resume and explicit_model),
+                   'allow_effort': bool(effort not in (None, 'default') and operator
+                                        or effort is None and resume and explicit_effort and not model_changed)}
+        if choices['allow_model'] and explicit_effort is None:
+            choices['allow_effort'] = True  # Any explicit native effort here comes from the harness arguments.
         choose_options = True
         resolved_model = None
         while True:
@@ -754,44 +765,43 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                     if recorded not in (None, '') and recorded != value:
                         raise _storage_difference(recorded, value, variable=key)
             command = _storage_command(command, selected_storage)
-            if properties.get('effort') is not None:
+            if context.effort is not None:
                 if getattr(adapter, 'supports_launch_effort', False) is not True:
                     raise _effort_problem(f'Harness {harness} does not support --effort for an individual launch', effort_record, effort)
                 if native.adapter_hook(adapter, 'check_model') is None:
                     raise _effort_problem(f'Harness {harness} cannot validate the model and effort for this launch', effort_record, effort)
             # Unrestricted launches without effort keep the native harness's model acceptance policy.
-            if model_policy.restricted(adapter) or properties.get('effort') is not None:
+            if model_policy.restricted(adapter) or context.effort is not None:
                 check_environment = {**environment, **dict.fromkeys(command.unset_env, None), **command.environment}
-                checked = model_policy.check(root, adapter, model, effort=properties.get('effort'), environment=check_environment)
+                checked = model_policy.check(root, adapter, model, effort=context.effort, environment=check_environment,
+                                             use_default=effort != 'default', **choices)
                 if checked.ok is not True:
-                    if model_policy.restricted(adapter):
-                        # The policy already names the allowed choices. A native default may itself be forbidden.
-                        raise ValueError(checked.reason or 'The model and effort are not allowed by the harness settings')
                     if properties.get('effort') is not None:
                         reason = checked.reason or 'The harness refused this model and effort'
-                        if model_changed and effort is None and not model_policy.restricted(adapter):
+                        if model_changed and effort is None and (operator or not model_policy.restricted(adapter)):
                             # Dropping an inherited effort must not drop an equivalent choice from the definition.
                             without_saved = select_launch_options(adapter, replace(check, effort=None),
                                                                   explicit_model=explicit_model, explicit_effort=None)
                             if without_saved.effort is not None:
                                 raise ValueError(f'{check.definition}: {reason}')
-                            default = (effects.call(adapter, 'check_model', model, environment=check_environment)
+                            default = (model_policy.check(root, adapter, model, environment=check_environment, **choices)
                                        if without_saved.model == model else None)
                             if isinstance(default, ModelCheck) and default.ok is True:
-                                notices.append(f"Dropped recorded effort {properties['effort']!r}: model {model!r} does not take it. "
-                                               'Using the harness default.')
+                                notices.append(f"Dropped recorded effort {properties['effort']!r}. {reason.rstrip('.')}. "
+                                               'The launch will use its default effort.')
                                 properties['effort'] = None
                                 context = replace(context, effort=None)
                                 continue  # Reprepare once without the inherited flag; nothing has launched or been saved.
-                        raise _effort_problem(reason, effort_record, effort)
+                        if not model_policy.restricted(adapter):
+                            raise _effort_problem(reason, effort_record, effort)
                     raise ValueError(checked.reason or 'The harness refused this model')
-                if model_policy.restricted(adapter) and checked.model != model:
+                if model_policy.restricted(adapter) and (checked.model != model or checked.effort != context.effort):
                     if resolved_model is not None:
                         raise ValueError('The launch environment changed model resolution during preparation; try again')
                     resolved_model = model = checked.model
-                    context = replace(context, model=model, values={**context.values, 'model': model})
-                    continue  # Canonical ID bypasses native alias remaps; validate the final command's environment too.
-            model_policy.require_command(root, adapter, model, properties.get('effort'), environment, command)
+                    context = replace(context, model=model, effort=checked.effort, values={**context.values, 'model': model})
+                    continue  # Prepare the exact canonical choice, including its configured effort.
+            model_policy.require_command(root, adapter, model, context.effort, environment, command, **choices)
             storage = selected_storage
             break
         @cache
@@ -997,8 +1007,8 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                              or (command.fallback and command.fallback.weakened_limits) else None)
             weaker_limits = required_plugins.launch_limits(root, command, limits_policy)
             _validate_launch_files(command)
-            model_notices = model_policy.require_command(root, adapter, model, properties.get('effort'),
-                                                         {**environment, **context.environment}, command)
+            model_notices = model_policy.require_command(root, adapter, model, context.effort,
+                                                         {**environment, **context.environment}, command, **choices)
             notices.extend(model_notices)
             final_files = dict(command.launch_files or {})
             final_cleanup = tuple(command.cleanup_files or ())

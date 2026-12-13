@@ -5627,14 +5627,22 @@ class AgyAdapterUnitTest(BaseTest):
             )
             self.assertEqual((eff_default['model'], eff_default['effort']), ('gemini-4-neon', 'medium'))
             configure(model='gemini-4-neon', models={'gemini-4-neon': {'efforts': ['low']}}, args=['--effort', 'medium'])
-            with self.assertRaisesRegex(ValueError, 'settings.models'):
+            with self.assertRaisesRegex(ValueError, 'not allowed by .*harness.json'):
                 lifecycle.start(
                     self.root, name='raw-eff-restricted', task='hello', harness='agy-flags',
                     socket_path=str(self.work / 'flags.sock'),
                 )
+            problems = doctor.run(self.root)['problems']
+            self.assertTrue(any("Effort 'medium'" in problem and 'agy-flags/harness.json' in problem
+                                for problem in problems), problems)
+            manual = lifecycle.start(
+                self.root, name='manual-effort', task='hello', harness='agy-flags', effort='medium',
+                socket_path=str(self.work / 'flags.sock'),
+            )
+            self.assertEqual(manual['effort'], 'medium')
             # Restricted settings.models rejects disallowed raw --model / --effort.
             configure(models={'gemini-4-hydrogen': {'efforts': ['low']}}, args=['--model', 'gemini-4-hydrogen-medium'])
-            with self.assertRaisesRegex(ValueError, 'settings.models'):
+            with self.assertRaisesRegex(ValueError, 'not allowed by .*harness.json'):
                 lifecycle.start(
                     self.root, name='raw-restricted', task='hello', harness='agy-flags',
                     socket_path=str(self.work / 'flags.sock'),
