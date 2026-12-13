@@ -210,6 +210,39 @@ class PluginNormalizationTests(PluginTestCase):
         self.assertEqual(len(fake.requests), 1)
         self.assertEqual(fake.requests[0]["messages"], [turn])
 
+    def test_in_turn_flag_and_pinned_tip_pagination_across_turn_start(self):
+        """An unpinned read in a turn raises TranscriptUnavailable(retry=True, in_turn=True); pinned tip finishes."""
+        from multiverse.store import read as read_json, write as write_json
+
+        store = self.root / "norm-store-tip"
+        store.mkdir()
+        props = read_json(self.agent_.directory / "properties.json")
+        write_json(self.agent_.directory / "properties.json", {**props, "native_session_home": str(store)})
+        adapter = FakeNormalizerAdapter(store)
+
+        with mock.patch("multiverse.harnesses.load", return_value=adapter):
+            # Start paging while idle, pinning tip from page 1.
+            page1 = self.agent_.normalized_transcript(limit=1)
+            self.assertEqual([t.id for t in page1.turns], ["r0"])
+            self.assertFalse(page1.at_end)
+            tip = page1.transcript.tip
+            self.assertEqual(tip, "r5")
+
+            # A new turn starts before page 2: unpinned read is refused with retry=True and in_turn=True.
+            rt = read_json(self.agent_.directory / "runtime.json")
+            write_json(self.agent_.directory / "runtime.json", {**rt, "status": "working", "in_turn": True})
+            with self.assertRaises(api.TranscriptUnavailable) as caught:
+                self.agent_.normalized_transcript(after=page1.next, limit=1)
+            self.assertTrue(caught.exception.retry)
+            self.assertTrue(caught.exception.in_turn)
+
+            # Pinned tip read succeeds through the remaining pages.
+            page2 = self.agent_.normalized_transcript(after=page1.next, tip=tip, limit=1)
+            self.assertEqual([t.id for t in page2.turns], ["r2"])
+            page3 = self.agent_.normalized_transcript(after=page2.next, tip=tip, limit=1)
+            self.assertEqual([t.id for t in page3.turns], ["r4"])
+            self.assertTrue(page3.at_end)
+
     def test_importing_api_and_runs_does_not_load_normalized_transcript(self):
         """Plain CLI commands, plugins and non-normalized runs must not pay the normalized_transcript import cost."""
         import subprocess

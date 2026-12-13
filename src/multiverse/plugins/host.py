@@ -1,13 +1,16 @@
 """The plugin host: where plugins' event handlers and services run, outside every other mv2 process.
 
-    python -m multiverse.plugins.host ROOT                the supervisor (one per top-level universe tree)
-    python -m multiverse.plugins.host --worker ROOT NAME  one plugin's worker
+    python -m multiverse.plugins.host ROOT                      the supervisor (one per top-level universe tree)
+    python -m multiverse.plugins.host --worker ROOT NAME        one plugin's worker
+    python -m multiverse.plugins.host --normalized-sync ROOT    the tree's normalized-transcript sync worker
 
 The supervisor loads no plugin code. It runs while some plugin that is on
 somewhere in the tree extends `events` or `service`, keeps one worker process
 per such plugin, and restarts a worker that exits at most 3 times in 5 minutes,
-then leaves it stopped with the reason. It prunes the tree's journals hourly
-and exits once no plugin needs it.
+then leaves it stopped with the reason. It also runs a separate normalized-sync
+lane (`runtime/normalized_sync.py`) with one low-priority worker process for the
+tree that exits when idle and never holds up turn events, `caught_up`, or stops.
+It prunes the tree's journals hourly and exits once no plugin needs it.
 
 A worker loads its plugin once, starts its services in threads, and tails the
 journal of every universe in the tree where the plugin is on, calling the
@@ -504,6 +507,10 @@ def supervise(root, *, exit_when_idle=True, stopping=None):
     projection = threading.Thread(target=_project_agent_events, args=(root, projection_stopping, started),
                                   name="turn event projection", daemon=True)
     projection.start()
+    from ..runtime import normalized_sync
+    norm_sync = threading.Thread(target=normalized_sync.run_loop, args=(root, projection_stopping, _log),
+                                 name="normalized transcript sync", daemon=True)
+    norm_sync.start()
     try:
         while not stopping.is_set():
             if _restart_requested(root, started):
@@ -515,6 +522,7 @@ def supervise(root, *, exit_when_idle=True, stopping=None):
                 projection_stopping.set()
                 projection_wake.wake(root)
                 projection.join()
+                norm_sync.join()
                 if _drain_workers(list(workers.values()), stopping):
                     workers.clear()
                     restart = True
@@ -562,6 +570,7 @@ def supervise(root, *, exit_when_idle=True, stopping=None):
         projection_wake.wake(root)
         _stop_workers(list(workers.values()))
         projection.join()
+        norm_sync.join()
         beating.set()
         beat.join(5)  # no status write left half way when the new code takes over the process
         if not restart:
@@ -1573,10 +1582,14 @@ def main(argv=None):
     parser.add_argument("--worker", action="store_true", help="run one plugin's worker")
     parser.add_argument("--turn-projection", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--indexed-turn-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--normalized-sync", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--supervisor", type=int, help=argparse.SUPPRESS)
     parser.add_argument("root")
     parser.add_argument("name", nargs="?")
     args = parser.parse_args(argv)
+    if args.normalized_sync:
+        from ..runtime import normalized_sync
+        return normalized_sync.run_worker(args.root)
     if args.indexed_turn_worker:
         return _indexed_turn_worker(args.root)
     if args.turn_projection:

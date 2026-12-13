@@ -589,6 +589,12 @@ So the host is a general **supervisor** for plugins' long-running work:
   stopped with the reason in `mv2 plugins` and the dashboard header.
 - **Events.** The supervisor tails the journals (see above) and hands each
   worker the events its plugin subscribed to, keeping each plugin's cursor.
+- **Normalized transcripts.** A separate supervisor thread (`runtime/normalized_sync.py`)
+  keeps agents' stored normalized transcripts caught up in bounded round-robin
+  slices using one low-priority worker process (`--normalized-sync`) for the
+  whole tree that exits as soon as nothing is left to do. It scans stamps on
+  its own cadence, never shares the event projection wake pipe, never holds up
+  turn events, `caught_up` or a stop, and backs off on failures.
 - Disabling one plugin stops only its worker. Turning it off and on again gives
   a worker that was left stopped a fresh start. Turning a plugin on or off in
   one more universe, while it stays on elsewhere, restarts its services with

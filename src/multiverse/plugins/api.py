@@ -1212,12 +1212,15 @@ class TranscriptChanged(Error):
 
 
 class TranscriptUnavailable(Error):
-    """The transcript can't be read now (1.13). `retry`: True when the agent's identity was busy or changing, so
-    trying again soon may work; False when it stays unavailable until something is fixed (the message says what)."""
+    """The transcript can't be read now (1.13). `retry`: True when trying again soon may work, unless `in_turn`
+    is true; False when it stays unavailable until something is fixed (the message says what). `in_turn` (1.27):
+    True when a normalized read with no explicit end (`before` or `tip`) was refused because the agent is in a
+    turn — wait for `turn.ended` rather than polling tightly."""
 
-    def __init__(self, message, *, retry=False):
+    def __init__(self, message, *, retry=False, in_turn=False):
         super().__init__(message)
         self.retry = retry
+        self.in_turn = bool(in_turn)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1589,7 +1592,8 @@ class Harness:
                 environment = _absolute_storage(adapter, _launch_environment(adapter), os.getcwd())
                 return normalization.options(adapter, environment=environment)
             except transcripts.Unavailable as error:
-                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False))) from None
+                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False)),
+                                            in_turn=bool(getattr(error, "in_turn", False))) from None
         with _acting(self._universe._plugin._loaded, "observe", self._universe,
                      f"reading {self.name}'s normalization options"):
             return _from_core(NormalizationOptions, _call(read))
@@ -1635,7 +1639,8 @@ class Harness:
                     settings=settings, environment=environment, provenance=core_provenance,
                     native_id=native_id)
             except transcripts.Unavailable as error:
-                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False))) from None
+                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False)),
+                                            in_turn=bool(getattr(error, "in_turn", False))) from None
         with _acting(self._universe._plugin._loaded, "observe", self._universe,
                      f"writing normalized transcript for {self.name}"):
             return _from_core(NormalizedSession, _call(build))
@@ -2454,7 +2459,8 @@ class Agent:
                 raise TranscriptChanged(str(error), reason=error.reason, resume=error.resume,
                                         generation=getattr(error, "generation", None)) from None
             except transcripts.Unavailable as error:
-                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False))) from None
+                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False)),
+                                            in_turn=bool(getattr(error, "in_turn", False))) from None
         with _acting(self._plugin._loaded, "observe", self.universe, what):
             return _call(read)
 
@@ -2519,7 +2525,9 @@ class Agent:
         """A bounded, whole-turn page of this agent's conversation in normalized form (1.27; observe, needs
         transcripts.read). Uses the cursors, tips and generations of transcript_turns and `max_bytes` of
         transcript_rows (a page always holds at least one turn, so a large turn can exceed `max_bytes`).
-        `include_media=False` omits media bytes."""
+        `include_media=False` omits media bytes. A read of the current conversation with no explicit end
+        (`before` and `tip` both omitted) is refused with TranscriptUnavailable(retry=True, in_turn=True)
+        while the agent is in a turn."""
         from ..runtime import normalization
         return _from_core(NormalizedTranscriptPage, self._transcript(
             normalization.read_normalized, "reading normalized transcript", after=after, before=before,
