@@ -6,7 +6,7 @@ import contextlib
 import io
 import json
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from multiverse import harnesses
@@ -17,6 +17,7 @@ from multiverse.universe.mailbox import append_message, delivery_problem, inbox,
 from multiverse.store import lock, read, write, now
 from multiverse.tools import send, deliver
 from multiverse.tools import inbox as inbox_tool
+from multiverse.universe import agents, focus
 from test_multiverse import BaseTest
 
 
@@ -64,6 +65,52 @@ class DeliveryFixture(BaseTest):
 
 
 class InboxDeliveryTest(DeliveryFixture):
+    def test_adapter_redirects_a_follow_up_without_changing_held_or_saved_intent(self):
+        """A redirected follow-up must persist the steer before I/O and leave focused messages in the inbox."""
+        adapter = harnesses.load(self.root, 'claude')
+        selected = Mock(return_value='exact-turn')
+        agent_name = read(self.directory / 'properties.json')['name']
+        agents.update_runtime(self.directory, self.launch, status='working')
+        sender = str(uuid4())
+        write(self.root / 'state' / 'agents' / sender / 'properties.json', {'id': sender, 'name': 'sender'})
+        original = adapter.send
+
+        def observe_attempt(session, message, executor):
+            record, = [item for item in inbox(self.directory, all_messages=True)['messages']
+                       if item['text'] == message.text]
+            self.assertEqual(record['delivery'], 'follow-up')
+            attempt = record['tracking']['attempts'][-1]
+            self.assertEqual((attempt['mode'], message.delivery, message.expected_turn_id),
+                             ('steer', 'steer', 'exact-turn'))
+            return original(session, message, executor)
+
+        with patch.object(adapter, 'follow_up_steer', selected, create=True), \
+                patch.object(adapter, 'send', side_effect=observe_attempt):
+            focus.start(self.directory)
+            held = self.send('hold me', delivery='follow-up', sender={'name': 'sender', 'agent_id': sender})
+            self.assertEqual((held['state'], held['delivery'], held['intended']), ('held', 'inbox-only', 'follow-up'))
+            selected.assert_not_called()
+            focus.end(self.directory)
+            lines = []
+            result = self.send('steer me', delivery='follow-up', _present=lines.append)
+            self.assertEqual(result['delivery'], 'follow-up')
+            self.assertEqual(result['native_delivery']['mode'], 'steer')
+            self.assertEqual(lines, [f'Sent to {agent_name}; it reads this at its next pause.'])
+            native.deliver(self.root, self.agent, result['id'], retry=True)
+            selected.assert_called_once()
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(message_record(self.directory, held['id'])[0]['delivery'], 'inbox-only')
+            agents.update_runtime(self.directory, self.launch, startup_delivery='waiting')
+            pending = self.send('defer me', delivery='follow-up')
+            self.assertEqual(pending['state'], 'pending')
+            selected.assert_called_once()
+
+        agents.update_runtime(self.directory, self.launch, startup_delivery='ready')
+        with patch.object(adapter, 'follow_up_steer', return_value=None, create=True):
+            result = self.send('queue me', delivery='follow-up')
+        self.assertNotIn('mode', result['native_delivery'])
+        self.assertEqual(self.calls[-1][2], 'follow-up')
+
     def test_concurrent_senders_have_unique_ids_and_preserve_individual_modes(self):
         """24 concurrent senders get unique ids and keep their own modes, and 16 concurrent deliver --retry calls
         submit once; fragile because correctness rests on file locks, and races show only as rare silent

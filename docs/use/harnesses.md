@@ -416,7 +416,10 @@ Silicon23 allows `gpt-6.3-astra` (Astra), `gpt-6.2-sol` (Sol), `gpt-6.1-terra` (
 and `gpt-6-luna` (Luna). Run `mv2 refresh --apply` to merge template changes
 into an existing universe.
 
-Codex can renew Astra’s 24-hour Persistent deadline while the turn is still running. Follow-ups wait for the turn to end.
+Codex can renew Astra’s 24-hour Persistent deadline while the turn is still running.
+On a checked Codex bridge, mv2 sends a follow-up as a steer when it can verify that
+the working turn uses Astra with Persistent effort. Otherwise it keeps the usual
+follow-up behavior.
 
 Changing a default or a display name leaves the agent's recorded model in place.
 If a Silicon23 refresh removes the saved model from the allowed subset, resume

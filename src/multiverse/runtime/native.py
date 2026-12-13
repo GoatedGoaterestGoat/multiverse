@@ -1253,9 +1253,23 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
             update_message(directory, message_id, submission_state='launch-only', final_reason='launch-only',
                            attempts=[*previous, receipt])
             return receipt
+        expected_turn = None
+        if (selected_mode == 'follow-up' and session.status == 'working'
+                and adapter_hook(adapter, 'follow_up_steer') is not None):
+            try:
+                target_turn = effects.call(adapter, 'follow_up_steer', session, executor)
+                if isinstance(target_turn, str) and target_turn:
+                    expected_turn = target_turn
+                    selected_mode = 'steer'
+            except Denied:
+                raise
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pass  # Unavailable evidence leaves the requested follow-up path in place.
         attempt = {'state': 'unknown', 'reason': 'Submission in progress', 'message_id': message_id,
                    'native_session_id': session.native_id, 'mode': selected_mode, 'agent_id': session.agent_id,
                    'launch_id': session.launch_id, 'at': now()}
+        if expected_turn is not None:
+            attempt['expected_turn_id'] = expected_turn
         native_message_id = (str(uuid4()) if inspect.getattr_static(adapter, 'delivery_attempt_ids', False) is True
                              else message['id'])
         if native_message_id != message['id']:
@@ -1279,7 +1293,8 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
             restart = message_id if not retry and (new_message or tracking.get('restart_on_delivery') is True) else None
             result = submit_input(directory, adapter, session,
                                   Message(native_message_id, message['text'], message.get('from', {}),
-                                          delivery=selected_mode, framed=framed, sent_at=message.get('at')),
+                                          delivery=selected_mode, framed=framed, sent_at=message.get('at'),
+                                          expected_turn_id=expected_turn),
                                   executor, restart_id=restart)
         except Denied:
             raise

@@ -210,7 +210,7 @@ def _delivery_line(name, receipt, *, delivery='steer', wake=False, check=False, 
         return f'{name} has your message queued for its next turn.'
     if 'idle queue' in reason:
         return f'{name} started a turn with your message.'
-    if delivery == 'follow-up':
+    if receipt.get('mode', delivery) == 'follow-up':
         return f'{name} has your message for its next turn.'
     return f'Sent to {name}; it reads this at its next pause.'
 

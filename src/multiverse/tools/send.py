@@ -158,7 +158,8 @@ def run(root=None, *, agent, text=None, file=None, stdin=False, sender=None, del
                 if result['state'] in ('held', 'pending'):
                     prefix = 'Your message was scheduled as a follow-up instead'
                 elif receipt.get('state') in ('ok', 'native_queued') and receipt.get('ok') is not False:
-                    prefix = 'Your message was delivered as a follow-up instead'
+                    mode = 'steer' if receipt.get('mode') == 'steer' else 'follow-up'
+                    prefix = f'Your message was delivered as a {mode} instead'
                 else:
                     prefix = 'Tried a follow-up'
                 line = f"{prefix} because {name}'s reported status is blocked on you. " + line

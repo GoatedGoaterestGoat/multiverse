@@ -714,6 +714,20 @@ class CodexAdapter(ConfiguredAdapter):
         return executor.rpc(RpcSpec(session.endpoint.address,
             partial(continue_queued, session, dict(accepted_receipts)), max_requests=CONTINUATION_MAX_REQUESTS), timeout=5)
 
+    def follow_up_steer(self, session: SessionHandle, executor: Executor) -> str | None:
+        from .plugins import version_text
+        from .protocol import FOLLOW_UP_STEER_VERSION, follow_up_steer_turn
+        versions = session.native_versions or {}
+        checked = version_text(FOLLOW_UP_STEER_VERSION)
+        if (session.state != 'running' or session.status != 'working' or not session.native_id
+                or not self._uses_bridge(session) or not session.endpoint or session.endpoint.transport != 'unix-websocket'
+                or (session.native_relay or {}).get('state') != 'ready' or not session.home
+                or not isinstance(versions, Mapping) or versions.get('cli') != checked or versions.get('daemon') != checked):
+            return None
+        result = executor.rpc(RpcSpec(session.endpoint.address, partial(follow_up_steer_turn, session),
+                                      max_requests=3), timeout=2)
+        return result.value if result.state == 'ok' else None
+
     def send(self, session: SessionHandle, message: Message, executor: Executor) -> NativeResult:
         if session.native_relay and session.native_relay.get('state') == 'lost':
             return NativeResult('unavailable', session.native_relay['reason'])

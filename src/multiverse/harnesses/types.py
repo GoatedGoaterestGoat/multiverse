@@ -29,7 +29,7 @@ EFFECTS: Mapping[str, Effect] = {
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
         'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
         'run_options', 'display_pane', 'slash_commands', 'slash_result',
-        'waiting_prompts', 'prompt_outcome', 'queued_prompts',
+        'waiting_prompts', 'prompt_outcome', 'queued_prompts', 'follow_up_steer',
     ), 'observe'),
     'ask': 'spend',
     'run_plan': 'spend',
@@ -438,6 +438,12 @@ class Message:
     delivery: DeliveryMode = 'steer'
     framed: str = ''
     sent_at: str | None = None  # Original aware ISO send time; never the retry or receipt time.
+    expected_turn_id: str | None = None  # A redirected follow-up can steer only this proved native turn.
+
+
+class FollowUpSteering(Protocol):
+    """Optional read-only selection for a fresh follow-up about to be submitted."""
+    def follow_up_steer(self, session: SessionHandle, executor: 'Executor') -> str | None: ...
 
 
 class Executor(Protocol):

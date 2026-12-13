@@ -11,6 +11,7 @@ RESTORATION_PAGES = 32
 # initialize, two initial reads, three inventories and the final read, plus pages.
 RECOVERY_MAX_REQUESTS = RESTORATION_PAGES + 7
 CONTINUATION_MAX_REQUESTS = 4
+FOLLOW_UP_STEER_VERSION = (0, 177, 4)
 
 
 def object_field(value, name):
@@ -40,13 +41,17 @@ def result(response):
     return value
 
 
-def _thread(session, *, allow_unloaded=False, read_only=False):
+def _thread(session, *, allow_unloaded=False, read_only=False, expected_version=None):
     initialized = result((yield RpcRequest('initialize', {
         'clientInfo': {'name': 'multiverse', 'title': 'Multiverse native delivery', 'version': '1'},
         'capabilities': {'experimentalApi': True},
     }, on_success=(RpcNotification('initialized', {}),))))
     if isinstance(initialized, NativeResult):
         return initialized
+    if expected_version is not None:
+        from .plugins import server_version
+        if server_version(initialized.get('userAgent')) != expected_version:
+            return NativeResult('unavailable', 'Automatic steering requires a checked Codex daemon version')
     return (yield from _read_thread(session, allow_unloaded=allow_unloaded, read_only=read_only))
 
 
@@ -224,14 +229,46 @@ def continue_queued(session, accepted):
     return NativeResult('ok', 'Started the native FIFO queue after a new message', {'continued': True, 'turn_id': started})
 
 
+def _active_turn(session):
+    turns = result((yield RpcRequest('thread/turns/list', {
+        'threadId': session.native_id, 'limit': 1, 'sortDirection': 'desc', 'itemsView': 'notLoaded'})))
+    if isinstance(turns, NativeResult):
+        return turns
+    data = records(turns)
+    if len(data) != 1 or data[0].get('status') != 'inProgress' or not isinstance(data[0].get('id'), str) or not data[0]['id']:
+        return NativeResult('error', 'Active turn changed before steering; retry explicitly against current state')
+    return data[0]['id']
+
+
+def _working_persistent_turn(session, thread):
+    from .status import status
+    from .observation import persistent_turn
+    return persistent_turn(session, thread.get('path')) if status(thread['status']) == 'working' else None
+
+
+def follow_up_steer_turn(session):
+    """Confirm that the observed Persistent turn is still the working native turn."""
+    thread = yield from _thread(session, expected_version=FOLLOW_UP_STEER_VERSION)
+    if isinstance(thread, NativeResult):
+        return thread
+    observed = _working_persistent_turn(session, thread)
+    if observed is None:
+        return NativeResult('unavailable')
+    turn = yield from _active_turn(session)
+    return NativeResult('ok', value=turn) if turn == observed else NativeResult('unavailable')
+
+
 def send_message(session, message, mode):
-    thread = yield from _thread(session)
+    pinned = message.expected_turn_id
+    thread = yield from _thread(session, expected_version=FOLLOW_UP_STEER_VERSION if pinned is not None else None)
     if isinstance(thread, NativeResult):
         return thread
     if not message.id:
         return NativeResult('error', 'A durable message ID is required for native input')
     params = {'threadId': session.native_id, 'clientUserMessageId': message.id,
               'input': [{'type': 'text', 'text': message.framed or message.text, 'text_elements': []}]}
+    if pinned is not None and (mode != 'steer' or _working_persistent_turn(session, thread) != pinned):
+        return NativeResult('error', 'Active turn changed before steering; retry explicitly against current state')
     if mode == 'follow-up' or thread['status']['type'] == 'idle':
         accepted = result((yield RpcRequest('thread/queue/add', params)))
         if isinstance(accepted, NativeResult):
@@ -244,14 +281,9 @@ def send_message(session, message, mode):
         if thread['status']['type'] == 'idle':
             return (yield from _start_idle_submission(session, item, receipt))
         return receipt
-    turns = result((yield RpcRequest('thread/turns/list', {
-        'threadId': session.native_id, 'limit': 1, 'sortDirection': 'desc', 'itemsView': 'notLoaded'})))
-    if isinstance(turns, NativeResult):
-        return turns
-    data = records(turns)
-    if len(data) != 1 or data[0].get('status') != 'inProgress' or not isinstance(data[0].get('id'), str) or not data[0]['id']:
-        return NativeResult('error', 'Active turn changed before steering; retry explicitly against current state')
-    turn_id = data[0]['id']
+    turn_id = pinned if pinned is not None else (yield from _active_turn(session))
+    if isinstance(turn_id, NativeResult):
+        return turn_id
     accepted = result((yield RpcRequest('turn/steer', {**params, 'expectedTurnId': turn_id})))
     if isinstance(accepted, NativeResult):
         return accepted

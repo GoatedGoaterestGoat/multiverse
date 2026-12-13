@@ -62,15 +62,19 @@ def open_regular(path):
     return open_rollout(path)
 
 
+def rollout_pattern(native_id):
+    uuid = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    return re.compile(r'rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-' + re.escape(native_id)
+                      + r'(?:_' + uuid + r')?\.jsonl(?:\.zst)?')
+
+
 def copies(home, native_id, reader=None):
     """Find all exact-thread copies, including archives; uncertainty never means absence."""
     try:
         native_id = normalize_session_id(native_id)
     except (TypeError, ValueError):
         raise Unreadable("No valid Codex session ID recorded") from None
-    uuid = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
-    name = re.compile(r'rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-' + re.escape(native_id)
-                      + r'(?:_' + uuid + r')?\.jsonl(?:\.zst)?')
+    name = rollout_pattern(native_id)
     roots = [Path(home) / part for part in ('sessions', 'archived_sessions')]
     pending, found, scanned = list(roots), set(), 0
     header_pending = False
