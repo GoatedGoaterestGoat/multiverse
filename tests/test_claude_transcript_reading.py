@@ -1046,9 +1046,9 @@ class ClaudeTranscriptReadingTest(BaseTest):
              idle, 'k2', ['start', 'b4', 's4', 'k1', 'k2']),
             ('the newest read has the kept rows right after the summary too',
              idle, None, ['start', 'b4', 's4', 'k1', 'k2', 'i4', 'rewound']),
-            ('kept by two compactions in a row: the later one is the live one',
+            ('kept by two compactions in a row: both are on the history, and the rows follow the later one',
              [*start, keeps('b4', 'k2', ['k1', 'k2']), note('s4', 'b4'), keeps('b5', 'k2', ['k1', 'k2']), note('s5', 'b5')],
-             'k2', ['start', 'b5', 's5', 'k1', 'k2']),
+             'k2', ['start', 'b4', 's4', 'b5', 's5', 'k1', 'k2']),
             # A response's other block and a parallel result join after the walk; they must follow the summary too.
             ('kept blocks and parallel results the walk adds later come after the summary too',
              [user('start', None, 'Read it', origin={'kind': 'human'}, promptId='p1'), call('a1', 'start', ['c1'], 'm1'),
@@ -1072,6 +1072,80 @@ class ClaudeTranscriptReadingTest(BaseTest):
                 index, analysis = self.read(tip=tip)
                 self.assertEqual([index.entries[i].ref for i in analysis.history.rows], refs)
                 self.assertEqual((analysis.history.tip, analysis.history.gap), (tip or refs[-1], None))
+        # "Summarize up to here" and "Summarize from here" in the rewind list (2.1.346, live): the first keeps the rows
+        # from a prompt on, behind its summary; the second those before it, in front of the summary (its boundary is their
+        # anchor). A rewind to a kept prompt hangs the next row on the kept row before it, whose old parents lead past the
+        # boundary, and drops the kept rows after that.
+        person = lambda uuid, parent: user(uuid, parent, uuid, origin={'kind': 'human'}, promptId=uuid)
+        talk = [person('p1', None), call('a1', 'p1', [], 'm1'), person('p2', 'a1'), call('a2', 'p2', [], 'm2'),
+                person('p3', 'a2'), call('a3', 'p3', [], 'm3')]
+        upto = [*talk, keeps('b4', 'a1', ['p2', 'a2', 'p3', 'a3']), note('s4', 'b4')]
+        first = keeps('b4', 'a2', ['p1', 'a1', 'p2', 'a2'])
+        first['compactMetadata']['preservedMessages']['anchorUuid'] = 'b4'
+        since = [*talk, first, note('s4', 'b4')]
+        since5 = lambda link, kept: [  # Claude names the earlier boundary as well
+            {**keeps('b5', link, kept), 'compactMetadata': {'preservedMessages': {'anchorUuid': 'b5', 'uuids': kept}}},
+            note('s5', 'b5')]
+        rewinds = [  # (case, rows, the history's refs)
+            ('a rewind to a later kept prompt: the summary, the kept rows before it and the new prompt',
+             [*upto, person('new', 'a2')], ['p1', 'a1', 'b4', 's4', 'p2', 'a2', 'new']),
+            ('a prompt after the last kept row keeps them all',
+             [*upto, person('new', 'a3')], ['p1', 'a1', 'b4', 's4', 'p2', 'a2', 'p3', 'a3', 'new']),
+            ('a rewind past a later compaction that kept none of them',
+             [*upto, person('p4', 's4'), keeps('b5', 'p4', ['p4']), note('s5', 'b5'), person('new', 'a2')],
+             ['p1', 'a1', 'b4', 's4', 'p2', 'a2', 'new']),
+            ('kept rows whose anchor is the boundary come before the summary',
+             [*since, person('new', 's4')], ['b4', 'p1', 'a1', 'p2', 'a2', 's4', 'new']),
+            ('a rewind to one of those: the summary after them is gone too',
+             [*since, person('new', 'a1')], ['b4', 'p1', 'a1', 'new']),
+            ('summarized up to here twice: the later boundary links to a row the first one kept',
+             [*upto, keeps('b5', 'a2', ['p3', 'a3']), note('s5', 'b5'), person('new', 'a3')],
+             ['p1', 'a1', 'b4', 's4', 'p2', 'a2', 'b5', 's5', 'p3', 'a3', 'new']),
+            ('rows a rewind dropped stay out, though an earlier compaction kept them too',
+             [*upto, keeps('b5', 'a3', ['a2', 'p3', 'a3']), note('s5', 'b5'), person('new', 'a2')],
+             ['p1', 'a1', 'b4', 's4', 'p2', 'b5', 's5', 'a2', 'new']),
+            ('a rewind to right behind a summary that "from here" kept, with the rows that summary\'s compaction kept',
+             [*upto, *since5('a2', ['b4', 's4', 'p2', 'a2']), person('new', 's4')], ['p1', 'a1', 'b5', 'b4', 's4', 'new']),
+            ('"from here" after another compaction keeps that one\'s summary in front',
+             [*upto, *since5('a2', ['b4', 's4', 'p2', 'a2']), person('new', 's5')],
+             ['p1', 'a1', 'b5', 'b4', 's4', 'p2', 'a2', 's5', 'new']),
+            ('"from here" at the first prompt that "up to here" kept: the rows it summarized are off the history',
+             [*upto, *since5('s4', ['b4', 's4']), person('new', 's5')], ['p1', 'a1', 'b5', 'b4', 's4', 's5', 'new']),
+            ('the same at the first prompt that another "from here" kept',
+             [*since, *since5('b4', ['b4']), person('new', 's5')], ['b5', 'b4', 's5', 'new']),
+            ('a rewind to the first kept prompt, then "from here": the rows it names were left, and not the kept ones',
+             [*upto, person('n1', 's4'), call('x1', 'n1', [], 'm4'), person('n2', 'x1'),
+              *since5('x1', ['b4', 's4', 'n1', 'x1']), person('new', 's5')],
+             ['p1', 'a1', 'b5', 'b4', 's4', 'n1', 'x1', 's5', 'new']),
+            ('a compaction right behind a summary that its kept rows come before: they were all left',
+             [*since, keeps('b5', 's4', []), note('s5', 'b5'), person('new', 's5')],
+             ['b4', 'p1', 'a1', 'p2', 'a2', 's4', 'b5', 's5', 'new']),
+            ('up to the same prompt twice, with a rewind between: the row it dropped stays out',
+             [*upto, person('n1', 'a2'), call('x1', 'n1', [], 'm4'), keeps('b5', 's4', ['p2', 'a2', 'n1', 'x1']),
+              note('s5', 'b5'), person('new', 'x1')],
+             ['p1', 'a1', 'b4', 's4', 'b5', 's5', 'p2', 'a2', 'n1', 'x1', 'new'])]
+        for case, rows, refs in rewinds:
+            with self.subTest(case):
+                self.write(rows)
+                index, analysis = self.read()
+                self.assertEqual([index.entries[i].ref for i in analysis.history.rows], refs)
+                self.assertEqual((analysis.history.tip, analysis.history.gap), ('new', None))
+        # With the oldest rows lost, a compaction whose summary the rewind dropped can't start the history for them.
+        lost = [person('p1', 'lost'), *since[1:], person('new', 'a1')]
+        for case, rows, refs, gap, named in [
+            ('its boundary is no start: the gap is named', lost, ['b4', 'p1', 'a1', 'new'], 'lost', None),
+            ('nor does it put its rows before a later one that is',
+             [*lost, call('x1', 'new', [], 'm4'), keeps('b5', 'x1', []), note('s5', 'b5'), person('last', 's5')],
+             ['b5', 's5', 'last'], None, 's5')]:
+            with self.subTest(case):
+                self.write(rows)
+                index, analysis = self.read()
+                self.assertEqual([index.entries[i].ref for i in analysis.history.rows], refs)
+                self.assertEqual((analysis.history.gap, analysis.history.summary), (gap, named))
+        with self.subTest('right after a rewind to a kept prompt, the tip is the kept row before it'):
+            self.write(upto)
+            index, analysis = self.read(tip='a2')
+            self.assertEqual([index.entries[i].ref for i in analysis.history.rows], ['p1', 'a1', 'b4', 's4', 'p2', 'a2'])
         with self.subTest('a compaction that puts rows before ones already read raises the history version'):
             # Its boundary and summary come before the rows it kept: a reader taking the history as grown at its end
             # would skip them.

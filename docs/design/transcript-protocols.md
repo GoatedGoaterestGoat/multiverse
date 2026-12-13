@@ -232,13 +232,31 @@ own call). A row off the history is **abandoned**.
   is read through the latest compaction that kept it: everything before it,
   the boundary, the summary and the kept rows. Rows stored after that summary
   are left out, since the live session no longer holds them.
+  A rewind to a kept prompt hangs the next row on the kept row before it, or
+  leaves that row as the tip. The history then holds the kept rows up to there,
+  after the summary as before, and not the later ones. A later compaction whose
+  boundary links to a kept row is read the same way, so both compactions are on
+  the history, and rows both kept follow the later summary. After a rewind to
+  the *first* kept prompt, the next row hangs on the summary: the running
+  session drops the kept rows, but a resume brings them back, and the history
+  follows the resume. A later compaction can show which of them were really
+  left: "Summarize from here" names the earlier boundary and the kept rows still
+  there, and a boundary that links to the earlier summary had none left before
+  it. The others were rewound or summarized, and are off the history. Where no
+  later compaction shows it, they stay. The rewind list's
+  "Summarize from here" keeps the rows *before* a prompt: its boundary is their
+  anchor (`anchorUuid`), so they come between the boundary and the summary, and
+  a rewind to one of them drops the summary too. The rows it summarized, from
+  that prompt on, are off the history, since the boundary's link passes them
+  by: only its summary holds them, and the read's `summary` doesn't name it.
 - A **gap** is a parent the history needs that Claude never stored (its writes
   failed for a while), or a link back into rows the history already holds, as
   when an automatic compaction's boundary links to a row Claude stored after
   its summary. It is reported on the read. When a Claude compaction lies
   between the tip and the gap, the history starts at Claude's summary instead,
-  with the boundary's `preservedMessages` rows right after it in their order,
-  as Claude itself resumes the session, and no gap is reported. A compaction
+  with the boundary's `preservedMessages` rows right after it in their order
+  (right before it after "Summarize from here"), as Claude itself resumes the
+  session, and no gap is reported. A compaction
   here is a boundary with Claude's summary under it: directly, for a manual
   `/compact`, or under the attachment rows (the turn's instructions, session
   context and date) that a compaction run as a turn starts stores between

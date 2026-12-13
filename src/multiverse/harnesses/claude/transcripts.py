@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 8
+ROW_DERIVATION = 9
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1005,6 +1005,7 @@ class Entry:
     session: str | None = None      # the row's sessionId, when it is a string
     has_session: bool = False       # whether the row has a sessionId at all (null included)
     mark: str = ''                  # which marker head starts with, all labelling reads (_mark): kept without the text
+    kept_first: bool = False        # a boundary whose preserved rows come before Claude's summary, not after it
 
 
 # The saved row index's sections: every field but head, which it keeps no text of (ROW_STORE).
@@ -1051,7 +1052,8 @@ def _fields(offset, line, digest, chain, row):
     content = message.get('content', row.get('content'))
     blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
     usage = message.get('usage') if row.get('type') == 'assistant' and isinstance(message.get('usage'), dict) else None
-    preserved = _map(_map(row.get('compactMetadata')).get('preservedMessages')).get('uuids')
+    keeps = _map(_map(row.get('compactMetadata')).get('preservedMessages'))
+    preserved = keeps.get('uuids')
     string = lambda value: value if isinstance(value, str) and value else None
     head = _head(row, content, attachment)
     return Entry(
@@ -1071,7 +1073,8 @@ def _fields(offset, line, digest, chain, row):
         string(message.get('model')) if row.get('type') == 'assistant' else None,
         # Claude reads a turn's effort as perTurnEffort when the row has the key (null: none), else effort.
         string(row['perTurnEffort'] if 'perTurnEffort' in row else row.get('effort')) if row.get('type') == 'assistant' else None,
-        string(row.get('sessionId')), 'sessionId' in row, _mark(head))
+        string(row.get('sessionId')), 'sessionId' in row, _mark(head),
+        string(row.get('uuid')) is not None and keeps.get('anchorUuid') == row['uuid'])
 
 
 def _head(row, content, attachment):
@@ -1267,14 +1270,6 @@ def _summaries(by_ref, order):
     return found
 
 
-def _keeping(by_ref, order, summaries, tip):
-    """The latest of Claude's own compactions stored after `tip` that kept it, or None: the live session then holds
-    `tip` after that compaction's summary, so its history is read from the summary."""
-    found = [item for ref, item in by_ref.items() if item.kind == 'system/compact_boundary' and ref in summaries
-             and tip in item.preserved]
-    return max(found, key=lambda item: order[item.ref]) if found else None
-
-
 def walk(entries, tip=None, labelled=None, check=None):
     """The history: from `tip` when stored, else the newest leaf of the parent graph (the last stored: a batch of
     rows, such as a compaction's install, can carry older timestamps than a row before it), back through parent links and across a boundary by its logical parent, plus every block of each response it
@@ -1299,53 +1294,80 @@ def walk(entries, tip=None, labelled=None, check=None):
     summaries = _summaries(by_ref, order)
     current = tip if tip in by_ref else max(leaves, key=order.get)
     start = current
-    # A tip a later compaction kept (its kept reply, right after an idle or automatic compaction): read from that
-    # compaction's summary, so the boundary and the summary are on the history and rows stored after it aren't.
-    keeping = _keeping(by_ref, order, summaries, tip) if tip in by_ref else None
-    if keeping is not None:
-        current = summaries[keeping.ref]
+    keepers = {}  # a row's ref: the boundaries of Claude's own compactions that kept it
+    for ref in summaries:
+        for row in by_ref[ref].preserved:
+            keepers.setdefault(row, []).append(by_ref[ref])
+    leading = {note: by_ref[ref] for ref, note in summaries.items() if not by_ref[ref].kept_first}  # before the kept rows
+    held, dropped = {}, set()  # boundary ref: the rows it kept that the live session still holds; those it doesn't
+
+    def hold(boundary, count):
+        """Note the first `count` rows that `boundary` kept as held and the later ones as dropped. One that was dropped
+        after a newer compaction stays so: an earlier one can have kept it too."""
+        held[boundary.ref] = tuple(row for row in boundary.preserved[:count] if row not in dropped)
+        dropped.update(boundary.preserved[count:])
+
+    def moved(ref, until=None):
+        """Where to read on from a row that the live session goes on from (`until`: the row after it), when a compaction
+        stored before that kept it: its old parents lead past the compaction. The session holds the kept rows up to
+        this one, and before them the compaction's summary, or its boundary alone where the kept rows come first."""
+        found = [item for item in keepers.get(ref, ()) if until is None or order[item.ref] < order[until]]
+        if not found:
+            return None
+        keeping = max(found, key=lambda item: order[item.ref])
+        hold(keeping, keeping.preserved.index(ref) + 1)
+        return keeping.ref if keeping.kept_first else summaries[keeping.ref]
+
+    # A tip a later compaction kept (its kept reply, right after an idle or automatic compaction), or a rewind to a
+    # kept prompt: the next row hangs on the kept row before it.
+    current = (moved(tip) if tip in by_ref else None) or current
     walked, seen, claude, boundaries = [], set(), None, []
     while current in by_ref and current not in seen:
         seen.add(current)
-        walked.append(current)
         item = by_ref[current]
+        if current not in dropped:
+            walked.append(current)
         if item.kind == 'system/compact_boundary':
             boundaries.append(item)
-            if item.ref in summaries:
+            if summaries.get(item.ref) in seen:
                 claude = (len(walked), item)
-            current = item.logical
-        else:
-            current = item.parent
+                if item.ref not in held:
+                    hold(item, len(item.preserved))
+            # What this compaction found left of an earlier one's kept rows: only those it names, where it kept that
+            # one's boundary too, and none where it links to the summary they follow. The others were rewound or summarized.
+            for earlier in (by_ref[row] for row in held.get(item.ref, ()) if row in summaries):
+                dropped.update(set(earlier.preserved) - set(item.preserved))
+            if item.logical in leading:
+                hold(leading[item.logical], 0)
+        link = item.logical if item.kind == 'system/compact_boundary' else item.parent
+        current = link and moved(link, item.ref) or link
     gap = current or None  # never stored, or already walked: the walk can't go on either way
     position = {ref: float(index) for ref, index in order.items()}
     summary = None
     if gap and claude is not None:
         count, boundary = claude
         summary = summaries[boundary.ref]
-        seen = set(walked[:count]) | {ref for ref in boundary.preserved if ref in by_ref}
-        gap = None
-    else:
-        seen = set(walked)
+        walked, gap = walked[:count], None
+        boundaries = boundaries[:boundaries.index(boundary) + 1]
     # A compaction's kept rows are in the live session, wherever their old parents lead.
+    seen = set(walked)
     for boundary in boundaries:
-        if summaries.get(boundary.ref) in seen:
-            seen |= {ref for ref in boundary.preserved if ref in by_ref}
+        seen |= {ref for ref in held.get(boundary.ref, ()) if ref in by_ref}
     responses = {by_ref[ref].response for ref in seen} - {None}
     seen |= {ref for ref, item in by_ref.items() if item.response in responses
              and (summary is None or position[ref] > position[summary] or ref in seen)}
     calls = {call for ref in seen for call in by_ref[ref].calls}
     seen |= {ref for ref, item in by_ref.items() if item.kind == 'user' and set(item.answers) & calls}
-    # A compaction's kept rows come right after its summary, as Claude delivers them: once every row is in (a response's
-    # other blocks and parallel results join after the walk), and the newest compaction first, as the live session
-    # holds a row kept twice after the later summary.
+    # A compaction's kept rows come right after its summary, or before it, as Claude delivers them: once every row is in
+    # (a response's other blocks and parallel results join after the walk), and the newest compaction first, as the live
+    # session holds a row kept twice after the later summary.
     placed = set()
     for boundary in boundaries:
-        note = summaries.get(boundary.ref)
-        kept = [ref for ref in boundary.preserved if ref in seen and ref not in placed]
-        if note in seen and kept:
-            for index, ref in enumerate(kept, 1):
-                position[ref] = order[note] + index / (len(kept) + 1)
-            placed.update(kept)
+        kept = [ref for ref in boundary.preserved if ref in seen and ref not in placed] if held.get(boundary.ref) else ()
+        before = order[boundary.ref if boundary.kept_first else summaries.get(boundary.ref, boundary.ref)]
+        for index, ref in enumerate(kept, 1):
+            position[ref] = before + index / (len(kept) + 1)
+        placed.update(kept)
     for boundary in boundaries:  # the typed /compact row the boundary answers stays: the person typed it
         if boundary.ref not in seen:
             continue
