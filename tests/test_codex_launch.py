@@ -24,6 +24,7 @@ from multiverse.runtime.runner import RelayPublisher
 from multiverse.tools import inspect, rename
 from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.codex.launch import LaunchProtocol, launch_settings
+from multiverse.harnesses.codex.plugins import config_tree, overrides
 from multiverse.harnesses.types import LaunchCheck, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, SessionHandle
 from multiverse.store import read, write
 
@@ -73,6 +74,46 @@ class CodexLaunchTest(unittest.TestCase):
                 self.assertEqual(adapter.rename_session(session, 'new-name', executor).state, expected)
         executor.rpc.side_effect = TimeoutError('Rename timed out')
         self.assertEqual(adapter.rename_session(session, 'new-name', executor), NativeResult('error', 'Rename timed out'))
+
+    def test_restricted_cli_uses_native_flags_for_effective_feature_and_screen_settings(self):
+        """Rendering legacy overrides on newer Codex can refuse an otherwise valid launch."""
+        settings = {'args': ['--enable', 'config_tools', '-c', 'features.shell_snapshot=true',
+                             '-c', 'features.code_mode={{enabled=false}}', '-c', 'tui.alternate_screen="never"'],
+                    'resume_args': ['--disable', 'config_tools', '--no-alt-screen']}
+        adapter = CodexAdapter.configured('codex', settings)
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
+        prior_settings = {}
+        for version, native in (((0, 174, 0), False), ((0, 177, 4), True)):
+            with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
+                for mode in ('spawn', 'resume', 'wake'):
+                    with self.subTest(version=version, mode=mode):
+                        context = self.context
+                        if mode == 'wake':
+                            context = replace(context, resume_prompt='--enable literal task')
+                        command = (adapter.spawn(context) if mode == 'spawn' else adapter.resume(session, context))
+                        enabled = mode == 'spawn'
+                        expected = {'config_tools': enabled, 'shell_snapshot': True, 'code_mode': {'enabled': False}}
+                        self.assertEqual(command.rpc_proxy.settings['plugin_user_config']['features'], expected)
+                        fingerprint = command.rpc_proxy.settings['requested_settings']
+                        self.assertEqual(fingerprint, prior_settings.setdefault(mode, fingerprint))
+                        for candidate in (command, command.fallback):
+                            self.assertIsNotNone(candidate)
+                            end = candidate.argv.index('--')
+                            argv = candidate.argv[:end]
+                            self.assertEqual(config_tree(overrides(argv))['features'], expected)
+                            feature_flag = '--enable' if enabled else '--disable'
+                            if native:
+                                self.assertEqual(argv[argv.index('config_tools') - 1], feature_flag)
+                                self.assertIn('features.code_mode={"enabled"=false}', argv)
+                                self.assertFalse(any(arg.startswith('features=') for arg in argv))
+                                self.assertEqual(argv.count('--no-alt-screen'), 1)
+                                self.assertNotIn('tui.alternate_screen="never"', argv)
+                            else:
+                                self.assertNotIn('--enable', argv)
+                                self.assertNotIn('--disable', argv)
+                                self.assertIn('tui.alternate_screen="never"', argv)
+                            if mode == 'wake':
+                                self.assertEqual(candidate.argv[end:], ('--', self.native_id, '--enable literal task'))
 
     def test_update_check_is_off_on_every_launch_path_unless_set(self):
         """Every launch path passes check_for_update_on_startup=false exactly once unless the user set it; fragile

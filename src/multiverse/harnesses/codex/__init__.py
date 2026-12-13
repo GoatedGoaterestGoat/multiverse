@@ -234,7 +234,7 @@ class CodexAdapter(ConfiguredAdapter):
 
     def _base_command(self, context, flags):
         from .launch_flags import APPROVALS
-        from .plugins import toml_value
+        from .plugins import codex_version, toml_value
         model, effort = flags.apply_selection(context.model, context.effort)
         recipe = self.launch_arguments(context.mode).recipe
         options = [*flags.options]
@@ -253,12 +253,13 @@ class CodexAdapter(ConfiguredAdapter):
         # recipe exactly once, then add the already rendered user options.
         command = super()._launch_command(replace(context, model=model), recipe=recipe)
         argv = list(command.argv)
+        self._validate_tool_settings(flags.shell)
+        version = codex_version(argv[0], context.values['workspace'])
         position = argv.index('--') if '--' in argv else len(argv)
         if effort is not None:
             options.extend(('-c', 'model_reasoning_effort=' + json.dumps(effort)))
-        options += flags.config_argv(omit=('developer_instructions',))
+        options += flags.config_argv(version=version, omit=('developer_instructions',))
         argv[position:position] = options
-        self._validate_tool_settings(flags.shell)
         command = replace(command, argv=tuple(tui_arguments(argv)), attachment=AttachmentSpec(mouse=True))
         overrides = flags.effective_config()
         if effort is not None:
@@ -267,14 +268,13 @@ class CodexAdapter(ConfiguredAdapter):
             overrides['tui.alternate_screen'] = 'never'
         inputs = {'config': overrides, 'instructions': flags.explicit.get('developer_instructions'),
                   'unset': getattr(self, 'settings', {}).get('unset_env', ()), 'shell': flags.shell}
-        return command, inputs
+        return command, inputs, version
 
     def _launch_command(self, context):
         flags = self._flags(context)
-        command, inputs = self._base_command(context, flags)
-        from .plugins import prepare, codex_version, CHECKED_VERSION, version_text
+        command, inputs, version = self._base_command(context, flags)
+        from .plugins import prepare, CHECKED_VERSION, version_text
         from .refusal import SCREEN_VERSIONS
-        version = codex_version(command.argv[0], context.values['workspace'])
         if version is not None and version not in SCREEN_VERSIONS:  # their screen checks and /btw stay on
             relation = 'older' if version < CHECKED_VERSION else 'newer'
             note = (f'Codex {version_text(version)} is {relation} than the checked release {version_text(CHECKED_VERSION)}; '
