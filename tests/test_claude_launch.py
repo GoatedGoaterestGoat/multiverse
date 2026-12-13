@@ -763,7 +763,7 @@ class ClaudeLaunchTest(PluginTestCase):
             ("the definition's folder, strict", strict, {'native_settings': folder}, {}, [('an extra folder', 'settings.native_settings')]),
             ("the definition's rule", box, {'native_settings': rule}, {}, [('an allow rule', 'settings.native_settings')]),
             ('the same in the definition', box, {'native_settings': box}, {}, []),
-            ("a stricter definition", box, {'native_settings': {'sandbox': {'filesystem': {'denyRead': ['/more']}}, 'permissions': {'deny': ['Bash']}}}, {}, []),
+            ("a stricter definition", box, {'native_settings': {'sandbox': {'filesystem': {'denyRead': ['/more']}, 'credentials': {'files': [{'path': '/a', 'mode': 'deny'}]}}, 'permissions': {'deny': ['Bash']}}}, {}, []),
             *((f'{name}: {label}', box, {}, {path: text}, [(words, str(path))])
               for name, path in (('user', user), ('project', shared), ('local', local), ('managed', managed))
               for label, text, words in (('writes', writes, 'sandbox.filesystem.allowWrite'), ('rule', rule, 'an allow rule'), ('folder', folder, 'an extra folder'))),
@@ -778,8 +778,11 @@ class ClaudeLaunchTest(PluginTestCase):
                                  ('enableWeakerNetworkIsolation', {'enableWeakerNetworkIsolation': True}))),
             ('commands outside it, strict', strict, {'native_settings': {'sandbox': {'excludedCommands': ['git']}}}, {}, [('sandbox.excludedCommands', 'settings.native_settings')]),
             ('left off or empty', box, {'native_settings': {'sandbox': {'excludedCommands': [], 'network': {'allowAllUnixSockets': False, 'allowLocalBinding': False},
-                                                                          'allowNewRepositories': False}}}, {}, []),
-            ('new repositories', box, {'native_settings': {'sandbox': {'allowNewRepositories': True}}}, {}, [('sandbox.allowNewRepositories', 'settings.native_settings')]),
+                                                                          'allowNewRepositories': False, 'allowNestedUserNamespaces': False,
+                                                                          'filesystem': {'disabled': False}}}}, {}, []),
+            *((f'turned on: {key}', box, {'native_settings': {'sandbox': value}}, {}, [(f'sandbox.{key}', 'settings.native_settings')]) for key, value in (
+                ('allowNewRepositories', {'allowNewRepositories': True}), ('allowNestedUserNamespaces', {'allowNestedUserNamespaces': True}),
+                ('filesystem.disabled', {'filesystem': {'disabled': True}}))),
             *((f'a loose false: {key}', box, {'native_settings': {'sandbox': value}}, {}, [(f'sandbox.{key}', 'settings.native_settings')]) for key, value in (
                 ('failIfUnavailable', {'failIfUnavailable': False}), ('network.strictAllowlist', {'network': {'strictAllowlist': False}}), ('newKey', {'newKey': False}), ('other', {'other': []}))),
             ('managed: turned off', box, {}, {managed: {'sandbox': {'enabled': False}}}, None),
@@ -1476,11 +1479,27 @@ class ClaudeLaunchTest(PluginTestCase):
             'a permission key nobody knows': {'permissions': {'newKey': True}},
             'a denial taken back': {'sandbox': {'filesystem': {'denyWrite': ['!/state']}}},
             'a rule taken back': {'permissions': {'deny': ['Read(!//state/**)']}},
+            # A masked file can make the rest of its hidden folder readable.
+            'a credential masked': {'sandbox': {'credentials': {'files': [{'path': '/a', 'mode': 'deny'}, {'path': '/b', 'mode': 'mask'}]}}},
+            'credentials shown': {'sandbox': {'credentials': {'preset': 'none'}}},
+            # "!" may take a denial back here too, and an entry without a name denies nothing.
+            'a credential taken back': {'sandbox': {'credentials': {'files': [{'path': ' !/a', 'mode': 'deny'}]}}},
+            'a variable taken back': {'sandbox': {'credentials': {'envVars': [{'name': '!TOKEN', 'mode': 'deny'}]}}},
+            'a denial of nothing': {'sandbox': {'credentials': {'files': [{'mode': 'deny'}]}}},
+            'a switch on': {'sandbox': {'allowAppleEvents': True}}, 'a nested switch on': {'sandbox': {'filesystem': {'disabled': True}}},
         }
         tightening = {
             'more denied': {'sandbox': {'filesystem': {'denyWrite': ['/more'], 'denyRead': ['/key']}}},
             'no way out': {'sandbox': {'allowUnsandboxedCommands': False}}, 'the same': {'sandbox': sandbox},
             'deny and ask': {'permissions': {'deny': ['Bash'], 'ask': ['Edit']}},
+            'credentials denied': {'sandbox': {'credentials': {'files': [{'path': '/a', 'mode': 'deny'}], 'envVars': [{'name': 'TOKEN', 'mode': 'deny'}],
+                                                               'preset': 'standard'}}},
+            'only managed sites and reads': {'sandbox': {'network': {'allowManagedDomainsOnly': True}, 'filesystem': {'allowManagedReadPathsOnly': True}}},
+            # As in Claude's sample strict policy.
+            'switches off': {'sandbox': {**dict.fromkeys(('enableWeakerNestedSandbox', 'enableWeakerNetworkIsolation', 'allowAppleEvents', 'autoAllowBashIfSandboxed',
+                                                          'allowNestedUserNamespaces', 'allowNewRepositories'), False),
+                                         'filesystem': {'disabled': False, 'allowGitConfig': False},
+                                         'network': {'allowAllUnixSockets': False, 'allowLocalBinding': False}}},
             # Leaving it is allowed already, unless somebody forbids it.
             'commands outside it': {'sandbox': {'allowUnsandboxedCommands': True}},
             **{f'the rule {rule}': {'permissions': {'allow': [rule]}} for rule in
@@ -1502,7 +1521,7 @@ class ClaudeLaunchTest(PluginTestCase):
                     self.assertEqual(command.plugins['plugins']['helper'].get('added'), ['claude_settings', 'environment'])
                     if path is None:
                         found = self.settings_of(command)['sandbox']
-                        self.assertEqual((found['enabled'], found['network']), (True, sandbox['network']))
+                        self.assertEqual((found['enabled'], found['network']), (True, {**found['network'], **sandbox['network']}))
             with self.subTest('the mode they have already', source=source):
                 theirs = {'sandbox': sandbox, 'permissions': {'defaultMode': 'acceptEdits'}}
                 if path is not None:

@@ -1974,7 +1974,8 @@ question. A person's own `Edit` rule without a path, or `*`, brings no question.
 nor a prompt" where bypass is available ([permission
 modes](https://code.claude.com/docs/en/permission-modes)). So is every other rule, mode and
 permission key, and any other `sandbox` key that isn't proved to keep or tighten it. A newer
-Claude may add one that opens a sandbox.
+Claude may add one that opens a sandbox. Credentials that are only denied pass, but a masked
+one doesn't: the docs say that masking a file can make the rest of its hidden folder readable.
 
 Two more things refuse a launch: a rule or denial starting with `!`, which may undo
 another, and a change of the provider of the launch's model.

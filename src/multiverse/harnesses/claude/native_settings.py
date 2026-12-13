@@ -387,8 +387,17 @@ def person_policy(settings, home, workspace, sources=None):
     return {**result, 'supplied': supplied}
 
 
-TIGHTER = {('allowUnsandboxedCommands',): False, ('failIfUnavailable',): True, ('network', 'strictAllowlist'): True}
+# Switches that open something when on, and nothing when off.
+OPENERS = ('enableWeakerNestedSandbox', 'enableWeakerNetworkIsolation', 'allowAppleEvents', 'autoAllowBashIfSandboxed',
+           'allowNestedUserNamespaces', 'allowNewRepositories', 'filesystem.disabled', 'filesystem.allowGitConfig',
+           'network.allowAllUnixSockets', 'network.allowLocalBinding')
+TIGHTER = {('allowUnsandboxedCommands',): False, ('failIfUnavailable',): True, ('network', 'strictAllowlist'): True,
+           ('network', 'allowManagedDomainsOnly'): True, ('filesystem', 'allowManagedReadPathsOnly'): True,
+           ('credentials', 'preset'): 'standard', **{tuple(key.split('.')): False for key in OPENERS}}
 DENIES = (('filesystem', 'denyRead'), ('filesystem', 'denyWrite'), ('network', 'deniedDomains'))
+# Each entry denies or masks a credential, by what names it. A masked file can make the rest of its hidden folder
+# readable (Claude's docs).
+CREDENTIALS = {('credentials', 'files'): 'path', ('credentials', 'envVars'): 'name'}
 
 
 def takes_back(settings):
@@ -398,6 +407,11 @@ def takes_back(settings):
             if rule.partition('(')[2].lstrip().startswith('!'):
                 return f'permissions.{key}'
     return None
+
+
+def _denies(entry):
+    """Whether an entry of a list of denials only denies: one starting with "!" may undo another."""
+    return isinstance(entry, str) and not entry.lstrip().startswith('!')
 
 
 def _sandbox_keys(offer, policy):
@@ -410,8 +424,12 @@ def _sandbox_keys(offer, policy):
             old = base.get(key) if isinstance(base, dict) else None
             if isinstance(item, dict):
                 walk(item, old or {}, here)
-            elif item == old or here in TIGHTER and item is TIGHTER[here] or here in DENIES and isinstance(item, list) and all(
-                    isinstance(entry, str) and not entry.lstrip().startswith('!') for entry in item):
+            elif item == old or here in TIGHTER and (type(item), item) == (type(TIGHTER[here]), TIGHTER[here]):
+                continue
+            elif here in DENIES and isinstance(item, list) and all(map(_denies, item)):
+                continue
+            elif here in CREDENTIALS and isinstance(item, list) and all(
+                    isinstance(entry, dict) and entry.get('mode') == 'deny' and _denies(entry.get(CREDENTIALS[here])) for entry in item):
                 continue
             elif isinstance(item, list) and isinstance(old, list) and all(entry in old for entry in item):
                 continue
