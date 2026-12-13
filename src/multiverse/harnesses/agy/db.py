@@ -29,6 +29,8 @@ MAX_DATABASE_BYTES = 512 << 20
 MAX_WAL_BYTES = 512 << 20
 _SNAPSHOT_ATTEMPTS = 3
 _WAL_RETRY_DELAY = 0.005
+_IMMUTABLE_OPEN_RETRIES = 20
+_IMMUTABLE_RETRY_DELAY = 0.001
 _SQLITE_MAGIC = b'SQLite format 3\0'
 _WAL_VERSION = 3007000
 _WAL_HEADER_BYTES = 32
@@ -173,6 +175,14 @@ class Unreadable(ValueError):
     """The trajectory database could not be read safely."""
 
 
+class UnsupportedSchema(Unreadable):
+    """The trajectory database uses an unknown version, schema or step format."""
+
+
+class SnapshotTooLarge(Unreadable):
+    """The live trajectory database or WAL exceeds the in-memory snapshot limit."""
+
+
 class _TruncatedWALCommit(Unreadable):
     """A current-generation commit frame header is present without its full page."""
 
@@ -270,7 +280,7 @@ class StepRow:
     def decode_payload(self) -> proto.Message | None:
         """Decode the Step, validating known nested messages and retaining raw fields."""
         if self.step_format != STEP_FORMAT_PROTOBUF:
-            raise Unreadable(f'Unsupported Antigravity step_format {self.step_format}')
+            raise UnsupportedSchema(f'Unsupported Antigravity step_format {self.step_format}')
         return self._decode(proto.CortexStep, self.step_payload)
 
     def decode_metadata(self) -> proto.Message | None:
@@ -438,7 +448,7 @@ def _read_file(fd: int | None, info: os.stat_result | None, limit: int, *,
         return bytearray()
     _check(reader)
     if info.st_size > limit:
-        raise Unreadable('Antigravity database or WAL exceeds the snapshot size limit')
+        raise SnapshotTooLarge('Antigravity database or WAL exceeds the snapshot size limit')
     # Read only the length we statted. A racing append must also pass the second stat.
     data = bytearray(info.st_size)
     offset = 0
@@ -599,7 +609,7 @@ def _overlay_wal(data: bytes | bytearray, wal_bytes: bytes | bytearray, page_siz
                                 for tail in _frame_starts(start + frame_size, end, frame_size, reader))):
                 break
             raise Unreadable('Invalid Antigravity SQLite WAL frame salts')
-        if not page or page * size > MAX_DATABASE_BYTES:
+        if not page:
             raise Unreadable('Invalid Antigravity SQLite WAL page number')
         offset = start + _WAL_FRAME_HEADER_BYTES
         checksum = _wal_checksum(wal[start:start + 8], checksum, words)
@@ -614,10 +624,12 @@ def _overlay_wal(data: bytes | bytearray, wal_bytes: bytes | bytearray, page_siz
                 if not any(count and (s1, s2) == (salt1, salt2) for count, s1, s2 in later):
                     break
             raise Unreadable('Invalid Antigravity SQLite WAL frame checksum')
+        if page * size > MAX_DATABASE_BYTES:
+            raise SnapshotTooLarge('Committed Antigravity database exceeds the snapshot size limit')
         pending[page] = offset
         if commit_size:
             if commit_size * size > MAX_DATABASE_BYTES:
-                raise Unreadable('Committed Antigravity database exceeds the snapshot size limit')
+                raise SnapshotTooLarge('Committed Antigravity database exceeds the snapshot size limit')
             if commit_size < page_count:
                 committed = {page: offset for page, offset in committed.items() if page <= commit_size}
             committed.update((page, offset) for page, offset in pending.items() if page <= commit_size)
@@ -634,14 +646,14 @@ def _overlay_wal(data: bytes | bytearray, wal_bytes: bytes | bytearray, page_siz
 
 def _check_schema(connection: sqlite3.Connection) -> None:
     if connection.execute('PRAGMA user_version').fetchone()[0] != USER_VERSION:
-        raise Unreadable('Unsupported Antigravity database user_version')
+        raise UnsupportedSchema('Unsupported Antigravity database user_version')
     tables = {row[1]: tuple(row[2:]) for row in connection.execute('PRAGMA main.table_list')
               if row[1] != 'sqlite_schema'}
     if tables.keys() != _TABLES.keys():
-        raise Unreadable('Incompatible Antigravity database table set')
+        raise UnsupportedSchema('Incompatible Antigravity database table set')
     for name, declarations in _TABLES.items():
         if tables[name] != ('table', len(declarations), 0, 0):
-            raise Unreadable(f'Incompatible Antigravity database table {name}')
+            raise UnsupportedSchema(f'Incompatible Antigravity database table {name}')
         columns = {}
         for _, column, kind, required, default, primary, hidden in connection.execute(
             f'PRAGMA main.table_xinfo({name})'
@@ -659,12 +671,12 @@ def _check_schema(connection: sqlite3.Connection) -> None:
             column, kind, *constraints = spec.split(maxsplit=2)
             expected[column] = (kind, 'NOT NULL' in constraints, default or None, 'PRIMARY KEY' in constraints, 0)
         if columns != expected:
-            raise Unreadable(f'Incompatible Antigravity database table {name}')
+            raise UnsupportedSchema(f'Incompatible Antigravity database table {name}')
     if connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
         raise Unreadable('Corrupt Antigravity SQLite database')
     if connection.execute('SELECT 1 FROM steps WHERE step_format IS NULL OR step_format != ? LIMIT 1',
                           (STEP_FORMAT_PROTOBUF,)).fetchone():
-        raise Unreadable('Unsupported Antigravity step_format')
+        raise UnsupportedSchema('Unsupported Antigravity step_format')
 
 
 def _int(value) -> bool:
@@ -682,7 +694,7 @@ def _validate_step(row: StepRow) -> None:
                                                   row.task_details, row.render_info, row.step_payload))):
         raise Unreadable('Invalid Antigravity database step row')
     if not _int(row.step_format) or row.step_format != STEP_FORMAT_PROTOBUF:
-        raise Unreadable(f'Unsupported Antigravity step_format {row.step_format}')
+        raise UnsupportedSchema(f'Unsupported Antigravity step_format {row.step_format}')
 
 
 def _created_at(metadata: proto.Message | None) -> str | None:
@@ -864,6 +876,29 @@ def _snapshot_directory(home: int) -> Iterator[Path]:
     raise Unreadable('No safe temporary directory outside the Antigravity home')
 
 
+def _is_cantopen(error: sqlite3.Error) -> bool:
+    code = getattr(error, 'sqlite_errorcode', None)
+    return isinstance(code, int) and (code & 0xFF) == sqlite3.SQLITE_CANTOPEN
+
+
+def _connect_immutable(uri: str, reader: TranscriptReader | None) -> sqlite3.Connection:
+    for attempt in range(_IMMUTABLE_OPEN_RETRIES + 1):
+        _check(reader)
+        try:
+            return sqlite3.connect(uri, uri=True)
+        except sqlite3.Error as error:
+            if not _is_cantopen(error) or attempt == _IMMUTABLE_OPEN_RETRIES:
+                raise Unreadable('Invalid Antigravity SQLite database') from error
+            _check(reader)
+            if attempt > 0:
+                delay = _IMMUTABLE_RETRY_DELAY
+                if reader is not None:
+                    delay = min(delay, reader.deadline - time.monotonic())
+                if delay > 0:
+                    time.sleep(delay)
+    raise AssertionError('unreachable')
+
+
 @contextmanager
 def _open_immutable(fd: int, size: int, home: int, *, signatures: _SnapshotSignatures,
                     reader: TranscriptReader | None = None) -> Iterator[Database]:
@@ -886,10 +921,7 @@ def _open_immutable(fd: int, size: int, home: int, *, signatures: _SnapshotSigna
                         raise _ChangedSnapshot('Antigravity database changed while reading')
                     target.write(chunk)
                     offset += len(chunk)
-        try:
-            connection = sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)
-        except sqlite3.Error as error:
-            raise Unreadable('Invalid Antigravity SQLite database') from error
+        connection = _connect_immutable(path.as_uri() + '?mode=ro&immutable=1', reader)
         stack.callback(connection.close)
         yield _checked_database(connection, signatures, reader)
 
@@ -919,7 +951,7 @@ def _open_image(data: bytes | bytearray, wal: bytes | bytearray, *, signatures: 
                 reader: TranscriptReader | None = None) -> Iterator[Database]:
     _check(reader)
     if len(data) > MAX_DATABASE_BYTES or len(wal) > MAX_WAL_BYTES:
-        raise Unreadable('Antigravity database or WAL exceeds the snapshot size limit')
+        raise SnapshotTooLarge('Antigravity database or WAL exceeds the snapshot size limit')
     image = _overlay_wal(data, wal, _page_size(data), reader=reader)
     # A standalone deserialized image cannot reference a WAL.
     image[18:20] = b'\1\1'

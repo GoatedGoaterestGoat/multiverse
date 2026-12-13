@@ -127,9 +127,10 @@ class AgyAdapterUnitTest(BaseTest):
             transcript.parent.mkdir(parents=True, exist_ok=True)
             transcript.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'hello'}) + '\n')
         else:
+            from multiverse.harnesses.agy import db as agy_db
             db = home / 'conversations' / f'{native_id}.db'
             db.parent.mkdir(parents=True, exist_ok=True)
-            db.write_bytes(b'SQLite format 3\x00')
+            db.write_bytes(agy_db.write_database(agy_db.TrajectoryMeta(native_id, native_id), ()))
         return home
 
     def _trust_workspace(self, workspace=None):
@@ -3084,6 +3085,405 @@ class AgyAdapterUnitTest(BaseTest):
         err_info = core_transcripts.info(self.root, agent_dir)
         self.assertEqual(err_info.state, 'error')
         self.assertIsNone(adapter.transcript_readable(session))
+
+    def test_transcript_db_adoption_call_id_background_generic_fallback_wal_and_fail_closed(self):
+        """JSONL drops tool call_id and freezes backgrounded run_command rows at RUNNING, while transcript.jsonl
+        truncates payloads; transcripts.py must fill those three gaps from conversations/<uuid>.db with zero writes
+        (including live WAL) and fail closed on unknown user_version, step_format, or symlinks."""
+        import sqlite3
+        from multiverse.harnesses.agy import db as agy_db, proto as agy_proto
+        from multiverse.harnesses.types import TranscriptRowsChanged, TurnStarted
+        from multiverse.runtime import transcripts as core_transcripts
+
+        STEP = agy_proto.CortexStepType
+        STATUS = agy_proto.CortexStepStatus
+        SOURCE = agy_proto.CortexStepSource
+
+        def mk_step(idx, step_type, payload_entry, *, status=STATUS.DONE, source=SOURCE.MODEL,
+                    ts=1763812800, tool_call=None, error=None, task_details=None):
+            meta = {'source': int(source), 'created_at': {'seconds': ts + idx, 'nanos': 0}}
+            if tool_call is not None:
+                meta['tool_call'] = tool_call
+            body = {'type': int(step_type), 'status': int(status), 'metadata': meta}
+            if payload_entry is not None:
+                body[payload_entry[0]] = payload_entry[1]
+            if error is not None:
+                body['error'] = error
+            if task_details is not None:
+                body['task_details'] = task_details
+            return agy_db.StepRow.from_step(idx, agy_proto.CortexStep.build(**body))
+
+        agent_id, launch_id, conv = str(uuid4()), str(uuid4()), str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        agent_dir.mkdir(parents=True)
+        home = agy_storage.agy_home()
+        real_home = os.path.realpath(home)
+        db_path = home / 'conversations' / f'{conv}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        logs = home / 'brain' / conv / '.system_generated' / 'logs'
+        logs.mkdir(parents=True, exist_ok=True)
+        full_path = logs / 'transcript_full.jsonl'
+        compact_path = logs / 'transcript.jsonl'
+
+        write(agent_dir / 'properties.json', {
+            'id': agent_id, 'name': 'db-reader', 'harness': 'agy', 'workspace': str(self.work),
+            'universe_id': read(self.root / 'universe.json')['id'], 'native_session_provider': 'agy',
+            'native_session_id': conv, 'native_session_home': real_home,
+        })
+        write(agent_dir / 'runtime.json', {'launch_id': launch_id, 'state': 'running', 'status': 'idle'})
+        adapter = AgyAdapter.configured('agy', {})
+        session = SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir)
+
+        meta = agy_db.TrajectoryMeta(f'traj-{conv}', conv)
+        final_output = 'FULL_FINAL_OUTPUT_12345_' + 'z' * 120
+        db_steps = [
+            mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'Run checks'}), source=SOURCE.USER_EXPLICIT),
+            mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {
+                'response': '', 'tool_calls': [{'id': 'call-old', 'name': 'read_file', 'arguments_json': '{"path":"a"}'}],
+            })),
+            # Pre-compaction CLEARED step in DB (empty payload): JSONL keeps DONE + full content while call_id fills in.
+            mk_step(2, STEP.GENERIC, ('generic', {'result': {'result': ''}}), status=STATUS.CLEARED,
+                    tool_call={'id': 'call-old', 'name': 'read_file'}),
+            mk_step(3, STEP.CHECKPOINT, ('checkpoint', {'session_summary': 'Compacted summary'}), source=SOURCE.SYSTEM),
+            mk_step(4, STEP.PLANNER_RESPONSE, ('planner_response', {
+                'tool_calls': [
+                    {'id': 'call-bg-done', 'name': 'run_command', 'arguments_json': '{"CommandLine":"make test"}'},
+                    {'id': 'call-bg-cancel', 'name': 'run_command', 'arguments_json': '{"CommandLine":"sleep 99"}'},
+                ],
+            })),
+            mk_step(5, STEP.GENERIC, ('generic', {'args': [{'key': 'CommandLine', 'value': 'make test'}], 'result': {
+                'result': final_output, 'full_output_uri': 'file:///tmp/out.log',
+            }}), status=STATUS.DONE, tool_call={'id': 'call-bg-done', 'name': 'run_command'},
+                    task_details={'id': f'{conv}/task-1'}),
+            mk_step(6, STEP.GENERIC, ('generic', {'result': {'result': 'partial before cancel'}}),
+                    status=STATUS.CANCELED, tool_call={'id': 'call-bg-cancel', 'name': 'run_command'},
+                    error={'short_error': 'Command canceled by user'}, task_details={'id': f'{conv}/task-2'}),
+            mk_step(7, STEP.SYSTEM_MESSAGE, ('system_message', {'agent_message': {
+                'sender': f'{conv}/task-1', 'content': 'Task task-1 finished', 'priority': 3,
+            }}), source=SOURCE.SYSTEM),
+            mk_step(8, STEP.SYSTEM_MESSAGE, ('system_message', {'agent_message': {
+                'sender': 'system', 'content': '[Notice] All your subagents and background tasks have been stopped due to server restart.',
+                'priority': 1,
+            }}), source=SOURCE.SYSTEM),
+            mk_step(9, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'All done.'})),
+            mk_step(10, STEP.ERROR_MESSAGE, ('error_message', {'error': {'short_error': 'quota exceeded'}}),
+                    source=SOURCE.SYSTEM),
+        ]
+        db_path.write_bytes(agy_db.write_database(meta, db_steps))
+
+        jsonl_rows = [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:00Z', 'content': '<USER_REQUEST>\nRun checks\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:01Z', 'tool_calls': [{'name': 'read_file', 'args': {'path': 'a'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:02Z', 'content': 'PRESERVED_PRE_COMPACT_CONTENT'},
+            {'step_index': 3, 'source': 'SYSTEM', 'type': 'CHECKPOINT', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:03Z', 'content': 'Compacted summary'},
+            {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:04Z', 'tool_calls': [{'name': 'run_command', 'args': {}}]},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2025-11-22T12:00:05Z', 'content': 'Tool is running as a background task...'},
+            {'step_index': 6, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2025-11-22T12:00:06Z', 'content': 'Tool is running as a background task...'},
+            {'step_index': 7, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:07Z',
+             'content': f'[Message] timestamp=2025-11-22T12:00:07Z sender={conv}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task task-1 finished'},
+            {'step_index': 8, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:08Z',
+             'content': '[Message] timestamp=2025-11-22T12:00:08Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.'},
+            {'step_index': 9, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2025-11-22T12:00:09Z', 'content': 'All done.'},
+        ]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
+        compact_path.write_text(json.dumps({**jsonl_rows[0], 'content': 'TRUNCATED_COMPACT'}) + '\n')
+
+        with self.subTest('running background step keeps positions and bodies stable until terminal'):
+            running_steps = list(db_steps)
+            running_steps[5] = mk_step(
+                5, STEP.GENERIC, ('generic', {'result': {'result': 'stream line 1'}}),
+                status=STATUS.RUNNING, tool_call={'id': 'call-bg-done', 'name': 'run_command'},
+                task_details={'id': f'{conv}/task-1'},
+            )
+            running_steps[6] = mk_step(
+                6, STEP.GENERIC, ('generic', {'result': {'result': 'running 2'}}),
+                status=STATUS.RUNNING, tool_call={'id': 'call-bg-cancel', 'name': 'run_command'},
+                task_details={'id': f'{conv}/task-2'},
+            )
+            db_path.write_bytes(agy_db.write_database(meta, running_steps))
+            run_view1 = adapter.transcript_view(session)
+            self.assertEqual(run_view1.rows[5].call_id, 'call-bg-done')
+            run_page = core_transcripts.rows(self.root, agent_dir)
+            self.assertEqual(
+                (run_page.rows[5].data['status'], run_page.rows[5].data['content'], run_page.rows[5].data['call_id']),
+                ('RUNNING', 'Tool is running as a background task...', 'call-bg-done'),
+            )
+            running_steps[5] = mk_step(
+                5, STEP.GENERIC, ('generic', {'result': {'result': 'stream line 1\nstream line 2'}}),
+                status=STATUS.RUNNING, tool_call={'id': 'call-bg-done', 'name': 'run_command'},
+                task_details={'id': f'{conv}/task-1'},
+            )
+            db_path.write_bytes(agy_db.write_database(meta, running_steps))
+            run_view2 = adapter.transcript_view(session)
+            self.assertEqual([r.position for r in run_view2.rows], [r.position for r in run_view1.rows])
+            self.assertEqual(core_transcripts.rows(self.root, agent_dir, after=run_page.next).rows, ())
+            self.assertEqual(
+                adapter.transcript_bodies(session, run_view1, [5, 9], max_bytes=1 << 20)[0]['status'], 'RUNNING',
+            )
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+
+        with self.subTest('gaps 1 and 2: call_id, CLEARED preservation, overlays, caps, and position/trajectory guards'):
+            view = adapter.transcript_view(session)
+            self.assertEqual((view.source.state, view.source.format), ('supported', 'agy-jsonl'))
+            self.assertEqual(view.rows[2].call_id, 'call-old')
+            self.assertEqual(view.rows[5].call_id, 'call-bg-done')
+            self.assertEqual(view.rows[6].call_id, 'call-bg-cancel')
+            # Step 6 CANCELED in DB ends the prior turn before step 7 task-notification SYSTEM_MESSAGE.
+            self.assertEqual((view.rows[7].label, view.rows[7].source), ('prompt', 'task-notification'))
+            bodies = adapter.transcript_bodies(session, view, [2, 5, 6], max_bytes=1 << 20)
+            self.assertEqual((bodies[0]['status'], bodies[0]['content'], bodies[0]['call_id']),
+                             ('DONE', 'PRESERVED_PRE_COMPACT_CONTENT', 'call-old'))
+            self.assertEqual((bodies[1]['status'], bodies[1]['content'], bodies[1]['call_id'], bodies[1]['full_output_uri']),
+                             ('DONE', final_output, 'call-bg-done', 'file:///tmp/out.log'))
+            self.assertEqual((bodies[2]['status'], bodies[2]['error'], bodies[2]['call_id']),
+                             ('CANCELED', 'Command canceled by user', 'call-bg-cancel'))
+            # Respect max_bytes cap after overlaying final output (raw JSONL fits, overlaid body exceeds cap)
+            # and after injecting call_id onto a non-overlaid row.
+            overlay_cap = view._entries[5].size + 16
+            self.assertLessEqual(view._entries[5].size, overlay_cap)
+            self.assertGreater(len(json.dumps(bodies[1]).encode('utf-8')), overlay_cap)
+            self.assertEqual(adapter.transcript_bodies(session, view, [5], max_bytes=overlay_cap), [None])
+            self.assertEqual(adapter.transcript_bodies(session, view, [2], max_bytes=view._entries[2].size), [None])
+            # Rotating trajectory_id alone on the JSONL+overlay path invalidates bodies().
+            db_path.write_bytes(agy_db.write_database(agy_db.TrajectoryMeta('traj-rewound', conv), db_steps))
+            with self.assertRaises(TranscriptRowsChanged):
+                adapter.transcript_bodies(session, view, [5], max_bytes=1 << 20)
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+            # Mutating the overlaid DB row changes positions, raises Changed(rewritten) on cursors, and fails bodies().
+            page_before = core_transcripts.rows(self.root, agent_dir)
+            updated_steps = list(db_steps)
+            updated_steps[5] = mk_step(
+                5, STEP.GENERIC, ('generic', {'result': {'result': 'CHANGED_AFTER_VIEW'}}),
+                status=STATUS.DONE, tool_call={'id': 'call-bg-done', 'name': 'run_command'},
+                task_details={'id': f'{conv}/task-1'},
+            )
+            db_path.write_bytes(agy_db.write_database(meta, updated_steps))
+            view_after = adapter.transcript_view(session)
+            self.assertNotEqual(view_after.rows[5].position, view.rows[5].position)
+            self.assertNotEqual(view_after.rows[9].position, view.rows[9].position)
+            with self.assertRaises(core_transcripts.Changed) as changed:
+                core_transcripts.rows(self.root, agent_dir, after=page_before.next)
+            self.assertEqual(changed.exception.reason, 'rewritten')
+            with self.assertRaises(TranscriptRowsChanged):
+                adapter.transcript_bodies(session, view, [5], max_bytes=1 << 20)
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+
+        with self.subTest('rewound step whose .db type is no longer GENERIC never supplies call_id or overlay'):
+            rw_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'after rewind'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'not generic'}),
+                        status=STATUS.CANCELED, tool_call={'id': 'call-wrong-type', 'name': 'read_file'},
+                        task_details={'id': f'{conv}/task-wrong'}),
+                mk_step(2, STEP.SYSTEM_MESSAGE, ('system_message', {'agent_message': {
+                    'sender': f'{conv}/task-1', 'content': 'Task finished', 'priority': 3,
+                }}), source=SOURCE.SYSTEM),
+            ]
+            rw_jsonl = [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:00Z', 'content': '<USER_REQUEST>\nafter rewind\n</USER_REQUEST>'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+                 'created_at': '2025-11-22T12:00:01Z', 'content': 'stale pre-rewind generic'},
+                {'step_index': 2, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:02Z',
+                 'content': f'[Message] timestamp=2025-11-22T12:00:02Z sender={conv}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished'},
+            ]
+            db_path.write_bytes(agy_db.write_database(meta, rw_steps))
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in rw_jsonl))
+            rw_view = adapter.transcript_view(session)
+            self.assertIsNone(rw_view.rows[1].call_id)
+            self.assertEqual((rw_view.rows[2].label, rw_view.rows[2].source), ('mid_turn', 'task-notification'))
+            # Mutating the non-GENERIC DB step leaves row 1's position and body untouched.
+            rw_steps[1] = mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'edited'}),
+                                  status=STATUS.CANCELED, tool_call={'id': 'call-wrong-type', 'name': 'read_file'},
+                                  task_details={'id': f'{conv}/task-wrong'})
+            db_path.write_bytes(agy_db.write_database(meta, rw_steps))
+            self.assertEqual(adapter.transcript_view(session).rows[1].position, rw_view.rows[1].position)
+            rw_body = adapter.transcript_bodies(session, rw_view, [1], max_bytes=1 << 20)[0]
+            self.assertEqual((rw_body['status'], rw_body['content']), ('RUNNING', 'stale pre-rewind generic'))
+            self.assertNotIn('call_id', rw_body)
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
+
+        with self.subTest('gap 3: missing transcript_full.jsonl reads .db instead of lossy transcript.jsonl'):
+            full_path.unlink()
+            info = core_transcripts.info(self.root, agent_dir)
+            self.assertEqual((info.state, info.format, info.rows), ('supported', 'agy-db-v1', 11))
+            self.assertTrue(adapter.transcript_readable(session))
+            db_view = adapter.transcript_view(session)
+            self.assertEqual(db_view.rows[2].call_id, 'call-old')
+            self.assertEqual(db_view.rows[5].call_id, 'call-bg-done')
+            self.assertEqual(db_view.rows[3].label, 'compaction')
+            self.assertEqual(db_view.context_from, 3)
+            self.assertEqual((db_view.rows[7].label, db_view.rows[7].source), ('prompt', 'task-notification'))
+            self.assertEqual((db_view.rows[8].label, db_view.rows[8].source), ('injected', None))
+            self.assertTrue(db_view.rows[9].ends_turn)
+            db_bodies = adapter.transcript_bodies(session, db_view, [0, 4, 5, 6, 10], max_bytes=1 << 20)
+            self.assertEqual(db_bodies[0]['content'], 'Run checks')
+            self.assertEqual(db_bodies[1]['tool_calls'][0]['id'], 'call-bg-done')
+            self.assertEqual((db_bodies[2]['status'], db_bodies[2]['content'], db_bodies[2]['args']),
+                             ('DONE', final_output, {'CommandLine': 'make test'}))
+            self.assertEqual((db_bodies[3]['status'], db_bodies[3]['error']), ('CANCELED', 'Command canceled by user'))
+            self.assertEqual(db_bodies[4]['error'], 'quota exceeded')
+            proj = adapter.project_turn_event(session, db_view, TurnStarted(turn='step-0', ref='step-0', kind='prompt', source='person'))
+            self.assertEqual(proj.row_position, db_view.rows[0].position)
+            # Appending a new step preserves bodies() on earlier rows; rewriting or rotating trajectory_id invalidates.
+            appended = mk_step(11, STEP.USER_INPUT, ('user_input', {'user_response': 'later'}), source=SOURCE.USER_EXPLICIT)
+            db_path.write_bytes(agy_db.write_database(meta, [*db_steps, appended]))
+            self.assertEqual(adapter.transcript_bodies(session, db_view, [0], max_bytes=1 << 20)[0]['content'], 'Run checks')
+            db_path.write_bytes(agy_db.write_database(agy_db.TrajectoryMeta('traj-rewound', conv), db_steps))
+            with self.assertRaises(TranscriptRowsChanged):
+                adapter.transcript_bodies(session, db_view, [0], max_bytes=1 << 20)
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+
+        with self.subTest('live WAL reads committed updates with zero writes and no -shm created'):
+            stage_db = self.work / 'wal-stage.db'
+            stage_db.write_bytes(agy_db.write_database(meta, db_steps))
+            wal_step = mk_step(
+                5, STEP.GENERIC, ('generic', {'result': {'result': 'LIVE_WAL_OUTPUT_999'}}),
+                status=STATUS.DONE, tool_call={'id': 'call-bg-done', 'name': 'run_command'},
+                task_details={'id': f'{conv}/task-1'},
+            )
+            wal_path = home / 'conversations' / f'{conv}.db-wal'
+            shm_path = home / 'conversations' / f'{conv}.db-shm'
+            conn = sqlite3.connect(str(stage_db))
+            try:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('PRAGMA wal_autocheckpoint=0')
+                conn.execute(
+                    'UPDATE steps SET status = ?, step_payload = ?, task_details = ? WHERE idx = 5',
+                    (wal_step.status, wal_step.step_payload, wal_step.task_details),
+                )
+                conn.execute('INSERT INTO gen_metadata VALUES (1, ?, 65536)', (bytes(65536),))
+                conn.commit()
+                stage_wal = self.work / 'wal-stage.db-wal'
+                self.assertTrue(stage_wal.exists() and stage_wal.stat().st_size > 0)
+                db_path.write_bytes(stage_db.read_bytes())
+                wal_path.write_bytes(stage_wal.read_bytes())
+            finally:
+                conn.close()
+            shm_path.unlink(missing_ok=True)
+            before_names = set(p.name for p in (home / 'conversations').iterdir())
+            before_stat = (db_path.stat().st_mtime_ns, db_path.read_bytes(), wal_path.stat().st_mtime_ns, wal_path.read_bytes())
+            # Verify both .db fallback and JSONL+overlay read the live WAL frame without writing anything or creating -shm.
+            wal_view = adapter.transcript_view(session)
+            self.assertEqual(adapter.transcript_bodies(session, wal_view, [5], max_bytes=1 << 20)[0]['content'], 'LIVE_WAL_OUTPUT_999')
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
+            wal_jsonl_view = adapter.transcript_view(session)
+            self.assertEqual(adapter.transcript_bodies(session, wal_jsonl_view, [5], max_bytes=1 << 20)[0]['content'], 'LIVE_WAL_OUTPUT_999')
+            self.assertFalse(shm_path.exists())
+            self.assertEqual(set(p.name for p in (home / 'conversations').iterdir()), before_names)
+            self.assertEqual((db_path.stat().st_mtime_ns, db_path.read_bytes(), wal_path.stat().st_mtime_ns, wal_path.read_bytes()), before_stat)
+            # An oversized live DB, WAL, or WAL-grown image degrades cleanly to plain JSONL (with reason visible),
+            # and still fails closed when transcript_full.jsonl is absent.
+            for label, limit_attr, limit_val in (
+                ('db-file', 'MAX_DATABASE_BYTES', db_path.stat().st_size - 1),
+                ('wal-file', 'MAX_WAL_BYTES', wal_path.stat().st_size - 1),
+                ('wal-grown-pages', 'MAX_DATABASE_BYTES', db_path.stat().st_size),
+            ):
+                with patch.object(agy_db, limit_attr, limit_val):
+                    big_view = adapter.transcript_view(session)
+                    self.assertEqual((big_view.source.state, big_view.source.format), ('supported', 'agy-jsonl'), label)
+                    self.assertIn('size limit', big_view.source.reason, label)
+                    self.assertIsNone(big_view.rows[5].call_id, label)
+                    big_page = core_transcripts.rows(self.root, agent_dir)
+                    self.assertEqual(len(big_page.rows), len(jsonl_rows), label)
+                    self.assertEqual(big_page.rows[5].data['status'], 'RUNNING', label)
+                    self.assertTrue(adapter.transcript_readable(session), label)
+                    full_path.unlink()
+                    try:
+                        self.assertEqual(adapter.transcript_view(session).source.state, 'error', label)
+                        self.assertIsNone(adapter.transcript_readable(session), label)
+                    finally:
+                        full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
+            wal_path.unlink(missing_ok=True)
+            shm_path.unlink(missing_ok=True)
+
+        with self.subTest('unknown DB schema degrades cleanly on JSONL, fails closed on .db-only and transient/symlink errors'):
+            schema_mutations = (
+                ('user_version', lambda c: c.execute('PRAGMA user_version = 2')),
+                ('step_format', lambda c: c.execute('UPDATE steps SET step_format = 1 WHERE idx = 2')),
+                ('extra_table', lambda c: c.execute('CREATE TABLE extra_v2 (id INTEGER PRIMARY KEY)')),
+            )
+            # With transcript_full.jsonl present, unknown DB version/schema/step_format reads plain JSONL without DB fields.
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
+            for kind, mutate in schema_mutations:
+                db_path.write_bytes(agy_db.write_database(meta, db_steps))
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    mutate(conn)
+                    conn.commit()
+                finally:
+                    conn.close()
+                degraded_view = adapter.transcript_view(session)
+                self.assertEqual((degraded_view.source.state, degraded_view.source.format), ('supported', 'agy-jsonl'), kind)
+                self.assertTrue(degraded_view.source.reason, kind)
+                self.assertEqual(len(degraded_view.rows), len(jsonl_rows), kind)
+                self.assertIsNone(degraded_view.rows[2].call_id, kind)
+                self.assertIsNone(degraded_view.rows[5].call_id, kind)
+                page = core_transcripts.rows(self.root, agent_dir)
+                self.assertEqual(len(page.rows), len(jsonl_rows), kind)
+                self.assertEqual(
+                    (page.rows[5].data['status'], page.rows[5].data['content']),
+                    ('RUNNING', 'Tool is running as a background task...'),
+                )
+                self.assertTrue(adapter.transcript_readable(session), kind)
+
+            # Transient concurrent DB change still fails closed on the JSONL path (positions must not flip back and forth).
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+            with patch.object(agy_db, 'open_database', side_effect=agy_db._ChangedSnapshot('Antigravity database changed while reading')):
+                self.assertEqual(adapter.transcript_view(session).source.state, 'error')
+                self.assertIsNone(adapter.transcript_readable(session))
+
+            # Without transcript_full.jsonl (.db is the source), unknown version/schema/step_format still fails closed
+            # instead of falling back to lossy transcript.jsonl.
+            full_path.unlink(missing_ok=True)
+            for kind, mutate in schema_mutations:
+                db_path.write_bytes(agy_db.write_database(meta, db_steps))
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    mutate(conn)
+                    conn.commit()
+                finally:
+                    conn.close()
+                bad_view = adapter.transcript_view(session)
+                self.assertEqual(bad_view.source.state, 'error', (kind, bad_view.source))
+                self.assertIsNone(adapter.transcript_readable(session), kind)
+
+            # Symlinked .db fails closed on both JSONL and .db-only paths.
+            real_db = self.work / 'real-outside.db'
+            real_db.write_bytes(agy_db.write_database(meta, db_steps))
+            db_path.unlink()
+            db_path.symlink_to(real_db)
+            for has_full in (True, False):
+                if has_full:
+                    full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
+                else:
+                    full_path.unlink(missing_ok=True)
+                self.assertEqual(adapter.transcript_view(session).source.state, 'error', has_full)
+                self.assertIsNone(adapter.transcript_readable(session), has_full)
+
+            # Expired reader cancels cleanly during .db reads.
+            full_path.unlink(missing_ok=True)
+            db_path.unlink()
+            db_path.write_bytes(agy_db.write_database(meta, db_steps))
+            class _Cancelled(RuntimeError):
+                pass
+            class _ExpiredReader:
+                deadline = 0.0
+                def check(self):
+                    raise _Cancelled('expired')
+            with self.assertRaises(_Cancelled):
+                adapter.transcript_view(session, reader=_ExpiredReader())
 
     def test_a_repeated_pre_invocation_names_its_injected_rows_after_the_first_calls(self):
         """agy repeats PreInvocation(0) at the same initialNumSteps while a woken turn is open (as when it attaches a

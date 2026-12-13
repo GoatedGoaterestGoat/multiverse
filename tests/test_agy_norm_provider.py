@@ -78,10 +78,10 @@ class AgyProviderTests(PluginTestCase):
         self.assertIsNone(first_entry.native)
 
     def test_core_paginates_db_only_conversations(self):
-        """A missing JSONL log affects ordinary turns while normalized cursors use DB steps."""
+        """A missing JSONL log falls back to the DB for ordinary turns while normalized cursors use DB steps."""
         self._seed_turns(logged=False)
-        with self.assertRaisesRegex(transcripts.Unavailable, 'has not written a transcript'):
-            transcripts.turns(self.root, self.worker)
+        ordinary = transcripts.turns(self.root, self.worker)
+        self.assertEqual([turn.id for turn in ordinary.turns], ['step-0', 'step-3', 'step-6'])
         first = normalization.read_normalized(self.root, self.worker, limit=1)
         self.assertEqual(([turn.id for turn in first.transcript.turns], first.remaining), (['step-0'], 2))
         second = normalization.read_normalized(self.root, self.worker, after=first.next, limit=1)

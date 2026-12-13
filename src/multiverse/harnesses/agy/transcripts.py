@@ -1,8 +1,12 @@
-"""Read Antigravity CLI's JSONL session transcripts without touching a live service.
+"""Read Antigravity CLI's session transcripts without touching a live service.
 
 Reads only the exact recorded conversation under `session.home`:
-`brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl` when the full
-log is absent. Walks path components with `O_DIRECTORY | O_NOFOLLOW` so links and special files fail closed.
+`brain/<uuid>/.system_generated/logs/transcript_full.jsonl` enriched from `conversations/<uuid>.db` for
+`RowFact.call_id` and finished backgrounded `GENERIC` steps' final status and output, falling back to
+`conversations/<uuid>.db` (zero-write, including live WAL) before lossy `transcript.jsonl` when the full log is
+absent. Walks path components with `O_DIRECTORY | O_NOFOLLOW`; unknown database versions, schemas, step formats
+or oversized live snapshots fall back to plain `transcript_full.jsonl` when present and fail closed when reading
+`.db` directly.
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,13 +17,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import time
 
 from ..types import (
     RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptView,
     TurnEnded, TurnProjection, TurnStarted, normalize_session_id,
 )
-from . import storage
+from . import db as agy_db, proto as agy_proto, storage
 
 BODY_LIMIT = 16 << 20
 MAX_ROWS = 200_000
@@ -27,6 +32,14 @@ PREVIEW_LIMIT = 160
 NO_STORAGE = "mv2 has no record of this agent's Antigravity storage; resume it once"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _TASK_SENDER = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/task-\d+$', re.IGNORECASE)
+_NONTERMINAL_STATUSES = frozenset(('', 'UNSPECIFIED', 'PENDING', 'RUNNING', 'GENERATING', 'WAITING', 'QUEUED'))
+_MESSAGE_PRIORITIES = {
+    0: 'MESSAGE_PRIORITY_UNSPECIFIED',
+    1: 'MESSAGE_PRIORITY_LOW',
+    2: 'MESSAGE_PRIORITY_NORMAL',
+    3: 'MESSAGE_PRIORITY_HIGH',
+}
+_DB_FORMAT = 'agy-db-v1'
 
 
 class Unreadable(ValueError):
@@ -41,6 +54,9 @@ class _RowEntry:
     digest: str
     chain: str
     pre_logged: bool = False
+    step_idx: int | None = None
+    db_revision: agy_db.StepRevision | None = None
+    overlay_generic: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -49,6 +65,7 @@ class AgyView(TranscriptView):
     transcript_name: str | None = None
     _entries: tuple[_RowEntry, ...] = ()
     _signature: tuple[int, int, int, int, int] | None = None
+    _db_stamp: agy_db.SnapshotStamp | None = None
 
 
 def _check(reader) -> None:
@@ -233,135 +250,262 @@ def _empty(state: str, reason: str, *, home: str | None = None, native_id: str =
     )
 
 
-def view(session, *, tip: str | None = None, reader=None) -> AgyView:
-    """Build a metadata-only TranscriptView for `session`'s recorded Antigravity conversation."""
-    _check(reader)
-    if not session.native_id:
-        return _empty('unavailable', 'No Antigravity conversation ID recorded')
+def _format_timestamp(stamp: agy_proto.Message | None) -> str | None:
+    if stamp is None:
+        return None
+    seconds, nanos = stamp.get('seconds', 0), stamp.get('nanos', 0)
+    if not 0 <= nanos < 1_000_000_000:
+        return None
     try:
-        canonical = normalize_session_id(session.native_id)
-    except ValueError:
-        return _empty('error', 'Invalid Antigravity conversation ID')
-    home = reading_home(session)
-    if home is None:
-        return _empty('unavailable', NO_STORAGE, native_id=canonical)
-    try:
-        name, handle, info = _open_transcript_file(home, canonical)
-    except Unreadable as error:
-        return _empty('error', str(error), home=home, native_id=canonical)
-    if handle is None or info is None:
-        return _empty(
-            'unavailable',
-            'Antigravity has not written a transcript for this conversation yet',
-            home=home, native_id=canonical, retry=True,
+        at = datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat(timespec='seconds').removesuffix('+00:00')
+    except (OverflowError, OSError, ValueError):
+        return None
+    return at + (f'.{nanos:09d}'.rstrip('0') if nanos else '') + 'Z'
+
+
+def _user_input_text(user_input: agy_proto.Message | None) -> str:
+    if user_input is None:
+        return ''
+    text = user_input.get('user_response') or user_input.get('query') or ''
+    if text:
+        return text
+    parts = [item.get('text') or '' for item in user_input.get('items') or () if item.get('text')]
+    return ''.join(parts)
+
+
+def _system_message_text(sys_msg: agy_proto.Message | None) -> str:
+    if sys_msg is None:
+        return ''
+    text = sys_msg.get('message') or ''
+    if text:
+        return text
+    agent_msg = sys_msg.get('agent_message')
+    if agent_msg is None:
+        return ''
+    sender = agent_msg.get('sender') or ''
+    content = agent_msg.get('content') or ''
+    if not sender:
+        return content
+    sent_at = _format_timestamp(agent_msg.get('timestamp'))
+    prio_val = agent_msg.get('priority')
+    prio = _MESSAGE_PRIORITIES.get(prio_val, str(prio_val)) if prio_val is not None else None
+    at_part = f'timestamp={sent_at} ' if sent_at else ''
+    prio_part = f' priority={prio}' if prio else ''
+    return f'[Message] {at_part}sender={sender}{prio_part} content={content}'
+
+
+def _step_call_id(metadata: agy_proto.Message | None) -> str | None:
+    if metadata is not None:
+        for field in ('tool_call', 'modified_tool_call'):
+            tc = metadata.get(field)
+            if tc is not None:
+                cid = tc.get('id')
+                if isinstance(cid, str) and cid:
+                    return cid
+    return None
+
+
+def _db_step_row_size(row: agy_db.StepRow) -> int:
+    return sum(
+        len(blob) for blob in (
+            row.metadata, row.error_details, row.permissions, row.task_details, row.render_info, row.step_payload,
         )
+        if blob is not None
+    )
 
-    entries: list[_RowEntry] = []
-    turn_open = False
-    last_step_index: int | None = None
-    last_was_tool_call = False
-    last_was_canceled_tool = False
-    offset = 0
-    chain = ''
-    before_sig = _signature(info)
-    try:
-        with handle:
-            while True:
-                _deadline(reader)
-                raw = handle.readline(BODY_LIMIT + 1)
-                if not raw:
+
+def _db_step_to_dict(row: agy_db.StepRow) -> dict:
+    """Project one native `.db` `StepRow` into the JSONL-compatible row dictionary shape."""
+    kind = agy_db.STEP_TYPE_NAMES.get(row.step_type, f'STEP_{row.step_type}')
+    status = agy_db.STEP_STATUS_NAMES.get(row.status, f'STATUS_{row.status}')
+    payload = row.decode_payload()
+    metadata = row.decode_metadata() or (payload.get('metadata') if payload is not None else None)
+    out: dict[str, object] = {
+        'step_index': row.idx,
+        'type': kind,
+        'status': status,
+    }
+    source_int = metadata.get('source') if metadata is not None else None
+    if source_int in agy_db.STEP_SOURCE_NAMES:
+        out['source'] = agy_db.STEP_SOURCE_NAMES[source_int]
+    at = _format_timestamp(metadata.get('created_at') if metadata is not None else None)
+    if at:
+        out['created_at'] = at
+
+    if row.step_type == agy_proto.CortexStepType.USER_INPUT:
+        text = _user_input_text(payload.get('user_input') if payload is not None else None)
+        if text:
+            out['content'] = text
+    elif row.step_type == agy_proto.CortexStepType.PLANNER_RESPONSE:
+        pr = payload.get('planner_response') if payload is not None else None
+        if pr is not None:
+            text = pr.get('modified_response') or pr.get('response') or ''
+            if text:
+                out['content'] = text
+            thinking = pr.get('thinking') or ''
+            if thinking:
+                out['thinking'] = thinking
+            calls = pr.get('tool_calls') or ()
+            if calls:
+                tc_list = []
+                for tc in calls:
+                    entry: dict[str, object] = {'name': tc.get('name') or ''}
+                    if tc.get('id'):
+                        entry['id'] = tc.get('id')
+                    raw_args = tc.get('arguments_json') or ''
+                    if raw_args:
+                        try:
+                            entry['args'] = json.loads(raw_args)
+                        except ValueError:
+                            entry['args'] = raw_args
+                    else:
+                        entry['args'] = {}
+                    tc_list.append(entry)
+                out['tool_calls'] = tc_list
+        if metadata is not None:
+            model_info = metadata.get('model_info')
+            if model_info is not None:
+                model_name = model_info.get('model_name') or model_info.get('chat_model_name') or ''
+                if model_name:
+                    out['model'] = model_name
+            usage = metadata.get('model_usage')
+            if usage is not None:
+                for src_key, dst_key in (
+                    ('input_tokens', 'input_tokens'),
+                    ('output_tokens', 'output_tokens'),
+                    ('cache_read_tokens', 'cache_read_tokens'),
+                ):
+                    val = usage.get(src_key)
+                    if val is not None:
+                        out[dst_key] = val
+    elif row.step_type == agy_proto.CortexStepType.GENERIC:
+        summary = agy_db.generic_step_summary(row)
+        if summary is not None:
+            if summary.tool_name:
+                out['tool_name'] = summary.tool_name
+            if summary.call_id:
+                out['call_id'] = summary.call_id
+            if summary.result_text is not None:
+                out['content'] = summary.result_text
+            if summary.error_text is not None:
+                out['error'] = summary.error_text
+            if summary.full_output_uri is not None:
+                out['full_output_uri'] = summary.full_output_uri
+        generic = payload.get('generic') if payload is not None else None
+        if generic is not None:
+            args_entries = generic.get('args') or ()
+            if args_entries:
+                args_map = {a.get('key'): a.get('value', '') for a in args_entries if a.get('key')}
+                if args_map:
+                    out['args'] = args_map
+    elif row.step_type == agy_proto.CortexStepType.SYSTEM_MESSAGE:
+        text = _system_message_text(payload.get('system_message') if payload is not None else None)
+        if text:
+            out['content'] = text
+    elif row.step_type == agy_proto.CortexStepType.CHECKPOINT:
+        cp = payload.get('checkpoint') if payload is not None else None
+        if cp is not None:
+            text = cp.get('session_summary') or cp.get('user_intent') or ''
+            if text:
+                out['content'] = text
+    elif row.step_type == agy_proto.CortexStepType.ERROR_MESSAGE:
+        em = payload.get('error_message') if payload is not None else None
+        err = (em.get('error') if em is not None else None) or row.decode_error_details() or (
+            payload.get('error') if payload is not None else None
+        )
+        if err is not None:
+            err_text = (
+                err.get('short_error') or err.get('user_error_message')
+                or err.get('full_error') or err.get('model_error_message') or ''
+            )
+            if err_text:
+                out['error'] = err_text
+    elif payload is not None:
+        for field, attr in (
+            ('directory_rules', 'content'),
+            ('ephemeral_message', 'content'),
+            ('finish', 'output_string'),
+        ):
+            sub = payload.get(field)
+            if sub is not None:
+                val = sub.get(attr)
+                if isinstance(val, str) and val:
+                    out['content'] = val
                     break
-                if len(entries) >= MAX_ROWS:
-                    raise Unreadable('Antigravity transcript exceeds the indexed row limit')
-                # An oversized single line streams to its newline so its byte span and digest stay exact.
-                oversized = False
-                if len(raw) > BODY_LIMIT and not raw.endswith(b'\n'):
-                    oversized = True
-                    hasher = hashlib.sha256(raw)
-                    size = len(raw)
-                    while True:
-                        _deadline(reader)
-                        chunk = handle.readline(BODY_LIMIT)
-                        if not chunk:
-                            raw = b''  # Unfinished trailing line without newline: stop before admitting it.
-                            break
-                        hasher.update(chunk)
-                        size += len(chunk)
-                        if chunk.endswith(b'\n'):
-                            break
-                    if not raw:
-                        break
-                    digest = hasher.hexdigest()
-                else:
-                    if not raw.endswith(b'\n'):
-                        break  # Unfinished trailing line waits for its newline.
-                    size = len(raw)
-                    digest = hashlib.sha256(raw).hexdigest()
-                chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
-                position = f'{offset + size}:{chain}'
+    return out
 
-                parsed = None
-                if not oversized and size <= BODY_LIMIT:
-                    try:
-                        value = json.loads(raw.decode('utf-8'))
-                        if isinstance(value, dict):
-                            parsed = value
-                    except (UnicodeDecodeError, ValueError, RecursionError):
-                        parsed = None
 
-                if parsed is None:
-                    fact = RowFact(
-                        position=position, ref=None, kind='unreadable', label='meta',
-                        size=size, at=None, preview='',
-                    )
-                    pre_logged = False
-                else:
-                    step_index = parsed.get('step_index')
-                    ref = f'step-{step_index}' if type(step_index) is int and step_index >= 0 else None
-                    # A canceled/interrupted GENERIC tool row (logged since 1.5.22) or an omitted step index
-                    # directly after a PLANNER_RESPONSE with tool_calls (pre-1.5.22 Esc-canceled tool) ends the
-                    # prior open turn only when the next incoming row is a new SYSTEM_MESSAGE or hook-injected
-                    # SYSTEM_SDK USER_INPUT prompt (not if another MODEL row continues the turn).
-                    if (turn_open and (
-                            parsed.get('type') == 'SYSTEM_MESSAGE'
-                            or (parsed.get('type') == 'USER_INPUT' and parsed.get('source') == 'SYSTEM_SDK')
-                    ) and (last_was_canceled_tool or (
-                            last_was_tool_call
-                            and type(step_index) is int and last_step_index is not None
-                            and step_index > last_step_index + 1))):
-                        turn_open = False
-                    created_at = parsed.get('created_at')
-                    at = created_at if storage.moment(created_at) is not None else None
-                    kind, label, source, stop, ends_turn, preview, turn_open, pre_logged = _classify_row(
-                        parsed, turn_open=turn_open,
-                    )
-                    if type(step_index) is int and step_index >= 0:
-                        last_step_index = step_index
-                    tools = parsed.get('tool_calls')
-                    last_was_tool_call = (kind == 'PLANNER_RESPONSE' and isinstance(tools, list) and len(tools) > 0)
-                    row_status = str(parsed.get('status') or '').upper()
-                    if kind == 'GENERIC' and row_status in ('CANCELED', 'CANCELLED', 'INTERRUPTED'):
-                        last_was_canceled_tool = True
-                    elif kind in ('PLANNER_RESPONSE', 'GENERIC') or label in ('prompt', 'command', 'compaction'):
-                        last_was_canceled_tool = False
-                    fact = RowFact(
-                        position=position, ref=ref, kind=kind, label=label,
-                        source=source, stop=stop, ends_turn=ends_turn,
-                        at=at, size=size, preview=preview,
-                    )
-                entries.append(_RowEntry(
-                    fact=fact, offset=offset, size=size, digest=digest, chain=chain, pre_logged=pre_logged,
-                ))
-                offset += size
-            after_sig = _signature(os.fstat(handle.fileno()))
-            if not _same_prefix(before_sig, after_sig):
-                raise Unreadable('Antigravity transcript changed while reading')
-    except Unreadable as error:
-        return _empty('error', str(error), home=home, native_id=canonical)
-    except OSError as error:
-        return _empty('error', f"Antigravity transcript can't be read ({error})", home=home, native_id=canonical)
+def _db_row_classification_dict(row: agy_db.StepRow) -> tuple[dict, str | None]:
+    """Build the minimal dict `_classify_row` needs for one `.db` step without decoding `GENERIC` payloads."""
+    kind = agy_db.STEP_TYPE_NAMES.get(row.step_type, f'STEP_{row.step_type}')
+    status = agy_db.STEP_STATUS_NAMES.get(row.status, f'STATUS_{row.status}')
+    metadata = row.decode_metadata()
+    source_int = metadata.get('source') if metadata is not None else None
+    source_name = agy_db.STEP_SOURCE_NAMES.get(source_int) if source_int is not None else None
+    at = _format_timestamp(metadata.get('created_at') if metadata is not None else None)
+    call_id = _step_call_id(metadata) if row.step_type == agy_proto.CortexStepType.GENERIC else None
+    doc: dict[str, object] = {
+        'step_index': row.idx,
+        'type': kind,
+        'status': status,
+    }
+    if source_name is not None:
+        doc['source'] = source_name
+    elif row.step_type == agy_proto.CortexStepType.GENERIC and call_id is not None:
+        doc['source'] = 'MODEL'
+    if at is not None:
+        doc['created_at'] = at
 
-    _check(reader)
+    if (row.step_type in (
+            agy_proto.CortexStepType.USER_INPUT,
+            agy_proto.CortexStepType.PLANNER_RESPONSE,
+            agy_proto.CortexStepType.SYSTEM_MESSAGE,
+    ) and row.step_payload is not None and len(row.step_payload) <= BODY_LIMIT):
+        payload = row.decode_payload()
+        if payload is not None:
+            if metadata is None:
+                metadata = payload.get('metadata')
+                if metadata is not None:
+                    s_int = metadata.get('source')
+                    if s_int in agy_db.STEP_SOURCE_NAMES:
+                        doc['source'] = agy_db.STEP_SOURCE_NAMES[s_int]
+                    p_at = _format_timestamp(metadata.get('created_at'))
+                    if p_at is not None:
+                        doc['created_at'] = p_at
+            if row.step_type == agy_proto.CortexStepType.USER_INPUT:
+                text = _user_input_text(payload.get('user_input'))
+                if text:
+                    doc['content'] = text
+            elif row.step_type == agy_proto.CortexStepType.PLANNER_RESPONSE:
+                pr = payload.get('planner_response')
+                if pr is not None:
+                    text = pr.get('modified_response') or pr.get('response') or ''
+                    if text:
+                        doc['content'] = text
+                    calls = pr.get('tool_calls') or ()
+                    if calls:
+                        doc['tool_calls'] = [{'name': tc.get('name') or ''} for tc in calls]
+            elif row.step_type == agy_proto.CortexStepType.SYSTEM_MESSAGE:
+                text = _system_message_text(payload.get('system_message'))
+                if text:
+                    doc['content'] = text
+    return doc, call_id
+
+
+def _build_view_from_entries(
+    canonical: str,
+    home: str,
+    transcript_name: str,
+    fmt: str,
+    entries: list[_RowEntry],
+    *,
+    tip: str | None,
+    size: int,
+    fallback_mtime_ns: int,
+    signature: tuple[int, int, int, int, int] | None = None,
+    db_stamp: agy_db.SnapshotStamp | None = None,
+    reason: str = '',
+) -> AgyView:
     facts = tuple(entry.fact for entry in entries)
     cutoff = len(facts)
     if tip is not None:
@@ -374,18 +518,20 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
     context_from = max((place for place, idx in enumerate(history) if facts[idx].label == 'compaction'), default=0)
     latest_tip = next((facts[idx].ref for idx in reversed(history) if facts[idx].ref is not None), None)
     updated_at = next((fact.at for fact in reversed(facts) if fact.at is not None), None)
-    if updated_at is None and info.st_mtime_ns:
-        updated_at = datetime.fromtimestamp(info.st_mtime_ns / 1e9, tz=timezone.utc).isoformat()
+    if updated_at is None and fallback_mtime_ns:
+        updated_at = datetime.fromtimestamp(fallback_mtime_ns / 1e9, tz=timezone.utc).isoformat()
     return AgyView(
         native_id=canonical,
-        transcript_name=name,
+        transcript_name=transcript_name,
         _entries=tuple(entries),
-        _signature=before_sig,
+        _signature=signature,
+        _db_stamp=db_stamp,
         source=TranscriptSource(
             state='supported',
             home=home,
-            format='agy-jsonl',
-            size=offset,
+            reason=reason,
+            format=fmt,
+            size=size,
             updated_at=updated_at,
         ),
         rows=facts,
@@ -394,6 +540,342 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
         tip=latest_tip,
         gap=None,
         history_version=0,
+    )
+
+
+def _needs_generic_overlay(jsonl_status: str, header: agy_db.StepHeader) -> bool:
+    if (header.step_type != agy_proto.CortexStepType.GENERIC
+            or header.status == agy_proto.CortexStepStatus.CLEARED):
+        return False
+    db_status = agy_db.STEP_STATUS_NAMES.get(header.status, '')
+    if db_status in _NONTERMINAL_STATUSES:
+        return False
+    if jsonl_status in _NONTERMINAL_STATUSES or header.has_task_details:
+        return True
+    return db_status != jsonl_status
+
+
+class _TurnTracker:
+    """Shared turn-open and canceled-tool tracking for both JSONL and `.db` views."""
+
+    def __init__(self) -> None:
+        self.turn_open = False
+        self.last_step_index: int | None = None
+        self.last_was_tool_call = False
+        self.last_was_canceled_tool = False
+
+    def classify(
+        self,
+        doc: dict,
+        step_index: int | None,
+        *,
+        user_preview: str | None = None,
+    ) -> tuple[str, str, str | None, str | None, bool, str, bool]:
+        raw_type = doc.get('type')
+        raw_source = doc.get('source')
+        if (self.turn_open and (
+                raw_type == 'SYSTEM_MESSAGE'
+                or (raw_type == 'USER_INPUT' and raw_source == 'SYSTEM_SDK')
+        ) and (self.last_was_canceled_tool or (
+                self.last_was_tool_call
+                and step_index is not None and self.last_step_index is not None
+                and step_index > self.last_step_index + 1))):
+            self.turn_open = False
+        kind, label, source, stop, ends_turn, preview, self.turn_open, pre_logged = _classify_row(
+            doc, turn_open=self.turn_open,
+        )
+        if user_preview is not None and kind == 'USER_INPUT' and label == 'prompt':
+            preview = user_preview
+        if step_index is not None:
+            self.last_step_index = step_index
+        tools = doc.get('tool_calls')
+        self.last_was_tool_call = (kind == 'PLANNER_RESPONSE' and isinstance(tools, list) and len(tools) > 0)
+        row_status = str(doc.get('status') or '').upper()
+        if kind == 'GENERIC' and row_status in ('CANCELED', 'CANCELLED', 'INTERRUPTED'):
+            self.last_was_canceled_tool = True
+        elif kind in ('PLANNER_RESPONSE', 'GENERIC') or label in ('prompt', 'command', 'compaction'):
+            self.last_was_canceled_tool = False
+        return kind, label, source, stop, ends_turn, preview, pre_logged
+
+
+def _view_from_db(
+    snapshot: agy_db.Database,
+    home: str,
+    canonical: str,
+    *,
+    tip: str | None,
+    reader=None,
+) -> AgyView:
+    stamp = snapshot.stamp
+    entries: list[_RowEntry] = []
+    tracker = _TurnTracker()
+    chain_hasher = hashlib.sha256(stamp.trajectory_id.encode())
+
+    for row in snapshot.steps(reader=reader):
+        _deadline(reader)
+        if len(entries) >= MAX_ROWS:
+            raise Unreadable('Antigravity transcript exceeds the indexed row limit')
+        rev = agy_db.step_revision(row)
+        chain_hasher.update(struct.pack('>qq', row.idx, rev.status))
+        chain_hasher.update(rev.body_digest)
+        chain_hex = chain_hasher.hexdigest()
+        position = f'{row.idx}:{chain_hex}'
+
+        doc, call_id = _db_row_classification_dict(row)
+        step_index = row.idx
+        created_at = doc.get('created_at')
+        at = created_at if storage.moment(created_at) is not None else None
+        kind, label, source, stop, ends_turn, preview, pre_logged = tracker.classify(doc, step_index)
+        row_size = _db_step_row_size(row)
+        fact = RowFact(
+            position=position, ref=f'step-{step_index}', kind=kind, label=label,
+            source=source, call_id=call_id if label == 'tool_result' else None,
+            stop=stop, ends_turn=ends_turn, at=at, size=row_size, preview=preview,
+        )
+        entries.append(_RowEntry(
+            fact=fact, offset=0, size=row_size, digest=rev.body_digest.hex(),
+            chain=chain_hex, pre_logged=pre_logged, step_idx=step_index, db_revision=rev,
+        ))
+
+    _check(reader)
+    db_bytes = (stamp.db_signature[2] if stamp.db_signature else 0) + (
+        stamp.wal_signature[2] if stamp.wal_signature else 0
+    )
+    mtime_ns = max(
+        stamp.db_signature[3] if stamp.db_signature else 0,
+        stamp.wal_signature[3] if stamp.wal_signature else 0,
+    )
+    return _build_view_from_entries(
+        canonical, home, 'db', _DB_FORMAT, entries,
+        tip=tip, size=db_bytes, fallback_mtime_ns=mtime_ns, db_stamp=stamp,
+    )
+
+
+def _compact_jsonl_row(parsed: dict) -> tuple[
+    int | None, str | None, str, str | None, str | None, bool, bool, str, dict | None, str | None,
+]:
+    """Extract only the small metadata fields needed to classify a JSONL line without holding large payloads."""
+    raw_idx = parsed.get('step_index')
+    step_index = raw_idx if type(raw_idx) is int and raw_idx >= 0 else None
+    raw_type = parsed.get('type') if isinstance(parsed.get('type'), str) else None
+    raw_status = str(parsed.get('status') or '').upper()
+    raw_source = parsed.get('source') if isinstance(parsed.get('source'), str) else None
+    created_at = parsed.get('created_at') if isinstance(parsed.get('created_at'), str) else None
+    tools = parsed.get('tool_calls')
+    has_tools = isinstance(tools, list) and len(tools) > 0
+    text_present = any(
+        isinstance(parsed.get(key), str) and parsed.get(key).strip()
+        for key in ('content', 'response', 'text')
+    )
+    user_preview = _extract_user_preview(parsed) if raw_type == 'USER_INPUT' else ''
+    sys_doc = {'type': 'SYSTEM_MESSAGE', 'content': parsed.get('content')} if raw_type == 'SYSTEM_MESSAGE' else None
+    raw_cid = parsed.get('call_id')
+    jsonl_call_id = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+    return (
+        step_index, raw_type, raw_status, raw_source, created_at,
+        has_tools, text_present, user_preview, sys_doc, jsonl_call_id,
+    )
+
+
+def _view_from_jsonl(
+    name: str,
+    handle,
+    info: os.stat_result,
+    home: str,
+    canonical: str,
+    *,
+    tip: str | None,
+    enrich_from_db: bool,
+    reader=None,
+) -> AgyView:
+    raw_records: list[tuple[int, int, str, tuple | None]] = []
+    generic_indices: set[int] = set()
+    offset = 0
+    before_sig = _signature(info)
+    with handle:
+        while True:
+            _deadline(reader)
+            raw = handle.readline(BODY_LIMIT + 1)
+            if not raw:
+                break
+            if len(raw_records) >= MAX_ROWS:
+                raise Unreadable('Antigravity transcript exceeds the indexed row limit')
+            oversized = False
+            if len(raw) > BODY_LIMIT and not raw.endswith(b'\n'):
+                oversized = True
+                hasher = hashlib.sha256(raw)
+                size = len(raw)
+                while True:
+                    _deadline(reader)
+                    chunk = handle.readline(BODY_LIMIT)
+                    if not chunk:
+                        raw = b''
+                        break
+                    hasher.update(chunk)
+                    size += len(chunk)
+                    if chunk.endswith(b'\n'):
+                        break
+                if not raw:
+                    break
+                digest = hasher.hexdigest()
+            else:
+                if not raw.endswith(b'\n'):
+                    break
+                size = len(raw)
+                digest = hashlib.sha256(raw).hexdigest()
+
+            compact = None
+            if not oversized and size <= BODY_LIMIT:
+                try:
+                    value = json.loads(raw.decode('utf-8'))
+                    if isinstance(value, dict):
+                        compact = _compact_jsonl_row(value)
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    compact = None
+            if compact is not None and compact[1] == 'GENERIC' and compact[0] is not None:
+                generic_indices.add(compact[0])
+            raw_records.append((offset, size, digest, compact))
+            offset += size
+        after_sig = _signature(os.fstat(handle.fileno()))
+        if not _same_prefix(before_sig, after_sig):
+            raise Unreadable('Antigravity transcript changed while reading')
+
+    db_headers: dict[int, agy_db.StepHeader] = {}
+    overlay_revs: dict[int, agy_db.StepRevision] = {}
+    db_stamp: agy_db.SnapshotStamp | None = None
+    db_reason = ''
+    if enrich_from_db:
+        try:
+            with agy_db.open_database(home, canonical, reader=reader) as snapshot:
+                if snapshot is not None and generic_indices:
+                    db_headers = {h.idx: h for h in snapshot.step_headers(generic_indices, reader=reader)}
+                    overlay_indices: set[int] = set()
+                    for _, _, _, compact in raw_records:
+                        if compact is not None and compact[1] == 'GENERIC' and compact[0] is not None:
+                            hdr = db_headers.get(compact[0])
+                            if hdr is not None and _needs_generic_overlay(compact[2], hdr):
+                                overlay_indices.add(compact[0])
+                    if overlay_indices:
+                        overlay_revs = snapshot.step_revisions(overlay_indices, reader=reader)
+                        db_stamp = snapshot.stamp
+        except (agy_db.UnsupportedSchema, agy_db.SnapshotTooLarge) as error:
+            db_headers = {}
+            overlay_revs = {}
+            db_stamp = None
+            db_reason = str(error)
+
+    entries: list[_RowEntry] = []
+    tracker = _TurnTracker()
+    chain = ''
+    for row_offset, size, digest, compact in raw_records:
+        _deadline(reader)
+        if compact is None:
+            chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
+            position = f'{row_offset + size}:{chain}'
+            fact = RowFact(
+                position=position, ref=None, kind='unreadable', label='meta',
+                size=size, at=None, preview='',
+            )
+            entries.append(_RowEntry(
+                fact=fact, offset=row_offset, size=size, digest=digest, chain=chain, pre_logged=False,
+            ))
+            continue
+
+        (
+            step_index, raw_type, raw_status, raw_source, created_at,
+            has_tools, text_present, user_preview, sys_doc, jsonl_call_id,
+        ) = compact
+        hdr = db_headers.get(step_index) if (raw_type == 'GENERIC' and step_index is not None) else None
+        overlay_generic = (
+            hdr is not None and step_index is not None
+            and step_index in overlay_revs and _needs_generic_overlay(raw_status, hdr)
+        )
+        db_rev = overlay_revs[step_index] if overlay_generic else None
+        if overlay_generic and db_rev is not None and db_stamp is not None:
+            rev_tag = f'{db_stamp.trajectory_id}:{db_rev.status}:{db_rev.body_digest.hex()}'
+            chain = hashlib.sha256(f'{chain}:{digest}:{rev_tag}'.encode('ascii')).hexdigest()
+        else:
+            chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
+        position = f'{row_offset + size}:{chain}'
+
+        ref = f'step-{step_index}' if step_index is not None else None
+        at = created_at if storage.moment(created_at) is not None else None
+        effective_status = (
+            agy_db.STEP_STATUS_NAMES.get(hdr.status, raw_status)
+            if (overlay_generic and hdr is not None)
+            else raw_status
+        )
+        classify_doc = sys_doc if sys_doc is not None else {
+            'type': raw_type,
+            'source': raw_source,
+            'status': effective_status,
+            'tool_calls': [{}] if has_tools else [],
+            'content': 'x' if (raw_type == 'PLANNER_RESPONSE' and text_present) else '',
+        }
+        kind, label, source, stop, ends_turn, preview, pre_logged = tracker.classify(
+            classify_doc, step_index, user_preview=user_preview,
+        )
+
+        call_id = None
+        if kind == 'GENERIC' and label == 'tool_result':
+            if hdr is not None and hdr.step_type == agy_proto.CortexStepType.GENERIC and hdr.call_id:
+                call_id = hdr.call_id
+            elif jsonl_call_id:
+                call_id = jsonl_call_id
+
+        fact = RowFact(
+            position=position, ref=ref, kind=kind, label=label,
+            source=source, call_id=call_id, stop=stop, ends_turn=ends_turn,
+            at=at, size=size, preview=preview,
+        )
+        entries.append(_RowEntry(
+            fact=fact, offset=row_offset, size=size, digest=digest, chain=chain,
+            pre_logged=pre_logged, step_idx=step_index, db_revision=db_rev,
+            overlay_generic=overlay_generic,
+        ))
+
+    _check(reader)
+    return _build_view_from_entries(
+        canonical, home, name, 'agy-jsonl', entries,
+        tip=tip, size=offset, fallback_mtime_ns=info.st_mtime_ns,
+        signature=before_sig, db_stamp=db_stamp, reason=db_reason,
+    )
+
+
+def view(session, *, tip: str | None = None, reader=None) -> AgyView:
+    """Build a metadata-only TranscriptView for `session`'s recorded Antigravity conversation."""
+    _check(reader)
+    if not session.native_id:
+        return _empty('unavailable', 'No Antigravity conversation ID recorded')
+    try:
+        canonical = normalize_session_id(session.native_id)
+    except ValueError:
+        return _empty('error', 'Invalid Antigravity conversation ID')
+    home = reading_home(session)
+    if home is None:
+        return _empty('unavailable', NO_STORAGE, native_id=canonical)
+
+    try:
+        name, handle, info = _open_transcript_file(home, canonical, preferred_name='transcript_full.jsonl')
+        if handle is not None and info is not None and name is not None:
+            return _view_from_jsonl(name, handle, info, home, canonical, tip=tip, enrich_from_db=True, reader=reader)
+
+        with agy_db.open_database(home, canonical, reader=reader) as snapshot:
+            if snapshot is not None and snapshot.stamp.step_count > 0:
+                return _view_from_db(snapshot, home, canonical, tip=tip, reader=reader)
+
+        name, handle, info = _open_transcript_file(home, canonical, preferred_name='transcript.jsonl')
+        if handle is not None and info is not None and name is not None:
+            return _view_from_jsonl(name, handle, info, home, canonical, tip=tip, enrich_from_db=False, reader=reader)
+    except (Unreadable, agy_db.Unreadable) as error:
+        return _empty('error', str(error), home=home, native_id=canonical)
+    except OSError as error:
+        return _empty('error', f"Antigravity transcript can't be read ({error})", home=home, native_id=canonical)
+
+    return _empty(
+        'unavailable',
+        'Antigravity has not written a transcript for this conversation yet',
+        home=home, native_id=canonical, retry=True,
     )
 
 
@@ -430,6 +912,101 @@ def _prove_prefix(handle, entries: tuple[_RowEntry, ...], last_index: int, reade
             raise TranscriptRowsChanged()
 
 
+def _fits_cap(doc: dict, cap: int) -> bool:
+    return len(json.dumps(doc, ensure_ascii=False).encode('utf-8')) <= cap
+
+
+def _overlay_generic_body(parsed: dict, row: agy_db.StepRow, cap: int) -> dict | None:
+    summary = agy_db.generic_step_summary(row)
+    if summary is None:
+        return parsed if _fits_cap(parsed, cap) else None
+    merged = dict(parsed)
+    db_status = agy_db.STEP_STATUS_NAMES.get(summary.status)
+    if db_status:
+        merged['status'] = db_status
+    if summary.call_id:
+        merged['call_id'] = summary.call_id
+    if summary.tool_name and not merged.get('tool_name'):
+        merged['tool_name'] = summary.tool_name
+    if summary.result_text:
+        merged['content'] = summary.result_text
+    if summary.error_text is not None:
+        merged['error'] = summary.error_text
+    if summary.full_output_uri is not None:
+        merged['full_output_uri'] = summary.full_output_uri
+    return merged if _fits_cap(merged, cap) else None
+
+
+def _bodies_from_db(
+    home: str,
+    selected_view: AgyView,
+    indexes,
+    *,
+    cap: int,
+    reader=None,
+) -> list[dict | None]:
+    entries = selected_view._entries
+    if selected_view._db_stamp is None:
+        raise TranscriptRowsChanged()
+    last = max(indexes)
+    last_step_idx = entries[last].step_idx
+    if last_step_idx is None:
+        raise TranscriptRowsChanged()
+    wanted_steps = {entries[number].step_idx for number in indexes}
+    if None in wanted_steps:
+        raise TranscriptRowsChanged()
+    wanted_int = {idx for idx in wanted_steps if idx is not None}
+
+    try:
+        with agy_db.open_database(home, selected_view.native_id, reader=reader) as snapshot:
+            if snapshot is None:
+                raise TranscriptRowsChanged()
+            stamp = snapshot.stamp
+            if stamp.trajectory_id != selected_view._db_stamp.trajectory_id:
+                raise TranscriptRowsChanged()
+            fetched: dict[int, agy_db.StepRow] = {}
+            if stamp == selected_view._db_stamp:
+                fetched = snapshot.steps_by_index(wanted_int, reader=reader)
+                for number in indexes:
+                    entry = entries[number]
+                    row = fetched.get(entry.step_idx)
+                    if row is None or agy_db.step_revision(row) != entry.db_revision:
+                        raise TranscriptRowsChanged()
+            else:
+                expected = entries[:last + 1]
+                seen = 0
+                for row in snapshot.steps(reader=reader):
+                    _deadline(reader)
+                    if row.idx > last_step_idx:
+                        break
+                    if seen >= len(expected):
+                        raise TranscriptRowsChanged()
+                    entry = expected[seen]
+                    if row.idx != entry.step_idx or agy_db.step_revision(row) != entry.db_revision:
+                        raise TranscriptRowsChanged()
+                    if row.idx in wanted_int:
+                        fetched[row.idx] = row
+                    seen += 1
+                if seen != len(expected):
+                    raise TranscriptRowsChanged()
+
+            out: list[dict | None] = []
+            for number in indexes:
+                _check(reader)
+                entry = entries[number]
+                row = fetched.get(entry.step_idx)
+                if row is None:
+                    raise TranscriptRowsChanged()
+                if row.step_payload is not None and len(row.step_payload) > cap:
+                    out.append(None)
+                    continue
+                projected = _db_step_to_dict(row)
+                out.append(projected if _fits_cap(projected, cap) else None)
+            return out
+    except (Unreadable, agy_db.Unreadable, OSError):
+        raise TranscriptRowsChanged() from None
+
+
 def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, reader=None) -> list[dict | None]:
     """Read verified JSON row bodies for `indexes`, raising TranscriptRowsChanged if the prefix changed."""
     _check(reader)
@@ -444,8 +1021,11 @@ def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, r
     for number in indexes:
         if number < 0 or number >= len(entries) or entries[number].fact.position != selected_view.rows[number].position:
             raise TranscriptRowsChanged()
-    last = max(indexes)
     cap = min(max_bytes, BODY_LIMIT)
+    if selected_view.transcript_name == 'db':
+        return _bodies_from_db(home, selected_view, indexes, cap=cap, reader=reader)
+
+    last = max(indexes)
     try:
         _, handle, info = _open_transcript_file(home, selected_view.native_id, preferred_name=selected_view.transcript_name)
     except Unreadable:
@@ -476,14 +1056,47 @@ def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, r
                     parsed = json.loads(raw.decode('utf-8'))
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     parsed = None
-                out.append(parsed if isinstance(parsed, dict) else None)
+                if isinstance(parsed, dict):
+                    if not entry.overlay_generic and entry.fact.call_id and 'call_id' not in parsed:
+                        parsed['call_id'] = entry.fact.call_id
+                        if not _fits_cap(parsed, cap):
+                            parsed = None
+                    out.append(parsed)
+                else:
+                    out.append(None)
             after = _signature(os.fstat(handle.fileno()))
             if after != stamp:
                 _prove_prefix(handle, entries, last, reader)
                 if not _same_prefix(stamp, _signature(os.fstat(handle.fileno()))):
                     raise TranscriptRowsChanged()
-            return out
     except OSError:
+        raise TranscriptRowsChanged() from None
+
+    prefix_overlaid = [entry for entry in entries[:last + 1] if entry.overlay_generic]
+    if not prefix_overlaid:
+        return out
+    if selected_view._db_stamp is None:
+        raise TranscriptRowsChanged()
+    overlay_steps = {entry.step_idx for entry in prefix_overlaid if entry.step_idx is not None}
+    try:
+        with agy_db.open_database(home, selected_view.native_id, reader=reader) as snapshot:
+            if snapshot is None or snapshot.stamp.trajectory_id != selected_view._db_stamp.trajectory_id:
+                raise TranscriptRowsChanged()
+            db_rows = snapshot.steps_by_index(overlay_steps, reader=reader)
+            for entry in prefix_overlaid:
+                row = db_rows.get(entry.step_idx)
+                if row is None or agy_db.step_revision(row) != entry.db_revision:
+                    raise TranscriptRowsChanged()
+            for pos, number in enumerate(indexes):
+                entry = entries[number]
+                if not entry.overlay_generic or out[pos] is None:
+                    continue
+                row = db_rows.get(entry.step_idx)
+                if row is None:
+                    raise TranscriptRowsChanged()
+                out[pos] = _overlay_generic_body(out[pos], row, cap)
+            return out
+    except (Unreadable, agy_db.Unreadable, OSError):
         raise TranscriptRowsChanged() from None
 
 
@@ -498,8 +1111,20 @@ def readable(session, *, reader=None) -> bool | None:
     except ValueError:
         return None
     try:
-        _, handle, _ = _open_transcript_file(home, canonical)
-    except Unreadable:
+        _, handle, _ = _open_transcript_file(home, canonical, preferred_name='transcript_full.jsonl')
+        if handle is not None:
+            handle.close()
+            try:
+                with agy_db.open_database(home, canonical, reader=reader):
+                    pass
+            except (agy_db.UnsupportedSchema, agy_db.SnapshotTooLarge):
+                pass
+            return True
+        with agy_db.open_database(home, canonical, reader=reader) as snapshot:
+            if snapshot is not None and snapshot.stamp.step_count > 0:
+                return True
+        _, handle, _ = _open_transcript_file(home, canonical, preferred_name='transcript.jsonl')
+    except (Unreadable, agy_db.Unreadable):
         return None
     if handle is None:
         return False

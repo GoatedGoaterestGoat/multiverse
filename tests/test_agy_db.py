@@ -861,3 +861,48 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaises(ReadAborted), db.open_database(self.home, NATIVE_ID, reader=CancelAfter(4)):
                 self.fail('the reader should cancel during the copy')
             self.assertEqual([call.args[1:] for call in pread.call_args_list], [(100, 0), (64, 0)])
+
+    def test_immutable_open_retries_sqlite_cantopen_on_same_descriptor(self):
+        """Concurrent macOS /dev/fd/N opens can raise SQLITE_CANTOPEN and must retry on the same descriptor."""
+        self.path.write_bytes(db.write_database(TRAJECTORY, [user_step()]))
+        before_read = self._files()
+        real_connect = sqlite3.connect
+
+        def cantopen():
+            err = sqlite3.OperationalError('unable to open database file')
+            err.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+            return err
+
+        uris = []
+
+        def flaky(target, *args, **kwargs):
+            uris.append(target)
+            if len(uris) <= 2:
+                raise cantopen()
+            return real_connect(target, *args, **kwargs)
+
+        with patch.object(db.sqlite3, 'connect', side_effect=flaky):
+            with db.open_database(self.home, NATIVE_ID) as snapshot:
+                self.assertEqual(next(snapshot.steps()).status, RUNNING)
+        self.assertEqual(len(uris), 3)
+        self.assertEqual(len(set(uris)), 1)
+        self.assertEqual(self._files(), before_read)
+
+        corrupt = sqlite3.DatabaseError('file is not a database')
+        corrupt.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+        with patch.object(db.sqlite3, 'connect', side_effect=corrupt) as mocked:
+            with self.assertRaisesRegex(db.Unreadable, 'Invalid Antigravity SQLite database'), db.open_database(self.home, NATIVE_ID):
+                pass
+            self.assertEqual(mocked.call_count, 1)
+
+        with patch.object(db.sqlite3, 'connect', side_effect=lambda *a, **k: (_ for _ in ()).throw(cantopen())) as mocked:
+            with patch.object(db.time, 'sleep'):
+                with self.assertRaisesRegex(db.Unreadable, 'Invalid Antigravity SQLite database'), db.open_database(self.home, NATIVE_ID):
+                    pass
+                self.assertEqual(mocked.call_count, db._IMMUTABLE_OPEN_RETRIES + 1)
+
+        with patch.object(db.sqlite3, 'connect', side_effect=lambda *a, **k: (_ for _ in ()).throw(cantopen())) as mocked:
+            with self.assertRaises(ReadAborted), db.open_database(self.home, NATIVE_ID, reader=CancelAfter(6)):
+                pass
+            self.assertGreaterEqual(mocked.call_count, 1)
+            self.assertLess(mocked.call_count, db._IMMUTABLE_OPEN_RETRIES + 1)
