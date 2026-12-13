@@ -728,6 +728,30 @@ def lineage(session, home, paths, reader, active, selected):
     return segments
 
 
+def row_identities(segments, native_id, reader):
+    """Use physical IDs because a replacement can reuse its ancestor's discarded ordinals."""
+    ids, starts = [], {}
+    occurrences = Counter()
+    for segment in segments:
+        stem = segment.path.name.removesuffix('.zst').removesuffix('.jsonl')
+        physical = stem.partition('_')[2] or native_id
+        starts[physical] = len(ids)
+        for item in segment.entries:
+            deadline(reader)
+            if item.ordinal is not None and not segment.entries[0].legacy:
+                identity = f'{physical}:{item.ordinal}'
+            else:
+                # Legacy items may have neither an ordinal nor a native ID. The
+                # occurrence keeps repeated identical lifecycle records distinct.
+                key = item.fact.ref or item.digest
+                identity = f'{physical}:legacy:{key}:{occurrences[key]}'
+                occurrences[key] += 1
+            ids.append(identity)
+    if len(set(ids)) != len(ids):
+        raise TranscriptRowsChanged()
+    return tuple(ids), starts
+
+
 def snapshot(session, home, reader=None, *, index_dir=None):
     paths = copies(home, session.native_id, reader)
     if not paths:
@@ -1032,6 +1056,9 @@ def view(session, *, tip=None, reader=None):
     check(reader)
     try:
         facts, history, context, latest, gap, version = analyse(entries, tip, reader)
+        ids, _ = row_identities(segments, session.native_id, reader)
+    except TranscriptRowsChanged:
+        return empty('error', 'Codex rollout row identities are ambiguous')
     except Unreadable:
         return empty('error', 'Codex rollback input boundaries cannot be established')
     check(reader)
@@ -1040,6 +1067,7 @@ def view(session, *, tip=None, reader=None):
                           size=sum(item.fact.size for item in entries),
                           updated_at=next((item.fact.at for item in reversed(entries) if item.fact.at), None)),
                           rows=facts, history=history, context_from=context, tip=latest, gap=gap,
+                          row_ids=ids,
                           history_version=version, text_hashes=tuple(item.text_hash for item in entries))
 
 

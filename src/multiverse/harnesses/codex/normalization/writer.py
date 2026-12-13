@@ -29,7 +29,7 @@ def _checkpoint(entry, ctx, conversation, handlers):
         message = 'Compaction summary unavailable for this account.'
         ctx.lost.append('The encrypted compaction summary could not be restored')
     plan = tool_writer.project(checkpoint.kept, ctx, handlers)
-    for row, _ in _entries(checkpoint.kept, ctx, conversation, plan, markers=markers):
+    for row, _, _ in _entries(checkpoint.kept, ctx, conversation, plan, markers=markers):
         if row['type'] == 'response_item':
             replacement.append(row['payload'])
             metadata.append(row.get('metadata') or {})
@@ -45,39 +45,40 @@ def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers
     for i, entry in enumerate(entries):
         if markers:
             for item in markers.get(i, ()):
-                yield {'type': 'response_item', 'payload': item}, None
+                yield {'type': 'response_item', 'payload': item}, None, None
         if entry.abandoned:
             continue
         if offset + i in plan:
             for kind, payload in plan[offset + i]:
                 if kind == 'notice':
                     for row in conversation.write(payload, ctx=ctx):
-                        yield row, entry.at
+                        yield row, entry.at, i
                 else:
-                    yield {'type': kind, 'payload': payload}, entry.at
+                    yield {'type': kind, 'payload': payload}, entry.at, i
         elif isinstance(entry.body, n.Compaction):
             if markers is not None:
                 raise ValueError('Nested compaction inside a Codex replacement history')
-            yield _checkpoint(entry, ctx, conversation, handlers), entry.at
+            yield _checkpoint(entry, ctx, conversation, handlers), entry.at, i
         else:
             if isinstance(entry.body, n.Prompt) and entry.body.reply_to in ctx.question_ids:
                 reply = replace(entry.body, reply_to=ctx.question_ids[entry.body.reply_to])
                 entry = replace(entry, body=reply)
             for row in conversation.write(entry, ctx=ctx):
-                yield row, entry.at
+                yield row, entry.at, i
     if markers:
         for item in markers.get(len(entries), ()):
-            yield {'type': 'response_item', 'payload': item}, None
+            yield {'type': 'response_item', 'payload': item}, None, None
 
 
-def _output(history, row, at):
+def _output(history, row, at, *, turn_index, entry_index, turn_id):
     payload = row['payload']
     if row['type'] == 'display':
-        history.display(payload, at=at)
+        history.display(payload, at=at, turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
     elif row['type'] == 'event_msg' and payload.get('type') == 'item_completed':
-        history.display(payload['item'], at=at)
+        history.display(payload['item'], at=at, turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
     else:
-        history.append(row['type'], payload, metadata=row.get('metadata'), at=at)
+        history.append(row['type'], payload, metadata=row.get('metadata'), at=at,
+                       turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
 
 
 def _usage(value):
@@ -94,7 +95,7 @@ def _usage(value):
     return None
 
 
-def _record_usage(history, turn, ctx, totals):
+def _record_usage(history, turn, ctx, totals, *, turn_index):
     usage = _usage(turn.usage)
     if usage is None:
         if turn.usage is not None:
@@ -129,7 +130,7 @@ def _record_usage(history, turn, ctx, totals):
             'turn_id': history.turn_id, 'root_turn_id': history.turn_id,
             'response_id': 'resp_' + ctx.new_id().replace('-', ''), 'model': string(record.get('model')),
             'usage': reply, 'turn_token_usage': tick, 'thread_token_usage': thread,
-        }, at=string(record.get('at')) or turn.ended_at)
+        }, at=string(record.get('at')) or turn.ended_at, turn_index=turn_index, turn_id=turn.id)
     totals.update(thread)
 
 
@@ -153,7 +154,7 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
     base.mcp_names = tool_writer.mcp_names(entries, destination)
     plan = tool_writer.project(entries, base, handlers)
     offset = 0
-    for turn in transcript.turns:
+    for turn_index, turn in enumerate(transcript.turns):
         start = offset
         offset += len(turn.entries)
         same = turn.source_harness == 'codex'
@@ -162,25 +163,27 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
         if not rendered:
             continue
         if turn.kind == 'preamble':
-            for row, at in rendered:
+            for row, at, entry_index in rendered:
                 if row['type'] not in ('display', 'event_msg'):
-                    _output(history, row, at)
+                    _output(history, row, at, turn_index=turn_index, entry_index=entry_index, turn_id=turn.id)
             continue
-        history.start(at=turn.started_at, turn_id=ctx.turn_id)
+        history.start(at=turn.started_at, turn_id=ctx.turn_id,
+                      source_turn_index=turn_index, source_turn_id=turn.id)
         history.context(model=turn.model if same else None, effort=turn.effort if same else None,
                         approval_policy='on-request', sandbox_policy={'type': 'read-only'}, at=turn.started_at)
         last = None
-        for row, at in rendered:
+        for row, at, entry_index in rendered:
             payload = row['payload']
             if (row['type'] == 'response_item' and payload.get('type') == 'message'
                     and payload.get('role') == 'assistant'):
                 last = ''.join(p['text'] for p in payload.get('content', ()) if p.get('type') == 'output_text')
-            _output(history, row, at)
+            _output(history, row, at, turn_index=turn_index, entry_index=entry_index, turn_id=turn.id)
         if same:
-            _record_usage(history, turn, ctx, totals)
+            _record_usage(history, turn, ctx, totals, turn_index=turn_index)
         if turn.end_state == 'interrupted':
             developer = destination.multi_agent_version in ('v2', 'v3') or turn.end_reason == 'budget_limited'
-            history.append('response_item', fragments.turn_aborted(developer=developer), at=turn.ended_at)
+            history.append('response_item', fragments.turn_aborted(developer=developer), at=turn.ended_at,
+                           turn_index=turn_index, turn_id=turn.id)
         if turn.end_state:
             history.finish(turn.end_state, reason=turn.end_reason, last_message=last, at=turn.ended_at)
         else:

@@ -305,6 +305,14 @@ class CodexTranscriptReadingTest(BaseTest):
             page = self.adapter.to_normalized(replace(request, max_bytes=1, from_end=backwards))
             self.assertEqual(page.turns, (full.turns[int(backwards)],))
 
+    def test_untimed_preamble_does_not_borrow_a_later_timestamp(self):
+        """A header with no timestamp cannot inherit the time of the first visible entry."""
+        self.segment([message('preface', role='developer')])
+        group = NormalizedTurnSlice(id='pre', kind='preamble', row_indexes=(0, 1))
+        pre, = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=(group,))).turns
+        self.assertIsNone(pre.started_at)
+        self.assertIsNotNone(pre.entries[0].at)
+
     def test_normalization_uses_slice_kind_and_does_not_reopen_an_ended_turn(self):
         """A renamed preamble and a missing next start must not duplicate the previous turn's accounting."""
         self.write([event('task_started', turn_id='t'),
@@ -321,9 +329,10 @@ class CodexTranscriptReadingTest(BaseTest):
         self.assertTrue(pre.entries)
         self.assertIsNone(pre.model)
         self.assertEqual((one.end_state, one.effort, one.usage.total_tokens), ('finished', 'low', 42))
+        self.assertEqual(pre.started_at, '2026-10-25T09:59:00Z')
+        self.assertIsNone(two.started_at)
         for turn in (pre, two):
-            self.assertEqual((turn.started_at, turn.ended_at, turn.end_state, turn.effort, turn.usage, turn.native),
-                             (None,) * 6)
+            self.assertEqual((turn.ended_at, turn.end_state, turn.effort, turn.usage, turn.native), (None,) * 5)
         self.assertEqual((two.model, two.entries[0].working_dir), ('gpt-6-luna', '/inherited'))
         self.assertEqual(self.adapter.to_normalized(replace(request, turns=groups[2:])).turns, (two,))
 

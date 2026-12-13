@@ -110,11 +110,14 @@ def _dispatch(call, output, item, ctx, handlers, nested=()):
     return action
 
 
-def project(rows, contexts, handlers, *, history_mode=None):
+def project(rows, contexts, handlers, *, history_mode=None, displays=None, index=None):
     """Index entries by source row. Calls and later results retain their own positions."""
-    index = CallIndex.build(rows)
+    if index is None:
+        index = CallIndex.build(rows)
     direct, nested, standalone = {}, defaultdict(list), {}
-    for display in cells.project_actions(rows, history_mode=history_mode):
+    if displays is None:
+        displays = cells.project_actions(rows, history_mode=history_mode)
+    for display in displays:
         if display.direct_index is not None:
             direct[display.direct_index] = display.item
             continue

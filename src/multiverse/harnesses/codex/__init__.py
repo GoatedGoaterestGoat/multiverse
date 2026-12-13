@@ -49,6 +49,10 @@ class CodexAdapter(ConfiguredAdapter):
         from .normalization.provider import to_normalized
         return to_normalized(request, reader=reader)
 
+    def normalize_incremental(self, request, *, reader=None):
+        from .normalization.incremental import normalize
+        return normalize(request, reader=reader)
+
     def from_normalized(self, request):
         from .normalization.provider import from_normalized
         return from_normalized(request)

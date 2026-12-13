@@ -1,0 +1,327 @@
+"""Append complete Codex rows, and revise only entries with new native evidence."""
+
+from collections import defaultdict
+from dataclasses import replace
+
+from multiverse import normalized_transcript as n
+
+from ...types import (NormalizedEntryUpdate, NormalizedRowRecord, NormalizedTurnMeta,
+                      NormalizeIncrementalResult, TranscriptRowsChanged)
+from .. import transcripts as t
+from . import codecs, incremental_tools, reader as decode
+from .context import Context
+from .incremental_rows import header_fields, window
+
+
+_START = ('event_msg/task_started', 'event_msg/turn_started')
+_END = ('event_msg/task_complete', 'event_msg/turn_complete', 'event_msg/turn_aborted')
+
+
+def _turns(batch):
+    """Keep a native turn's identity across pages, steers, late results and usage."""
+    active, prompted = 'preamble', False
+    turns, written = {}, {}
+    for i in batch.view.history:
+        fact = batch.view.rows[i]
+        if i < batch.written:
+            if fact.kind in _START and fact.native_turn:
+                active = fact.native_turn
+                written[active] = batch.ids[i]
+            elif fact.kind in _END and fact.native_turn == active:
+                active = 'preamble'
+            continue
+        if fact.kind in _START:
+            active, prompted = fact.native_turn or batch.ids[i], False
+        elif fact.kind == 'turn_context' and fact.native_turn and active != fact.native_turn:
+            active, prompted = fact.native_turn, False
+        if fact.label in ('prompt', 'command'):
+            if prompted or active == 'preamble':
+                active = fact.ref or batch.ids[i]
+            prompted = True
+        addressed = fact.kind in _END or fact.kind == 'token_usage_record'
+        turns[i] = (fact.native_turn or active) if addressed else active
+    return turns, written
+
+
+def _context(batch, previous, bodies, request):
+    facts = batch.view.rows
+    header = header_fields(t.mapping(bodies[0].get('payload'))) if 0 in batch.new or batch.matched else previous.get('header', {})
+    if not header and batch.written:
+        header = {'history_mode': 'paginated', 'cwd': request.session.workspace}
+    batch.state['header'] = header
+    ctx = Context(cwd=header.get('cwd') or '', provider=header.get('model_provider'),
+                  account=header.get('creator_account_id') or request.account, thread_id=request.session.native_id,
+                  non_prefixed_servers=request.mcp_servers)
+    settings = {}
+    for i in batch.view.history:
+        fact = facts[i]
+        if fact.kind == 'turn_context':
+            rid = batch.ids[i]
+            if i in batch.new or batch.matched and i < batch.first:
+                payload = t.mapping(bodies[i].get('payload'))
+                model, effort = t.turn_settings(payload)
+                settings[rid] = dict(cwd=t.string(payload.get('cwd')), turn_id=fact.native_turn, model=model, effort=effort)
+            elif rid in previous.get('settings', {}):
+                settings[rid] = previous['settings'][rid]
+                bodies[i] = dict(type='turn_context', payload=settings[rid])
+        elif fact.kind in _START + _END and i not in batch.new:
+            bodies[i] = dict(type='event_msg', timestamp=fact.at,
+                             payload=dict(type=fact.kind.partition('/')[2], turn_id=fact.native_turn))
+    batch.state['settings'] = settings
+    # The physical rows also include legacy inputs removed by rollback.
+    # They must not trip the decoder's second-prompt guard.
+    active = batch.view.history
+    states, starts, ends, usage = decode._settings(
+        (bodies[i] for i in active), (facts[i] for i in active), ctx)
+    contexts = [ctx] * batch.stop
+    for i, state in zip(active, states, strict=True):
+        contexts[i] = state
+    return contexts, starts, ends, usage
+
+
+def _inputs(batch, request, bodies, load, previous, reader):
+    """A late user echo can authenticate an earlier input or invalidate a duplicate attempt."""
+    view = batch.view
+    history = tuple(i for i in view.history if i >= batch.written)
+    # An append containing only assistant output cannot change delivery
+    # evidence. Avoid reopening every prior echo on each streamed result.
+    if (not batch.rewinds and not batch.matched and batch.state['receipts'] == previous.get('receipts')
+            and not any(batch.entries[i].role == 'user' or batch.entries[i].echo for i in batch.new)):
+        batch.state['inputs'] = previous.get('inputs', {})
+        return set(), {}
+    deliveries, evidence = set(), {}
+    scoped = replace(view, history=history)
+    if request.delivered_ids:
+        echoes = {i for i in history if view.rows[i].user_item_id and view.rows[i].user_item_thread == view.native_id}
+        load(echoes, echo_only=True)
+        candidates = t.delivery_candidates(scoped, dict(enumerate(bodies)), reader=reader)
+        deliveries = {i for i, edge in candidates.items() if edge.attempt in request.delivered_ids}
+    # Attribute a revision to its proof, even if a whole turn arrived together.
+    # A later rewind may drop an assistant reply but keep the input and echo.
+    attempts, identities, by_text = {}, {}, {}
+    for i, active, chosen in t.input_links(scoped, reader=reader):
+        if batch.entries[i].echo:
+            by_text[active, view.text_hashes[i]] = i
+        if view.rows[i].user_item_id and view.rows[i].user_item_thread == view.native_id:
+            identities[view.rows[i].native_turn, view.rows[i].user_item_id] = i
+            client = t.string(t.mapping(t.mapping(bodies[i].get('payload')).get('item')).get('client_id'))
+            if client:
+                attempts[client] = i
+            if chosen is not None:
+                evidence[chosen] = (i, client)
+    inputs, changed = {}, {}
+    active = None
+    for i in history:
+        if view.rows[i].kind in _START:
+            active = view.rows[i].native_turn
+        elif view.rows[i].ends_turn:
+            active = None
+        if batch.entries[i].role != 'user':
+            continue
+        rid = batch.ids[i]
+        value = [view.rows[i].label, i in deliveries]
+        inputs[rid] = value
+        old = previous.get('inputs', {}).get(rid)
+        if i < batch.first and old is not None and old != value:
+            echo, client = evidence.get(i, (by_text.get((active, view.text_hashes[i]), i), None))
+            if old[1] and i not in deliveries:
+                proof = view.rows[echo]
+                echo = max(attempts.get(client, echo), identities.get((proof.native_turn, proof.user_item_id), echo))
+            changed[i] = echo
+    batch.state['inputs'] = inputs
+    return deliveries, changed
+
+
+def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, previous, inputs):
+    """Lifecycle and sampling rows can arrive without an entry of their own."""
+    facts = batch.view.rows
+    prior = previous.get('turns', {})
+    known, fresh, touched = {}, {}, defaultdict(list)
+    efforts, anchor_effort = {}, {}
+    # Codex can start the native task before emitting its instructions.
+    # The public preamble ends at the first prompt or command, irrespective
+    # of that task's ID. Keep its provenance separate from task metadata.
+    before_prompt = not batch.written
+    for i, turn in turns.items():
+        rid = batch.ids[i]
+        if facts[i].label in ('prompt', 'command'):
+            before_prompt = False
+        if before_prompt and (prior.get('preamble') == rid or i in emitted):
+            before_prompt = False
+            if turn != 'preamble':
+                known['preamble'] = rid
+                if prior.get('preamble') != rid:
+                    yield NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                             source_harness='codex', source_format='codex-jsonl',
+                                             caused_by_row=rid)
+        if fields := batch.state['settings'].get(rid):
+            efforts[turn] = fields['effort']
+        if i in emitted:
+            anchor_effort[i] = efforts.get(turn)
+        copied = batch.matched and i < batch.first and turn not in known and facts[i].label != 'meta'
+        if prior.get(turn) == rid or copied:
+            known[turn] = rid
+        if i in emitted or i in batch.new:
+            touched[turn].append(i)
+        if emitted.get(i) and turn not in written and turn not in known and turn not in fresh:
+            fresh[turn] = i
+    # Key stored turns by their first retained entry, not by a task start
+    # that might have been left behind by a rollback.
+    for turn, i in fresh.items():
+        known[turn] = batch.ids[i]
+    batch.state['turns'] = known
+    for turn, indexes in touched.items():
+        if turn not in known and turn not in written:
+            continue
+        tid = written.get(turn, turn)
+        prompt = next((i for i in indexes if emitted.get(i) and facts[i].label in ('prompt', 'command')), None)
+        anchor = prompt if prompt is not None else fresh.get(turn)
+        if anchor is not None and turn not in written:
+            kind = 'preamble' if turn == 'preamble' else 'command' if facts[anchor].label == 'command' else 'prompt'
+            ctx = contexts[anchor]
+            info = decode._finish(emitted[anchor], kind, turn, ctx, starts, {}, {}, None)
+            yield NormalizedTurnMeta(id=tid, kind=kind, source=info.source, source_harness='codex',
+                                     source_format='codex-jsonl', started_at=info.started_at, model=info.model,
+                                     effort=anchor_effort[anchor],
+                                     caused_by_row=batch.ids[inputs.get(anchor, anchor)])
+        for i in indexes:
+            if i not in batch.new:
+                continue
+            fact = facts[i]
+            cause = batch.ids[i]
+            if fact.kind == 'turn_context':
+                model, effort = t.turn_settings(t.mapping(bodies[i].get('payload')))
+                yield NormalizedTurnMeta(id=tid, model=model, effort=effort, caused_by_row=cause)
+            elif fact.kind in _END:
+                ctx = replace(contexts[i], turn_id=turn)
+                end = decode._finish([], 'prompt', turn, ctx, {}, {turn: bodies[i]}, {}, None)
+                yield NormalizedTurnMeta(id=tid, ended_at=end.ended_at, end_state=end.end_state,
+                                         end_reason=end.end_reason, caused_by_row=cause)
+        ticks = [i for i in indexes if i in batch.new and facts[i].native_turn == turn
+                 and facts[i].kind == 'token_usage_record'
+                 and decode._usage(t.mapping(t.mapping(bodies[i].get('payload')).get('turn_token_usage')))]
+        records = usage.get(turn, [])
+        for count, i in enumerate(ticks, len(records) - len(ticks) + 1):
+            if count > 0:
+                ctx = replace(contexts[i], turn_id=turn)
+                info = decode._finish([], 'prompt', turn, ctx, {}, {}, {turn: records[:count]}, None)
+                yield NormalizedTurnMeta(id=tid, usage=info.usage, native=info.native, caused_by_row=batch.ids[i])
+
+
+def normalize(request, *, reader=None):
+    batch = window(request, reader)
+    if isinstance(batch, NormalizeIncrementalResult):
+        return batch
+    previous = request.state or {}
+    facts = batch.view.rows
+    bodies = [{}] * batch.stop
+    loaded = set()
+
+    def load(indexes, *, echo_only=False):
+        missing = sorted(set(indexes) - loaded)
+        if not missing:
+            return
+        if missing[0] < batch.written:
+            raise TranscriptRowsChanged()
+        values = t.bodies(request.session, batch.view, missing, max_bytes=t.BODY_LIMIT, reader=reader,
+                          echo_only=set(missing) if echo_only else ())
+        for i, value in zip(missing, values, strict=True):
+            if value is None and facts[i].kind != 'unreadable':
+                raise TranscriptRowsChanged()
+            bodies[i] = value or {}
+        loaded.update(missing)
+
+    turns, written = _turns(batch)
+    needed = set(batch.new)
+    if batch.matched:
+        # The store supplied matching row IDs but no adapter state. Rebuild
+        # join keys and settings, without emitting the copied entries again.
+        needed.update(i for i in range(batch.written, batch.first)
+                      if i == 0 or facts[i].kind == 'turn_context' or facts[i].call_id
+                      or facts[i].kind.startswith(('event_msg/', 'realtime_item')))
+    tick_turns = {turns.get(i) for i in batch.new if facts[i].kind == 'token_usage_record'}
+    for i, turn in turns.items():
+        if turn in tick_turns and facts[i].kind == 'token_usage_record':
+            needed.add(i)
+    if batch.first > batch.written and facts[batch.first - 1].kind == 'inter_agent_communication_metadata':
+        needed.add(batch.first - 1)
+    load(needed)
+    contexts, starts, _, usage = _context(batch, previous, bodies, request)
+    conversation, handlers = codecs()
+    tools, revisions, patches = incremental_tools.project(batch, previous, bodies, load, contexts, handlers)
+    delivered, inputs = _inputs(batch, request, bodies, load, previous, reader)
+    load(inputs)
+    records, updates, emitted = [], [], {}
+    for i, rid in patches.items():
+        updates.append(NormalizedEntryUpdate(native_row=rid, entry=None, unanswered=False,
+                                             caused_by_row=batch.ids[i]))
+    input_ids = {facts[i].ref for i in batch.view.history if facts[i].ref and batch.entries[i].role == 'user'}
+    replay = previous.get('realtime', {})
+    seen = batch.state['realtime'] = {}
+    for i in batch.view.history:
+        rid = batch.ids[i]
+        if i < batch.first and rid in replay:
+            seen[rid] = replay[rid]
+        elif batch.matched and i < batch.first and bodies[i].get('type') == 'realtime_item':
+            saved = t.string(t.mapping(bodies[i].get('payload')).get('input_item_id'))
+            if saved:
+                seen[rid] = saved
+    input_ids.update(seen.values())
+    for i in sorted(set(batch.new) | set(inputs) | set(revisions)):
+        t.deadline(reader)
+        fact, ctx, rid = facts[i], contexts[i], batch.ids[i]
+        row = bodies[i]
+        if not row:
+            ctx.lost.append('Unreadable Codex row omitted')
+        source = 'mv2' if i in delivered else 'agent' if fact.source == 'peer' else None
+        items = ()
+        realtime = row.get('type') == 'realtime_item'
+        if not realtime or t.string(t.mapping(row.get('payload')).get('input_item_id')) not in input_ids:
+            items = decode._entries(bodies, i, tools, ctx, conversation, handlers, label=fact.label, source=source)
+        turn = turns.get(i)
+        tid = written.get(turn, turn)
+        entries, pending = [], []
+        for j, item in enumerate(items):
+            if realtime and item.ref:
+                input_ids.add(item.ref)
+                seen[rid] = item.ref
+            entry = replace(item, at=fact.at or item.at, ref=fact.ref or item.ref,
+                            part_index=j if item.part_index is None else item.part_index,
+                            group_id=item.group_id or (rid if len(items) > 1 else None),
+                            working_dir=ctx.cwd or None,
+                            phase=t.string(item.phase) if item.role == 'assistant' else None)
+            if i in inputs:
+                cause = inputs[i]
+                updates.append(NormalizedEntryUpdate(
+                    native_row=rid, entry=entry, part_index=j, turn_id=tid, caused_by_row=batch.ids[cause],
+                    pending=isinstance(entry.body, n.ToolCall) and entry.body.unanswered))
+            entries.append(entry)
+            if isinstance(entry.body, n.ToolCall) and entry.body.unanswered:
+                pending.append(j)
+        if entries:
+            emitted[i] = entries
+        for cause, revised in revisions.get(i, ()):
+            for j, body in enumerate(revised):
+                call = isinstance(body, n.ToolCall)
+                entry = n.Entry(body=body, role='assistant' if call else 'harness', at=fact.at,
+                                ref=fact.ref, part_index=j, group_id=rid if len(revised) > 1 else None,
+                                working_dir=ctx.cwd or None)
+                updates.append(NormalizedEntryUpdate(
+                    native_row=rid, entry=entry, part_index=j, turn_id=tid, caused_by_row=batch.ids[cause],
+                    pending=call and body.unanswered))
+                emitted.setdefault(i, [entry])
+        if i in batch.new:
+            native = batch.entries[i]
+            records.append(NormalizedRowRecord(native_row=rid, native_id=request.session.native_id,
+                                               turn_id=tid if entries else None, entries=tuple(entries),
+                                               pending=tuple(pending),
+                                               digest=native.digest, end_offset=native.offset + native.fact.size))
+    meta = tuple(_metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, previous, inputs))
+    header = t.mapping(bodies[0].get('payload')) if 0 in batch.new else {}
+    t.check(reader)
+    return NormalizeIncrementalResult(
+        rows=tuple(records), updates=tuple(updates), turns=meta, rewinds=batch.rewinds, matched_rows=batch.matched,
+        state=batch.state, gap=batch.view.gap, summary=batch.view.summary,
+        has_more=batch.stop < len(batch.ids), lost=tuple(contexts[-1].lost),
+        cwd=t.string(header.get('cwd')), title=t.string(header.get('thread_name')),
+        system=t.string(t.mapping(header.get('base_instructions')).get('text')))

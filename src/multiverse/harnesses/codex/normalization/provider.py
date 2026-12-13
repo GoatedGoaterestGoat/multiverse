@@ -18,6 +18,8 @@ def options():
 
 
 def from_normalized(request):
+    from .incremental_rows import written_state
+
     environment = request.environment
     if request.home is not None:
         environment = dict(environment, CODEX_HOME=request.home)
@@ -32,8 +34,10 @@ def from_normalized(request):
         conversation=conversation, handlers=handlers, account=account, native_id=request.native_id,
         created=datetime.fromisoformat(request.now) if request.now is not None else None,
     )
-    file = NormalizedFile(path=history.path, content=history.content())
-    return NormalizeWriteResult(native_id=history.native_id, files=(file,), lost=lost)
+    content = history.content()
+    file = NormalizedFile(path=history.path, content=content)
+    written = history.boundary(state=written_state(history, content, request.transcript))
+    return NormalizeWriteResult(native_id=history.native_id, files=(file,), lost=lost, written=written)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -194,6 +198,9 @@ def to_normalized(request, *, reader=None):
     for group in page:
         turn = converted.get(group.id) or n.Turn(id=group.id, kind=group.kind, source='harness',
                                                 source_harness='codex', source_format='codex-jsonl')
+        if group.kind == 'preamble' and group.row_indexes:
+            # The first row can be a header that emits no entry of its own.
+            turn = replace(turn, started_at=view.rows[group.row_indexes[0]].at)
         turns.append(replace(turn, kind=group.kind, in_context=group.in_context))
     result = tuple(turns) if request.include_media else _without_media(tuple(turns))
     transcripts.check(reader)

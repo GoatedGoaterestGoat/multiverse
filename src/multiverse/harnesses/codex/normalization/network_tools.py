@@ -462,9 +462,11 @@ def _read_hosted_image(call, disp, *, ctx):
         return None
     status = (_opt_str(call, 'status') if call else None) or (_opt_str(disp, 'status') if disp else None) or 'completed'
     revised_prompt = (_opt_str(call, 'revised_prompt') if call else None) or (
-        _opt_str(disp, 'revised_prompt') if disp else None
+        (_opt_str(disp, 'revised_prompt') or _opt_str(disp, 'revisedPrompt')) if disp else None
     )
-    saved_path = _opt_str(disp, 'saved_path') if disp else None
+    # Legacy image_generation_end is normalized by _image_display to the
+    # camel-case extension form even when its owner is a hosted call.
+    saved_path = (_opt_str(disp, 'saved_path') or _opt_str(disp, 'savedPath')) if disp else None
     result_b64 = (_opt_str(call, 'result') if call else None) or (_opt_str(disp, 'result') if disp else None) or ''
 
     sealed = {'status': status}

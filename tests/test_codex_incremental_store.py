@@ -1,0 +1,302 @@
+"""Offline integration tests for the Codex incremental adapter through runtime.normalized_store."""
+from __future__ import annotations
+
+import json
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import multiverse.normalized_transcript as nt
+from multiverse import harnesses
+from multiverse.harnesses.codex import transcript_state, transcripts as codex_transcripts
+from multiverse.harnesses.codex.normalization import calls, cells, display
+from multiverse.harnesses.types import (
+    NormalizeIncrementalResult, NormalizedRowRecord, NormalizedTurnMeta, SessionHandle,
+)
+from multiverse.runtime import normalization, normalized_store
+from multiverse.store import read as read_json, write as write_json
+from multiverse.universe import mailbox
+from test_codex_normalization_history import sample as usage_sample
+import test_codex_transcript_reading as fixtures
+from test_codex_transcript_reading import event, message
+from test_multiverse import BaseTest
+
+
+def _prompt(text: str, *, item_id: str, turn_id: str, at: str) -> dict:
+    return {**message(text, id=item_id, internal_chat_message_metadata_passthrough={
+        'content_item_metadata': [{'provenance': {'type': 'user'}}], 'turn_id': turn_id,
+    }), 'timestamp': at}
+
+
+def _echo(text: str, *, thread_id: str, turn_id: str, item_id: str, client_id: str | None = None) -> dict:
+    item = {'type': 'UserMessage', 'id': item_id, 'content': [{'type': 'text', 'text': text}]}
+    if client_id is not None:
+        item['client_id'] = client_id
+    return event('item_completed', thread_id=thread_id, turn_id=turn_id, item=item)
+
+
+def _usage(native_id: str, turn_id: str, *, tick: dict, turn_total: dict, at: str) -> dict:
+    return {'type': 'token_usage_record', 'timestamp': at, 'payload': {
+        'thread_id': native_id, 'session_id': native_id, 'turn_id': turn_id, 'root_turn_id': turn_id,
+        'response_id': f'resp_{uuid4().hex[:8]}', 'model': 'gpt-6.1-terra',
+        'usage': tick, 'turn_token_usage': turn_total, 'thread_token_usage': turn_total,
+    }}
+
+
+class _SeedAdapter:
+    name = family = 'claude'
+    storage_env = ()
+    default_model = None
+    settings: dict = {}
+    spec: dict = {}
+
+    def __init__(self, result: NormalizeIncrementalResult):
+        self._result, self._done = result, False
+
+    def normalize_incremental(self, request, *, reader=None):
+        if reader is not None:
+            reader.check()
+        if self._done:
+            return NormalizeIncrementalResult()
+        self._done = True
+        return self._result
+
+
+class CodexIncrementalStoreTest(BaseTest):
+    segment = fixtures.CodexTranscriptReadingTest.segment
+    select_rollout = fixtures.CodexTranscriptReadingTest.select_rollout
+
+    def setUp(self):
+        super().setUp()
+        self.home, self.native = self.work / 'codex-home', str(uuid4())
+        self.path = self.home / 'sessions/2026/12/13' / f'rollout-2026-12-13T10-00-00-{self.native}.jsonl'
+        self.path.parent.mkdir(parents=True)
+        codex_transcripts._indexes.clear()
+        transcript_state._last_selection = None
+        self.addCleanup(codex_transcripts._indexes.clear)
+        self.addCleanup(setattr, transcript_state, '_last_selection', None)
+        self.adapter = harnesses.load(self.root, 'codex')
+
+    def _agent(self, *, harness: str = 'codex', native_id: str | None = None):
+        agent_id, nid = str(uuid4()), native_id or self.native
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        agent_dir.mkdir(parents=True)
+        write_json(agent_dir / 'properties.json', {
+            'id': agent_id, 'name': 'worker', 'harness': harness, 'workspace': str(self.work),
+            'native_session_id': nid, 'native_session_home': str(self.home),
+        })
+        write_json(agent_dir / 'runtime.json', {'launch_id': 'launch-1', 'state': 'running', 'status': 'idle'})
+        return agent_dir, nid
+
+    def _append(self, path, rows: list[dict]) -> None:
+        existing = [json.loads(line) for line in path.read_bytes().splitlines() if line]
+        start = existing[-1]['ordinal'] + 1 if existing else 0
+        with path.open('ab') as handle:
+            handle.write(b''.join(json.dumps(dict(r, ordinal=i), ensure_ascii=False).encode() + b'\n'
+                                  for i, r in enumerate(rows, start)))
+
+    def _switch(self, db, native_id: str, rollout_path) -> None:
+        db.execute('UPDATE threads SET rollout_path = ? WHERE id = ?', (str(rollout_path), native_id))
+        db.commit()
+        transcript_state._last_selection = None
+
+    def test_instructions_after_start_keep_preamble_provenance(self):
+        """A task can start before its instructions without owning the public preamble."""
+        agent_dir, _ = self._agent()
+        path, _ = self.segment([
+            {**event('task_started', turn_id='t'), 'timestamp': '2026-12-13T10:00:01Z'},
+            message('session instructions', role='developer'),
+            {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna', 'effort': 'high'}},
+        ])
+        self.select_rollout(path)
+        first, = normalization.read_normalized(self.root, agent_dir).transcript.turns
+        self.assertEqual((first.id, first.kind, first.source, first.source_harness, first.source_format),
+                         ('preamble', 'preamble', 'harness', 'codex', 'codex-jsonl'))
+        self._append(path, [
+            _prompt('go', item_id='u1', turn_id='t', at='2026-12-13T10:00:02Z'),
+            event('task_complete', turn_id='t'),
+        ])
+        preamble, prompt = normalization.read_normalized(self.root, agent_dir).transcript.turns
+        self.assertEqual((preamble.source, preamble.model, preamble.effort, preamble.started_at, preamble.end_state),
+                         ('harness', None, None, None, None))
+        self.assertEqual((prompt.source, prompt.model, prompt.effort, prompt.started_at, prompt.end_state),
+                         ('person', 'gpt-6-luna', 'high', '2026-12-13T10:00:01Z', 'finished'))
+
+    def test_written_session_appends_without_round_trip_and_rewinds_into_prefix(self):
+        """Appending to a written Codex rollout preserves foreign turns without round-trip, joins an open written turn, and rewinds into the written prefix."""
+        src_id, pdf = str(uuid4()), b'%PDF-1.4\nfixture\n'
+        agent_dir, _ = self._agent(harness='claude', native_id=src_id)
+        seed = NormalizeIncrementalResult(
+            cwd=str(self.work),
+            turns=(
+                NormalizedTurnMeta(id='t0', kind='prompt', source='person', source_harness='claude',
+                                   started_at='2026-12-13T09:00:00Z', ended_at='2026-12-13T09:00:05Z',
+                                   end_state='finished', model='claude-opus-4-6',
+                                   usage=nt.TokenUsage(input_tokens=80, output_tokens=19, total_tokens=99)),
+                NormalizedTurnMeta(id='t1', kind='prompt', source='person', source_harness='claude',
+                                   started_at='2026-12-13T09:01:00Z'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='c0', turn_id='t0', entries=(nt.Entry(
+                    body=nt.Prompt(parts=(nt.TextPart(text='read pdf'),
+                                          nt.FilePart(mime_type='application/pdf', data=pdf, path='/a.pdf'))),
+                    role='user', ref='c0'),)),
+                NormalizedRowRecord(native_row='c1', turn_id='t0', entries=(
+                    nt.Entry(body=nt.Text(parts=(nt.TextPart(text='claude-0'),)), role='assistant', ref='c1'),)),
+                NormalizedRowRecord(native_row='c2', turn_id='t1', entries=(
+                    nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='open-1'),)), role='user', ref='c2'),)),
+            ),
+            state={'cursor': 'c2'},
+        )
+        with patch('multiverse.harnesses.load', return_value=_SeedAdapter(seed)):
+            src_page = normalization.read_normalized(self.root, agent_dir)
+        write_res = normalization.write_normalized(
+            self.root, self.adapter, src_page.transcript, cwd=str(self.work), model='gpt-6.1-terra',
+            home=str(self.home), settings={}, environment={'CODEX_HOME': str(self.home)}, now='2026-12-13T10:00:00Z',
+        )
+        written_id, (written_file,) = write_res.native_id, write_res.files
+        lines = written_file.content.splitlines(keepends=True)
+        rows = [json.loads(line) for line in lines]
+        self.assertEqual(write_res.written.through, f'{written_id}:{len(rows) - 1}')
+        self.assertTrue(all(link.native_row.startswith(f'{written_id}:') for link in write_res.written.rows))
+        anchors = [r['payload']['id'] for r in rows if r['type'] == 'response_item' and r['payload'].get('role') == 'user']
+        self.native, self.path = written_id, self.home / written_file.path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(written_file.content)
+        db = self.select_rollout(self.path)
+        normalized_store.record_written_session(
+            agent_dir, source_harness='claude', source_native_id=src_id, target_harness='codex', write_result=write_res,
+        )
+        props = read_json(agent_dir / 'properties.json')
+        write_json(agent_dir / 'properties.json', {**props, 'harness': 'codex', 'native_session_id': written_id})
+
+        with patch.object(codex_transcripts, 'bodies', side_effect=AssertionError('Re-read written prefix')):
+            moved = normalization.read_normalized(self.root, agent_dir)
+        self.assertEqual([t.id for t in moved.transcript.turns], anchors)
+        self.assertEqual((moved.transcript.turns[0].source_harness, moved.transcript.turns[0].model,
+                          moved.transcript.turns[0].usage.total_tokens,
+                          moved.transcript.turns[0].entries[0].body.parts[1].data), ('claude', 'claude-opus-4-6', 99, pdf))
+
+        open_tid = [r['payload']['turn_id'] for r in rows if r['payload'].get('type') == 'task_started'][-1]
+        self._append(self.path, [
+            message('finished-open-1', role='assistant', id='a-open'),
+            _usage(written_id, open_tid, tick=usage_sample(8), turn_total=usage_sample(8), at='2026-12-13T10:02:01Z'),
+            event('task_complete', turn_id=open_tid, last_agent_message='finished-open-1'),
+            event('task_started', turn_id='codex-t2'),
+            {'type': 'turn_context', 'payload': {'turn_id': 'codex-t2', 'cwd': str(self.work), 'model': 'gpt-6-luna', 'effort': 'medium'}},
+            _prompt('new on codex', item_id='u2', turn_id='codex-t2', at='2026-12-13T10:03:01Z'),
+            _echo('new on codex', thread_id=written_id, turn_id='codex-t2', item_id='e2'),
+            message('codex-2', role='assistant', id='a2'), event('task_complete', turn_id='codex-t2'),
+        ])
+        appended = normalization.read_normalized(self.root, agent_dir)
+        self.assertEqual([t.id for t in appended.transcript.turns], [*anchors, 'u2'])
+        self.assertEqual([e.body.parts[0].text for e in appended.transcript.turns[1].entries], ['open-1', 'finished-open-1'])
+        self.assertEqual((appended.transcript.turns[1].end_state, appended.transcript.turns[1].usage.total_tokens,
+                          appended.transcript.turns[2].source_harness), ('finished', 9, 'codex'))
+
+        cut_ord = next(i for i, r in enumerate(rows) if r['payload'].get('type') == 'task_complete') + 1
+        rew_path, _ = self.segment([
+            event('task_started', turn_id='codex-rew'),
+            _prompt('rewound branch', item_id='ur', turn_id='codex-rew', at='2026-12-13T10:04:00Z'),
+            _echo('rewound branch', thread_id=written_id, turn_id='codex-rew', item_id='er'),
+            event('task_complete', turn_id='codex-rew'),
+        ], base={'thread_id': written_id, 'end_ordinal_exclusive': cut_ord,
+                 'end_byte_offset': sum(len(line) for line in lines[:cut_ord])}, rollout=str(uuid4()))
+        self._switch(db, written_id, rew_path)
+        rewound = normalization.read_normalized(self.root, agent_dir)
+        self.assertEqual([t.id for t in rewound.transcript.turns], [anchors[0], 'ur'])
+        self.assertEqual((rewound.transcript.turns[0].entries[0].body.parts[1].data,
+                          rewound.transcript.turns[1].entries[0].body.parts[0].text), (pdf, 'rewound branch'))
+
+        reset_path, _ = self.segment([
+            event('task_started', turn_id='fresh'),
+            _prompt('after reset', item_id='uf', turn_id='fresh', at='2026-12-13T10:05:00Z'),
+            _echo('after reset', thread_id=written_id, turn_id='fresh', item_id='ef'),
+        ], base={'thread_id': written_id, 'end_ordinal_exclusive': 1, 'end_byte_offset': len(lines[0])}, rollout=str(uuid4()))
+        self._switch(db, written_id, reset_path)
+        self.assertEqual([(t.id, t.entries[0].body.parts[0].text) for t in normalization.read_normalized(self.root, agent_dir).transcript.turns],
+                         [('uf', 'after reset')])
+
+    def test_delayed_turns_usage_mid_turn_rewind_and_idempotent_catch_up(self):
+        """Delayed prompts, held-back scripts, late cross-turn usage, mid-turn rewinds and idempotent catch-up stay consistent with view-backed turn anchors."""
+        agent_dir, nid = self._agent()
+        cwd, session = str(self.work), SessionHandle(agent_dir.name, 'codex', str(self.work), native_id=nid, home=str(self.home))
+        path, _ = self.segment([
+            {**event('task_started', turn_id='t1'), 'timestamp': '2026-12-13T10:00:01Z'},
+            {'type': 'turn_context', 'payload': {'turn_id': 't1', 'cwd': cwd, 'model': 'gpt-6.1-terra', 'effort': 'low'}},
+        ])
+        db = self.select_rollout(path)
+        conv_id, changed = normalized_store.sync_session(self.root, agent_dir, self.adapter, session)
+        self.assertTrue(changed)
+        self.assertEqual(self.adapter.transcript_view(session).row_ids, (f'{nid}:0', f'{nid}:1', f'{nid}:2'))
+
+        script_call, script_out = cells.one_call(
+            calls.tool_call('exec_command', {'cmd': 'printf hi'}, 'c-sh'),
+            {'output': 'hi', 'exit_code': 0, 'wall_time_seconds': 0.1}, wall_time_ms=50,
+        )
+        parallel, t2_call = calls.tool_call('list_agent_models', {}, 'c-par'), calls.tool_call('list_agent_models', {}, 'c-t2')
+        self._append(path, [
+            _prompt('go', item_id='u1', turn_id='t1', at='2026-12-13T10:00:02Z'),
+            _echo('go', thread_id=nid, turn_id='t1', item_id='e1', client_id='wire-1'),
+            {'type': 'response_item', 'payload': script_call},
+            event('item_completed', thread_id=nid, turn_id='t1',
+                  item=display.command('cmd-1', ['printf', 'hi'], cwd=cwd, output='hi', exit_code=0)),
+            {'type': 'response_item', 'payload': parallel},
+        ])
+        deliveries = {'m1': {'attempts': [{'native_session_id': nid, 'mode': 'follow-up', 'native_message_id': 'wire-1'}]}}
+        with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries):
+            t1, = normalization.read_normalized(self.root, agent_dir).transcript.turns
+        self.assertEqual((t1.id, t1.source, t1.model, t1.effort, t1.started_at, t1.end_state),
+                         ('u1', 'mv2', 'gpt-6.1-terra', 'low', '2026-12-13T10:00:01Z', None))
+        self.assertEqual(([e.kind for e in t1.entries], t1.entries[1].body.unanswered), (['prompt', 'tool_call'], True))
+
+        self._append(path, [
+            {'type': 'response_item', 'payload': script_out},
+            {'type': 'response_item', 'payload': calls.tool_output(parallel, '{}')},
+            message('done-1', role='assistant', id='a1'),
+            _usage(nid, 't1', tick=usage_sample(10), turn_total=usage_sample(10), at='2026-12-13T10:00:05Z'),
+            {**event('task_complete', turn_id='t1'), 'timestamp': '2026-12-13T10:00:06Z'},
+            event('task_started', turn_id='t2'),
+            {'type': 'turn_context', 'payload': {'turn_id': 't2', 'cwd': cwd, 'model': 'gpt-6-luna', 'effort': 'medium'}},
+            _prompt('next', item_id='u2', turn_id='t2', at='2026-12-13T10:01:01Z'),
+            _echo('next', thread_id=nid, turn_id='t2', item_id='e2'),
+            _usage(nid, 't1', tick=usage_sample(5), turn_total=usage_sample(15, output_tokens=2, total_tokens=17), at='2026-12-13T10:01:02Z'),
+            {'type': 'response_item', 'payload': t2_call},
+        ])
+        cut_end_ord, cut_end_bytes = len(path.read_bytes().splitlines()), path.stat().st_size
+        self._append(path, [
+            {'type': 'response_item', 'payload': calls.tool_output(t2_call, '{"v":1}')},
+            message('done-2', role='assistant', id='a2'), event('task_complete', turn_id='t2'),
+        ])
+        with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries):
+            done = normalization.read_normalized(self.root, agent_dir)
+            earlier = normalization.read_normalized(self.root, agent_dir, tip='a1')
+        earlier_turn, = earlier.transcript.turns
+        self.assertEqual((earlier_turn.id, earlier_turn.usage.input_tokens), ('u1', 10))
+        t1_done, t2_done = done.transcript.turns
+        self.assertEqual((t1_done.id, t2_done.id), ('u1', 'u2'))
+        self.assertEqual([getattr(e.body, 'tool', e.kind) for e in t1_done.entries],
+                         ['prompt', 'run_script', 'other_tool', 'run_script', 'other_tool', 'text'])
+        self.assertEqual((t1_done.entries[2].body.unanswered, t1_done.entries[3].body.detail.actions[0].call.tool,
+                          t1_done.started_at, t1_done.ended_at, t1_done.end_state, t1_done.usage.total_tokens),
+                         (False, 'shell', '2026-12-13T10:00:01Z', '2026-12-13T10:00:06Z', 'finished', 17))
+        self.assertEqual((len(t1_done.native.to_json()['usage_records']), t2_done.usage, t2_done.entries[1].body.unanswered),
+                         (2, None, False))
+
+        codex_transcripts._indexes.clear()
+        with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries), \
+                patch.object(codex_transcripts, 'bodies', side_effect=AssertionError('Re-read completed rows')):
+            self.assertEqual(normalized_store.sync_session(self.root, agent_dir, self.adapter, session), (conv_id, False))
+            self.assertEqual(normalization.read_normalized(self.root, agent_dir).transcript, done.transcript)
+
+        r1_path, _ = self.segment([], base={'thread_id': nid, 'end_ordinal_exclusive': cut_end_ord,
+                                            'end_byte_offset': cut_end_bytes}, rollout=str(uuid4()))
+        self._switch(db, nid, r1_path)
+        with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries):
+            _, t2_rew = normalization.read_normalized(self.root, agent_dir).transcript.turns
+        self.assertEqual((t2_rew.id, [e.kind for e in t2_rew.entries], t2_rew.entries[1].body.unanswered, t2_rew.end_state),
+                         ('u2', ['prompt', 'tool_call'], True, None))
+
+
+if __name__ == '__main__':
+    unittest.main()

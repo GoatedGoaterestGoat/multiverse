@@ -357,11 +357,12 @@ class _Spans:
         return DisplayAction(index, item, ambiguous=len(self.open) > 1)
 
 
-def project_actions(rows, *, history_mode=None):
+def project_actions(rows, *, history_mode=None, versions=None):
     """Read in file order. Repeated completions update the item at its first position.
 
     A partial range can omit session_meta. Its caller can supply the known mode,
-    otherwise either event shape is accepted. Do not infer actions from JS.
+    otherwise either event shape is accepted. The incremental reader can
+    request every contributing index for reversible display updates.
     """
     actions, direct, direct_by_id = {}, {}, {}
     spans = _Spans()
@@ -402,6 +403,8 @@ def project_actions(rows, *, history_mode=None):
                 actions[key] = DisplayAction(index, item)
             else:
                 actions[key] = spans.action(index, item)
+            if versions is not None:
+                versions.setdefault(actions[key].index, []).append(index)
     # A background direct command can finish during another turn, possibly
     # carrying the later turn's ID. A hosted search or image generation event
     # can also precede its own response_item.
@@ -418,6 +421,8 @@ def project_actions(rows, *, history_mode=None):
         if direct_index is not None:
             if direct_index in by_direct:
                 pos = by_direct[direct_index]
+                if versions is not None:
+                    versions[resolved[pos].index].extend(versions.pop(action.index))
                 resolved[pos] = replace(resolved[pos], item=action.item)
             else:
                 by_direct[direct_index] = len(resolved)
