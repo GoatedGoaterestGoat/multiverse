@@ -949,6 +949,32 @@ class LaunchConfigTest(BaseTest):
         self.assertEqual(request['fallback']['argv'], [sys.executable, 'plain', actual])
         self.assertEqual(request['fallback']['startup_retry']['argv'], [sys.executable, 'retry', actual])
 
+    def test_relative_socket_is_refused_before_a_terminal_or_launch_record(self):
+        """Tmux can start on a bare socket name, then the saved terminal fails mv2's absolute-path check."""
+        saved = self.start(name='saved')
+        directory = agents.directory(self.root, saved['id'])
+        messages = [mailbox.append_message(directory, text, {'kind': 'person'}, delivery='steer')['id']
+                    for text in ('No previous socket', 'Previous default socket gone')]
+        before = (directory / 'runtime.json').read_bytes()
+        launches = list((directory / 'launches').iterdir())
+        self.backend.reset_mock()
+        cases = (('spawn', {'name': 'refused', 'harness': self.name}), ('resume', {'resume': saved['id']}),
+                 ('wake with no socket', {'resume': saved['id'], 'resume_message_id': messages[0]}),
+                 ('wake after a default socket is gone',
+                  {'resume': saved['id'], 'resume_message_id': messages[1], 'socket_path': self.socket}))
+        with patch.dict(os.environ, {'MV2_TMUX_SOCKET': 'bare-name'}), \
+                patch.object(lifecycle, '_wake_socket', return_value=None):
+            for mode, options in cases:
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Set MV2_TMUX_SOCKET to an absolute path'):
+                    lifecycle.start(self.root, **options)
+        self.backend.create.assert_not_called()
+        self.assertEqual(list(agents.record_paths(self.root)), [directory / 'properties.json'])
+        self.assertEqual((directory / 'runtime.json').read_bytes(), before)
+        self.assertEqual(list((directory / 'launches').iterdir()), launches)
+        for message_id in messages:
+            _, tracking = mailbox.message_record(directory, message_id)
+            self.assertEqual(tracking.get('submission_state', 'pending'), 'pending')
+
     def test_final_launch_arguments_must_keep_the_program_and_use_text(self):
         """The last argv change must keep the checked executable and be safe to hand to the runner."""
         for name, argv in (('other-program', ('other', 'argument')),

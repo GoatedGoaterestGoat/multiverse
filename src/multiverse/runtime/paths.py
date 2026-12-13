@@ -27,6 +27,8 @@ def native_socket(launch_id, *, directory=None):
 def socket_path(path, *, variable, kind='Tmux'):
     """Validate a complete Unix address before any provider or terminal work."""
     path = Path(path)
+    if not path.is_absolute():
+        raise ValueError(f'{kind} socket path must be absolute. Set {variable} to an absolute path')
     limit = 103 if sys.platform == 'darwin' else 107
     if len(os.fsencode(path)) > limit:
         raise ValueError(f'{kind} socket path is longer than {limit} bytes: {path}; set {variable} to a shorter absolute path')
