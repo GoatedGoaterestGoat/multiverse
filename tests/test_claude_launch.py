@@ -273,6 +273,9 @@ class ClaudeLaunchTest(PluginTestCase):
             ('--continue',): both, ('-c',): both, ('--fork-session',): both, ('--print',): both, ('-p',): both,
             ('--no-session-persistence',): both, ('--from-pr', '12'): both, ('--teleport',): both, ('--bg',): both,
             ('--cloud', 'x'): both, ('--worktree',): both, ('-w', 'x'): both, ('--tmux=classic',): both, ('--desktop',): both,
+            # Hidden ones (2.1.337's source, 2.1.346): the cloud, a deep link's folder, a parent session's permission mode. With
+            # `=`, since mv2 refuses any flag it doesn't know before a loose word.
+            ('--pool=x',): both, ('--deep-link-cwd-b64=x',): both, ('--inherit-permission-mode=bypassPermissions',): both,
             ('--init-only',): both, ('--version',): both, ('--managed-settings', '{{}}'): both, ('--input-format', 'text'): both,
             ('--session-id', str(uuid4())): both, ('--resume', str(uuid4())): both, ('--resume',): both,
             ('--session-id', '{session_id}'): ('resume',), ('--resume', '{session_id}'): ('spawn',),

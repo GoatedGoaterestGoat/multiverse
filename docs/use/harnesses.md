@@ -84,6 +84,7 @@ Claude Code draws every plugin's status line in yellow, with `⚠` and the plugi
   - open another conversation, such as `--continue` or `--fork-session`
   - run somewhere else, such as `--worktree`, `--bg`, `--cloud` or `--desktop`
   - not be a saved, interactive session, such as `--print`
+  - carry over another session's permission mode (`--inherit-permission-mode`); use `--permission-mode` instead
 - **An effort without a model** stays Claude's own flag. If the agent has no model in mv2, mv2 neither records nor checks an `--effort` in your flags. `mv2 spawn --effort` still needs `--model`.
 - **A first message** goes in `mv2 spawn --task`, not in `args`.
 - **A flag mv2 doesn't know** goes to Claude as it is. Write one that takes a value as `--flag=value`.
