@@ -1,5 +1,6 @@
 """Adapter boundary: specifications and observations, never tmux or state writes."""
 from dataclasses import asdict, dataclass, field, replace
+from enum import Enum
 import json
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TYPE_CHECKING, TypedDict
@@ -441,9 +442,13 @@ class Message:
     expected_turn_id: str | None = None  # A redirected follow-up can steer only this proved native turn.
 
 
+class FollowUpSteerOutcome(Enum):
+    TIMED_OUT = 'timed-out'
+
+
 class FollowUpSteering(Protocol):
     """Optional read-only selection for a fresh follow-up about to be submitted."""
-    def follow_up_steer(self, session: SessionHandle, executor: 'Executor') -> str | None: ...
+    def follow_up_steer(self, session: SessionHandle, executor: 'Executor') -> str | FollowUpSteerOutcome | None: ...
 
 
 class Executor(Protocol):

@@ -5,7 +5,7 @@ completion is not permission to submit the message to a different turn.
 """
 from pathlib import Path
 
-from ..types import NativeResult, RpcRequest, RpcNotification, NativeActivity
+from ..types import FollowUpSteerOutcome, NativeResult, RpcRequest, RpcNotification, NativeActivity
 
 RESTORATION_PAGES = 32
 # initialize, two initial reads, three inventories and the final read, plus pages.
@@ -252,8 +252,8 @@ def follow_up_steer_turn(session):
     if isinstance(thread, NativeResult):
         return thread
     observed = _working_persistent_turn(session, thread)
-    if observed is None:
-        return NativeResult('unavailable')
+    if observed is None or observed is FollowUpSteerOutcome.TIMED_OUT:
+        return NativeResult('unavailable', value=observed)
     turn = yield from _active_turn(session)
     return NativeResult('ok', value=turn) if turn == observed else NativeResult('unavailable')
 
@@ -280,6 +280,8 @@ def send_message(session, message, mode):
                                {'queued_submission_id': item['id'], 'client_user_message_id': message.id})
         if thread['status']['type'] == 'idle':
             return (yield from _start_idle_submission(session, item, receipt))
+        if thread['status']['type'] == 'active':
+            return NativeResult(receipt.state, receipt.reason, {**receipt.value, 'queued_behind_turn': True})
         return receipt
     turn_id = pinned if pinned is not None else (yield from _active_turn(session))
     if isinstance(turn_id, NativeResult):

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from multiverse import harnesses
 from multiverse.runtime import native, attachments, lifecycle
-from multiverse.harnesses.types import Capability, NativeResult
+from multiverse.harnesses.types import Capability, FollowUpSteerOutcome, NativeResult
 from multiverse.harnesses.claude import ClaudeAdapter
 from multiverse.universe.mailbox import append_message, delivery_problem, inbox, message_record, update_message
 from multiverse.store import lock, read, write, now
@@ -110,6 +110,26 @@ class InboxDeliveryTest(DeliveryFixture):
             result = self.send('queue me', delivery='follow-up')
         self.assertNotIn('mode', result['native_delivery'])
         self.assertEqual(self.calls[-1][2], 'follow-up')
+
+    def test_timed_out_steering_probe_notifies_only_after_queue_acceptance_behind_a_turn(self):
+        """Only an accepted, potentially delayed follow-up should show the proof-timeout notice."""
+        adapter = harnesses.load(self.root, 'claude')
+        agents.update_runtime(self.directory, self.launch, status='working')
+        timed_out = FollowUpSteerOutcome.TIMED_OUT
+        notice = 'mv2 could not verify the running turn. The follow-up may wait for it to end.'
+        for proof, state, active, warns in ((timed_out, 'native_queued', True, True),
+                                           (None, 'native_queued', True, False),
+                                           (timed_out, 'native_queued', False, False),
+                                           (timed_out, 'error', True, False)):
+            with self.subTest(proof=proof, state=state, active=active):
+                self.behavior = NativeResult(state, value={'queued_submission_id': 'native-queue',
+                                                           'queued_behind_turn': active})
+                lines = []
+                with patch.object(adapter, 'follow_up_steer', return_value=proof, create=True):
+                    result = self.send(f'{proof} {state} {active}', delivery='follow-up', _present=lines.append)
+                self.assertEqual(self.calls[-1][2], 'follow-up')
+                self.assertEqual(result.get('notices', []), [notice] if warns else [])
+                self.assertEqual(any(notice in line for line in lines), warns)
 
     def test_concurrent_senders_have_unique_ids_and_preserve_individual_modes(self):
         """24 concurrent senders get unique ids and keep their own modes, and 16 concurrent deliver --retry calls

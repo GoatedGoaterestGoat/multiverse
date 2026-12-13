@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from multiverse.harnesses.codex import CodexAdapter, observation
 from multiverse.harnesses.codex.protocol import check_connection, send_message, get_delivery, stop_session
-from multiverse.harnesses.types import NativeEndpoint, SessionHandle, Message
+from multiverse.harnesses.types import FollowUpSteerOutcome, NativeEndpoint, SessionHandle, Message
 
 
 class CodexControlTest(unittest.TestCase):
@@ -68,6 +68,8 @@ class CodexControlTest(unittest.TestCase):
                 overrides = {'thread/queue/list': {'result': queue}} if queue else None
                 result = self.run_plan(operation, state=state, overrides=overrides)
                 self.assertEqual(result.state, 'native_queued')
+                self.assertEqual(result.value.get('queued_behind_turn', False),
+                                 operation == 'follow-up' and state == 'active')
                 self.assertEqual([r.method for r in self.requests], methods)
                 submitted = next(r for r in self.requests if r.method in ('turn/steer', 'thread/queue/add'))
                 self.assertEqual(submitted.params['threadId'], self.ctx.native_id)
@@ -185,7 +187,9 @@ class CodexControlTest(unittest.TestCase):
         with self.subTest('post-revert rollout filename'), patch.object(observation, 'ACTIVE_TURN_BLOCK_BYTES', 80):
             self.assertEqual(adapter.follow_up_steer(self.ctx, executor), 'exact-turn')
         with self.subTest('deadline'), patch.object(observation.time, 'monotonic', side_effect=[0, 1, 1]):
-            self.assertIsNone(adapter.follow_up_steer(self.ctx, executor))
+            self.assertIs(adapter.follow_up_steer(self.ctx, executor), FollowUpSteerOutcome.TIMED_OUT)
+        with self.subTest('RPC deadline'), patch.object(executor, 'rpc', side_effect=TimeoutError):
+            self.assertIs(adapter.follow_up_steer(self.ctx, executor), FollowUpSteerOutcome.TIMED_OUT)
         with self.subTest('incomplete last row'), path.open('ab') as rollout:
             rollout.write(b'{"type":')
         self.assertIsNone(adapter.follow_up_steer(self.ctx, executor))

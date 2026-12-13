@@ -12,7 +12,7 @@ from ..types import (SessionHandle, Message, Executor, Capability, CommandSpec, 
 from .launch import launch_settings, tui_arguments, plain_arguments, name_session
 from .protocol import (check_connection, send_message, get_delivery, stop_session, recovery_check,
                        RECOVERY_MAX_REQUESTS, continue_queued, CONTINUATION_MAX_REQUESTS)
-from ..types import BridgeUnavailable, LaunchRefused
+from ..types import BridgeUnavailable, FollowUpSteerOutcome, LaunchRefused
 
 
 class CodexAdapter(ConfiguredAdapter):
@@ -714,7 +714,7 @@ class CodexAdapter(ConfiguredAdapter):
         return executor.rpc(RpcSpec(session.endpoint.address,
             partial(continue_queued, session, dict(accepted_receipts)), max_requests=CONTINUATION_MAX_REQUESTS), timeout=5)
 
-    def follow_up_steer(self, session: SessionHandle, executor: Executor) -> str | None:
+    def follow_up_steer(self, session: SessionHandle, executor: Executor) -> str | FollowUpSteerOutcome | None:
         from .plugins import version_text
         from .protocol import FOLLOW_UP_STEER_VERSION, follow_up_steer_turn
         versions = session.native_versions or {}
@@ -724,9 +724,12 @@ class CodexAdapter(ConfiguredAdapter):
                 or (session.native_relay or {}).get('state') != 'ready' or not session.home
                 or not isinstance(versions, Mapping) or versions.get('cli') != checked or versions.get('daemon') != checked):
             return None
-        result = executor.rpc(RpcSpec(session.endpoint.address, partial(follow_up_steer_turn, session),
-                                      max_requests=3), timeout=2)
-        return result.value if result.state == 'ok' else None
+        try:
+            result = executor.rpc(RpcSpec(session.endpoint.address, partial(follow_up_steer_turn, session),
+                                          max_requests=3), timeout=2)
+        except TimeoutError:
+            return FollowUpSteerOutcome.TIMED_OUT
+        return result.value if result.state == 'ok' or result.value is FollowUpSteerOutcome.TIMED_OUT else None
 
     def send(self, session: SessionHandle, message: Message, executor: Executor) -> NativeResult:
         if session.native_relay and session.native_relay.get('state') == 'lost':

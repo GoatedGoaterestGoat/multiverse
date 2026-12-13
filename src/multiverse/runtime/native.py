@@ -24,7 +24,7 @@ from ..plugins.access import Denied
 from . import effects, launch_files
 from ..harnesses.types import (NativeResult, CommandResult, CommandSpec, SessionHandle, Message, NativeEndpoint,
                                BridgeUnavailable, NativeServiceHandle, ServiceIdentity, AttachmentSpec,
-                               ShellCallbackResult)
+                               FollowUpSteerOutcome, ShellCallbackResult)
 from ..harnesses.types import ObservedBinding, RestartRequired, normalize_session_id
 from ..store import exists_replaced, lock, now, read, retry_missing, write
 from ..terminal.tmux import owned, observe, observation_key
@@ -1254,10 +1254,12 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
                            attempts=[*previous, receipt])
             return receipt
         expected_turn = None
+        steer_probe_timed_out = False
         if (selected_mode == 'follow-up' and session.status == 'working'
                 and adapter_hook(adapter, 'follow_up_steer') is not None):
             try:
                 target_turn = effects.call(adapter, 'follow_up_steer', session, executor)
+                steer_probe_timed_out = target_turn is FollowUpSteerOutcome.TIMED_OUT
                 if isinstance(target_turn, str) and target_turn:
                     expected_turn = target_turn
                     selected_mode = 'steer'
@@ -1304,6 +1306,9 @@ def deliver(root, reference, message_id, retry=False, check=False, *, new_messag
             if problem := missing_socket_problem(root, executor.properties, executor.facts):
                 result = replace(result, reason=f'{result.reason}; {problem}' if result.reason else problem)
         receipt = {**attempt, **result.to_dict(), 'ok': result.state not in ('unavailable', 'error', 'unknown')}
+        if (steer_probe_timed_out and result.state == 'native_queued' and isinstance(result.value, dict)
+                and result.value.get('queued_behind_turn') is True):
+            receipt['notices'] = ['mv2 could not verify the running turn. The follow-up may wait for it to end.']
         state = {'native_queued': 'accepted', 'ok': 'accepted', 'pending': 'pending',
                  'unavailable': 'failed', 'error': 'failed', 'unknown': 'unknown'}[result.state]
         launch_only = state == 'failed' and isinstance(result.value, dict) and result.value.get('launch_only') is True

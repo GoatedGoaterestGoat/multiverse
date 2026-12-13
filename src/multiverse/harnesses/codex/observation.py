@@ -10,7 +10,7 @@ import stat
 from threading import RLock
 import time
 
-from ..types import normalize_session_id
+from ..types import FollowUpSteerOutcome, normalize_session_id
 from . import transcripts
 from .rollout import MAX_ROWS, open_rollout, preferred
 from .storage import HEADER_BYTES, MAX_ENTRIES
@@ -255,6 +255,8 @@ def persistent_turn(session, filename):
         settings = _active_turn_settings(session, filename)
     except (OSError, ValueError, TypeError, RuntimeError):
         return None
+    if settings is FollowUpSteerOutcome.TIMED_OUT:
+        return settings
     return settings[0] if settings and settings[1:] == ('gpt-6.3-astra', 'persistent') else None
 
 
@@ -282,10 +284,11 @@ def _active_turn_settings(session, filename):
             return None
         rows = _reverse_rows(handle, len(header), end, deadline)
         settings = _active_context(rows, deadline)
-        if (transcripts.signature(os.fstat(handle.fileno())) == stamp == transcripts.signature(path.lstat())
-                and path.resolve(strict=True) == path and time.monotonic() < deadline):
-            return settings
-    return None
+        stable = (transcripts.signature(os.fstat(handle.fileno())) == stamp == transcripts.signature(path.lstat())
+                  and path.resolve(strict=True) == path)
+        if time.monotonic() >= deadline:
+            return FollowUpSteerOutcome.TIMED_OUT
+        return settings if stable else None
 
 
 def _reverse_rows(handle, start, end, deadline):

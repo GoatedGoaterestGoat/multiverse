@@ -419,7 +419,8 @@ into an existing universe.
 Codex can renew Astra’s 24-hour Persistent deadline while the turn is still running.
 On a checked Codex bridge, mv2 sends a follow-up as a steer when it can verify that
 the working turn uses Astra with Persistent effort. Otherwise it keeps the usual
-follow-up behavior.
+follow-up behavior. If verification times out and the follow-up queues behind a
+running turn, mv2 tells the sender it may wait for the turn to end.
 
 Changing a default or a display name leaves the agent's recorded model in place.
 If a Silicon23 refresh removes the saved model from the allowed subset, resume
