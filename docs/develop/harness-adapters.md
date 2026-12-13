@@ -652,6 +652,16 @@ the preamble, are listed by their first row in history order. See the
 [transcript design](../design/transcript-protocols.md) for the history and
 replacement rules, and the [plugin API](plugins.md) for the public read methods.
 
+## Transcript normalization
+
+The optional `NormalizerProvider` methods are all observe: `normalization_options`, `to_normalized` and `from_normalized`. Without them, normalization reports unavailable.
+
+- `normalization_options(environment=...)` returns `NormalizationOptions`: which `schema_version` and `catalog_version` values the adapter supports for reading (`read_schema_versions`, `read_catalog_versions`) and writing (`write_schema_versions`, `write_catalog_versions`), plus `reason` when unavailable.
+- `to_normalized(request, reader=...)` takes a `NormalizeReadRequest` built by core over the pinned `SessionHandle`, optional `TranscriptView`, core-selected whole-turn slices (`NormalizedTurnSlice`), media/body byte limit (`max_bytes`), scrubbed `environment`, scoped `delivered_ids` (for harnesses whose transcript does not mark mv2 deliveries), `launch_times` and optional adapter-owned incremental `state`. It returns `NormalizeReadResult` with normalized `Turn` objects, the `schema_version` and `catalog_version` produced, optional envelope metadata (`cwd`, `title`, `system`), `lost`, `truncated_turns` (when stopped early on `max_bytes` at a whole-turn boundary, always emitting at least one turn when requested turns are non-empty) and optional updated `state`.
+- `from_normalized(request)` takes a `NormalizeWriteRequest` (`transcript`, `model`, `cwd`, `settings`, scrubbed `environment`, optional verified `TargetProvenance`, and optional `native_id` and `now` for deterministic output). It is pure and writes nothing to disk, returning `NormalizeWriteResult(native_id, files, lost)` where each `NormalizedFile` holds a home-relative POSIX path and raw bytes.
+
+For one-shot runs, `RunOptions` also reports `normalized_schemas` (which normalized `schema_version` values the adapter accepts in `RunRequest.messages` beside `RunRow` and `RunMessage`) and `normalized_media`. See [transcript normalization](../design/transcript-normalization.md).
+
 ## One-shot runs
 
 The optional `RunProvider` exposes `run_options(environment=...)` (observe) and

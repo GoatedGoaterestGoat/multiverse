@@ -2,10 +2,13 @@
 from dataclasses import asdict, dataclass, field, replace
 import json
 from pathlib import Path
-from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TypedDict
+from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TYPE_CHECKING, TypedDict
 
 from ..errors import LaunchRefused  # noqa: F401 - adapters and core import it from here
 from ..session_ids import normalize_session_id  # noqa: F401 - adapters and core import it from here
+
+if TYPE_CHECKING:
+    from ..normalized_transcript import NormalizedTranscript, Turn as NormalizedTurn
 
 
 Effect = Literal['observe', 'spend', 'act']
@@ -22,6 +25,7 @@ EFFECTS: Mapping[str, Effect] = {
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
+        'normalization_options', 'to_normalized', 'from_normalized',
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
         'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
         'run_options', 'display_pane', 'slash_commands', 'slash_result',
@@ -805,6 +809,117 @@ class TranscriptProvider(Protocol):
 
 
 @dataclass(frozen=True, kw_only=True)
+class NormalizationOptions:
+    """What transcript normalization an adapter supports, per direction (observe)."""
+    read_schema_versions: tuple[int, ...] = ()
+    read_catalog_versions: tuple[int, ...] = ()
+    write_schema_versions: tuple[int, ...] = ()
+    write_catalog_versions: tuple[int, ...] = ()
+    reason: str = ''
+
+
+@dataclass(frozen=True, kw_only=True)
+class TargetProvenance:
+    """Verified destination identity used to decide whether source opaque payloads may be restored."""
+    account: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedTurnSlice:
+    """One core-selected turn to normalize, in history order."""
+    id: str
+    kind: Literal['prompt', 'command', 'preamble']
+    row_indexes: tuple[int, ...] = ()
+    refs: tuple[str | None, ...] = ()
+    in_context: bool = True
+    start: str = ''
+    end: str = ''
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeReadRequest:
+    """Bounded, whole-turn read request built by core for an adapter's to_normalized()."""
+    session: SessionHandle
+    view: TranscriptView | None = None
+    turns: tuple[NormalizedTurnSlice, ...] = ()
+    generation: str | None = None
+    partial: bool = False
+    max_bytes: int = 1 << 20
+    from_end: bool = False  # True on backwards (`before`) reads: keep the newest fitting turns when cutting on max_bytes
+    include_media: bool = True
+    environment: Mapping[str, str | None] = field(default_factory=dict)
+    # Scoped mv2 delivery IDs proven delivered to this native conversation (e.g. Codex client_id join).
+    delivered_ids: frozenset[str] = field(default_factory=frozenset)
+    # Aware ISO launch timestamps recorded for this session (e.g. Claude wake-up clearing on restart).
+    launch_times: tuple[str, ...] = ()
+    # Optional adapter-owned opaque resume state for incremental reads.
+    state: Any = None
+    account: str | None = None
+    mcp_servers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeReadResult:
+    """Adapter output for one bounded to_normalized() read; core wraps it into the envelope and page."""
+    turns: tuple['NormalizedTurn', ...] = ()
+    schema_version: int = 1
+    catalog_version: int = 1
+    cwd: str | None = None
+    title: str | None = None
+    system: str | None = None
+    lost: tuple[str, ...] = ()
+    truncated_turns: bool = False  # True when stopped early on max_bytes before exhausting request.turns
+    state: Any = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedFile:
+    """One generated native session file, as a relative POSIX path under the target harness's home."""
+    path: str
+    content: bytes
+
+    def __post_init__(self):
+        if not isinstance(self.path, str) or not self.path or '\0' in self.path or '\\' in self.path:
+            raise ValueError('NormalizedFile.path must be a non-empty relative POSIX path')
+        parts = self.path.split('/')
+        if any(part in ('', '.', '..') for part in parts):
+            raise ValueError(f'NormalizedFile.path must stay inside the harness home: {self.path!r}')
+        if not isinstance(self.content, bytes):
+            raise TypeError('NormalizedFile.content must be bytes')
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeWriteRequest:
+    """Pure, no-disk-write request for an adapter's from_normalized()."""
+    transcript: 'NormalizedTranscript'
+    model: str | None = None
+    cwd: str | None = None
+    settings: Mapping[str, Any] | None = None
+    environment: Mapping[str, str | None] = field(default_factory=dict)
+    provenance: TargetProvenance | None = None
+    native_id: str | None = None
+    now: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeWriteResult:
+    """Resumable native session built in memory by from_normalized()."""
+    native_id: str
+    files: tuple[NormalizedFile, ...]
+    lost: tuple[str, ...] = ()
+
+
+class NormalizerProvider(Protocol):
+    """Optional: normalize native transcripts and build resumable native sessions in memory (observe)."""
+    def normalization_options(self, *, environment: Mapping[str, str | None]) -> NormalizationOptions: ...
+    def to_normalized(self, request: NormalizeReadRequest, *,
+                      reader: TranscriptReader | None = None) -> NormalizeReadResult: ...
+    def from_normalized(self, request: NormalizeWriteRequest) -> NormalizeWriteResult: ...
+
+
+@dataclass(frozen=True, kw_only=True)
 class TurnCursorProjection:
     """Metadata from a proved transcript index, using the public reader's stored-order positions.
 
@@ -994,7 +1109,7 @@ class RunRow:
 
 @dataclass(frozen=True, kw_only=True)
 class RunRequest:
-    messages: tuple[RunRow | RunMessage, ...]
+    messages: tuple['RunRow | RunMessage | NormalizedTurn', ...]
     prompt: str
     system: str
     model: str
@@ -1010,6 +1125,8 @@ class RunOptions:
     images: bool = False
     formats: tuple[str, ...] = ()
     transport_retries: tuple[int, int] | None = None
+    normalized_schemas: tuple[int, ...] = ()  # normalized schema versions accepted in RunRequest.messages
+    normalized_media: bool = False            # whether normalized history in RunRequest.messages keeps media
 
 
 @dataclass(frozen=True, kw_only=True)

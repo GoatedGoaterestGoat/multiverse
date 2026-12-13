@@ -862,6 +862,26 @@ class NormalizedTranscriptSchemaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             nt.to_data(nt.Entry(body=nt.ToolCall(call_id='1', arguments=nt.StructuredOutputArgs(output=math.inf))))
 
+    def test_normalizer_protocol_effects_and_relative_file_paths(self):
+        """NormalizerProvider hooks must be observe in EFFECTS and NormalizedFile must reject paths escaping the harness home."""
+        from multiverse.harnesses import types
+
+        for hook in ('normalization_options', 'to_normalized', 'from_normalized'):
+            self.assertEqual(types.EFFECTS[hook], 'observe')
+
+        good = types.NormalizedFile(path='projects/-repo/abc.jsonl', content=b'{}\n')
+        self.assertEqual(good.path, 'projects/-repo/abc.jsonl')
+        for bad_path in ('', '/abs/path', '../escape', 'a/../b', 'a/./b', 'a\\b', 'a\x00b'):
+            with self.subTest(bad_path=bad_path):
+                with self.assertRaises(ValueError):
+                    types.NormalizedFile(path=bad_path, content=b'x')
+        with self.assertRaises(TypeError):
+            types.NormalizedFile(path='a.db', content='not-bytes')  # type: ignore[arg-type]
+
+        opts = types.RunOptions(supported=True, normalized_schemas=(1,), normalized_media=True)
+        self.assertEqual(opts.normalized_schemas, (1,))
+        self.assertTrue(opts.normalized_media)
+
 
 if __name__ == '__main__':
     unittest.main()
