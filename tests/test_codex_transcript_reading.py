@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -795,6 +796,267 @@ class CodexTranscriptReadingTest(BaseTest):
                 self.assertEqual(damaged_view.source.state, 'supported')
                 self.assertEqual((damaged_view.rows[-1].kind, damaged_view.rows[-1].label), ('unreadable', 'meta'))
                 self.assertEqual(self.adapter.transcript_bodies(self.session, damaged_view, [3], max_bytes=1 << 20), [None])
+
+    def segment(self, rows, *, base=None, rollout=None):
+        path = self.path.with_stem(f'{self.path.stem}_{rollout}') if rollout else self.path
+        header = {'type': 'session_meta', 'payload': {'id': self.native, 'history_mode': 'paginated'}}
+        if base:
+            header['payload']['history_base'] = base
+        first = base['end_ordinal_exclusive'] if base else 0
+        lines = [json.dumps(dict(row, ordinal=i), ensure_ascii=False).encode() + b'\n'
+                 for i, row in enumerate([header, *rows], first)]
+        path.write_bytes(b''.join(lines))
+        return path, {'thread_id': rollout or self.native, 'end_ordinal_exclusive': first + len(lines),
+                      'end_byte_offset': path.stat().st_size}
+
+    def select_rollout(self, active, directory=None):
+        connection = sqlite3.connect((directory or self.home) / 'state_5.sqlite')
+        self.addCleanup(connection.close)
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)')
+        connection.execute('INSERT INTO threads VALUES (?, ?)', (self.native, str(active)))
+        connection.commit()
+        return connection
+
+    def test_revert_retains_exact_ancestor_ranges_and_positions(self):
+        """A second rewind can retain part of a previous replacement and leave newer discarded branches."""
+        from codex_compression import compress
+
+        def turn(key):
+            return [event('task_started', turn_id=key), message(key, id=key),
+                    event('user_message', message=key), event('task_complete', turn_id=key)]
+
+        _, first = self.segment(turn('α'))
+        self.segment(turn('α') + turn('discarded'))
+        before = t.view(self.session)
+        middle = str(uuid4())
+        path, second = self.segment(turn('kept'), base=first, rollout=middle)
+        self.segment(turn('kept') + turn('gone'), base=first, rollout=middle)
+        active, _ = self.segment(turn('last'), base=second, rollout=str(uuid4()))
+        unused, _ = self.segment(turn('unused'), base=first, rollout=str(uuid4()))
+        os.utime(active, (1, 1))
+        self.select_rollout(active)
+        for ancestor in (self.path, path):
+            ancestor.with_suffix('.jsonl.zst').write_bytes(compress(ancestor.read_bytes()))
+            ancestor.unlink()
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual(view.source.state, 'supported')
+        self.assertTrue(t.readable(self.session))
+        self.assertEqual(view.rows[:5], before.rows[:5])
+        self.assertEqual([row.preview for row in view.rows if row.label == 'prompt'], ['α', 'kept', 'last'])
+        self.assertEqual(view.source.size, first['end_byte_offset'] + second['end_byte_offset'] + active.stat().st_size)
+        indexes = [12, 2, 5, 7, 12]
+        rows = t.bodies(self.session, view, indexes, max_bytes=1 << 20)
+        self.assertEqual([row['ordinal'] for row in rows], indexes)
+        self.assertEqual(rows[2]['payload']['history_base'], first)
+        self.assertEqual(rows[1]['payload']['id'], 'α')
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, before, [7], max_bytes=1 << 20)
+        groups = tuple(NormalizedTurnSlice(id=str(i), kind='prompt', row_indexes=tuple(range(i, i + 5)))
+                       for i in (0, 5, 10))
+        page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=groups, view=view))
+        self.assertEqual([turn.entries[0].body.parts[0].text for turn in page.turns], ['α', 'kept', 'last'])
+        self.assertTrue(unused.exists())
+        self.assertFalse(path.exists())
+
+    def test_revert_reuses_only_the_verified_chain(self):
+        """Repeated body reads must not rebuild every position or reuse a changed ancestor."""
+        _, base = self.segment([message('old')])
+        self.segment([message('old'), message('discarded')])
+        path, _ = self.segment([message('child')], base=base, rollout=str(uuid4()))
+        self.select_rollout(path)
+        self.addCleanup(setattr, t, '_last_chain', None)
+        segments, first = t.snapshot(self.session, str(self.home))
+        fresh, second = t.snapshot(self.session, str(self.home))
+        self.assertIs(first, second)
+        self.assertIsNot(segments[0], fresh[0])
+        view = t.view(self.session)
+        self.assertEqual(view.rows[-1].position, first[-1].fact.position)
+        self.assertEqual(t.bodies(self.session, view, [3], max_bytes=4096)[0]['ordinal'], 3)
+
+        self.segment([message('new'), message('discarded')])
+        changed = t.view(self.session)
+        self.assertNotEqual(changed.rows[-1].position, first[-1].fact.position)
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, view, [3], max_bytes=4096)
+        with patch.object(t, 'MAX_ROWS', 3), patch.object(t, '_last_chain', None):
+            self.assertEqual(t.view(self.session).rows, changed.rows)
+            self.assertIsNone(t._last_chain)
+
+    def test_revert_requires_matching_ordinals_bytes_and_owner(self):
+        """Neither a malformed parent pointer nor a byte offset inside a row can authorize a prefix."""
+        _, base = self.segment([message('kept')])
+        child = str(uuid4())
+        path, _ = self.segment([], base=base, rollout=child)
+        self.assertEqual(t.view(self.session).source.state, 'error')  # No committed selection.
+        self.select_rollout(path)
+        for change in ({'end_byte_offset': base['end_byte_offset'] - 1}, {'end_byte_offset': True},
+                       {'end_ordinal_exclusive': 3}, {'end_ordinal_exclusive': False},
+                       {'thread_id': str(uuid4())}, {'thread_id': child}):
+            with self.subTest(change=change):
+                self.segment([], base={**base, **change}, rollout=child)
+                self.assertEqual(t.view(self.session).source.state, 'error')
+                self.assertIsNone(t.readable(self.session))
+        self.segment([], base=base, rollout=child)
+        original = self.path.read_bytes()
+        for source, target in ((b'"ordinal": 1', b'"ordinal": 8'), (self.native.encode(), str(uuid4()).encode())):
+            self.path.write_bytes(original.replace(source, target))
+            self.assertEqual(t.view(self.session).source.state, 'error')
+        self.path.write_bytes(original)
+        self.assertEqual(t.view(self.session).source.state, 'supported')
+        self.path.unlink()
+        self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_legacy_history_never_depends_on_unrelated_state(self):
+        """A legacy rollout cannot be reverted and remains readable even when the state DB is corrupt."""
+        (self.home / 'state_5.sqlite').write_bytes(b'not a database')
+        self.write([message('kept')])
+        implicit = self.path.read_bytes()
+        for data in (implicit, implicit.replace(b'"cli_version":', b'"history_mode":"legacy","cli_version":')):
+            self.path.write_bytes(data)
+            with patch.object(t.transcript_state, 'selected', side_effect=AssertionError('Unexpected SQLite read')):
+                view = t.view(self.session)
+                self.assertEqual(len(view.rows), 2)
+                self.assertEqual(t.bodies(self.session, view, [1], max_bytes=4096), [message('kept')])
+        self.segment([message('paginated')])
+        self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_revert_bounds_combined_database_and_wal_before_copy(self):
+        """A large state snapshot cannot exhaust disk or expose the original when selection fails."""
+        self.segment([message('discarded')])
+        db = self.home / 'state_5.sqlite'
+        wal = self.home / 'state_5.sqlite-wal'
+        with db.open('wb') as handle:
+            handle.truncate(4 << 30)
+        wal.write_bytes(b'x')
+        state = t.transcript_state
+        with patch.object(state, 'TemporaryDirectory', side_effect=AssertionError('Unexpected copy')):
+            self.assertEqual(t.view(self.session).source.state, 'error')
+            db.write_bytes(b'x' * 100)
+            with patch.object(state, 'MAX_STATE_BYTES', 100):
+                self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_revert_deadline_covers_copy_and_sql_query(self):
+        """Time limits must interrupt both private copies and unindexed lookups without a core reader."""
+        state = t.transcript_state
+        self.segment([message('discarded')])
+        writer = self.select_rollout(self.path)
+        copy = state._copy
+        with patch.object(state, 'time') as clock, patch.object(state, '_query') as query:
+            clock.monotonic.return_value = 0
+
+            def expire(*args):
+                clock.monotonic.return_value = state.MAX_STATE_SECONDS
+                return copy(*args)
+
+            with patch.object(state, '_copy', side_effect=expire):
+                self.assertEqual(t.view(self.session).source.state, 'error')
+            query.assert_not_called()
+
+        writer.execute('DROP TABLE threads')
+        writer.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT)')
+        writer.executemany('INSERT INTO threads VALUES (?, ?)', [('other', 'unused')] * 3000)
+        writer.commit()
+        writer.close()
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'interrupted'):
+            state._query(self.home / 'state_5.sqlite', self.native, lambda: None, 0, immutable=True)
+
+    def test_revert_missing_active_never_restores_discarded_tail(self):
+        """A surviving original can look complete even after the selected replacement disappeared."""
+        _, base = self.segment([message('kept')])
+        self.segment([message('kept'), message('discarded')])
+        original = t.view(self.session)
+        self.assertEqual(len(original.rows), 3)
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        db = self.select_rollout(child)
+        self.assertEqual(len(t.view(self.session).rows), 4)
+        child.unlink()
+        self.assertEqual(t.view(self.session).source.state, 'error')
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, original, [2], max_bytes=1 << 20)
+        db.execute('DELETE FROM threads')
+        db.commit()
+        self.assertEqual(t.view(self.session), original)
+
+    def test_revert_uses_selected_file_even_with_a_newer_archive(self):
+        """A newer mtime on an archive does not supersede a committed selection or excuse conflicting bytes."""
+        _, base = self.segment([message('kept')])
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        self.select_rollout(child)
+        archive = self.home / 'archived_sessions' / child.name
+        archive.parent.mkdir()
+        archive.write_bytes(child.read_bytes())
+        os.utime(child, (1, 1))
+        view = t.view(self.session)
+        self.assertEqual(len(view.rows), 4)
+        self.assertEqual(t.bodies(self.session, view, [3], max_bytes=4096)[0]['ordinal'], 3)
+        archive.write_bytes(child.read_bytes().replace(b'new', b'bad'))
+        self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_revert_last_writer_can_close_before_sqlite_connect(self):
+        """SQLite can create WAL and SHM files on a read-only connection after the last writer exits."""
+        _, base = self.segment([message('kept')])
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        db = self.select_rollout(child)
+        connect = sqlite3.connect
+
+        def close_before_open(*args, **kwargs):
+            db.close()
+            return connect(*args, **kwargs)
+
+        with patch.object(sqlite3, 'connect', side_effect=close_before_open) as opened:
+            self.assertEqual(len(t.view(self.session).rows), 4)
+        self.assertTrue(opened.called)
+        self.assertEqual(list(self.home.glob('state_5.sqlite-*')), [])
+        self.assertEqual(len(t.view(self.session).rows), 4)
+
+    def test_revert_uses_recorded_state_and_only_verified_candidates(self):
+        """A service can keep SQLite elsewhere, but its pointer must never expand the reader's scope."""
+        from multiverse.harnesses.types import NativeEndpoint, NativeServiceHandle, ServiceIdentity
+        directory = self.work / 'state #1'
+        directory.mkdir()
+        service = NativeServiceHandle(ServiceIdentity('codex', {'CODEX_HOME': str(self.home),
+                                                                'CODEX_SQLITE_HOME': str(directory)}),
+                                      NativeEndpoint('unix-json', 'unused'))
+        session = replace(self.session, service=service)
+        _, base = self.segment([message('kept')])
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        self.select_rollout(self.path)
+        db = self.select_rollout(child, directory)
+        self.assertEqual(len(t.view(self.session).rows), 2)
+        self.assertEqual(len(t.view(session).rows), 4)
+        outside = directory / child.name
+        outside.write_bytes(child.read_bytes())
+        db.execute('UPDATE threads SET rollout_path = ?', (str(outside),))
+        db.commit()
+        self.assertEqual(t.view(session).source.state, 'error')
+
+    def test_revert_switch_and_ancestor_rewrite_invalidate_child_reads(self):
+        """The selected child bytes alone cannot prove which earlier conversation they follow."""
+        _, base = self.segment([message('first')])
+        child, _ = self.segment([message('last')], base=base, rollout=str(uuid4()))
+        empty, _ = self.segment([], rollout=str(uuid4()))
+        db = self.select_rollout(child)
+        view = t.view(self.session)
+        self.assertEqual(len(view.rows), 4)
+        original = self.path.read_bytes()
+        self.path.write_bytes(original.replace(b'first', b'other'))
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, view, [3], max_bytes=1 << 20)
+        self.path.write_bytes(original)
+        real = t.read_bodies
+
+        def switched(*args):
+            real(*args)
+            db.execute('UPDATE threads SET rollout_path = ?', (str(empty),))
+            db.commit()
+
+        with patch.object(t, 'read_bodies', side_effect=switched):
+            with self.assertRaises(TranscriptRowsChanged):
+                t.bodies(self.session, view, [3], max_bytes=1 << 20)
+        db.close()
+        self.assertEqual(len(t.view(self.session).rows), 1)
+        self.assertFalse((self.home / 'state_5.sqlite-wal').exists())
 
     def test_saved_rollout_index_proves_prefix_before_reusing_rows(self):
         """A new reader skips proven rows, but a rewrite followed by an append changes the saved cursor."""

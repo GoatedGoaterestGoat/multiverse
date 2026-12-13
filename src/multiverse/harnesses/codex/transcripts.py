@@ -3,6 +3,7 @@
 Only the exact recorded thread and home are searched. Recovery's stronger
 absence proof in storage.py is independent of this display reader.
 """
+from bisect import bisect_right
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, fields, replace
 import hashlib
@@ -15,7 +16,7 @@ import time
 
 from ..types import (RowFact, TranscriptSource, TranscriptView,
                      TranscriptRowsChanged, TurnEnded, TurnJoined, TurnProjection, TurnStarted, normalize_session_id)
-from . import transcript_index
+from . import transcript_index, transcript_state
 from .receipt_events import identifier
 from .turn_events import end_ref
 from .storage import session_home, _header, _metadata_object, MAX_ENTRIES
@@ -23,6 +24,7 @@ from .rollout import open_rollout, preferred, decoder, CompressionUnavailable, M
 
 BODY_LIMIT = 16 << 20
 _indexes = OrderedDict()  # bounded metadata only; never retain row bodies
+_last_chain = None
 NO_STORAGE = "mv2 has no record of this agent's Codex storage; resume it once"
 
 
@@ -160,6 +162,8 @@ class Entry:
     effort: str | None = None
     review: bool | None = None
     primary: bool | None = None
+    ordinal: int | None = None
+    legacy: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -205,6 +209,8 @@ def decode_entry(row, previous):
     fact, extra = dict(zip(_INDEX_FACT, fact)), dict(zip(_INDEX_ENTRY, extra))
     if (type(fact['size']) is not int or fact['size'] <= 0
             or not all(isinstance(fact[key], str) for key in ('kind', 'label', 'preview'))
+            or type(extra['legacy']) is not bool
+            or (extra['ordinal'] is not None and type(extra['ordinal']) is not int)
             or len(fact['preview']) > 200 or type(extra['rollback']) is not int or extra['rollback'] < 0
             or any(value is not None and not isinstance(value, str)
                    for key, value in fact.items() if key != 'size')
@@ -507,7 +513,9 @@ def entry(line, offset, previous):
                  outer == 'session_meta' and payload.get('history_base') is not None,
                  string(payload.get('id')) if outer == 'session_meta' else None, rollback_boundary, trim_context,
                  clear_ordinary_text(content) if outer == 'response_item' and role == 'user' else False,
-                 member, model=model, effort=effort, review=review, primary=primary)
+                 member, model=model, effort=effort, review=review, primary=primary,
+                 ordinal=row.get('ordinal') if type(row.get('ordinal')) is int else None,
+                 legacy=outer == 'session_meta' and payload.get('history_mode', 'legacy') == 'legacy')
 
 
 def signature(status):
@@ -603,23 +611,177 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
     return entries, stamp
 
 
-def newest(home, native_id, reader=None, *, index_dir=None):
-    paths = copies(home, native_id, reader)
-    if not paths:
-        return None, [], None
-    path = paths[-1]
+@dataclass(frozen=True)
+class Segment:
+    path: Path
+    entries: tuple[Entry, ...]
+    stamp: tuple
+    selection: str | None = None
+
+
+def read_segment(path, native_id, reader, index_dir=None):
     entries, stamp = read_copy(path, reader, index_dir=index_dir, native_id=native_id)
     verify_thread(entries, native_id)
-    if any(item.history_base for item in entries):
-        raise Unreadable('Referenced Codex rollout history is not supported')
-    for older in paths[:-1]:
+    if any(item.history_base for i, item in enumerate(entries) if i):
+        raise Unreadable('Only the first Codex header can reference a parent')
+    return Segment(path, entries, stamp)
+
+
+def verify_copies(segment, paths, native_id, reader):
+    """Copies of one physical rollout must agree, even when it has descendants."""
+    entries = segment.entries
+    for older in paths:
+        if older == segment.path:
+            continue
         prior, _ = read_copy(older, reader)
         verify_thread(prior, native_id)
-        if any(item.history_base for item in prior):
-            raise Unreadable('Referenced Codex rollout history is not supported')
         if len(prior) > len(entries) or any(a.chain != b.chain for a, b in zip(prior, entries)):
             raise Unreadable('Copies of the Codex rollout disagree')
-    return path, entries, stamp
+
+
+def active_rollout(session, home, reader):
+    check(reader)
+    return transcript_state.selected(session, home, lambda: deadline(reader),
+                                     deadline=getattr(reader, 'deadline', float('inf')))
+
+
+def parent_position(segment, reader):
+    """Read a strict header from the same snapshot, without caching arbitrary header fields."""
+    first = segment.entries[0]
+    with open_rollout(segment.path, check=lambda: deadline(reader)) as handle:
+        line = handle.read(first.fact.size)
+    if hashlib.sha256(line).hexdigest() != first.digest:
+        raise Unreadable('The Codex header changed')
+    payload = mapping(mapping(row_value(line)).get('payload'))
+    if payload.get('history_mode') != 'paginated':
+        raise Unreadable('Referenced Codex histories must be paginated')
+    base = payload.get('history_base')
+    if base is None:
+        return None
+    base = mapping(base)
+    parent, end, size = base.get('thread_id'), base.get('end_ordinal_exclusive'), base.get('end_byte_offset')
+    if (not isinstance(parent, str) or type(end) is not int or end <= 0
+            or type(size) is not int or size <= 0):
+        raise Unreadable('Invalid Codex history position')
+    return parent, end, size
+
+
+def verify_lineage(session, home, segments, reader):
+    for segment in segments:
+        deadline(reader)
+        after = signature(preferred(segment.path).lstat())
+        if after == segment.stamp:
+            continue
+        with open_regular(segment.path) as handle:
+            if validate_scan(handle, segment.entries, segment.stamp, reader) != after:
+                raise Unreadable('Codex history changed during prefix validation')
+    if active_rollout(session, home, reader) != segments[-1].selection:
+        raise Unreadable('Codex switched rollouts during the read')
+
+
+def lineage(session, home, paths, reader, active, selected):
+    # Only use the database to select among already verified exact-thread files.
+    # Neither a stored path nor a history_base ID grants access to another thread.
+    by_id = defaultdict(list)
+    current = None
+    for path in paths:
+        suffix = path.name.removesuffix('.zst').removesuffix('.jsonl').partition('_')[2]
+        rollout_id = suffix or session.native_id
+        by_id[rollout_id].append(path)
+        if path == selected:
+            current = rollout_id
+    if current is None:
+        raise Unreadable('Active Codex rollout is missing')
+    segments, cut = [], None
+    while True:
+        check(reader)
+        candidates = by_id.pop(current, None)
+        if not candidates:
+            raise Unreadable('Missing or cyclic Codex history reference')
+        segment = read_segment(candidates[-1] if segments else selected, session.native_id, reader)
+        verify_copies(segment, candidates, session.native_id, reader)
+        base = parent_position(segment, reader)
+        start = base[1] if base else 0
+        if cut:
+            count = cut[1] - start
+            if not 0 < count <= len(segment.entries):
+                raise Unreadable('Invalid Codex ancestor ordinal')
+            last = segment.entries[count - 1]
+            if last.offset + last.fact.size != cut[2]:
+                raise Unreadable('Invalid Codex ancestor byte offset')
+            segment = replace(segment, entries=segment.entries[:count])
+        for ordinal, item in enumerate(segment.entries, start):
+            deadline(reader)
+            if item.ordinal != ordinal:
+                raise Unreadable('Discontinuous Codex history ordinals')
+        segments.append(segment)
+        if not base:
+            break
+        current, cut = base[0], base
+    segments.reverse()
+    segments[-1] = replace(segments[-1], selection=active)
+    verify_lineage(session, home, segments, reader)
+    return segments
+
+
+def snapshot(session, home, reader=None, *, index_dir=None):
+    paths = copies(home, session.native_id, reader)
+    if not paths:
+        return (), ()
+    single = None
+    if len(paths) == 1 or not any('_' in path.name for path in paths):
+        single = read_segment(paths[-1], session.native_id, reader, index_dir)
+        if single.entries[0].history_base:
+            raise Unreadable('No same-thread Codex history base')
+        # The native history mode defaults to legacy. Only paginated
+        # threads can have a committed replacement missing from this scan.
+        if single.entries[0].legacy:
+            verify_copies(single, paths, session.native_id, reader)
+            return (single,), single.entries
+
+    active = active_rollout(session, home, reader)
+    selected = next((path for path in paths if str(path).removesuffix('.zst') == active), None)
+    if active and selected is None:
+        raise Unreadable('Active Codex rollout is missing')
+    if single:
+        if selected and selected != single.path:
+            single = read_segment(selected, session.native_id, reader, index_dir)
+        verify_copies(single, paths, session.native_id, reader)
+        if active_rollout(session, home, reader) != active:
+            raise Unreadable('Codex switched rollouts during the read')
+        return (replace(single, selection=active),), single.entries
+
+    segments = lineage(session, home, paths, reader, active, selected)
+    return segments, _positions(segments, reader)
+
+
+def _positions(segments, reader):
+    """Reuse logical positions only after revalidating the physical files and all cuts."""
+    global _last_chain
+    # Each ancestor is sliced afresh. Tuple equality compares the retained
+    # entries, including their digests, even when a replacement reuses ordinals.
+    key = tuple((part.path, part.entries) for part in segments)
+    cached = _last_chain
+    if cached is not None and cached[0] == key:
+        check(reader)
+        return cached[1]
+
+    # Chain logical positions across files. Keep each seek offset physical.
+    entries = list(segments[0].entries)
+    offset = entries[-1].offset + entries[-1].fact.size
+    previous = entries[-1].chain
+    for segment in segments[1:]:
+        for item in segment.entries:
+            deadline(reader)
+            previous = hashlib.sha256((previous + ':' + item.digest).encode()).hexdigest()
+            offset += item.fact.size
+            fact = replace(item.fact, position=f'{offset}:{previous}')
+            entries.append(replace(item, fact=fact, chain=previous))
+    result = tuple(entries)
+    check(reader)
+    if len(result) <= MAX_ROWS:
+        _last_chain = key, result
+    return result
 
 
 def trim_pre_input_context(entries, history, cut, first_input, native_inputs, reader=None):
@@ -854,15 +1016,14 @@ def view(session, *, tip=None, reader=None):
     if home is None:
         return empty('unavailable', NO_STORAGE)
     try:
-        path, entries, _ = newest(home, session.native_id, reader,
-                                  index_dir=transcript_index.location(session))
+        segments, entries = snapshot(session, home, reader, index_dir=transcript_index.location(session))
     except CompressionUnavailable as error:
         return empty('error', str(error))
     except _UnwrittenHeader:
         return empty('error', 'Codex rollout storage cannot be read consistently', retry=True)
     except (Unreadable, OSError):
         return empty('error', 'Codex rollout storage cannot be read consistently')
-    if path is None:
+    if not segments:
         return empty('unavailable', 'Codex has not written a rollout for this session yet', retry=True)
     check(reader)
     try:
@@ -900,55 +1061,73 @@ def prove_prefix(handle, entries, last, reader=None):
             raise TranscriptRowsChanged()
 
 
+def read_bodies(segment, start, requests, out, max_bytes, reader, echo_only):
+    path, entries, expected = segment.path, segment.entries, segment.stamp
+    last = max(number for _, number in requests)
+    with open_regular(path) as handle:
+        if getattr(handle, 'compressed', False):
+            handle.set_check(lambda: deadline(reader))
+        stamp = signature(os.fstat(handle.fileno()))
+        if (not same_file_prefix(expected, stamp)
+                or getattr(handle, 'compressed', False) and stamp != expected):
+            raise TranscriptRowsChanged()
+        if stamp != expected:
+            prove_prefix(handle, entries, last, reader)
+        for slot, number in requests:
+            if number + start in echo_only:
+                deadline(reader)
+            else:
+                check(reader)
+            item = entries[number]
+            handle.seek(item.offset)
+            line = handle.read(item.fact.size)
+            if hashlib.sha256(line).hexdigest() != item.digest:
+                raise TranscriptRowsChanged()
+            if item.fact.kind == 'unreadable' or item.fact.size > min(max_bytes, BODY_LIMIT):
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                row = None
+            if number + start in echo_only and isinstance(row, dict):
+                client = mapping(mapping(row.get('payload')).get('item')).get('client_id')
+                row = {'payload': {'item': {'client_id': client if identifier(client) else None}}}
+            out[slot] = row if isinstance(row, dict) else None
+        after = signature(os.fstat(handle.fileno()))
+        if after != stamp:
+            if getattr(handle, 'compressed', False):
+                raise TranscriptRowsChanged()
+            prove_prefix(handle, entries, last, reader)
+            if not same_file_prefix(stamp, signature(os.fstat(handle.fileno()))):
+                raise TranscriptRowsChanged()
+
+
 def bodies(session, view, indexes, *, max_bytes, reader=None, echo_only=()):
     check(reader)
     home = reading_home(session)
     try:
-        path, entries, expected = newest(home, session.native_id, reader) if home else (None, [], None)
-        if path is None:
+        segments, entries = snapshot(session, home, reader) if home else ((), ())
+        if not segments:
             raise TranscriptRowsChanged()
+        starts, offset = [], 0
+        for segment in segments:
+            starts.append(offset)
+            offset += len(segment.entries)
+        requests = defaultdict(list)
         out = []
         for number in indexes:
-            if number >= len(entries) or entries[number].fact.position != view.rows[number].position:
+            if (not 0 <= number < min(len(entries), len(view.rows))
+                    or entries[number].fact.position != view.rows[number].position):
                 raise TranscriptRowsChanged()
-        last = max(indexes, default=-1)
-        with open_regular(path) as handle:
-            if getattr(handle, 'compressed', False):
-                handle.set_check(lambda: deadline(reader))
-            stamp = signature(os.fstat(handle.fileno()))
-            if (not same_file_prefix(expected, stamp)
-                    or getattr(handle, 'compressed', False) and stamp != expected):
-                raise TranscriptRowsChanged()
-            if stamp != expected:
-                prove_prefix(handle, entries, last, reader)
-            for number in indexes:
-                if number in echo_only:
-                    deadline(reader)
-                else:
-                    check(reader)
-                item = entries[number]
-                handle.seek(item.offset)
-                line = handle.read(item.fact.size)
-                if hashlib.sha256(line).hexdigest() != item.digest:
-                    raise TranscriptRowsChanged()
-                if view.rows[number].kind == 'unreadable' or item.fact.size > min(max_bytes, BODY_LIMIT):
-                    out.append(None)
-                    continue
-                try:
-                    row = json.loads(line)
-                except (ValueError, RecursionError):
-                    row = None
-                if number in echo_only and isinstance(row, dict):
-                    client = mapping(mapping(row.get('payload')).get('item')).get('client_id')
-                    row = {'payload': {'item': {'client_id': client if identifier(client) else None}}}
-                out.append(row if isinstance(row, dict) else None)
-            after = signature(os.fstat(handle.fileno()))
-            if after != stamp:
-                if getattr(handle, 'compressed', False):
-                    raise TranscriptRowsChanged()
-                prove_prefix(handle, entries, last, reader)
-                if not same_file_prefix(stamp, signature(os.fstat(handle.fileno()))):
-                    raise TranscriptRowsChanged()
+            index = bisect_right(starts, number) - 1
+            requests[index].append((len(out), number - starts[index]))
+            out.append(None)
+        for index, batch in requests.items():
+            read_bodies(segments[index], starts[index], batch, out, max_bytes, reader, echo_only)
+        if len(segments) > 1:
+            verify_lineage(session, home, segments, reader)
+        elif not entries[0].legacy and active_rollout(session, home, reader) != segments[-1].selection:
+            raise TranscriptRowsChanged()
         check(reader)
         return out
     except (OSError, Unreadable):

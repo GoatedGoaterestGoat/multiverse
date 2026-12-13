@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 
 NAME = 'codex-transcript-index.jsonl'
-SCHEMA = 1  # Bump for changes to the format or how the reader derives indexed metadata.
+SCHEMA = 2  # Bump for changes to the format or how the reader derives indexed metadata.
 MAX_BYTES = 64 << 20
 MAX_LINE = 1 << 20
 MAX_FIELD = 4096
