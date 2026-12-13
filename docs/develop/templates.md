@@ -140,6 +140,8 @@ mv2 -u ~/my-project subverse review --template mine
 
 An install copies everything except `state/`, `trash/`, `__pycache__/` and `.git/`. It refuses templates that contain symlinks. Every universe in the template, including nested subverses, gets a fresh ID and empty state. Templates are trusted files, because a harness definition runs programs.
 
+An install copies the template's `plugins.json` even when an enabled plugin is unavailable. This also applies to `subverse --template`, which uses the selected template's switches. Install a missing plugin separately or turn it off in the new universe. See [the Silicon23 example](../cli/universes.md#templates).
+
 ## How refresh treats template files
 
 Install writes `template-files.json` in each new universe. It records the template's name, where this universe sits in it, and a SHA-256 fingerprint of each definition file. Definition files are all files except `universe.json`, `template-files.json`, `state/`, `trash/`, `subverses/`, dotfiles and `__pycache__/`.
@@ -154,3 +156,5 @@ Install writes `template-files.json` in each new universe. It records the templa
 | Rename a file | Old name left in place; new name added | Same |
 
 A file the user deleted stays deleted. Files that exist only in the universe, such as a user's own skills, are never touched. Refresh finds the template by the name it recorded, the same way `--template` does. A user template is therefore refreshed from `~/.multiverse/templates/NAME`.
+
+If a template gains `plugins.json`, `refresh --apply` adds it when the universe has an install record and no switch file of its own. An existing local `plugins.json` is kept whole, including plugins explicitly turned off. Refresh defers the switch file while old plugin settings await migration.

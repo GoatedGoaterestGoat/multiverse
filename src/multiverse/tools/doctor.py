@@ -68,7 +68,7 @@ def check(root, notes=None):
             for entry in entries:
                 if entry['kind'] == 'harnesses' and not entry.get('plugin'):
                     for problem in _harness_problems(scope, entry, workspace, by_harness[entry['name']], launch_checks,
-                                                     required=required, unused=unused):
+                                                     required=required, unused=unused, notes=notes):
                         if (problem, problem) not in found:
                             found.append((problem, problem))
             for name in unused:
@@ -135,15 +135,19 @@ def check(root, notes=None):
     return found + delivery_advice
 
 
-def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required=()):
+def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required=(), notes=None):
     name = entry['name']
     definition = Path(entry['path']) / 'harness.json'
     try:
         adapter = harnesses.load(scope, name)
         environment = launch_environment(adapter)
-        model_choices.validate_settings(scope, adapter, environment=environment)
+        unverified = model_choices.validate_settings(scope, adapter, environment=environment)
     except (OSError, ValueError, TypeError) as error:
         return [str(error)]
+    if unverified and notes is not None:
+        names = ', '.join(map(repr, unverified))
+        notes.append(f'{definition}: settings.models lists unverified IDs ({names}). '
+                     'Check their spelling. The harness decides whether it can use them.')
 
     queue_wake_label = 'delivering a queued message by waking'
     cases = [('spawn', False, 'spawn'), ('spawn', True, 'spawn with task')]

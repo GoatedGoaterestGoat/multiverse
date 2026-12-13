@@ -226,6 +226,8 @@ class AgentIdentityTest(BaseTest):
     def test_recorded_bridge_launch_proves_only_data_callbacks(self):
         """Cached pre-update tools need every historical and current proof; one missing guard silently authorizes another launch."""
         old = '1d4f573b-35a6-4628-99ee-0c23d518f47d'  # QA's measured a8d2f81 launch shape.
+        # This agent reports no turns, so a plain focus is refused for that reason, which would hide a missed identity check.
+        focus_until_unfocus = partial(focus.run, until_unfocus=True)
         env = {key: value for key, value in self.env.items() if key != 'MV2_IDENTITY_MODE'}
         env['MV2_LAUNCH_ID'] = old
         request = {'env': {key: env[key] for key in ('MV2_UNIVERSE', 'MV2_AGENT_ID', 'MV2_AGENT_DIR', 'MV2_LAUNCH_ID')},
@@ -264,7 +266,7 @@ class AgentIdentityTest(BaseTest):
             self.assertEqual(report.run(self.root, agent=self.identity, summary='cached tools')['summary'], 'cached tools')
             self.assertEqual(inbox.run(self.root, agent=self.identity)['messages'][0]['text'], 'retained inbox')
             self.assertEqual(agent_identity.sender_actor().identity, self.identity)
-            self.assertTrue(focus.run(self.root, agent=self.identity)['focused'])
+            self.assertTrue(focus_until_unfocus(self.root, agent=self.identity)['focused'])
             self.assertFalse(unfocus.run(self.root, agent=self.identity)['focused'])
             self.assertEqual(dict(os.environ), env)  # no MODE or current-LID substitution
             self.assertEqual(read(path), request)
@@ -274,7 +276,7 @@ class AgentIdentityTest(BaseTest):
             send.run(self.root, agent='other', text='cached sender', delivery='inbox-only')
             from multiverse.universe.mailbox import inbox as history
             self.assertEqual(history(other, all_messages=True)['messages'][0]['from']['agent_id'], self.identity)
-            for action in (report.run, inbox.run, focus.run, unfocus.run):
+            for action in (report.run, inbox.run, focus_until_unfocus, unfocus.run):
                 with self.subTest(target='another agent', action=action), self.assertRaises(ValueError):
                     action(self.root, agent='other')
             with self.assertRaises(ValueError):
@@ -340,7 +342,7 @@ class AgentIdentityTest(BaseTest):
                     patch.dict(os.environ, {**env, **changed_env}, clear=True):
                 with self.assertRaises(ValueError):
                     report.run(self.root, agent=self.identity, summary='must not write')
-                for action in (focus.run, unfocus.run):
+                for action in (focus_until_unfocus, unfocus.run):
                     with self.assertRaises(ValueError):
                         action(self.root, agent=self.identity)
                 self.assertEqual((self.directory / 'properties.json').read_bytes(), before)

@@ -5617,6 +5617,15 @@ class AgyAdapterUnitTest(BaseTest):
                     self.root, name='raw-restricted', task='hello', harness='agy-flags',
                     socket_path=str(self.work / 'flags.sock'),
                 )
+            configure(models={'gemini-private': {'efforts': ['medium']}},
+                      args=['--model', 'gemini-private', '--effort', 'medium'])
+            with patch.object(agy, 'account_models', return_value=('gemini-private-medium',)):
+                private = lifecycle.start(
+                    self.root, name='raw-unverified', task='hello', harness='agy-flags',
+                    socket_path=str(self.work / 'flags.sock'),
+                )
+            self.assertEqual((private['model'], private['effort']), ('gemini-private', 'medium'))
+            self.assertTrue(any('could not verify' in note for note in private['notices']), private)
 
             # 5. Selection matrix across plain, required, and auto (spawn without task, spawn with task, resume, wake).
             for policy_setting, expected_mode in ((False, 'plain'), (True, 'bridge'), (None, 'bridge')):

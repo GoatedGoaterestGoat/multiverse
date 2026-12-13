@@ -5,11 +5,11 @@ import sys
 from unittest.mock import Mock, patch
 
 from multiverse import harnesses
-from multiverse.harnesses.types import (ModelCatalog, ModelCheck, ModelInfo, NativeEndpoint, RunFailure, RunReply,
-                                       SharedServiceSpec)
+from multiverse.harnesses.types import (CommandSpec, ModelCatalog, ModelCheck, ModelInfo, NativeEndpoint, RunFailure,
+                                       RunReply, SharedServiceSpec)
 from multiverse.runtime import lifecycle, model_choices, native, runs
 from multiverse.store import read, write
-from multiverse.tools import doctor, resume, send, spawn
+from multiverse.tools import doctor, resume, send, set_model, spawn
 from multiverse.universe import agents
 from test_multiverse import BaseTest
 from test_operations import FourthAdapter
@@ -123,7 +123,11 @@ class ModelChoicesTest(BaseTest):
                 self.assertIsNone(result.effort)  # The table default is not the effective omitted effort.
         self.assertIsNone(lifecycle.model_choices(self.root, 'pi'))
 
-        invalid = ({}, None, [], {'gone-model': {}}, {'sonnet': {'efforts': ['gone-level']}},
+        invalid = ({}, None, [], {'default': {}}, {'sonnet': {'efforts': ['gone-level']}},
+                   {'claude-private': {'efforts': []}}, {'claude-private': {}, ' claude-private ': {}},
+                   *({'claude-private': {'efforts': [level]}}
+                     for level in ('very high', ' high', 'very\thigh', 'default', '\x1bhigh')),
+                   {'sonnet': {}, 'claude-sonnet-5-5': {}},
                    {'sonnet': {'efforts': []}}, {'sonnet': {'efforts': ['low', 'low']}},
                    {'sonnet': {'efforts': 'low'}}, {'sonnet': {'unknown': []}}, {'sonnet': None})
         for setting in invalid:
@@ -146,6 +150,56 @@ class ModelChoicesTest(BaseTest):
         self.configure('pi', {'models': {'something': {}}})
         with self.assertRaisesRegex(ValueError, 'no model catalog'):
             lifecycle.model_choices(self.root, 'pi')
+
+    def test_subsets_admit_fresh_model_ids_without_verifying_them(self):
+        """A newly listed ID must not block known choices, open the subset, or imply a known effort."""
+        for harness, known in (('codex', 'gpt-6.2-sol'), ('claude', 'claude-sonnet-5-5'),
+                               ('agy', 'gemini-4-hydrogen')):
+            with self.subTest(harness=harness):
+                model = 'gpt-6.3-astra' if harness == 'codex' else f'{harness}-private-model'
+                self.configure(harness, {'model': model, 'models': {model: {'efforts': ['medium', 'low']}, known: {},
+                                                                  'private-with-native-efforts': {}}})
+                adapter = harnesses.load(self.root, harness)
+                model_choices.validate_settings(self.root, adapter, environment={})
+                diagnostics = doctor.run(self.root)
+                note, = [note for note in diagnostics.get('notes', []) if f'harnesses/{harness}/harness.json' in note]
+                self.assertIn(f"settings.models lists unverified IDs ({model!r}, 'private-with-native-efforts')", note)
+                self.assertFalse(any('settings.models' in problem for problem in diagnostics['problems']))
+                choices = lifecycle.model_choices(self.root, harness)
+                self.assertEqual([(item['id'], item['verified']) for item in choices['models']],
+                                 [(known, True), (model, False), ('private-with-native-efforts', False)])
+                self.assertEqual(choices['default_model'], model)
+                self.assertEqual(choices['models'][1]['efforts'], ('medium', 'low'))
+                self.assertFalse(choices['free_form'])
+                for name, effort, ok, verified in (
+                    (known, None, True, True), (model, None, False, False), (model, 'high', False, False),
+                    (model, 'medium', True, False), ('private-with-native-efforts', None, True, False),
+                    ('private-with-native-efforts', 'high', True, False), ('another-unknown', None, False, False),
+                ):
+                    result = model_choices.check(self.root, adapter, name, effort=effort, environment={})
+                    self.assertEqual((result.ok, result.verified), (ok, verified), (name, effort, result))
+                    if ok and not verified:
+                        self.assertEqual((result.model, result.effort), (name, effort))
+                        self.assertIn('could not verify', result.reason)
+                        if effort is not None:
+                            self.assertIn(f'with effort {effort!r}', result.reason)
+
+        # Codex preserves the requested slug's case when it sends the model to the provider.
+        self.configure('codex', {'models': {'gpt-6.2-sol': {}, 'GPT-6.2-SOL': {}}})
+        codex = harnesses.load(self.root, 'codex')
+        upper = model_choices.check(self.root, codex, 'GPT-6.2-SOL', environment={})
+        self.assertEqual((upper.ok, upper.verified, upper.model), (True, False, 'GPT-6.2-SOL'))
+
+        self.configure('agy', {'models': {'gemini-4-hydrogen-medium': {}}})
+        with self.assertRaisesRegex(ValueError, 'embeds effort'):
+            lifecycle.model_choices(self.root, 'agy')
+        for name, reason in (('us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'another spelling'), ('Sonnet', 'another spelling'),
+                             ('OPUS[1M]', 'another spelling'), ('best', 'picks the model'), ('opusplan[1m]', 'picks the model'),
+                             ('Default', 'picks the model')):
+            with self.subTest(claude=name):
+                self.configure('claude', {'models': {name: {}}})
+                with self.assertRaisesRegex(ValueError, reason):
+                    lifecycle.model_choices(self.root, 'claude')
 
     def test_launch_and_resume_recheck_choices_before_publishing_or_starting(self):
         """Excluding a recorded choice must refuse a resume without changing its records or quietly dropping effort."""
@@ -231,8 +285,19 @@ class ModelChoicesTest(BaseTest):
                     self.assertEqual(agents.runtime(failed)['state'], 'failed')
                     self.assertEqual(list(failed.glob('launches/*/request.json')), [])
         adapter.settings = {'models': {'gone-model': {}}}
-        with self.assertRaisesRegex(ValueError, 'harness.json'):
+        with self.assertRaisesRegex(ValueError, 'not allowed'):
             resume.run(self.root, agent=agent['id'], model='steady')
+        saved = set_model.run(self.root, agent=agent['id'], model='gone-model')
+        self.assertEqual(saved['model'], 'gone-model')
+        self.assertTrue(any('could not verify' in note for note in saved['notices']), saved)
+        command = CommandSpec(('stand-in',), fallback=CommandSpec(('plain-stand-in',)))
+        self.assertEqual(len(model_choices.require_command(self.root, adapter, 'gone-model', None, {}, command)), 1)
+        for call, args in ((spawn.run, {'name': 'unverified', 'harness': 'fourth', 'model': 'gone-model'}),
+                           (resume.run, {'agent': agent['id']})):
+            started = accepted(call, **args)
+            self.assertEqual(started['model'], 'gone-model')
+            self.assertEqual(adapter.calls[-1][-1].model, 'gone-model')
+            self.assertTrue(any('could not verify' in note for note in started['notices']), started)
 
     def test_unrestricted_model_without_effort_passes_through_spawn_resume_and_wake(self):
         """A model accepted before subsets existed must still resume and wake unless a subset or effort needs validation."""
@@ -281,6 +346,19 @@ class ModelChoicesTest(BaseTest):
                 if action == 'wake':
                     self.assertIn('wake input', argv[-1])
 
+        with self.subTest('an unverified wake saves its model notice and tells the sender only other notices'):
+            model = 'claude-private'
+            self.configure('claude', {'executable': sys.executable, 'inbox_bridge': False, 'models': {model: {}}})
+            agent = spawn.run(self.root, name='unverified-wake', harness='claude', model=model)
+            directory = agents.directory(self.root, agent['id'])
+            for other in ([], ['Separate launch note.']):
+                with self.subTest(other=other), patch.object(lifecycle, '_resume_notices', return_value=other):
+                    result = send.run(self.root, agent=agent['id'], text='wake input', delivery='follow-up')
+                    self.assertTrue(result['ok'], result)
+                    self.assertEqual(result.get('notices', []), other)
+                    facts = agents.runtime(directory)
+                    self.assertTrue(any('could not verify' in notice for notice in facts['launch_notices']), facts)
+
         for settings, effort in (({'models': {'sonnet': {}}}, None), ({}, 'high')):
             with self.subTest(settings=settings, effort=effort):
                 self.configure('claude', {'executable': sys.executable, 'inbox_bridge': False, **settings})
@@ -312,6 +390,11 @@ class ModelChoicesTest(BaseTest):
                                    plugin='fixture', environment=environment, timeout=5)
         self.assertEqual(plan.call_args.args[0].model, 'fast')
         self.assertEqual(result.text.strip(), 'answer')
+        adapter.settings['models']['private'] = {'efforts': ['new-level']}
+        with patch.object(adapter, 'run_plan', wraps=adapter.run_plan) as plan:
+            runs.run_once(adapter, replace(REQUEST, model='private', effort='new-level'), root=self.root,
+                          plugin='fixture', environment=environment, timeout=5)
+        self.assertEqual((plan.call_args.args[0].model, plan.call_args.args[0].effort), ('private', 'new-level'))
 
         for change in ('add', 'remove', 'reroute', 'unrelated'):
             with self.subTest(final_environment=change):

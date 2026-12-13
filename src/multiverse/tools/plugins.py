@@ -520,9 +520,17 @@ def _least(root, name):
     return wanted.minimum
 
 
-def _on_with(name, level):
-    """What install says of a plugin that was turned on before, and the access recorded for it; "" for any other."""
-    return f"{name} is on here with {level} access. For more: mv2 plugins grant {name} LEVEL" if level else ""
+def _is_on(root, name):
+    return root is not None and bool(getattr(plugins.entry(root, name), "on", False))
+
+
+def _on_with(done):
+    """What install says of a plugin that was turned on before, with the access it recorded for it if any; "" for one
+    that isn't on."""
+    name, level = done["name"], done["granted"]
+    if level:
+        return f"{name} is on here with {level} access. For more: mv2 plugins grant {name} LEVEL"
+    return f"{name} is already on in this universe." if done["on"] else ""
 
 
 def _installer(root, action, name, here, yes, shown=None, printed=False, grant=None):
@@ -533,7 +541,7 @@ def _installer(root, action, name, here, yes, shown=None, printed=False, grant=N
                                                           else "a plugin's name"))
     if action == "install" and name in plugins.submodules() and not Path(name).expanduser().is_dir():
         done = plugins.install(name)  # this checkout's own plugin submodule
-        return {**done, "granted": _least(_selected(root), name)}
+        return {**done, "granted": _least(_selected(root), name), "on": _is_on(_selected(root), name)}
     selected = universe.resolve(root) if here else _selected(root)
     if action == "remove":
         return {"action": "remove", **plugins.remove_installed(name, selected, here)}
@@ -549,7 +557,8 @@ def _installer(root, action, name, here, yes, shown=None, printed=False, grant=N
     if (action == "install" or shown.get("ask")) and not yes:
         plugins.install_cancel(shown["key"], selected)
         return {"action": action, "preview": shown, "result": None, "needs_yes": True}
-    return {"action": action, "preview": shown, "result": plugins.install_confirm(shown["key"], selected, grant),
+    done = plugins.install_confirm(shown["key"], selected, grant)
+    return {"action": action, "preview": shown, "result": {**done, "on": _is_on(selected, done["name"])},
             "printed": printed}
 
 
@@ -1100,8 +1109,7 @@ def text(action, result):
         if not result["installed"]:
             return f'Fetched {result["path"]}, but it holds no plugin.json.'
         return (f'Installed {result["name"]} at {result["path"]}. '
-                + (_on_with(result["name"], result.get("granted"))
-                   or f'Turn it on with mv2 plugins enable {result["name"]}.'))
+                + (_on_with(result) or f'Turn it on with mv2 plugins enable {result["name"]}.'))
     if action == "remove":
         lines = [f'Removed {result["name"]} from {result["removed"]}.']
         if result["left"]:
@@ -1123,7 +1131,7 @@ def text(action, result):
                      if action == "install" else
                      f'Updated {name} to {_shown(done["version"] or "?")} ({_short(done["commit"])}).')
         if action == "install":
-            lines.append(_on_with(name, done["granted"]) or f"Turn it on in a universe with: mv2 plugins enable {name}")
+            lines.append(_on_with(done) or f"Turn it on in a universe with: mv2 plugins enable {name}")
         if done["packages"]:
             lines.append(f'It needs {len(done["packages"])} Python '
                          f'{"package" if len(done["packages"]) == 1 else "packages"}: mv2 plugins enable {name} asks '

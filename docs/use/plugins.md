@@ -58,6 +58,7 @@ mv2 plugins enable notes
 
 - **Where it goes.** Your personal plugins, `~/.multiverse/plugins/NAME/`, so any universe can turn it on. With `--here`, the current universe's own `plugins/NAME/` instead. Installing turns it on nowhere: `mv2 plugins enable NAME` does that, and asks to install its Python packages.
 - **What runs.** Exactly the files you saw. Nothing from the repository runs while it is fetched, and nothing is checked out. mv2 records the source, the commit and a SHA-256 of the files, adds `.mv2-installed.json` to the plugin, and runs it from a copy of exactly those bytes. If its installed files change later, it's listed as changed and doesn't run, until you run `mv2 plugins trust NAME` after reviewing them, or `mv2 plugins update NAME` to put back what the source has.
+- **Needs a newer mv2.** A version made for a plugin API this mv2 doesn't have is refused, and the message says so. An update then keeps the version you have.
 - **Name clashes.** A plugin of that name from another source, or a folder already at the target that `install` didn't place, refuses the install, naming where the other one is.
 - **Who.** Only you: an agent can't install, update or remove a plugin.
 - **When it fails** (no network, a ref or folder that isn't there, a folder that isn't a plugin, a symbolic link or a submodule inside it), nothing is installed and nothing is left behind.
@@ -86,7 +87,7 @@ mv2 plugins enable compaction
 
 `install` runs `git submodule update --init` for `plugins/NAME` in the mv2 checkout you run. It therefore needs access to the plugin's repository. Afterwards, `mv2 update` moves the plugin with the checkout; see [updating](updating.md).
 
-If you installed mv2 with pip, `pip install` the plugin's repository instead. mv2 finds it through its entry point. Restart a running dashboard to see it.
+If you installed mv2 with pip, there is no checkout, so `mv2 plugins install compaction` fetches the plugin's repository and asks first, as for [a git URL](#install-a-plugin); `mv2 plugins update compaction` updates it. You can also `pip install` the repository, which mv2 finds through its entry point. Restart a running dashboard to see it.
 
 ## Turn plugins on or off
 

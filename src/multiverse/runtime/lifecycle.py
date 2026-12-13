@@ -997,8 +997,9 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
                              or (command.fallback and command.fallback.weakened_limits) else None)
             weaker_limits = required_plugins.launch_limits(root, command, limits_policy)
             _validate_launch_files(command)
-            model_policy.require_command(root, adapter, model, properties.get('effort'),
-                                         {**environment, **context.environment}, command)
+            model_notices = model_policy.require_command(root, adapter, model, properties.get('effort'),
+                                                         {**environment, **context.environment}, command)
+            notices.extend(model_notices)
             final_files = dict(command.launch_files or {})
             final_cleanup = tuple(command.cleanup_files or ())
             obsolete_files = [path for path in dict.fromkeys((*staged_cleanup, *staged_files))
@@ -1146,6 +1147,10 @@ def start(root, name=None, task=None, harness="codex", model=None, resume=None, 
     facts = result.get('runtime', {})
     notices = display.notice_lines(result.get('notices'), facts.get('launch_notices'),
                                    display.launch_fallback(facts.get('native_mode')))
+    if resume_message_id is not None and model_notices:
+        # Keep model advice in Inspect. A wake's sender did not select the model.
+        notices = [note for note in notices if note not in model_notices]
+        result.pop('notices', None)
     return {**result, 'notices': notices} if notices else result
 
 
@@ -1161,8 +1166,7 @@ def select_launch_options(adapter, check, *, explicit_model, explicit_effort):
     if model is not None and (not isinstance(model, str) or not model.strip() or '\0' in model):
         raise LaunchRefused(f'{check.definition}: The adapter selected an invalid model name')
     if effort is not None:
-        if (not isinstance(effort, str) or not effort or effort == 'default'
-                or any(character.isspace() or ord(character) < 32 for character in effort)):
+        if not model_policy.valid_effort(effort):
             raise LaunchRefused(f'{check.definition}: The adapter selected an invalid effort level')
         if getattr(adapter, 'supports_launch_effort', False) is not True:
             raise LaunchRefused(f'{check.definition}: This adapter does not support --effort for an individual launch')

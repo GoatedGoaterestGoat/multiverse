@@ -13,6 +13,8 @@ from ..types import ModelCatalog, ModelCheck, ModelInfo
 
 TABLE = Path(__file__).with_name('models.json')
 SUFFIX = '[1m]'
+# Words, not model IDs: Claude Code picks the model for them itself (2.1.337).
+COMPUTED = {'default', 'best', 'opusplan'}
 # Claude Code's own order (2.1.312): the first of these set to 1, true, yes or on, in any case, else the Anthropic API.
 CHOICE = (('CLAUDE_CODE_USE_BEDROCK', 'bedrock'), ('CLAUDE_CODE_USE_FOUNDRY', 'foundry'),
           ('CLAUDE_CODE_USE_ANTHROPIC_AWS', 'anthropic_aws'),

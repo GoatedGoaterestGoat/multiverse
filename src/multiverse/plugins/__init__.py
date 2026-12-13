@@ -491,14 +491,15 @@ def _pending_legacy(root):
 # settings file, and the harness families they took part in. With these, an old file is never silently ignored
 # while its plugin is not installed (a checkout without the submodule, or without access to it).
 def _known():
-    """{name: {"families": (...), "legacy": FILE}} from known.json, shipped as package data: the optional plugins
-    mv2's checkout ships as submodules that core must know of while one is missing here (the harness families it
-    extends, its pre-plugin settings file), so mv2 refresh never puts a template's settings in front of that file
-    and a launch says the plugin isn't installed, in an installed mv2 too. Data, so core code names no plugin."""
+    """{name: {"families": (...), "legacy": FILE, "url": URL}} from known.json, shipped as package data: the optional
+    plugins mv2's checkout ships as submodules that core must know of while one is missing here (the harness families
+    it extends, its pre-plugin settings file, its repository), so mv2 refresh never puts a template's settings in front
+    of that file, and a launch says the plugin isn't installed and mv2 plugins install NAME fetches it, in an installed
+    mv2 too. Data, so core code names no plugin."""
     try:
         data = json.loads(Path(__file__).with_name("known.json").read_text())
         listed = data["plugins"] if data.get("schema") == 1 else {}
-        return {name: {"families": tuple(entry["families"]), "legacy": entry["legacy"]}
+        return {name: {"families": tuple(entry["families"]), "legacy": entry["legacy"], "url": entry["url"]}
                 for name, entry in listed.items()
                 if isinstance(entry.get("legacy"), str) and all(isinstance(item, str) for item in entry["families"])}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

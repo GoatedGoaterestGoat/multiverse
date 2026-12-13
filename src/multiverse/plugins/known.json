@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "plugins": {
-    "compaction": {"families": ["claude"], "legacy": "compaction.json"}
+    "compaction": {"families": ["claude"], "legacy": "compaction.json",
+                   "url": "https://github.com/GoatedGoaterestGoat/GOAT.git"}
   }
 }

@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from multiverse.plugins import loader
 from multiverse.universe import shipped_harnesses, templates
 from multiverse.store import read, write
 from multiverse.tools import refresh
@@ -239,6 +240,60 @@ refresh.run(Path(root), diff=operation == "diff", apply=operation == "apply")
             self.assertIn(f"mv2 -u {self.root} refresh --template", str(caught.exception))
             with self.assertRaisesRegex(ValueError, "elsewhere"):
                 self.plan(template="elsewhere")
+
+    def test_compaction_notice_distinguishes_planned_and_written_switches(self):
+        """A skipped switch must not announce activation, and a dry run must flag it before Claude launches change."""
+        self.enterContext(mock.patch.object(loader, "CHECKOUT", None))
+        self.enterContext(mock.patch.object(loader, "_installed", []))
+        self.put("plugins.json", '{"schema": 1, "enabled": {"compaction": true}}')
+        preview = refresh.run(self.root, json=True)
+        notice, = preview["universes"][0]["notices"]
+        self.assertIn("will turn on compaction", notice)
+        self.assertIn("Claude launches will be refused", notice)
+        self.assertIn("mv2 plugins install compaction", notice)
+        self.assertFalse((self.root / "plugins.json").exists())
+
+        with mock.patch.object(templates, "refresh_apply",
+                               return_value={"written": [], "trash": None, "skipped": ["plugins.json"]}):
+            self.assertNotIn("notices", self.plan(apply=True))
+
+        output = refresh.format_output(refresh.run(self.root, apply=True))
+        self.assertIn("turned on compaction", output)
+        self.assertNotIn("notices", self.plan())
+
+    def test_replacing_switches_announces_only_plugins_that_turn_on(self):
+        """A replacement can enable a plugin and block launches even though the switch file already exists."""
+        self.enterContext(mock.patch.object(loader, "CHECKOUT", None))
+        self.enterContext(mock.patch.object(loader, "_installed", []))
+        path = "plugins.json"
+        cases = (
+            ("take", {"compaction": False}, {"compaction": True}, ["on compaction"], [path]),
+            ("template-update", {"compaction": False}, {"compaction": True}, ["on compaction"], []),
+            ("already-on", {"compaction": True}, {"compaction": True, "remote": True}, ["on remote"], []),
+            ("bundled-default", {"typeahead": False}, {}, ["on typeahead"], []),
+        )
+        for name, before, after, enabled, take in cases:
+            with self.subTest(name):
+                if take:
+                    (self.template / path).unlink(missing_ok=True)
+                else:
+                    write(self.template / path, {"schema": 1, "enabled": before})
+                root = templates.create(self.work / name, name, str(self.template), self.work)
+                if take:
+                    write(root / path, {"schema": 1, "enabled": before})
+                write(self.template / path, {"schema": 1, "enabled": after})
+
+                for apply, verb in ((False, "will turn"), (True, "turned")):
+                    plan = refresh.run(root, take=take, apply=apply)["universes"][0]
+                    notices = plan.get("notices", [])
+                    self.assertEqual(len(notices), len(enabled))
+                    for notice, plugin in zip(notices, enabled):
+                        self.assertIn(f"{verb} {plugin}", notice)
+                    if name == "already-on":
+                        self.assertIn("All agent launches will be refused", notices[0])
+                        self.assertIn("mv2 plugins disable remote", notices[0])
+                    elif name == "bundled-default":
+                        self.assertNotIn("isn't installed", notices[0])
 
     def test_harness_settings_merge_key_by_key(self):
         """A harness.json edited in the universe takes the template's new keys from refresh, from the saved base."""

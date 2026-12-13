@@ -291,8 +291,10 @@ for running the same pass after a manual checkout update.
 An agent whose reply needs the user's answer focuses itself before it ends its turn. While it is focused, new messages from other agents can't start new work and bury the question.
 
 ```sh
-mv2 focus --turn              # until its next turn ends
-mv2 focus                     # until mv2 unfocus
+mv2 focus                     # inside an agent: until the turn after this one ends
+mv2 focus --until-unfocus     # until mv2 unfocus
+mv2 focus worker              # the user: until mv2 unfocus
+mv2 focus worker --turn       # until its next turn ends
 mv2 focus worker --for 20m    # the user only: for a time such as 5m, 20m, 1h or 1h30m, at most 1d
 mv2 unfocus                   # end it, and say what waits in the inbox
 ```
@@ -304,9 +306,9 @@ While an agent is focused:
 - `listen` is refused, and a `listen` already running [reports nothing until the focus ends](#listen-for-quiet-messages).
 - `deliver --retry` to it retries a person's and a plugin's failed messages, and leaves agents' until it unfocuses, saying how many. Run by an agent, it retries none of them until then. `deliver --check` still works.
 - What you type in its terminal reaches it as usual: a focus holds back only agents' messages.
-- A `steer` or `follow-up` sent before the focus began is still delivered if the harness had already accepted it, or if it waited for the agent to finish starting. The turn it starts counts toward a `--turn` focus.
+- A `steer` or `follow-up` sent before the focus began is still delivered if the harness had already accepted it, or if it waited for the agent to finish starting. The turn it starts counts toward a turn focus.
 
-`mv2 focus` says when the agent's harness already holds follow-ups from mv2, which the focus won't stop. It reads them the way [send does](../design/queued-prompts.md), counting follow-ups only. With `--turn`, it also says that the turn they start will likely end the focus before the user answers, and suggests a focus until `mv2 unfocus` instead. When mv2 can't read the queue and a follow-up may be queued, it says it couldn't check, and why. The dashboard's `f` doesn't check.
+`mv2 focus` says when the agent's harness already holds follow-ups from mv2, which the focus won't stop. It reads them the way [send does](../design/queued-prompts.md), counting follow-ups only. For a turn focus, it also says that the turn they start will likely end the focus before the user answers, and suggests `--until-unfocus` instead. When mv2 can't read the queue and a follow-up may be queued, it says it couldn't check, and why. The dashboard's `f` doesn't check.
 
 Only the user can focus an agent for a time: inside an agent, `focus --for` is refused. `unfocus` prints how many unread inbox messages wait, and how many of them arrived during the focus.
 
@@ -314,9 +316,9 @@ A turn focus ends when the agent's status next goes to idle from working, or fro
 
 - **An agent that focuses itself, or one you focus while it is working,** finishes its current turn first. The focus ends with the turn after it, which takes your answer.
 - **One you focus while it is waiting on you or idle** has its focus end with the turn that takes your answer: for a permission prompt, that is the current turn.
-- **Any turn end counts,** including a turn the harness starts by itself, for example when a background task finishes, one that delivers a message accepted before the focus, and one a person's or a plugin's `steer` or `follow-up` starts. That turn is the answer when the message is the person's, or a plugin's that relays the person (the remote control); a plugin's other message ends the focus before the user answers. While background work runs, focus until `mv2 unfocus` instead.
+- **Any turn end counts,** including a turn the harness starts by itself, for example when a background task finishes, one that delivers a message accepted before the focus, and one a person's or a plugin's `steer` or `follow-up` starts. That turn is the answer when the message is the person's, or a plugin's that relays the person (the remote control); a plugin's other message ends the focus before the user answers. While background work runs, focus with `--until-unfocus` instead.
 
-A turn focus needs a harness that reports its status over a live connection, so `focus --turn` is refused while the agent's status is `unknown`. Focus until `mv2 unfocus` then.
+A turn focus needs a harness that reports its status over a live connection, so it is refused while the agent's status is `unknown`, an agent's plain `focus` included. Use `--until-unfocus` then.
 
 Inside an agent, `focus` and `unfocus` act on the agent itself, and an agent can't change another agent's focus. You can name any agent, as in `mv2 focus worker --for 1h`, or press `f` in the [dashboard](../reference/dashboard.md#message-focus-kill-and-resume). `mv2 list`, `mv2 inspect` and the agent's tmux bar show who is focused and until when.
 
@@ -337,7 +339,7 @@ When a focus ends with held messages unread, the agent is told in these cases:
 | The focus ends | The agent is told |
 | --- | --- |
 | The agent runs `mv2 unfocus` | In its output: `You received 2 steer or follow-up messages during your focus. Use mv2 held to check only those messages.` |
-| A `--turn` focus ends with a turn, whoever set it | The same text, as a `follow-up` that starts a turn. It reaches the agent as that one line, without a `Message from` line; `mv2 inbox --all` lists it as from mv2. A `listen` that is running reports instead |
+| A turn focus ends with a turn, whoever set it | The same text, as a `follow-up` that starts a turn. It reaches the agent as that one line, without a `Message from` line; `mv2 inbox --all` lists it as from mv2. A `listen` that is running reports instead |
 
 A timed focus that runs out, and a focus the user ends, tell the agent nothing. The held messages still wait for `held` and `inbox`.
 

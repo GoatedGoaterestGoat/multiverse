@@ -398,6 +398,9 @@ def ends(record, own=False):
         clock = local.strftime("%H:%M") if left < 12 * 3600 else local.strftime("%b %d %H:%M")
         return f"until {clock} ({remaining(left)} left)"
     if record.get("turns"):
+        # An agent focusing itself is mid-turn: "your next turn" read as the current one.
+        if own and record["turns"] >= 2:
+            return "until the turn after this one ends"
         return f"until {'your' if own else 'its'} next turn ends"
     return "until unfocused"
 

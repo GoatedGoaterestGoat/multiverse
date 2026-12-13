@@ -12,11 +12,13 @@ def configure(parser):
     parser.add_argument("--json", action="store_true", help="Return the focus record as JSON")
     length = parser.add_mutually_exclusive_group()
     length.add_argument("--for", dest="duration", metavar="DURATION",
-                        help="End the focus after a duration such as 5m, 20m or 1h (default: until mv2 unfocus); "
+                        help="End the focus after a duration such as 5m, 20m or 1h; "
                              "the user only, not an agent focusing itself")
     length.add_argument("--turn", action="store_true",
-                        help="End the focus when the agent's next turn ends; for an agent focusing itself or one that is working, "
-                             "that is the turn after the current one")
+                        help="End the focus when the agent's next turn ends (the default for an agent focusing itself); "
+                             "for an agent focusing itself or one that is working, that is the turn after the current one")
+    length.add_argument("--until-unfocus", action="store_true",
+                        help="Keep the focus until mv2 unfocus (the default when the user focuses an agent)")
 
 
 def caller():
@@ -49,20 +51,25 @@ def target(root, agent, as_user):
     return directory, bool(me)
 
 
-def run(root=None, *, agent=None, duration=None, turn=False, json=False, as_user=False, check_queue=False):
+def run(root=None, *, agent=None, duration=None, turn=False, until_unfocus=False, json=False, as_user=False,
+        check_queue=False):
     """Focus an agent. `check_queue` also says which follow-ups its harness already holds, which the focus won't stop;
     the command line asks for it, the dashboard doesn't, since the read can take up to 2 s."""
     directory, own = target(root, agent, as_user)
     name = read(directory / "properties.json")["name"]
     if own and duration is not None:
         # An agent's sense of time is poor, and a focus that runs out by itself tells it nothing.
-        raise ValueError("Only the user can focus you for a time; use --turn, or focus until mv2 unfocus")
+        raise ValueError("Only the user can focus you for a time: plain mv2 focus ends with your next turn, "
+                         "and --until-unfocus keeps it until mv2 unfocus")
+    # An agent focusing itself almost always waits for one answer, and a focus it forgets to end holds the replies
+    # it waits for. The person's plain focus stays until mv2 unfocus, as does the dashboard's.
+    turn = turn or (own and duration is None and not until_unfocus)
     try:
         record = focus.start(directory, duration=focus.seconds(duration) if duration is not None else None, turn=turn,
                              by="agent" if own else "user")
     except focus.NoTurns:
         raise ValueError(f"{name}'s harness is not reporting its turns now, so a turn focus would never end; "
-                         + ("focus until mv2 unfocus instead" if own else
+                         + ("use mv2 focus --until-unfocus instead" if own else
                             "focus for a duration with --for, or until mv2 unfocus")) from None
     result = {"agent": name, "focused": True, "ends": focus.ends(record, own), **record}
     if check_queue:
@@ -92,7 +99,8 @@ def queued(root, directory, name, own, turn):
         if turn:
             note += (" and start" + ("s" if count == 1 else "") + " a new turn. A turn focus counts any turn end, so it "
                      "will likely end with that turn")
-            note += (", before the user answers. To stay focused until the user answers, run mv2 focus instead, "
+            note += (", before the user answers. To stay focused until the user answers, run mv2 focus --until-unfocus "
+                     "instead, "
                      "and mv2 unfocus once they have." if own else ".")
         else:
             note += ". The focus holds only agents' messages sent from now on."
@@ -109,10 +117,11 @@ def cli_run(root=None, *, json=False, **options):
     result = run(root, check_queue=True, **options)
     if json:
         return result
-    if result["by"] == "agent":
-        line = f"Focused {result['ends']}. Steer and follow-up messages from other agents wait in your inbox."
-        line += (" Run mv2 unfocus once the user has answered." if result["ends"] == "until unfocused"
-                 else " It ends by itself; mv2 unfocus ends it sooner.")
+    if result["by"] == "agent" and result.get("turns"):
+        line = f"Focused {result['ends']}; other agents' steers and follow-ups are held."
+    elif result["by"] == "agent":
+        line = (f"Focused {result['ends']}. Steer and follow-up messages from other agents wait in your inbox. "
+                "Run mv2 unfocus once the user has answered.")
     else:
         line = (f"Focused {result['agent']} {result['ends']}. Steer and follow-up messages to it from agents wait "
                 f"in its inbox, with its inbox-only messages.")

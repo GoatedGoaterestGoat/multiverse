@@ -401,17 +401,18 @@ mv2 listen [--timeout TIMEOUT]
 Focus an agent while it needs the user: steer and follow-up messages from agents wait in the agent's inbox.
 
 ```sh
-mv2 focus [--json] [--for DURATION | --turn] [agent]
+mv2 focus [--json] [--for DURATION | --turn | --until-unfocus] [agent]
 ```
 
 | Argument | Value | Description | Default |
 | --- | --- | --- | --- |
 | `agent` |  | Agent name (default: yourself inside an agent session) |  |
 | `--json` |  | Return the focus record as JSON |  |
-| `--for` | `DURATION` | End the focus after a duration such as 5m, 20m or 1h (default: until mv2 unfocus); the user only, not an agent focusing itself |  |
-| `--turn` |  | End the focus when the agent's next turn ends; for an agent focusing itself or one that is working, that is the turn after the current one |  |
+| `--for` | `DURATION` | End the focus after a duration such as 5m, 20m or 1h; the user only, not an agent focusing itself |  |
+| `--turn` |  | End the focus when the agent's next turn ends (the default for an agent focusing itself); for an agent focusing itself or one that is working, that is the turn after the current one |  |
+| `--until-unfocus` |  | Keep the focus until mv2 unfocus (the default when the user focuses an agent) |  |
 
-Use at most one of `--for`, `--turn`.
+Use at most one of `--for`, `--turn`, `--until-unfocus`.
 
 ## unfocus
 

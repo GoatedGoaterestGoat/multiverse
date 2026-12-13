@@ -127,8 +127,17 @@ class HarnessModelsTest(PluginTestCase):
                 refused = claude.check(model, effort=effort)
                 self.assertFalse(refused.ok, (model, effort))
                 self.assertTrue(refused.reason, (model, effort))
+        with self.subTest("a configured ID can be used before it appears in mv2's table"):
+            choose({"haiku": {}, "claude-private": {"efforts": ["medium"]}})
+            catalog = claude.models()
+            self.assertEqual([(item.id, item.efforts) for item in catalog.models if item.id == "claude-private"],
+                             [("claude-private", ("medium",))])
+            checked = claude.check("claude-private", effort="medium")
+            self.assertTrue(checked.ok)
+            self.assertFalse(checked.verified)
+            self.assertIn("could not verify", checked.reason)
         with self.subTest("a list that can't be used"):
-            choose({"claude-nothing-0": {}})
+            choose({"haiku": {"efforts": ["missing-effort"]}})
             with self.assertRaises(api.ModelsUnavailable) as caught:
                 claude.models()
             self.assertIn("harness.json", str(caught.exception))

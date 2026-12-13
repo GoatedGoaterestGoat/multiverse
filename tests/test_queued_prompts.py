@@ -514,7 +514,7 @@ class QueueTest(BaseTest):
         store.write(other / 'universe.json', {'schema': 1, 'id': store.uid(), 'name': 'other', 'workspace': str(self.work)})
         (other / 'state/agents').mkdir(parents=True)
         with patch.object(focus_command, 'caller', return_value=SimpleNamespace(directory=directory)):
-            result = focus_command.cli_run(other, json=True)
+            result = focus_command.cli_run(other, until_unfocus=True, json=True)
         self.assertIsNotNone(focus.current(directory))
         self.assertEqual(result['queued_follow_ups'], 1, result)
 

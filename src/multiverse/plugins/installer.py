@@ -70,7 +70,9 @@ class Source:
 
 
 def parse(text):
-    """A Source from what the person typed: a folder on this machine, else `URL[@REF][#PATH]`."""
+    """A Source from what the person typed: a folder on this machine, else `URL[@REF][#PATH]`, where the name of an
+    optional plugin mv2 knows (known.json) stands for its repository's URL."""
+    from . import KNOWN
     if not isinstance(text, str) or not text.strip():
         raise InstallError("mv2 plugins install takes a git URL or a plugin's folder")
     text = text.strip()
@@ -79,6 +81,9 @@ def parse(text):
     folder = Path(text).expanduser()
     if "://" not in text and folder.is_dir():
         return Source("folder", str(folder.resolve()))
+    name = re.split("[@#]", text, maxsplit=1)[0]
+    if name in KNOWN:
+        text = KNOWN[name]["url"] + text[len(name):]
     location, _, path = text.partition("#")
     if "://" in location:
         scheme = location.split("://", 1)[0].lower()
@@ -573,6 +578,10 @@ def preview(text, root=None, here=False, *, _update=None):
             raise InstallError(f"{visible(source.text())} isn't a usable plugin: {visible(error)}") from None
         if _update is not None and found.name != _update["name"]:
             raise InstallError(f"the source now holds a plugin named {found.name}, not {_update['name']}")
+        from .loader import compatible
+        problem = compatible(found)
+        if problem:  # it couldn't load here, and an update would replace one that can
+            raise InstallError(f"{found.name} {visible(found.version)} {problem}")
         if _update is None:
             own = where.records().get(found.name)
             if own is not None:

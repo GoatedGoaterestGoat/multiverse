@@ -1,5 +1,6 @@
 """Real Textual widgets and events, without a model, socket or terminal."""
 import asyncio
+import copy
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import sys
@@ -76,6 +77,69 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
     def status(self):
         return str(self.app.query_one("#status", Static).render())
+
+    async def test_a_redrawn_list_keeps_its_scroll_position(self):
+        """A list taller than the screen keeps its place when a cell changes; it used to jump to the top for a frame."""
+        async with self.app.run_test(size=(120, 10)) as pilot:
+            await self.settle(pilot)
+            table = self.app.query_one("#agents", DataTable)
+            await self.until(pilot, lambda: table.max_scroll_y > 2, "a list taller than the screen")
+            for case in ("the selection at the bottom", "scrolled away from the selection"):
+                with self.subTest(case):
+                    table.move_cursor(row=table.row_count - 1 if case == "the selection at the bottom" else 1)
+                    await self.until(pilot, lambda: self.app.selected_key == table.coordinate_to_cell_key(
+                        (table.cursor_row, 0))[0].value, "the dashboard following the cursor")
+                    table.scroll_to(y=table.max_scroll_y, animate=False)
+                    await self.until(pilot, lambda: table.scroll_y == table.max_scroll_y, "the list scrolled down")
+                    where, selected = table.scroll_y, self.app.selected_key
+                    self.app._table_signature = None  # as when an agent's status or summary changes
+                    self.app.populate_table()
+                    self.assertEqual(table.scroll_y, where, "the frame drawn right after the redraw")
+                    await self.settle(pilot)
+                    self.assertEqual((table.scroll_y, self.app.selected_key), (where, selected))
+            with self.subTest("a scroll the person makes while the list redraws is kept"):
+                table.move_cursor(row=table.row_count - 1)
+                await self.until(pilot, lambda: self.app.selected_key == table.coordinate_to_cell_key(
+                    (table.row_count - 1, 0))[0].value, "the bottom row selected")
+                table.scroll_to(y=0, animate=False)
+                await self.until(pilot, lambda: table.scroll_y == 0, "the list at its top")
+                self.app._table_signature = None
+                self.app.populate_table()
+                table.scroll_to(y=1, animate=False, immediate=True)  # the wheel, before the next frame
+                await self.settle(pilot)
+                self.assertEqual(table.scroll_y, 1)
+            with self.subTest("an arrow key still brings the selection into view"):
+                rows = table.scrollable_content_region.height - 1  # below the header
+                self.assertFalse(0 <= table.cursor_row - int(table.scroll_y) < rows)
+                await pilot.press("up")
+                await self.until(pilot, lambda: 0 <= table.cursor_row - int(table.scroll_y) < rows,
+                                 "the selection in view")
+            with self.subTest("a selection in view stays in view when a new agent is listed above it"):
+                key = table.coordinate_to_cell_key((table.row_count - 1, 0))[0].value
+                table.scroll_to(y=0, animate=False)
+                await self.until(pilot, lambda: table.scroll_y == 0, "the list at its top")
+                table.move_cursor(row=table.row_count - 1)  # the table scrolls just enough: the last visible row
+                await self.until(pilot, lambda: self.app.selected_key == key, "the bottom row selected")
+                await self.settle(pilot)
+                newcomer = copy.deepcopy(self.backend.agents[0])
+                newcomer["id"], newcomer["name"] = "00000000-0000-4000-8000-000000000999", "newcomer"
+                self.backend.agents.insert(0, newcomer)
+                self.app.refresh_snapshot()
+                await self.until(pilot, lambda: table.row_count == len(self.app.visible_rows), "the new agent listed")
+                await self.settle(pilot)
+                self.assertEqual(self.app.selected_key, key)
+                rows = table.scrollable_content_region.height - 1  # below the header
+                self.assertTrue(0 <= table.cursor_row - int(table.scroll_y) < rows, (table.cursor_row, table.scroll_y))
+            with self.subTest("a selection moved elsewhere is brought into view, wherever the list was"):
+                table.move_cursor(row=0)
+                await self.until(pilot, lambda: self.app.selected_key == table.coordinate_to_cell_key((0, 0))[0].value,
+                                 "the top row selected")
+                table.scroll_to(y=table.max_scroll_y, animate=False)  # the old selection out of view
+                await self.until(pilot, lambda: table.scroll_y == table.max_scroll_y, "the list scrolled down")
+                self.app.selected_key = table.coordinate_to_cell_key((1, 0))[0].value  # above the window too
+                self.app._table_signature = None
+                self.app.populate_table()
+                await self.until(pilot, lambda: table.scroll_y == 1, "the new selection in view")
 
     async def test_the_header_counts_only_kinds_with_agents_and_no_rate_limits(self):
         """A '0 live', a dangling ' · ' or a returning Claude rate-limit window in the header is easy to miss."""

@@ -4,7 +4,7 @@ import io
 from pathlib import Path
 import tempfile
 
-from .. import universe
+from .. import display, universe
 from ..universe import templates
 from ..store import lock
 
@@ -53,7 +53,42 @@ def _unusable(path, text):
     return None
 
 
+def _plugin_notices(scope, plan, before):
+    """Preview switches going on, or report the switches actually written by apply."""
+    from ..plugins import KNOWN, config, loader
+
+    applied = plan["applied"]
+    if applied is not None and config.FILE not in applied["written"]:
+        return []
+    source = scope if applied is not None else plan["source"]
+    after = config.load(source)
+    # Use this universe's plugin sources for defaults, not the template's.
+    entries = {entry.name: entry for entry in loader.entries(scope)}
+    defaults = {entry.name: entry.manifest.default for entry in entries.values()
+                if entry.source == "bundled" and entry.manifest is not None}
+    action = "This refresh turned" if applied is not None else "Applying this refresh will turn"
+    notices = []
+    for name in sorted(after.enabled.keys() | defaults.keys()):
+        default = defaults.get(name, "off")
+        if before.is_on(name, default) or not after.is_on(name, default):
+            continue
+        notice = f"{action} on {name}."
+        if name not in entries or entries[name].state == "missing":
+            known = KNOWN.get(name)
+            families = (display.HARNESS_NAMES.get(family, family) for family in known["families"]) if known else ()
+            launches = ", ".join(families) if known else "All agent"
+            install = f"install it with mv2 plugins install {name}" if known else "install the plugin"
+            notice += " The plugin isn't installed."
+            if launches:
+                notice += f" {launches} launches will be refused."
+            notice += f" To proceed, {install} or run mv2 plugins disable {name} in this universe."
+        notices.append(notice)
+    return notices
+
+
 def run(root=None, *, apply=False, diff=False, take=(), template=None, recursive=False, json=False):
+    from ..plugins import config
+
     root = universe.resolve(root)
     scopes = list(universe.tree(root)) if recursive else [root]
     results = []
@@ -73,8 +108,13 @@ def run(root=None, *, apply=False, diff=False, take=(), template=None, recursive
                     if change["action"] in ("update", "conflict", "unknown", "local", "merge"):
                         change["diff"] = _diff(scope, plan["source"], change["path"], change.get("_text"))
             plan["applied"] = None
+            writes_switches = any(change["path"] == config.FILE and change["action"] in ("add", "update")
+                                  for change in plan["changes"])
+            before = config.load(scope) if writes_switches else None
             if apply:
                 plan["applied"] = templates.refresh_apply(scope, plan)
+            if before is not None and (notices := _plugin_notices(scope, plan, before)):
+                plan["notices"] = notices
         for change in plan["changes"]:  # the merged text and bookkeeping are the plan's own, not output
             for key in [key for key in change if key.startswith("_")]:
                 del change[key]
@@ -103,6 +143,8 @@ def format_output(result):
                 f'; replaced files saved in {plan["applied"]["trash"]}' if plan["applied"]["trash"] else ''))
             for path in plan["applied"].get("skipped") or ():
                 lines.append(f"  Left {path} as it is: it changed while refresh ran. Run refresh again.")
+        for notice in plan.get("notices", ()):
+            lines.append(f"  {notice}")
     if not result["apply"]:
         lines.append("Dry run: nothing written. Run again with --apply to write.")
     elif any((p["applied"] or {}).get("written") for p in result["universes"]):
