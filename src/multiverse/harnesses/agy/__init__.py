@@ -2218,6 +2218,22 @@ class AgyAdapter(ConfiguredAdapter):
         """Whether this exact conversation's Antigravity transcript is readable, absent or unknown."""
         return agy_transcripts.readable(session, reader=reader)
 
+    def normalization_options(self, *, environment):
+        from .norm_provider import options
+        return options()
+
+    def normalization_view(self, session, *, tip=None, reader=None):
+        from .norm_provider import view
+        return view(session, tip=tip, reader=reader)
+
+    def to_normalized(self, request, *, reader=None):
+        from .norm_provider import to_normalized
+        return to_normalized(request, reader=reader)
+
+    def from_normalized(self, request):
+        from .norm_provider import from_normalized
+        return from_normalized(request)
+
     def project_turn_event(self, session, view, transition, *, reader=None):
         """Project a native turn transition onto exact row positions within `view`."""
         return agy_transcripts.project_turn_event(session, view, transition, reader=reader)
