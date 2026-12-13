@@ -7,7 +7,8 @@ and reads; core writes the file, starts and supervises the process, and removes 
 
 Messages are the run protocol's (harnesses/types.py), read by their fields: a `RunRow` (`format`, `data`) is a
 row of a Claude transcript, passed through; a `RunMessage` (`role`, `blocks`) is built, each block a `RunText`
-(`text`) or a `RunImage` (`media_type`, `data`, on user messages only).
+(`text`) or a `RunImage` (`media_type`, `data`, on user messages only); a normalized `Turn` (`entries`), of any
+harness, is written as Claude's rows (normalize/writer.py).
 """
 import base64
 import json
@@ -98,12 +99,56 @@ def _copied(row, parent, session_id, cwd):
     return copy
 
 
-def session(messages, *, session_id, cwd, model, at):
-    """The session file's rows for `messages`, as one linear conversation in the order given (a real 2.1.312 run
-    needed no title row, which GOAT writes); none for no messages, a prompt asked on its own."""
-    rows, parent, seen = [], None, set()
+def _normalized(turns, session_id, cwd, model, at, lost):
+    """Rows for normalized turns that follow each other: what was said since their last compaction. The context a
+    harness adds to its sessions stays out, as with a transcript's own rows: the run has none but its own."""
+    from ...normalized_transcript import NormalizedTranscript
+    from .normalize import writer
+    rows, dropped = writer.write(NormalizedTranscript(turns=tuple(turns)), cwd=cwd, model=model, now=at)
+    lost.extend(dropped)
+    start = max((place + 1 for place, row in enumerate(rows) if row.get('subtype') == 'compact_boundary'), default=0)
+    made = []
+    for row in rows[start:]:
+        said = row['type'] in ('user', 'assistant') or row.get('subtype') == 'local_command' or (
+            row['type'] == 'attachment' and row['attachment']['type'] in writer.SAID)
+        if not said or row.get('isApiErrorMessage'):
+            continue
+        row = {**{key: value for key, value in row.items() if key not in _SUMMARY}, 'sessionId': session_id}
+        if row['type'] == 'assistant':
+            row['message'] = {**row['message'], 'usage': {}}
+        made.append(row)
+    return made
+
+
+_SUMMARY = ('isCompactSummary', 'isVisibleInTranscriptOnly')  # marks that only mean something after a compaction
+
+
+def _grouped(messages):
+    """The messages, with normalized turns that follow each other as one list."""
+    turns = []
     for item in messages:
-        if getattr(item, 'format', None) is not None:
+        if getattr(item, 'entries', None) is not None:
+            turns.append(item)
+            continue
+        if turns:
+            yield turns
+            turns = []
+        yield item
+    if turns:
+        yield turns
+
+
+def session(messages, *, session_id, cwd, model, at, lost=None):
+    """The session file's rows for `messages`, as one linear conversation in the order given (a real 2.1.312 run
+    needed no title row, which GOAT writes); none for no messages, a prompt asked on its own. `lost` gets what the
+    normalized ones hold that Claude can't be given."""
+    rows, parent, seen = [], None, set()
+    for item in _grouped(messages):
+        if isinstance(item, list):
+            made = _normalized(item, session_id, cwd, model, at, lost if lost is not None else [])
+            if not made:
+                continue
+        elif getattr(item, 'format', None) is not None:
             if item.format != FORMAT:
                 raise Unusable(f'a passed-through row must be of the {FORMAT} format')
             made = [_copied(item.data, parent, session_id, cwd)]
@@ -119,8 +164,17 @@ def session(messages, *, session_id, cwd, model, at):
     for index, row in enumerate(rows):  # one linear chain in the stored order, which ordered() may have changed
         row['parentUuid'] = rows[index - 1]['uuid'] if index else None
     if rows:
-        check(rows)
+        check(rows, ended=isinstance(item, list) and not _asked(rows[-1]))
     return rows
+
+
+def _asked(row):
+    """Whether a row written for a normalized turn is a prompt, and not what ended a turn: a result, an interruption or
+    another note of Claude Code's. Claude goes on from those, with a reply of its own between them and the prompt."""
+    from .normalize.entries import INTERRUPTED
+    said = [block.get('text') for block in _messages([row])[-1][1]] if row['type'] == 'user' else []
+    return bool(said) and _answers(row) is None and not row.get('isMeta') and said != [
+        INTERRUPTED[False]] and said != [INTERRUPTED[True]]
 
 
 def _answers(row):
@@ -184,15 +238,19 @@ def _messages(rows):
     return merged
 
 
-def check(rows):
+def check(rows, ended=False):
     """Refuse what Claude would refuse after spending nothing: the last message must be the assistant's (the prompt
-    is the next user message), and every tool call needs its result in the next user message, with no result
-    without its call and no call ID twice (Claude fails those as a 400 tool_history_mismatch)."""
-    merged, calls = _messages(rows), set()
-    if not merged:
-        return  # no messages: a prompt on its own, which needs no session
-    if merged[-1][0] != 'assistant':
+    is the next user message) unless the last turn `ended` otherwise, and the calls and results must pair (paired)."""
+    merged = paired(rows)
+    if merged and merged[-1][0] != 'assistant' and not ended:  # none: a prompt on its own, which needs no session
         raise Unusable('the messages must end with an assistant message; the prompt is the next user message')
+
+
+def paired(rows):
+    """The conversation as the API sees it (_messages), once its calls and results pair: every tool call needs its
+    result in the next user message, with no result without its call and no call ID twice (Claude fails those as a
+    400 tool_history_mismatch)."""
+    merged, calls = _messages(rows), set()
     waiting = set()
     for role, blocks in merged:
         ids = [block.get('id') for block in blocks if isinstance(block, dict) and block.get('type') == 'tool_use']
@@ -212,6 +270,7 @@ def check(rows):
             waiting = set(ids)
     if waiting:
         raise Unusable('the last assistant message has a tool call without a result')
+    return merged
 
 
 def command(executable, *, prompt, session_id, model, effort, system):

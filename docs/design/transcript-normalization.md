@@ -310,7 +310,7 @@ A change the harness did not record, such as rows removed by its clean-up, is ne
 | `files` | tuple of `api.NormalizedFile(path, content)`, each a POSIX path relative to the harness's home and its bytes: the transcript file for Claude and Codex, the conversation database and its media for Antigravity |
 | `lost` | what could not be carried |
 
-- **`model` and `settings` default per target harness:** that harness's own default model, and its own configuration.
+- **`model` and `settings` default per target harness:** that harness's own default model, and its own configuration. For Claude, `settings` can hold `version`, the Claude Code version the rows name, and `memory_dir`, the folder of its memory files.
 - **The call builds and returns.** It writes nothing to disk and needs only permission to read transcripts.
 - **It always makes a new session,** with new IDs.
 

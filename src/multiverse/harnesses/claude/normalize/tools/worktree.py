@@ -1,0 +1,150 @@
+"""The texts Claude writes for `EnterWorktree` and `ExitWorktree`, both ways."""
+from dataclasses import dataclass
+import re
+
+from ..... import normalized_transcript as nt
+from ..results import Native, parse_tool_error, render_tool_error, text_of
+from ..wording import Wording, first
+
+_STAY = (' The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be '
+         'prompted.')
+_NOTE = '{?note} {note}{/note}'
+ENTERED = Wording('{how:word} worktree at “{worktree_path:line}”{?branch} on branch “{branch:line}”{/branch}.'
+                  '{?about} {about:line}{/about}' + _STAY + _NOTE)
+EXITED = {
+    'keep': Wording('Exited worktree. Your work is preserved at “{worktree_path:line}”{?branch} on branch “{branch:line}”'
+                    '{/branch}.{?about} {about:line}{/about} Session is now back in “{original_dir:line}”.' + _NOTE),
+    'remove': Wording('Exited and removed worktree at “{worktree_path:line}”.{?discarded} Discarded {discarded:line}.{/discarded} '
+                      'Session is now back in “{original_dir:line}”.' + _NOTE),
+    'not removed': Wording('Exited worktree but {why:line}. It is kept at “{worktree_path:line}”{?branch} on branch '
+                           '“{branch:line}”{/branch}.{?about} {about:line}{/about} Session is now back in '
+                           '“{original_dir:line}”.' + _NOTE),
+}
+REFUSED = Wording('Worktree has {discarded:line}. Removing will discard this work permanently. Confirm with the user, then '
+                  're-invoke with discard_changes: true — or use action: "keep" to preserve the worktree.')
+
+
+@dataclass(frozen=True)
+class EnterResult:
+    how: str  # Created, Entered, Reused, Resumed
+    worktree_path: str
+    branch: str | None = None
+    about: str | None = None  # why an existing worktree was reused
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class ExitResult:
+    outcome: str  # an EXITED name, or refused
+    worktree_path: str | None = None
+    original_dir: str | None = None
+    branch: str | None = None
+    discarded: str | None = None  # what was lost, or would be: '2 commits and 1 uncommitted file'
+    why: str | None = None
+    about: str | None = None
+    note: str | None = None
+
+    @property
+    def discarded_files(self):
+        return self._count(r'(\d+) uncommitted files?')
+
+    @property
+    def discarded_commits(self):
+        return self._count(r'(\d+) commits?')
+
+    def _count(self, pattern):
+        match = re.search(pattern, self.discarded or '')
+        return int(match[1]) if match else 0
+
+
+def _names(result):
+    """The result when its folders and branch are names. Claude puts each in quotation marks, so one that holds a mark has
+    swallowed words that Claude didn't use before."""
+    names = (result.worktree_path, result.branch, getattr(result, 'original_dir', None))
+    return None if any(mark in name for name in names if name for mark in '“”') else result
+
+
+def parse_enter(call_input, native):
+    if native.is_error or native.text is None or (fields := ENTERED.parse(native.text)) is None:
+        return None
+    return _names(EnterResult(**fields))
+
+
+def render_enter(call_input, result):
+    text = ENTERED.render(**vars(result))
+    record = {'worktreePath': result.worktree_path, 'worktreeBranch': result.branch, 'message': _message(text, result.note),
+              'sandboxNote': result.note}
+    return Native(text, structured={name: value for name, value in record.items() if value is not None})
+
+
+def parse_exit(call_input, native):
+    if native.is_error and (fields := REFUSED.parse(parse_tool_error(native.text or '') or '')):
+        return ExitResult('refused', **fields)
+    if native.is_error or native.text is None or (found := first(EXITED, native.text)) is None:
+        return None
+    return _names(ExitResult(found[0], **found[1]))
+
+
+def render_exit(call_input, result):
+    if result.outcome == 'refused':
+        text = REFUSED.render(discarded=result.discarded)
+        return Native(render_tool_error(text), True, f'Error: {text}')
+    wording = EXITED[result.outcome]
+    fields = {name: value for name, value in vars(result).items() if name != 'outcome' and value is not None}
+    text = wording.render(**fields)
+    record = {'action': 'keep' if result.outcome == 'keep' else 'remove', 'originalCwd': result.original_dir,
+              'worktreePath': result.worktree_path, 'worktreeBranch': result.branch, 'restoredCwd': result.original_dir,
+              'originalCwdMissing': False, 'message': _message(text, result.note), 'sandboxNote': result.note}
+    if result.outcome != 'keep':
+        record.update(discardedFiles=result.discarded_files, discardedCommits=result.discarded_commits)
+    return Native(text, structured={name: value for name, value in record.items() if value is not None})
+
+
+def _message(text, note):
+    """The text without the sandbox note, which Claude's record holds apart."""
+    return text if note is None else text.removesuffix(f' {note}')
+
+
+# --- The same as normalized calls and results. No other harness has these tools ---
+
+def _given(args, *names):
+    return {name: getattr(args, name) for name in names if getattr(args, name) is not None}
+
+
+def _enter_detail(args, record, ctx):
+    return nt.EnterWorktreeDetail(outcome='entered', created=record.how == 'Created', worktree_path=record.worktree_path,
+                                  branch=record.branch), ()
+
+
+def _enter_record(args, detail, parts, ctx):
+    return EnterResult('Created' if detail.created else 'Entered', detail.worktree_path or args.path or '', detail.branch)
+
+
+def _exit_detail(args, record, ctx):
+    refused = record.outcome == 'refused'
+    counts = {} if record.outcome == 'keep' else {'discarded_files': record.discarded_files,
+                                                  'discarded_commits': record.discarded_commits}
+    # Why it was refused, or why a worktree to remove was kept, is in Claude's sentence alone.
+    said = record.discarded if refused else record.why
+    return nt.ExitWorktreeDetail(
+        outcome='refused' if refused else 'exited', original_dir=record.original_dir, worktree_path=record.worktree_path,
+        branch=record.branch, **counts), (nt.TextPart(text=said),) if said else ()
+
+
+def _exit_record(args, detail, parts, ctx):
+    said = text_of(parts)
+    if detail.outcome == 'refused':
+        return ExitResult('refused', discarded=said or 'uncommitted files')
+    lost = [f'{count} {name}{"s" if count > 1 else ""}' for count, name in (
+        (detail.discarded_commits, 'commit'), (detail.discarded_files, 'uncommitted file')) if count]
+    outcome = 'keep' if args.action == 'keep' else 'not removed' if said else 'remove'
+    return ExitResult(outcome, detail.worktree_path or '', detail.original_dir or '', detail.branch if outcome != 'remove' else None,
+                      discarded=' and '.join(lost) or None if outcome == 'remove' else None, why=said)
+
+
+ARGS = {'EnterWorktree': lambda given, ctx: nt.EnterWorktreeArgs(name=given.get('name'), path=given.get('path')),
+        'ExitWorktree': lambda given, ctx: nt.ExitWorktreeArgs(action=given.get('action'),
+                                                               discard_changes=given.get('discard_changes'))}
+CALLS = {'enter_worktree': lambda args, ctx: ('EnterWorktree', _given(args, 'name', 'path')),
+         'exit_worktree': lambda args, ctx: ('ExitWorktree', _given(args, 'action', 'discard_changes'))}
+DETAILS = {'enter_worktree': (_enter_detail, _enter_record), 'exit_worktree': (_exit_detail, _exit_record)}

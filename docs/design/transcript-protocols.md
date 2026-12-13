@@ -657,6 +657,14 @@ CLAUDE -p --resume RUN_ID --no-session-persistence --tools ''
   as one row, images only there; an assistant message as one row per block,
   sharing one message ID, `end_turn` on the last only, on the run's model,
   with empty usage. No title row: a real run needed none.
+- **Normalized turns** (`normalize/writer.py`) are written as a Claude session
+  would hold them, whatever harness they came from. The run gets what was said
+  since their last compaction, with its summary. It doesn't get the context that
+  a harness adds to its sessions, such as the folder and the date, since the run
+  has its own. What Claude can't be given is in the reply's `lost`.
+  The last turn may have ended without a reply, in an interruption or a tool's
+  result: Claude puts "No response requested." between that and the prompt. One
+  that ends with a prompt is refused, since the model would answer both.
 - **Checks** before anything is written: the conversation ends with an
   assistant message, every tool call has exactly one result in the next user
   message, no result lacks its call, and no call ID repeats (Claude fails
