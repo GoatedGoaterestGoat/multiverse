@@ -12,7 +12,7 @@ from multiverse import plugins, universe
 from multiverse.plugins import loader
 from multiverse.plugins.testing import plugin_module
 from multiverse.runtime import model_choices
-from multiverse.tools import init, refresh
+from multiverse.tools import init, refresh, subverse
 from multiverse.ui.backend import LocalBackend
 from multiverse.universe import catalog
 from multiverse.universe import templates
@@ -157,17 +157,48 @@ class Silicon23CompactionTest(unittest.TestCase):
     def made(self, name, template):
         return templates.create(self.work / name / ".multiverse", name, str(template), self.work / name)
 
-    def test_without_the_plugin_its_settings_are_no_problem(self):
-        """The template ships settings for an optional plugin: with it off, or not installed (a plain clone), a new
-        universe must not start with a doctor problem or a conversion notice."""
-        for case, found in (("off", loader.CHECKOUT), ("not installed", None)):
-            with self.subTest(case), mock.patch.object(loader, "CHECKOUT", found):
-                loader.reset()
-                root = self.made(case.replace(" ", "-"), "Silicon23")
-                before = (root / SETTINGS).read_bytes()
-                self.assertEqual(plugins.migrate_on_first_use(root), [])
-                self.assertEqual(plugins.problems(root), [])
-                self.assertEqual((root / SETTINGS).read_bytes(), before)
+    def test_clean_silicon23_uses_its_own_switch_even_without_the_plugin(self):
+        """An explicit-template subverse must enable compaction independently of the parent, even in a plain clone."""
+        with mock.patch.object(loader, "CHECKOUT", None), mock.patch.object(loader, "_installed", []):
+            parent = self.made("base", "base")
+            self.assertFalse((parent / "plugins.json").exists())
+            plugins.config.set_enabled(parent, "compaction", False)
+            roots = (
+                Path(init.run(directory=self.work / "team", template="Silicon23")["universe"]),
+                Path(subverse.run(parent, name="team", template="Silicon23")["universe"]),
+            )
+            for root in roots:
+                with self.subTest(root=root):
+                    before = (root / SETTINGS).read_bytes()
+                    self.assertEqual(plugins.migrate_on_first_use(root), [])
+                    self.assertEqual(plugins.entry(root, "compaction").state, "missing")
+                    self.assertTrue(any("mv2 plugins install compaction" in line for line in plugins.problems(root)))
+                    plugins.set_enabled(root, "compaction", False)
+                    self.assertEqual(plugins.problems(root), [])
+                    self.assertEqual((root / SETTINGS).read_bytes(), before)
+
+    def test_refresh_adds_the_switch_without_replacing_local_choices(self):
+        """A new template switch must reach existing installs without silently enabling compaction against local choices."""
+        template = self.work / "Silicon23"
+        shutil.copytree(templates.TEMPLATES / "Silicon23", template)
+        switch = template / "plugins.json"
+        enabled = switch.read_bytes()
+        switch.unlink()
+        choices = (("no-switch", None), ("own-switches", {"remote": False}), ("explicit-off", {"compaction": False}))
+        roots = {name: self.made(name, template) for name, _ in choices}
+        switch.write_bytes(enabled)
+        with mock.patch.object(loader, "CHECKOUT", None):
+            for name, local in choices:
+                with self.subTest(name):
+                    root = roots[name]
+                    path = root / "plugins.json"
+                    if local is not None:
+                        write(path, {"schema": 1, "enabled": local})
+                    expected = enabled if local is None else path.read_bytes()
+                    changes = refresh.run(root, apply=True)["universes"][0]["changes"]
+                    self.assertEqual(next(item["action"] for item in changes if item["path"] == path.name),
+                                     "add" if local is None else "local")
+                    self.assertEqual(path.read_bytes(), expected)
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
     def test_claude_gets_the_templates_budget_and_everything_else_the_plugins_defaults(self):
@@ -177,7 +208,8 @@ class Silicon23CompactionTest(unittest.TestCase):
         used = {}
         for template, source in (("base", "base"), ("Silicon23", "Silicon23")):
             root = self.made(template, source)
-            plugins.set_enabled(root, "compaction", True, grant="act")
+            if template == "base":
+                plugins.set_enabled(root, "compaction", True, grant="act")
             _, problem, _, notes = plugins.settings_of(root, "compaction")
             self.assertEqual((problem, notes), (None, ()), template)
             claude, problem = support.state(root, "claude", "claude")
