@@ -366,10 +366,17 @@ class AgyAdapterUnitTest(BaseTest):
             self.assertNotIn(f'write_file({self.root.resolve()})', merged['permissions']['allow'])
             self.assertTrue(merged['statusLine']['stack_with_default'])
             hooks = json.loads(cmd.launch_files['.agents/hooks.json'])
-            self.assertEqual(set(hooks['mv2-bridge']), {'SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'})
+            self.assertEqual(
+                set(hooks['mv2-bridge']),
+                {'SessionStart', 'PreInvocation', 'PostInvocation', 'Stop', 'PreToolUse', 'PostToolUse'},
+            )
             expected_hook_launch = Path(values['launch_dir']).name
             for event_name, entries in hooks['mv2-bridge'].items():
-                self.assertIn(f'--launch-id {expected_hook_launch}', entries[0]['command'], event_name)
+                if event_name in ('PreToolUse', 'PostToolUse'):
+                    self.assertEqual(entries[0]['matcher'], '^ask_question$', event_name)
+                    self.assertIn(f'--launch-id {expected_hook_launch}', entries[0]['hooks'][0]['command'], event_name)
+                else:
+                    self.assertIn(f'--launch-id {expected_hook_launch}', entries[0]['command'], event_name)
             for key in PARENT_AGY:
                 self.assertIn(key, cmd.unset_env)
             self.assertEqual(cmd.control_endpoint, NativeEndpoint('unix-json', values['control_socket']))
@@ -4810,6 +4817,8 @@ class AgyAdapterUnitTest(BaseTest):
         sb_hooks = json.loads(cmd_sb.launch_files['.agents/hooks.json'])['mv2-bridge']
         for event_name in ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'):
             self.assertIn(f'--agy-exe {custom_exe}', sb_hooks[event_name][0]['command'])
+        for event_name in ('PreToolUse', 'PostToolUse'):
+            self.assertIn(f'--agy-exe {custom_exe}', sb_hooks[event_name][0]['hooks'][0]['command'])
         with patch.object(agy_bridge, 'handle_hook', return_value={}) as mock_hook, \
                 patch('sys.stdin') as fake_hook_stdin:
             fake_hook_stdin.read.return_value = '{}'
@@ -6026,6 +6035,171 @@ class AgyAdapterUnitTest(BaseTest):
         write(agent_dir / 'runtime.json', {**rt_saved, 'state': 'stopped', 'pid': None})
         res_plain = agent_policy.rename(self.root, 'delta', 'epsilon')
         self.assertEqual(res_plain['session_name'], 'unavailable')
+
+    def test_ask_question_hooks_report_waiting_and_clear_on_end_or_cancel(self):
+        """An open Antigravity ask_question dialog leaves statusLine agent_state as working/tool_use, so PreToolUse
+        and PostToolUse hooks must hold waiting across statusLine ticks and clear on answer, Esc, turn edges, or /clear
+        without ever blocking the tool or reacting to subagents."""
+        import io
+        agent_id = str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        launch_id = str(uuid4())
+        conv_id = str(uuid4())
+        sub_conv = str(uuid4())
+        next_conv = str(uuid4())
+        launch_dir = agent_dir / 'launches' / launch_id
+        launch_dir.mkdir(parents=True, exist_ok=True)
+        write(agent_dir / 'properties.json', {
+            'id': agent_id, 'name': 'qwait', 'harness': 'agy',
+            'universe_id': read(self.root / 'universe.json')['id'],
+            'workspace': str(self.work), 'phase': 'working',
+            'native_session_id': conv_id,
+        })
+        launch_files.write_request(agent_dir, launch_id, {'expected_native_id': None})
+        write(agent_dir / 'runtime.json', {
+            'launch_id': launch_id,
+            'state': 'running',
+            'status': 'working',
+            'native_mode': {'policy': 'auto', 'mode': 'bridge', 'bridge': BRIDGE},
+            'native_bridge': BRIDGE,
+            'control_endpoint': {'transport': 'unix-json', 'address': str(self.work / 'rpc.sock')},
+        })
+        cb_env = {'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch_id}
+        pending_path = launch_dir / agy_bridge.QUESTION_PENDING_FILE
+
+        # Subagent conversation, unrelated tools, and stale launch IDs return allow without mutating status.
+        for bad_payload, exp_lid in (
+            ({'conversationId': sub_conv, 'toolCall': {'id': 'q-sub', 'name': 'ask_question'}}, launch_id),
+            ({'conversationId': conv_id, 'toolCall': {'id': 't-run', 'name': 'run_command'}}, launch_id),
+            ({'conversationId': conv_id, 'toolCall': {'id': 'q-stale', 'name': 'ask_question'}}, str(uuid4())),
+        ):
+            self.assertEqual(
+                agy_bridge.handle_hook('PreToolUse', bad_payload, env=cb_env, expected_launch_id=exp_lid),
+                {'decision': 'allow'},
+            )
+            self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+            self.assertFalse(pending_path.exists())
+
+        # PreToolUse for ask_question returns allow, records pending marker, and sets waiting.
+        self.assertEqual(
+            agy_bridge.handle_hook(
+                'PreToolUse',
+                {'conversationId': conv_id, 'stepIdx': 4, 'toolCall': {'id': 'q-1', 'name': 'ask_question'}},
+                env=cb_env, expected_launch_id=launch_id,
+            ),
+            {'decision': 'allow'},
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'waiting')
+        self.assertTrue(pending_path.exists())
+
+        # Periodic statusLine ticks with agent_state=tool_use and tool_confirmation_pending=False keep waiting.
+        agy_bridge.handle_statusline(
+            {'conversation_id': conv_id, 'agent_state': 'tool_use', 'tool_confirmation_pending': False},
+            env=cb_env,
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'waiting')
+
+        # Parallel ask_question calls stay waiting until all pending calls finish.
+        self.assertEqual(
+            agy_bridge.handle_hook(
+                'PreToolUse',
+                {'conversationId': conv_id, 'stepIdx': 5, 'toolCall': {'id': 'q-2', 'name': 'ask_question'}},
+                env=cb_env, expected_launch_id=launch_id,
+            ),
+            {'decision': 'allow'},
+        )
+        self.assertEqual(
+            agy_bridge.handle_hook(
+                'PostToolUse',
+                {'conversationId': conv_id, 'stepIdx': 4, 'toolCall': {'id': 'q-1', 'name': 'ask_question'}},
+                env=cb_env, expected_launch_id=launch_id,
+            ),
+            {},
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'waiting')
+        self.assertEqual(
+            agy_bridge.handle_hook(
+                'PostToolUse',
+                {'conversationId': conv_id, 'stepIdx': 5, 'toolCall': {'id': 'q-2', 'name': 'ask_question'}},
+                env=cb_env, expected_launch_id=launch_id,
+            ),
+            {},
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+        self.assertFalse(pending_path.exists())
+
+        # If a tool permission prompt is also pending in statusLine, PostToolUse clears the question but keeps waiting.
+        agy_bridge.handle_hook(
+            'PreToolUse',
+            {'conversationId': conv_id, 'stepIdx': 6, 'toolCall': {'id': 'q-3', 'name': 'ask_question'}},
+            env=cb_env, expected_launch_id=launch_id,
+        )
+        agy_bridge.handle_statusline(
+            {'conversation_id': conv_id, 'agent_state': 'tool_use', 'tool_confirmation_pending': True},
+            env=cb_env,
+        )
+        agy_bridge.handle_hook(
+            'PostToolUse',
+            {'conversationId': conv_id, 'stepIdx': 6, 'toolCall': {'id': 'q-3', 'name': 'ask_question'}},
+            env=cb_env, expected_launch_id=launch_id,
+        )
+        self.assertFalse(pending_path.exists())
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'waiting')
+        agy_bridge.handle_statusline(
+            {'conversation_id': conv_id, 'agent_state': 'working', 'tool_confirmation_pending': False},
+            env=cb_env,
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+
+        # Esc cancel / skipped PostToolUse: statusLine idle, PreInvocation, PostInvocation, Stop and /clear all clear it.
+        for label, trigger, expected_status in (
+            ('statusLine idle', lambda: agy_bridge.handle_statusline(
+                {'conversation_id': conv_id, 'agent_state': 'idle'}, env=cb_env,
+            ), 'idle'),
+            ('PreInvocation', lambda: agy_bridge.handle_hook(
+                'PreInvocation', {'conversationId': conv_id, 'invocationNum': 2}, env=cb_env,
+            ), 'working'),
+            ('PostInvocation', lambda: agy_bridge.handle_hook(
+                'PostInvocation', {'conversationId': conv_id, 'initialNumSteps': 2}, env=cb_env,
+            ), 'working'),
+            ('Stop', lambda: agy_bridge.handle_hook(
+                'Stop', {'conversationId': conv_id, 'terminationReason': 'USER_CANCELED'}, env=cb_env,
+            ), 'waiting'),
+        ):
+            with self.subTest(clear=label):
+                agy_bridge.handle_hook(
+                    'PreToolUse',
+                    {'conversationId': conv_id, 'stepIdx': 7, 'toolCall': {'id': f'q-{label}', 'name': 'ask_question'}},
+                    env=cb_env, expected_launch_id=launch_id,
+                )
+                self.assertTrue(pending_path.exists())
+                trigger()
+                self.assertFalse(pending_path.exists())
+                self.assertEqual(read(agent_dir / 'runtime.json').get('status'), expected_status)
+                if label == 'Stop':
+                    agy_bridge.handle_statusline(
+                        {'conversation_id': conv_id, 'agent_state': 'working', 'tool_confirmation_pending': False},
+                        env=cb_env,
+                    )
+                    self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+
+        # Conversation switch (/clear) clears stale pending question marker from the departed conversation.
+        agy_bridge.handle_hook(
+            'PreToolUse',
+            {'conversationId': conv_id, 'stepIdx': 8, 'toolCall': {'id': 'q-clear', 'name': 'ask_question'}},
+            env=cb_env, expected_launch_id=launch_id,
+        )
+        self.assertTrue(pending_path.exists())
+        agy_bridge.handle_statusline({'conversation_id': next_conv, 'agent_state': 'working'}, env=cb_env)
+        self.assertFalse(pending_path.exists())
+        self.assertEqual(read(agent_dir / 'runtime.json').get('status'), 'working')
+
+        # CLI main() fail-open: an exception inside handle_hook still outputs {"decision": "allow"} for PreToolUse.
+        buf = io.StringIO()
+        with patch.object(agy_bridge, 'handle_hook', side_effect=RuntimeError('boom')), \
+                patch('sys.stdin', io.StringIO('{}')), patch('sys.stdout', buf):
+            self.assertEqual(agy_bridge.main(['hook', 'PreToolUse', '--launch-id', launch_id]), 0)
+        self.assertEqual(json.loads(buf.getvalue()), {'decision': 'allow'})
 
 
 class AgyPluginLaunchTest(BaseTest):

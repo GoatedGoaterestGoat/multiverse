@@ -4,7 +4,7 @@ Runs both as an imported module (from AgyAdapter) and as a direct CLI helper inv
 Antigravity's `statusLine` and `.agents/hooks.json` handlers:
 
     python bridge.py statusline
-    python bridge.py hook SessionStart|PreInvocation|PostInvocation|Stop
+    python bridge.py hook SessionStart|PreInvocation|PostInvocation|Stop|PreToolUse|PostToolUse
 """
 import os
 from pathlib import Path
@@ -76,6 +76,9 @@ LS_FILE = 'agy-ls.json'
 FOLLOWUPS_FILE = 'agy-followups.json'
 FOLLOWUPS_LOCK = '.agy-followups.lock'
 STATUS_CACHE_FILE = 'agy-status-cache.json'
+QUESTION_PENDING_FILE = 'agy-question-pending.json'
+QUESTION_PENDING_LOCK = '.agy-question-pending.lock'
+MAX_PENDING_QUESTIONS = 16
 USER_STATUSLINE_FILE = 'agy-user-statusline.json'
 USER_STATUSLINE_TIMEOUT = 1.0
 USER_STATUSLINE_MAX_BYTES = 16 * 1024
@@ -2675,6 +2678,7 @@ def _observe_conversation(root: Path, directory: Path, launch_id: str, propertie
 
     _sync_ls_conversation_fenced(directory, launch_id, conv_id)
     _on_conversation_switch(directory, launch_id, departed_conv=current)
+    _clear_pending_questions(directory, launch_id)
     return 'ok'
 
 
@@ -2687,6 +2691,128 @@ def _map_status(payload: dict) -> str:
     if state in ('working', 'tool_use', 'reviewing'):
         return 'working'
     return 'unknown'
+
+
+def _question_pending_paths(agent_dir, launch_id: str) -> tuple[Path, Path]:
+    launch = Path(agent_dir) / 'launches' / normalize_session_id(launch_id)
+    return launch / QUESTION_PENDING_FILE, launch / QUESTION_PENDING_LOCK
+
+
+def _question_call_key(payload: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """Return `(tool_name, call_key)` from a `PreToolUse` or `PostToolUse` hook payload."""
+    tool_call = payload.get('toolCall')
+    if not isinstance(tool_call, Mapping):
+        return None, None
+    name = tool_call.get('name')
+    if not isinstance(name, str) or not name.strip():
+        return None, None
+    call_id = tool_call.get('id')
+    if isinstance(call_id, str) and call_id.strip():
+        return name.strip(), f'id:{call_id.strip()}'
+    step_idx = payload.get('stepIdx')
+    if type(step_idx) is int and step_idx >= 0:
+        return name.strip(), f'step:{step_idx}'
+    return name.strip(), 'anon'
+
+
+def _has_pending_question(agent_dir, launch_id: str, conv_id: str) -> bool:
+    """Fast check whether this launch's bound conversation has an open `ask_question` call."""
+    try:
+        canonical_launch = normalize_session_id(launch_id)
+        path, _ = _question_pending_paths(agent_dir, canonical_launch)
+    except ValueError:
+        return False
+    record = _read_private_json(path, require_private_mode=True)
+    if (not isinstance(record, dict) or record.get('schema') != 1
+            or record.get('launch_id') != canonical_launch
+            or record.get('conversation_id') != conv_id):
+        return False
+    calls = record.get('calls')
+    return isinstance(calls, list) and any(isinstance(item, str) and item for item in calls)
+
+
+def _record_pending_question(agent_dir, launch_id: str, conv_id: str, call_key: str) -> None:
+    canonical_launch = normalize_session_id(launch_id)
+    path, lock_path = _question_pending_paths(agent_dir, canonical_launch)
+    with lock(lock_path, create_parent=False):
+        existing = _read_private_json(path, require_private_mode=True)
+        calls: list[str] = []
+        if (isinstance(existing, dict) and existing.get('schema') == 1
+                and existing.get('launch_id') == canonical_launch
+                and existing.get('conversation_id') == conv_id
+                and isinstance(existing.get('calls'), list)):
+            calls = [item for item in existing['calls'] if isinstance(item, str) and item]
+        if call_key not in calls:
+            calls.append(call_key)
+        if len(calls) > MAX_PENDING_QUESTIONS:
+            calls = calls[-MAX_PENDING_QUESTIONS:]
+        _write_private_json(path, {
+            'schema': 1,
+            'launch_id': canonical_launch,
+            'conversation_id': conv_id,
+            'calls': calls,
+            'updated_at': now(),
+        })
+
+
+def _remove_pending_question(agent_dir, launch_id: str, conv_id: str, call_key: str) -> tuple[bool, bool]:
+    """Remove `call_key`; returns `(removed_any, still_pending)`."""
+    canonical_launch = normalize_session_id(launch_id)
+    path, lock_path = _question_pending_paths(agent_dir, canonical_launch)
+    if not path.exists():
+        return False, False
+    try:
+        with lock(lock_path, create_parent=False):
+            existing = _read_private_json(path, require_private_mode=True)
+            if (not isinstance(existing, dict) or existing.get('schema') != 1
+                    or existing.get('launch_id') != canonical_launch
+                    or existing.get('conversation_id') != conv_id
+                    or not isinstance(existing.get('calls'), list)):
+                with suppress(OSError):
+                    path.unlink()
+                return True, False
+            calls = [item for item in existing['calls'] if isinstance(item, str) and item]
+            remaining = [item for item in calls if item != call_key]
+            removed = len(remaining) != len(calls)
+            if not remaining:
+                with suppress(OSError):
+                    path.unlink()
+                return removed or bool(calls), False
+            if removed:
+                _write_private_json(path, {
+                    'schema': 1,
+                    'launch_id': canonical_launch,
+                    'conversation_id': conv_id,
+                    'calls': remaining,
+                    'updated_at': now(),
+                })
+            return removed, True
+    except OSError:
+        return False, False
+
+
+def _clear_pending_questions(agent_dir, launch_id: str) -> bool:
+    """Remove any pending `ask_question` marker for this launch; returns True when one existed."""
+    try:
+        path, lock_path = _question_pending_paths(agent_dir, launch_id)
+    except ValueError:
+        return False
+    if not path.exists():
+        return False
+    try:
+        with lock(lock_path, create_parent=False):
+            if not path.exists():
+                return False
+            with suppress(OSError):
+                path.unlink()
+            return True
+    except OSError:
+        return False
+
+
+def _tool_confirmation_cached(agent_dir, launch_id: str) -> bool:
+    cached = _read_private_json(Path(agent_dir) / 'launches' / launch_id / STATUS_CACHE_FILE, require_private_mode=True)
+    return isinstance(cached, dict) and cached.get('tool_confirmation_pending') is True
 
 
 def _number(value, low=0.0, high=None):
@@ -3109,8 +3235,15 @@ def handle_statusline(payload: dict, env=None, *, agy_executable: str | None = N
             facts = retry_missing(lambda: read(directory / 'runtime.json'))
 
     status = _map_status(payload)
+    bound_conv = properties.get('native_session_id')
+    if status == 'idle':
+        _clear_pending_questions(directory, launch_id)
+    elif status == 'working' and isinstance(bound_conv, str) and bound_conv:
+        if _has_pending_question(directory, launch_id, bound_conv):
+            status = 'waiting'
     usage = _extract_usage(payload)
-    fingerprint = {'status': status, 'usage': usage}
+    tool_confirm = payload.get('tool_confirmation_pending') is True
+    fingerprint = {'status': status, 'usage': usage, 'tool_confirmation_pending': tool_confirm}
     cache_path = directory / 'launches' / launch_id / STATUS_CACHE_FILE
     cached = _read_private_json(cache_path, require_private_mode=True)
     changes = {}
@@ -3118,7 +3251,6 @@ def handle_statusline(payload: dict, env=None, *, agy_executable: str | None = N
         changes['status'] = status
     if usage is not None and usage != (cached.get('usage') if isinstance(cached, dict) else None):
         changes['usage'] = {**usage, 'reported_at': now()}
-    bound_conv = properties.get('native_session_id')
     flushable = False
     idle_turn_edges = ()
     if status == 'idle' and isinstance(bound_conv, str) and bound_conv:
@@ -3162,19 +3294,20 @@ def handle_hook(
     expected_launch_id: str | None = None,
     agy_executable: str | None = None,
 ) -> dict:
-    """Process one Antigravity hook event (`SessionStart`, `PreInvocation`, `Stop`)."""
+    """Process one Antigravity hook event (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`, `PreToolUse`, `PostToolUse`)."""
+    default_response = {'decision': 'allow'} if event == 'PreToolUse' else {}
     source = os.environ if env is None else env
     root_raw = source.get('MV2_UNIVERSE')
     agent_id = source.get('MV2_AGENT_ID')
     launch_id = source.get('MV2_LAUNCH_ID')
     if not (root_raw and agent_id and launch_id):
-        return {}
+        return default_response
     if expected_launch_id is not None:
         try:
             if normalize_session_id(expected_launch_id) != normalize_session_id(launch_id):
-                return {}
+                return default_response
         except ValueError:
-            return {}
+            return default_response
     root = Path(root_raw)
     from multiverse.universe import agents
     directory = agents.directory(root, agent_id, allow_damaged=True)
@@ -3182,7 +3315,7 @@ def handle_hook(
     facts = retry_missing(lambda: read(directory / 'runtime.json'))
     if (facts.get('launch_id') != launch_id or facts.get('state') not in ('starting', 'running')
             or facts.get('ending_at') or facts.get('cleanup_retired')):
-        return {}
+        return default_response
 
     raw_conv = payload.get('conversationId') or source.get('ANTIGRAVITY_CONVERSATION_ID')
     conv_id = None
@@ -3191,6 +3324,32 @@ def handle_hook(
             conv_id = normalize_session_id(raw_conv.strip())
         except ValueError:
             conv_id = None
+
+    if event in ('PreToolUse', 'PostToolUse'):
+        if facts.get('binding_conflict'):
+            return default_response
+        bound_conv = properties.get('native_session_id')
+        if not isinstance(bound_conv, str) or not bound_conv or conv_id != bound_conv:
+            return default_response
+        tool_name, call_key = _question_call_key(payload)
+        if tool_name != 'ask_question' or call_key is None:
+            return default_response
+        if event == 'PreToolUse':
+            _record_pending_question(directory, launch_id, bound_conv, call_key)
+            agents.mutate_runtime(
+                directory, launch_id,
+                lambda current: {'status': 'waiting'} if current.get('status') != 'waiting' else None,
+                status_observed=True,
+            )
+            return default_response
+        removed, still_pending = _remove_pending_question(directory, launch_id, bound_conv, call_key)
+        if removed and not still_pending and not _tool_confirmation_cached(directory, launch_id):
+            agents.mutate_runtime(
+                directory, launch_id,
+                lambda current: {'status': 'working'} if current.get('status') == 'waiting' else None,
+                status_observed=True,
+            )
+        return {}
 
     if event in ('SessionStart', 'PreInvocation'):
         outcome = 'ok'
@@ -3206,11 +3365,13 @@ def handle_hook(
                 if not facts.get('binding_conflict'):
                     sync_conversation_title_if_needed(directory, launch_id, target_conv, current_props)
         if outcome == 'ok' and event == 'SessionStart':
+            _clear_pending_questions(directory, launch_id)
             # Clear any stale paused queue_state copied from a prior ended launch on resume.
             existing_qs = facts.get('queue_state')
             if isinstance(existing_qs, dict) and existing_qs.get('launch_id') != launch_id:
                 _sync_runtime_queue_state_locked(directory, launch_id, conv_id, [], clear_stale_launch=True)
         if outcome == 'ok' and event == 'PreInvocation':
+            cleared_question = _clear_pending_questions(directory, launch_id)
             start_edges, injected_texts = _on_turn_start(
                 directory, launch_id, target_conv,
                 invocation_num=payload.get('invocationNum'),
@@ -3218,11 +3379,18 @@ def handle_hook(
                 env=source,
             )
             turn_batch = (root, target_conv, start_edges) if (start_edges and target_conv) else None
-            need_status = facts.get('status') not in ('working', 'waiting')
+            clear_waiting = cleared_question and not _tool_confirmation_cached(directory, launch_id)
+            need_status = (
+                facts.get('status') not in ('working', 'waiting')
+                or (clear_waiting and facts.get('status') == 'waiting')
+            )
             if need_status or turn_batch is not None:
                 agents.mutate_runtime(
                     directory, launch_id,
-                    lambda current: {'status': 'working'} if current.get('status') not in ('working', 'waiting') else None,
+                    lambda current: {'status': 'working'} if (
+                        current.get('status') not in ('working', 'waiting')
+                        or (clear_waiting and current.get('status') == 'waiting')
+                    ) else None,
                     status_observed=True,
                     turn_batch=turn_batch,
                 )
@@ -3236,6 +3404,12 @@ def handle_hook(
         target_conv = conv_id or properties.get('native_session_id')
         if not target_conv or properties.get('native_session_id') != target_conv:
             return {}
+        if _clear_pending_questions(directory, launch_id) and not _tool_confirmation_cached(directory, launch_id):
+            agents.mutate_runtime(
+                directory, launch_id,
+                lambda current: {'status': 'working'} if current.get('status') == 'waiting' else None,
+                status_observed=True,
+            )
         sync_conversation_title_if_needed(directory, launch_id, target_conv, properties)
         initial_steps = payload.get('initialNumSteps')
         initial_steps = initial_steps if type(initial_steps) is int and initial_steps >= 1 else None
@@ -3317,6 +3491,7 @@ def handle_hook(
         target_conv = conv_id or properties.get('native_session_id')
         if not target_conv or properties.get('native_session_id') != target_conv:
             return {}
+        _clear_pending_questions(directory, launch_id)
         sync_conversation_title_if_needed(directory, launch_id, target_conv, properties)
         reason = str(payload.get('terminationReason') or '').upper()
         if 'CANCEL' in reason:
@@ -3700,7 +3875,7 @@ def main(argv=None) -> int:
                 agy_executable=opts.get('--agy-exe'),
             )
         except Exception:
-            response = {}
+            response = {'decision': 'allow'} if event == 'PreToolUse' else {}
         print(json.dumps(response, ensure_ascii=False), flush=True)
         return 0
 

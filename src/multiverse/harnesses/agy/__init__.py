@@ -281,6 +281,22 @@ def _hooks_config(launch_id: str | None = None, *, agy_executable: str | None = 
             'Stop': [
                 {'type': 'command', 'command': _bridge_command('hook', 'Stop', *extra), 'timeout': 15},
             ],
+            'PreToolUse': [
+                {
+                    'matcher': '^ask_question$',
+                    'hooks': [
+                        {'type': 'command', 'command': _bridge_command('hook', 'PreToolUse', *extra), 'timeout': 10},
+                    ],
+                },
+            ],
+            'PostToolUse': [
+                {
+                    'matcher': '^ask_question$',
+                    'hooks': [
+                        {'type': 'command', 'command': _bridge_command('hook', 'PostToolUse', *extra), 'timeout': 10},
+                    ],
+                },
+            ],
         },
     }
     return json.dumps(config, indent=2, ensure_ascii=False) + '\n'
