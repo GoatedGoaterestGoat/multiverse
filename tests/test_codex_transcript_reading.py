@@ -6,9 +6,10 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from multiverse import harnesses
+from multiverse import harnesses, normalized_transcript as n
 from multiverse.harnesses.codex import transcripts as t
-from multiverse.harnesses.types import (SessionHandle, TranscriptRowsChanged, TurnEnded,
+from multiverse.harnesses.types import (NormalizedTurnSlice, NormalizeReadRequest, NormalizeWriteRequest,
+                                        SessionHandle, TargetProvenance, TranscriptRowsChanged, TurnEnded,
                                         TurnJoined, TurnProjection, TurnStarted)
 from multiverse.runtime import transcripts as core
 from multiverse.store import write
@@ -221,6 +222,184 @@ class CodexTranscriptReadingTest(BaseTest):
                 self.assertEqual(self.adapter.project_turn_event(self.session, view, start),
                                  TurnProjection(turn_position=view.rows[2].position))
 
+    def test_normalization_page_recovers_context_and_only_proven_deliveries(self):
+        """A page starting at the prompt omits the native start and context that belong to that prompt."""
+        self.write([
+            event('task_started', turn_id='t'),
+            {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna', 'cwd': '/root-a'}},
+            message('same'), event('item_completed', thread_id=self.native, turn_id='t',
+                                   item={'type': 'UserMessage', 'id': 'typed', 'content': [{'type': 'text', 'text': 'same'}]}),
+            message('same'), event('item_completed', thread_id=self.native, turn_id='t',
+                                   item={'type': 'UserMessage', 'id': 'steer', 'client_id': 'wire',
+                                         'content': [{'type': 'text', 'text': 'same'}]}),
+            event('task_complete', turn_id='t'),
+        ])
+        view = self.adapter.transcript_view(self.session)
+        groups = (NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(0, 1, 2)),
+                  NormalizedTurnSlice(id='public', kind='prompt', row_indexes=tuple(range(3, 8)),
+                                      cursors=('p', 'p-echo', 's', 's-echo', 'end')))
+        request = NormalizeReadRequest(session=self.session, view=view, turns=groups, max_bytes=1,
+                                       delivered_ids=frozenset({'wire'}))
+        first = self.adapter.to_normalized(request)
+        self.assertTrue(first.truncated_turns)
+        self.assertEqual([turn.id for turn in first.turns], ['preamble'])
+        last = self.adapter.to_normalized(replace(request, from_end=True))
+        self.assertTrue(last.truncated_turns)
+        turn, = last.turns
+        self.assertEqual((turn.id, turn.model, turn.end_state), ('public', 'gpt-6-luna', 'finished'))
+        self.assertEqual(turn.started_at, '2026-10-25T10:00:01Z')
+        prompt, steer = turn.entries
+        self.assertEqual((prompt.cursor, steer.cursor), ('p', 's'))
+        self.assertEqual(prompt.working_dir, '/root-a')
+        self.assertEqual((prompt.body.source, steer.body.source), ('person', 'mv2'))
+        self.assertTrue(prompt.body.started_turn)
+        self.assertFalse(steer.body.started_turn)
+        with self.assertRaises(TranscriptRowsChanged):
+            self.adapter.to_normalized(replace(request, session=replace(self.session, native_id=str(uuid4()))))
+
+    def test_normalized_runtime_round_trip_after_preamble(self):
+        """A cursor after the preamble must reopen the exact prompt and recover its settings on a cold read."""
+        from multiverse.runtime import normalization
+
+        agent = self.root / 'state' / 'agents' / str(uuid4())
+        write(agent / 'properties.json', {'id': agent.name, 'name': 'worker', 'harness': 'codex',
+              'workspace': str(self.work), 'native_session_id': self.native, 'native_session_home': str(self.home)})
+        write(agent / 'runtime.json', {'launch_id': str(uuid4()), 'state': 'running', 'status': 'idle'})
+        self.write([event('task_started', turn_id='t'),
+                    {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna'}},
+                    message('input'), event('user_message', message='input'),
+                    message('reply', role='assistant'), event('task_complete', turn_id='t')])
+        start = normalization.read_normalized(self.root, agent, limit=1)
+        self.assertEqual(start.remaining, 1)
+        t._indexes.clear()
+        page = normalization.read_normalized(self.root, agent, after=start.next)
+        turn, = page.transcript.turns
+        self.assertEqual(turn.model, 'gpt-6-luna')
+        self.assertTrue(turn.entries[0].cursor.startswith(core.CURSOR_PREFIX))
+        rebuilt = normalization.write_normalized(self.root, self.adapter, page.transcript, cwd=str(self.work),
+                                                 model='gpt-6-luna', settings={}, environment={})
+        self.assertNotEqual(rebuilt.native_id, self.native)
+        self.assertFalse(rebuilt.lost)
+        file, = rebuilt.files
+        content = [row['payload']['content'][0]['text'] for row in map(json.loads, file.content.splitlines())
+                   if row['type'] == 'response_item' and row['payload']['type'] == 'message']
+        self.assertEqual(content, ['input', 'reply'])
+
+    def test_normalization_client_ids_must_be_unique_outside_the_page(self):
+        """Paging cannot turn a duplicated client ID into evidence that mv2 delivered either prompt."""
+        rows = []
+        for i in ('one', 'two'):
+            rows.extend([event('task_started', turn_id=i), message(i),
+                         event('item_completed', thread_id=self.native, turn_id=i, item={
+                             'type': 'UserMessage', 'id': 'item-' + i, 'client_id': 'reused',
+                             'content': [{'type': 'text', 'text': i}]}),
+                         event('task_complete', turn_id=i)])
+        self.write(rows)
+        groups = (NormalizedTurnSlice(id='one', kind='prompt', row_indexes=(2, 3, 4, 5)),
+                  NormalizedTurnSlice(id='two', kind='prompt', row_indexes=(6, 7, 8)))
+        request = NormalizeReadRequest(session=self.session, turns=groups, delivered_ids=frozenset({'reused'}))
+        full = self.adapter.to_normalized(request)
+        self.assertEqual([t.source for t in full.turns], ['person', 'person'])
+        for backwards in (False, True):
+            page = self.adapter.to_normalized(replace(request, max_bytes=1, from_end=backwards))
+            self.assertEqual(page.turns, (full.turns[int(backwards)],))
+
+    def test_normalization_uses_slice_kind_and_does_not_reopen_an_ended_turn(self):
+        """A renamed preamble and a missing next start must not duplicate the previous turn's accounting."""
+        self.write([event('task_started', turn_id='t'),
+                    {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna',
+                                                         'cwd': '/inherited', 'effort': 'low'}},
+                    message('preface', role='developer'), message('first'), event('user_message', message='first'),
+                    {'type': 'token_usage_record', 'payload': {'turn_id': 't', 'turn_token_usage': {'total_tokens': 42}}},
+                    event('task_complete', turn_id='t'), message('second'), event('user_message', message='second')])
+        groups = (NormalizedTurnSlice(id='@pre', kind='preamble', row_indexes=(0, 1, 2, 3)),
+                  NormalizedTurnSlice(id='one', kind='prompt', row_indexes=(4, 5, 6, 7)),
+                  NormalizedTurnSlice(id='two', kind='prompt', row_indexes=(8, 9)))
+        request = NormalizeReadRequest(session=self.session, turns=groups)
+        pre, one, two = self.adapter.to_normalized(request).turns
+        self.assertTrue(pre.entries)
+        self.assertIsNone(pre.model)
+        self.assertEqual((one.end_state, one.effort, one.usage.total_tokens), ('finished', 'low', 42))
+        for turn in (pre, two):
+            self.assertEqual((turn.started_at, turn.ended_at, turn.end_state, turn.effort, turn.usage, turn.native),
+                             (None,) * 6)
+        self.assertEqual((two.model, two.entries[0].working_dir), ('gpt-6-luna', '/inherited'))
+        self.assertEqual(self.adapter.to_normalized(replace(request, turns=groups[2:])).turns, (two,))
+
+    def test_invalid_normalization_slices_fail_before_paging(self):
+        """Malformed indexes or cursor arrays must be rejected even in a turn cut off by the byte budget."""
+        self.write([message('input')])
+        group = NormalizedTurnSlice(id='a', kind='preamble', row_indexes=(0,))
+        other = replace(group, id='b', row_indexes=(1,))
+        for invalid in (replace(other, row_indexes=(-1,)), replace(other, row_indexes=(2,)),
+                        replace(other, row_indexes=(0,)), replace(other, cursors=('x', 'y')), replace(other, id='a')):
+            request = NormalizeReadRequest(session=self.session, turns=(group, invalid), max_bytes=1)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.adapter.to_normalized(request)
+
+    def test_normalizer_in_memory_files_and_media(self):
+        """Writing must leave the home untouched and a media-free read must omit even nested media bytes."""
+        self.assertEqual(self.adapter.normalization_options(environment={}).write_schema_versions, (1,))
+        image = n.ImagePart(data=b'abc', mime_type='image/png')
+        prompt = n.Entry(body=n.Prompt(parts=(n.TextPart(text='hello'),)))
+        transcript = n.NormalizedTranscript(cwd='/work', turns=(n.Turn(entries=(prompt,), end_state='finished'),))
+        request = NormalizeWriteRequest(transcript=transcript, model='gpt-6-luna', native_id=self.native,
+                                        now='2026-10-25T10:00:00Z', settings={},
+                                        provenance=TargetProvenance(account='a', provider='openai'))
+        result = self.adapter.from_normalized(request)
+        file, = result.files
+        self.assertEqual(self.home / file.path, self.path)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(result.native_id, self.native)
+        rows = [json.loads(line) for line in file.content.splitlines()]
+        self.assertEqual(rows[0]['payload']['creator_account_id'], 'a')
+        foreign = self.adapter.from_normalized(replace(request, settings={'model_provider': 'other'}))
+        self.assertNotIn('creator_account_id', json.loads(foreign.files[0].content.splitlines()[0])['payload'])
+        (self.home / 'config.toml').write_text('model_provider = "explicit-home"\n')
+        explicit = self.adapter.from_normalized(replace(request, settings=None, home=str(self.home),
+                                                        environment={'CODEX_HOME': str(self.work)}))
+        header = json.loads(explicit.files[0].content.splitlines()[0])['payload']
+        self.assertEqual(header['model_provider'], 'explicit-home')
+        self.assertNotIn('creator_account_id', header)
+        kept = message('media', internal_chat_message_metadata_passthrough={
+            'content_item_metadata': [{'provenance': {'type': 'user'}}] * 2})['payload']
+        kept['content'].append({'type': 'input_image', 'image_url': 'data:image/png;base64,YWJj'})
+        rows.append({'type': 'compacted', 'payload': {'message': 'summary', 'replacement_history': [kept]}})
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        group = NormalizedTurnSlice(id='only', kind='prompt', row_indexes=tuple(range(len(rows))))
+        for include in (False, True):
+            page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=(group,),
+                                                                  include_media=include))
+            turn, = page.turns
+            part = turn.entries[-1].body.kept[0].body.parts[-1]
+            self.assertEqual(part.size_bytes, len(image.data))
+            self.assertEqual(part.data, image.data if include else None)
+
+    def test_candidate_delivery_uses_user_item_client_id_only(self):
+        """A client turn ID or a copied message prefix cannot establish delivery of a prompt or steer."""
+        opened = event('task_started', turn_id='turn', client_turn_id='wrong')
+        provenance = {'content_item_metadata': [{'provenance': {'type': 'user'}}]}
+        prompt = message('same', internal_chat_message_metadata_passthrough=provenance)
+
+        def echo(identity, attempt):
+            return event('item_completed', thread_id=self.native, turn_id='turn', item={
+                'type': 'UserMessage', 'id': identity, 'client_id': attempt,
+                'content': [{'type': 'text', 'text': 'same'}]})
+
+        def candidates(*later):
+            rows = [opened, prompt, echo('one', 'first'), prompt, *later]
+            self.write(rows)
+            view = self.adapter.transcript_view(self.session)
+            return t.delivery_candidates(view, dict(enumerate(rows, 1)))
+
+        first = TurnStarted(turn='turn', kind='prompt', ref='one', source='harness', attempt='first')
+        second = TurnJoined(turn='turn', ref='two', source='harness', attempt='second')
+        self.assertEqual(candidates(echo('two', 'second')), {2: first, 4: second})
+        self.assertEqual(candidates(echo('two', None)), {2: first})
+        self.assertEqual(candidates(echo('two', 'first')), {})
+        self.assertEqual(candidates(echo('one', 'second')), {})
+        self.assertEqual(candidates(event('task_complete', turn_id='turn'), echo('two', 'second')), {2: first})
+
     def test_turn_input_refs_require_one_unclaimed_row_before_the_echo(self):
         """Missing, mismatched or ambiguous input evidence cannot publish an echo or borrow a prior row."""
         turn = 'native-turn'
@@ -352,6 +531,27 @@ class CodexTranscriptReadingTest(BaseTest):
                 # Provenance is sufficient even before the UI echo is written.
                 self.path.write_bytes(b'\n'.join(raw.splitlines()[:13]) + b'\n')
                 self.assertEqual(self.adapter.transcript_view(self.session).rows[12].label, 'prompt')
+
+    def test_peer_trigger_belongs_only_to_its_adjacent_message(self):
+        """A split peer notification must anchor one turn and disappear with its message on rollback."""
+        def peer(ref):
+            return {'type': 'response_item', 'payload': {'type': 'agent_message', 'id': ref,
+                    'author': '/root/child', 'recipient': '/root',
+                    'content': [{'type': 'input_text', 'text': 'agent output'}]}}
+
+        def trigger(value):
+            return {'type': 'inter_agent_communication_metadata', 'payload': {'trigger_turn': value}}
+
+        rows = [event('task_started', turn_id='one'), trigger(True), peer('start'),
+                message('next'), event('user_message', message='next'),
+                trigger(False), peer('joined'), trigger(True), event('token_count'), peer('unpaired')]
+        self.write(rows)
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual([(view.rows[i].label, view.rows[i].source) for i in (3, 4, 7, 10)],
+                         [('prompt', 'peer'), ('mid_turn', None), ('mid_turn', 'peer'), ('response', None)])
+        self.write(rows[:7] + [event('thread_rolled_back', num_turns=1)])
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual(view.history, (0, 1, 2, 3, 4, 5, 8))
 
     def test_rollbacks_abandon_native_turns_and_restore_the_prior_context_boundary(self):
         """Native rollback counts every ordinary input, including steers, while uncertain old boundaries must never delete a proven prompt."""

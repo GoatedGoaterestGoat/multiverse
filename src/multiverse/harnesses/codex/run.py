@@ -10,11 +10,10 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
-import tomllib
 from uuid import uuid4
 
 from ..types import CommandSpec, RunFailure, RunFile, RunLink, RunOptions, RunPlan, RunReply
+from .config import read_config
 from .plugins import codex_version, server_version
 from .storage import session_home
 
@@ -48,48 +47,7 @@ def login_home(environment):
         raise RunFailure('unavailable', 'The Codex file-login home cannot be resolved')
     home = Path(home)
     try:
-        # Metadata only. A missing optional lock is different from a dangling or
-        # unreadable one. Native account/read later validates the login itself.
-        credentials = [(home / 'auth.json').stat()]
-        lock = home / 'auth.lock'
-        try:
-            credentials.append(lock.stat())
-        except FileNotFoundError:
-            try:
-                lock.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                raise ValueError
-        if any(not stat.S_ISREG(info.st_mode) for info in credentials):
-            raise ValueError
-        config_path = home / 'config.toml'
-        config = {}
-        try:
-            descriptor = os.open(config_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            pass
-        else:
-            try:
-                info = os.fstat(descriptor)
-                if not stat.S_ISREG(info.st_mode) or any(
-                        (info.st_dev, info.st_ino) == (credential.st_dev, credential.st_ino)
-                        for credential in credentials):
-                    raise ValueError
-                # The validated descriptor, not a reopened path, is the only
-                # source of bytes. Nonblocking open also keeps FIFOs from
-                # hanging synchronous preflight before core can check its deadline.
-                raw = bytearray()
-                while len(raw) <= 1 << 20:
-                    block = os.read(descriptor, (1 << 20) + 1 - len(raw))
-                    if not block:
-                        break
-                    raw.extend(block)
-            finally:
-                os.close(descriptor)
-            if len(raw) > 1 << 20:
-                raise ValueError
-            config = tomllib.loads(raw.decode())
+        config = read_config(home, require_login=True)
         if config.get('cli_auth_credentials_store', 'file') != 'file':
             raise RunFailure('unavailable', 'Codex one-shot runs require a file login; keyring and auto stores are unsupported')
         if config.get('model_provider', 'openai') != 'openai' or config.get('openai_base_url'):
@@ -116,7 +74,9 @@ def options(spec, environment):
         login_home(environment)
     except RunFailure as error:
         return RunOptions(supported=False, reason=error.reason)
-    return RunOptions(supported=True, images=True, formats=(FORMAT,))
+    from multiverse.normalized_transcript import SCHEMA_VERSION
+    return RunOptions(supported=True, images=True, formats=(FORMAT,),
+                      normalized_schemas=(SCHEMA_VERSION,), normalized_media=True)
 
 
 def model_info(model, effort):

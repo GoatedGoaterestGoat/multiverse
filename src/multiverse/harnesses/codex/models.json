@@ -24,6 +24,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": true
     },
     {
@@ -45,6 +49,10 @@
       "context_window": 500000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -66,6 +74,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -87,6 +99,10 @@
       "context_window": 500000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -108,6 +124,10 @@
       "context_window": 500000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -129,6 +149,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -150,6 +174,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -170,6 +198,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -191,6 +223,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -212,6 +248,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -232,6 +272,10 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v1",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -253,6 +297,10 @@
       "context_window": 272000,
       "hidden": true,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -274,6 +322,10 @@
       "context_window": 372000,
       "hidden": true,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v2",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -293,6 +345,8 @@
       "context_window": 272000,
       "hidden": false,
       "supported_in_api": true,
+      "use_responses_lite": false,
+      "supports_search_tool": true,
       "default": false
     },
     {
@@ -313,6 +367,10 @@
       "context_window": 272000,
       "hidden": true,
       "supported_in_api": true,
+      "tool_mode": "code_mode_only",
+      "multi_agent_version": "v1",
+      "use_responses_lite": true,
+      "supports_search_tool": true,
       "default": false
     }
   ]

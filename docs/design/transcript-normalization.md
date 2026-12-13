@@ -220,7 +220,9 @@ The model on the other harness sees each command's full recorded output, where t
 
 ### Writing into Codex
 
-The writer follows the target model's mode. For a model that calls tools directly it writes direct calls. For a Code Mode model it writes each call, of any tool, as a script that makes that one call. In both it writes a display record for each action.
+The writer follows the target model's mode. For a model that calls tools directly it writes direct calls. For a Code Mode model it writes one script per call that Codex exposes inside JavaScript. Tools that Codex keeps outside JavaScript retain their direct or hosted form. Examples include `clock.sleep`, asynchronous questions and hosted web search. In both modes the writer supplies the native display records for the actions.
+
+An interrupted tool call keeps its direct form so Codex can preserve the interruption. A result that requires an encrypted block or a media file ID also stays direct. The JavaScript output helpers cannot emit these blocks. Conversion never runs a stored script.
 
 ## Rich media
 

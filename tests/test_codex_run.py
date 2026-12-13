@@ -75,7 +75,10 @@ class CodexRunTests(unittest.TestCase):
                     version.return_value = observed
                     self.assertEqual(run.options({'spawn': ['codex']}, environment).supported, supported)
                     if supported:
-                        self.assertIsNone(run.options({'spawn': ['codex']}, environment).transport_retries)
+                        options = run.options({'spawn': ['codex']}, environment)
+                        self.assertIsNone(options.transport_retries)
+                        self.assertEqual(options.normalized_schemas, (1,))
+                        self.assertTrue(options.normalized_media)
             for store in ('keyring', 'auto', 'ephemeral'):
                 (home / 'config.toml').write_text(f'cli_auth_credentials_store = "{store}"\n')
                 with self.assertRaises(RunFailure) as caught:

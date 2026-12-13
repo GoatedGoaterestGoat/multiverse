@@ -45,7 +45,9 @@ class CodexModelsTest(BaseTest):
         self.assertEqual((result['codex'], result['models'][0]['default']), ('fixture-version', True))
         for key, value in [('visibility', 'new'), ('priority', True), ('supported_in_api', 'yes'),
                            ('supported_reasoning_levels', [{'effort': 'low'}, {'effort': None}]), ('default_reasoning_level', 'high'),
-                           ('input_modalities', ['video']), ('context_window', True), ('slug', '')]:
+                           ('input_modalities', ['video']), ('context_window', True), ('slug', ''),
+                           ('tool_mode', 'future'), ('multi_agent_version', 'future'),
+                           ('multi_agent_tools_in_code_mode', 1), ('use_responses_lite', 'yes')]:
             with self.subTest(key):
                 changed = copy.deepcopy(item)
                 changed[key] = value

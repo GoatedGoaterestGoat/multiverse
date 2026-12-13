@@ -3,7 +3,7 @@
 Only the exact recorded thread and home are searched. Recovery's stronger
 absence proof in storage.py is independent of this display reader.
 """
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, fields, replace
 import hashlib
 import json
@@ -14,7 +14,7 @@ import stat
 import time
 
 from ..types import (RowFact, TranscriptSource, TranscriptView,
-                     TranscriptRowsChanged, TurnEnded, TurnProjection, normalize_session_id)
+                     TranscriptRowsChanged, TurnEnded, TurnJoined, TurnProjection, TurnStarted, normalize_session_id)
 from . import transcript_index
 from .receipt_events import identifier
 from .turn_events import end_ref
@@ -697,6 +697,13 @@ def analyse(entries, tip=None, reader=None):
                 prompted = True
             elif kind == 'inter_agent_communication' and item.trigger:
                 prompted = True
+            elif (kind == 'response_item/agent_message' and number > 0
+                  and entries[number - 1].fact.kind == 'inter_agent_communication_metadata'):
+                # Newer Codex writes the turn trigger and the actual model
+                # input as a pair. The message still owns the public turn ID.
+                trigger = entries[number - 1].trigger
+                facts[number] = replace(facts[number], label='prompt' if trigger else 'mid_turn', source='peer')
+                prompted = prompted or trigger
             if kind in ('event_msg/task_complete', 'event_msg/turn_complete', 'event_msg/turn_aborted'):
                 # Stop hooks can finish after a newer turn starts. Only exact
                 # native attribution can finish this segment's current prompt.
@@ -721,7 +728,11 @@ def analyse(entries, tip=None, reader=None):
     for number, item in enumerate(entries[:cutoff]):
         deadline(reader)
         if number in native_inputs:
-            starts.append(len(history))
+            start = len(history)
+            if (item.fact.kind == 'response_item/agent_message' and history and history[-1] == number - 1
+                    and entries[number - 1].fact.kind == 'inter_agent_communication_metadata'):
+                start -= 1
+            starts.append(start)
         if item.rollback:
             if any(i in uncertain_inputs for i in history):
                 raise Unreadable('Codex rollback input boundaries cannot be established')
@@ -737,29 +748,83 @@ def analyse(entries, tip=None, reader=None):
     return tuple(facts), tuple(history), context, latest, None, version
 
 
+def input_links(view, *, reader=None):
+    """Yield each history index, its active native turn, and any input proved by this echo."""
+    check(reader)
+    active = candidate = None
+    ambiguous = False
+    for index in view.history:
+        # This pass only scans pinned metadata. Revalidate the binding on
+        # either side without reopening the agent records for every fact.
+        deadline(reader)
+        fact = view.rows[index]
+        chosen = None
+        if fact.kind in ('event_msg/task_started', 'event_msg/turn_started'):
+            active = fact.native_turn
+            candidate, ambiguous = None, False
+        elif (active is not None and fact.native_turn in (None, active) and fact.kind == 'response_item/message'
+              and fact.label in ('prompt', 'mid_turn')):
+            # Do not choose between multiple unclaimed inputs by text.
+            ambiguous = candidate is not None
+            candidate = index
+        elif (candidate is not None and not ambiguous and fact.native_turn == active
+              and fact.user_item_thread == view.native_id and fact.user_item_id is not None):
+            input_hash, echo_hash = view.text_hashes[candidate], view.text_hashes[index]
+            if input_hash is None or echo_hash is None or input_hash == echo_hash:
+                chosen, candidate = candidate, None
+        yield index, active, chosen
+        if fact.ends_turn:
+            active = candidate = None
+            ambiguous = False
+    check(reader)
+
+
+def delivery_candidates(view, bodies_by_index, *, reader=None):
+    """Return possible delivery edges by model input index for core's receipt join.
+
+    The call site supplies all user echoes in this history. No client ID goes into
+    the index, and even a unique ID alone never proves delivery by mv2.
+    """
+    candidates = {}
+    identities, attempts = Counter(), Counter()
+    for index, active, chosen in input_links(view, reader=reader):
+        fact = view.rows[index]
+        if fact.user_item_id is None or fact.user_item_thread != view.native_id:
+            continue
+        identities[fact.native_turn, fact.user_item_id] += 1
+        row = bodies_by_index.get(index)
+        if not row:
+            # An unreadable echo could contain a duplicate attempt.
+            return {}
+        item = mapping(mapping(row.get('payload')).get('item'))
+        client = item.get('client_id')
+        if not identifier(client):
+            continue
+        attempts[client] += 1
+        if chosen is None:
+            continue
+        if view.rows[chosen].label == 'prompt':
+            edge = TurnStarted(turn=active, kind='prompt', ref=fact.user_item_id, source='harness', attempt=client)
+        else:
+            edge = TurnJoined(turn=active, ref=fact.user_item_id, source='harness', attempt=client)
+        candidates[chosen] = edge
+    return {i: edge for i, edge in candidates.items()
+            if identities[edge.turn, edge.ref] == attempts[edge.attempt] == 1}
+
+
 def project_turn_event(session, view, transition, *, reader=None):
     if (not isinstance(view, CodexView) or view.source.state != 'supported'
             or view.native_id != session.native_id or view.source.home != session.home):
         return TurnProjection()
-    active = anchor = row = candidate = None
-    ambiguous = False
+    anchor = row = None
     anchors = matches = 0
     ending = isinstance(transition, TurnEnded)
     # Check the whole validated history for duplicate identities, with no second
     # rollout read or truncated per-view index that could hide an older match.
-    for index in view.history:
-        check(reader)
+    for index, active, chosen in input_links(view, reader=reader):
         fact = view.rows[index]
-        if fact.kind in ('event_msg/task_started', 'event_msg/turn_started'):
-            active = fact.native_turn
-            candidate, ambiguous = None, False
-        if active == transition.turn and fact.native_turn in (None, active):
-            if fact.label in ('prompt', 'command'):
-                anchor, anchors = fact.position, anchors + 1
-            if (not ending and fact.kind == 'response_item/message' and fact.label in ('prompt', 'mid_turn')):
-                # Do not choose between multiple unclaimed inputs by text.
-                ambiguous = candidate is not None
-                candidate = index
+        if active == transition.turn and fact.native_turn in (None, active) and fact.label in ('prompt', 'command'):
+            anchor, anchors = fact.position, anchors + 1
         if transition.ref is None or fact.native_turn != transition.turn:
             continue  # A recovered end cannot borrow the previous occurrence.
         if ending:
@@ -769,14 +834,9 @@ def project_turn_event(session, view, transition, *, reader=None):
                 matches += 1
                 if fact.ends_turn:
                     row = fact.position
-        elif fact.user_item_thread == session.native_id and fact.user_item_id is not None:
-            chosen = None
-            if active == transition.turn and candidate is not None and not ambiguous:
-                input_hash, echo_hash = view.text_hashes[candidate], view.text_hashes[index]
-                if input_hash is None or echo_hash is None or input_hash == echo_hash:
-                    chosen, candidate = view.rows[candidate].position, None
-            if fact.user_item_id == transition.ref:
-                row, matches = chosen, matches + 1
+        elif fact.user_item_thread == session.native_id and fact.user_item_id == transition.ref:
+            row = view.rows[chosen].position if chosen is not None else None
+            matches += 1
     return TurnProjection(turn_position=anchor if anchors == 1 else None,
                           row_position=row if matches == 1 else None)
 
@@ -840,7 +900,7 @@ def prove_prefix(handle, entries, last, reader=None):
             raise TranscriptRowsChanged()
 
 
-def bodies(session, view, indexes, *, max_bytes, reader=None):
+def bodies(session, view, indexes, *, max_bytes, reader=None, echo_only=()):
     check(reader)
     home = reading_home(session)
     try:
@@ -862,7 +922,10 @@ def bodies(session, view, indexes, *, max_bytes, reader=None):
             if stamp != expected:
                 prove_prefix(handle, entries, last, reader)
             for number in indexes:
-                check(reader)
+                if number in echo_only:
+                    deadline(reader)
+                else:
+                    check(reader)
                 item = entries[number]
                 handle.seek(item.offset)
                 line = handle.read(item.fact.size)
@@ -875,6 +938,9 @@ def bodies(session, view, indexes, *, max_bytes, reader=None):
                     row = json.loads(line)
                 except (ValueError, RecursionError):
                     row = None
+                if number in echo_only and isinstance(row, dict):
+                    client = mapping(mapping(row.get('payload')).get('item')).get('client_id')
+                    row = {'payload': {'item': {'client_id': client if identifier(client) else None}}}
                 out.append(row if isinstance(row, dict) else None)
             after = signature(os.fstat(handle.fileno()))
             if after != stamp:
@@ -883,6 +949,7 @@ def bodies(session, view, indexes, *, max_bytes, reader=None):
                 prove_prefix(handle, entries, last, reader)
                 if not same_file_prefix(stamp, signature(os.fstat(handle.fileno()))):
                     raise TranscriptRowsChanged()
+        check(reader)
         return out
     except (OSError, Unreadable):
         raise TranscriptRowsChanged() from None

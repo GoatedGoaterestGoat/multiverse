@@ -41,6 +41,18 @@ class CodexAdapter(ConfiguredAdapter):
         from .transcripts import readable
         return readable(session, reader=reader)
 
+    def normalization_options(self, *, environment):
+        from .normalization.provider import options
+        return options()
+
+    def to_normalized(self, request, *, reader=None):
+        from .normalization.provider import to_normalized
+        return to_normalized(request, reader=reader)
+
+    def from_normalized(self, request):
+        from .normalization.provider import from_normalized
+        return from_normalized(request)
+
     def models(self, *, environment):
         from .models import catalog
         return catalog(environment)
