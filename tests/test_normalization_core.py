@@ -21,6 +21,7 @@ from multiverse.harnesses.types import (
     RunOptions,
     RunRequest,
     TargetProvenance,
+    TranscriptRowsChanged,
     TranscriptSource,
     TranscriptView,
 )
@@ -299,6 +300,101 @@ class NormalizationCoreTests(BaseTest):
             runs._request(RunRequest(messages=(huge_turn,), prompt='next', system='sys', model='m1'),
                           RunOptions(supported=True, normalized_schemas=(1,)))
         self.assertEqual(too_long.exception.kind, 'too_long')
+
+    def test_normalization_view_aliases_and_explicit_tip_forwarding(self):
+        """normalization_view supplies a richer view for normalized reads, resolves transcript_view cursors via position_aliases, forwards explicit tip and rejects invalid aliases."""
+        agent_dir, _ = self._make_agent()
+
+        class RichViewAdapter(FakeNormalizerAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.seen_view_tips: list[str | None] = []
+                self.fail_once = False
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                # Ordinary view lags behind normalization_view (only first turn) with different position tokens.
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='lagging-jsonl', version='1'),
+                    rows=self.rows[:2],
+                    history=(0, 1),
+                    context_from=0,
+                    tip='r1',
+                    gap=None,
+                    history_version=1,
+                )
+
+            def normalization_view(self, session, *, tip=None, reader=None):
+                self.seen_view_tips.append(tip)
+                db_rows = tuple(
+                    RowFact(
+                        position=f'db-{i}',
+                        ref=r.ref,
+                        kind=r.kind,
+                        label=r.label,
+                        source=r.source,
+                        at=r.at,
+                        size=r.size,
+                        ends_turn=r.ends_turn,
+                        turn_end_state=r.turn_end_state,
+                    )
+                    for i, r in enumerate(self.rows)
+                )
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='rich-db', version='1'),
+                    rows=db_rows,
+                    history=tuple(range(len(db_rows))),
+                    context_from=0,
+                    tip='r5',
+                    gap=None,
+                    history_version=1,
+                    position_aliases=(('p0', 0), ('p1', 1)),
+                )
+
+            def to_normalized(self, request: NormalizeReadRequest, *, reader=None) -> NormalizeReadResult:
+                if self.fail_once:
+                    self.fail_once = False
+                    raise TranscriptRowsChanged()
+                return super().to_normalized(request, reader=reader)
+
+        adapter = RichViewAdapter(self.work / 'store')
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            # Ordinary transcript_turns uses transcript_view (1 turn); its cursor still works on read_normalized via alias.
+            ordinary = transcripts.turns(self.root, agent_dir)
+            self.assertEqual([t.id for t in ordinary.turns], ['r0'])
+            page = normalization.read_normalized(self.root, agent_dir, after=ordinary.next, tip='r5')
+            self.assertEqual([t.id for t in page.transcript.turns], ['r2', 'r4'])
+            self.assertEqual(adapter.seen_reads[-1].tip, 'r5')
+            self.assertEqual(adapter.seen_view_tips[-1], 'r5')
+
+            # Explicit tip is preserved on TranscriptRowsChanged reload through normalization_view.
+            adapter.fail_once = True
+            with self.assertRaises(transcripts.Changed):
+                normalization.read_normalized(self.root, agent_dir, tip='r5')
+            self.assertEqual(adapter.seen_view_tips[-2:], ['r5', 'r5'])
+
+        # Invalid position_aliases fail closed with Unavailable.
+        for bad_aliases in (
+            [('p0', 0)],                 # not a tuple
+            (('p0',),),                  # wrong tuple arity
+            (('', 0),),                  # empty position token
+            (('p0', 0), ('p0', 1)),      # duplicate alias
+            (('db-0', 0),),              # collides with row.position
+            (('p0', True),),             # bool instead of int
+            (('p0', 99),),               # out-of-range index
+        ):
+            with self.subTest(bad_aliases=bad_aliases):
+                bad_view = TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(self.work / 'store'), format='rich-db'),
+                    rows=(RowFact(position='db-0', ref='r0', kind='user', label='prompt'),),
+                    history=(0,),
+                    context_from=0,
+                    tip='r0',
+                    gap=None,
+                    history_version=1,
+                    position_aliases=bad_aliases,  # type: ignore[arg-type]
+                )
+                with self.assertRaises(transcripts.Unavailable):
+                    transcripts._validate_view(bad_view)
 
 
 if __name__ == '__main__':

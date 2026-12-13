@@ -175,7 +175,7 @@ def read_normalized(
     if after is not None and before is not None:
         raise ValueError('Use either after or before, not both')
 
-    loaded = transcripts._load(root, directory, generation=generation, tip=tip)
+    loaded = transcripts._load(root, directory, generation=generation, tip=tip, for_normalization=True)
     adapter = loaded.snapshot.adapter
     effects.require('to_normalized', getattr(adapter, 'name', 'harness'))
     if native.adapter_hook(adapter, 'to_normalized') is None:
@@ -212,6 +212,7 @@ def read_normalized(
         view=loaded.view,
         turns=slices,
         generation=loaded.generation,
+        tip=tip,
         partial=len(selected) < len(groups) or after is not None or before is not None,
         max_bytes=max_bytes,
         from_end=before is not None,
@@ -229,7 +230,8 @@ def read_normalized(
             loaded.snapshot.root,
             loaded.snapshot.directory,
             generation=loaded.generation if loaded.explicit else None,
-            tip=loaded.view.tip,
+            tip=tip if tip is not None else loaded.view.tip,
+            for_normalization=True,
         )
         anchor = before if before is not None else after
         nearest = None

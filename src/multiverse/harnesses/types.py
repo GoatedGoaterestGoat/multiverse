@@ -25,7 +25,7 @@ EFFECTS: Mapping[str, Effect] = {
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
-        'normalization_options', 'to_normalized', 'from_normalized',
+        'normalization_options', 'normalization_view', 'to_normalized', 'from_normalized',
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
         'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
         'run_options', 'display_pane', 'slash_commands', 'slash_result',
@@ -792,6 +792,8 @@ class TranscriptView:
     # When the history starts at the harness's own compaction summary because what came before was never stored:
     # that summary row's ref, then the only record of what came before. None otherwise.
     summary: str | None = None
+    # Alternate native position tokens this view can prove name the same stored rows.
+    position_aliases: tuple[tuple[str, int], ...] = ()
 
 
 class TranscriptRowsChanged(ValueError):
@@ -852,6 +854,7 @@ class NormalizeReadRequest:
     view: TranscriptView | None = None
     turns: tuple[NormalizedTurnSlice, ...] = ()
     generation: str | None = None
+    tip: str | None = None  # the caller's explicit native boundary, even if it equals the view's latest ref
     partial: bool = False
     max_bytes: int = 1 << 20
     from_end: bool = False  # True on backwards (`before`) reads: keep the newest fitting turns when cutting on max_bytes
@@ -930,6 +933,12 @@ class NormalizerProvider(Protocol):
     def to_normalized(self, request: NormalizeReadRequest, *,
                       reader: TranscriptReader | None = None) -> NormalizeReadResult: ...
     def from_normalized(self, request: NormalizeWriteRequest) -> NormalizeWriteResult: ...
+
+
+class NormalizationViewProvider(Protocol):
+    """Optional: supply a TranscriptView for normalized reads whose native source differs from transcript_view (observe)."""
+    def normalization_view(self, session: SessionHandle, *, tip: str | None = None,
+                           reader: TranscriptReader | None = None) -> TranscriptView: ...
 
 
 @dataclass(frozen=True, kw_only=True)

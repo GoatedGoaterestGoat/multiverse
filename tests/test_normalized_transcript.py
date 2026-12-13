@@ -872,7 +872,7 @@ class NormalizedTranscriptSchemaTests(unittest.TestCase):
         """NormalizerProvider hooks must be observe in EFFECTS and NormalizedFile must reject paths escaping the harness home."""
         from multiverse.harnesses import types
 
-        for hook in ('normalization_options', 'to_normalized', 'from_normalized'):
+        for hook in ('normalization_options', 'normalization_view', 'to_normalized', 'from_normalized'):
             self.assertEqual(types.EFFECTS[hook], 'observe')
 
         good = types.NormalizedFile(path='projects/-repo/abc.jsonl', content=b'{}\n')

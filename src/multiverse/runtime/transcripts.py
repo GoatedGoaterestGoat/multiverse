@@ -436,6 +436,16 @@ def _validate_view(view):
                 or (row.ref is not None and not isinstance(row.ref, str))):
             raise Unavailable('The harness returned invalid transcript rows', state='error')
         positions.add(row.position)
+    if not isinstance(view.position_aliases, tuple):
+        raise Unavailable('The harness returned invalid transcript positions', state='error')
+    for alias in view.position_aliases:
+        if not isinstance(alias, tuple) or len(alias) != 2:
+            raise Unavailable('The harness returned invalid transcript positions', state='error')
+        position, index = alias
+        if (not isinstance(position, str) or not position or position in positions
+                or type(index) is not int or not 0 <= index < len(view.rows)):
+            raise Unavailable('The harness returned invalid transcript positions', state='error')
+        positions.add(position)
     if (any(type(i) is not int or i < 0 or i >= len(view.rows) for i in view.history)
             or len(set(view.history)) != len(view.history) or type(view.context_from) is not int
             or not 0 <= view.context_from <= len(view.history)):
@@ -467,12 +477,15 @@ def _selected_session(snapshot, generation):
     return session
 
 
-def _load(root, directory, *, generation=None, tip=None, snapshot=None):
+def _load(root, directory, *, generation=None, tip=None, snapshot=None, for_normalization=False):
     if tip is not None and not isinstance(tip, str):
         raise ValueError('Transcript tip must be a row ref')
     snapshot = snapshot or _snapshot(root, directory, allow_navigation=generation is not None)
     session = _selected_session(snapshot, generation)
-    view = _provider(snapshot, 'transcript_view', session, tip=tip)
+    method = 'transcript_view'
+    if for_normalization and native.adapter_hook(snapshot.adapter, 'normalization_view') is not None:
+        method = 'normalization_view'
+    view = _provider(snapshot, method, session, tip=tip)
     analysis = _analyze(view)
     home = view.source.home
     if not isinstance(home, str) or not Path(home).is_absolute():
@@ -521,9 +534,11 @@ def _analyze(view):
     for index in view.history:
         previous = view.rows[index].ref or previous
         history_nearest.append(previous)
+    positions = {r.position: i for i, r in enumerate(view.rows)}
+    positions.update(view.position_aliases)
     analysis = _Analysis(view=view, stored_order=tuple(range(len(view.rows))),
                          history_set=frozenset(view.history), context=frozenset(view.history[view.context_from:]),
-                         maps={'positions': {r.position: i for i, r in enumerate(view.rows)}, 'refs': refs,
+                         maps={'positions': positions, 'refs': refs,
                                'nearest': tuple(nearest),
                                'history_places': {index: place for place, index in enumerate(view.history)},
                                'history_nearest': tuple(history_nearest)})
