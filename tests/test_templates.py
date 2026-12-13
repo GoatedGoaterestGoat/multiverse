@@ -130,6 +130,17 @@ class BaseTemplateTest(unittest.TestCase):
                     model_choices.validate_settings(root, adapter, environment=environment)
                     self.assertTrue(model_choices.check(root, adapter, default, environment=environment).ok)
                     self.assertEqual(model_choices.for_launch(root, harness)["default_model"], default)
+                    if harness == "codex":
+                        astra = "gpt-6.3-astra"
+                        for operator in (False, True):
+                            persistent = model_choices.check(root, adapter, astra, effort="persistent",
+                                                             environment=environment, allow_effort=operator)
+                            self.assertEqual(persistent.ok, operator or template == "base", persistent.reason)
+                        if template == "Silicon23":
+                            omitted = model_choices.check(root, adapter, astra, environment=environment,
+                                                          use_default=True)
+                            self.assertTrue(omitted.ok, omitted.reason)
+                            self.assertEqual(omitted.effort, "high")
                     if template == "base":
                         self.assertFalse(model_choices.restricted(adapter))
                         continue

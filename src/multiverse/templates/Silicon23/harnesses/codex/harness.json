@@ -8,7 +8,7 @@
     ],
     "model": "gpt-6.2-sol",
     "models": {
-      "gpt-6.3-astra": {},
+      "gpt-6.3-astra": {"efforts": ["low", "medium", "high", "xhigh", "max", "ultra"], "default_effort": "high"},
       "gpt-6.2-sol": {},
       "gpt-6.1-terra": {},
       "gpt-6-luna": {}
