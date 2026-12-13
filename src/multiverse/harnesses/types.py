@@ -25,7 +25,7 @@ EFFECTS: Mapping[str, Effect] = {
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
-        'normalization_options', 'normalization_view', 'to_normalized', 'from_normalized',
+        'normalization_options', 'normalization_view', 'to_normalized', 'normalize_incremental', 'from_normalized',
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
         'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
         'run_options', 'display_pane', 'slash_commands', 'slash_result',
@@ -920,11 +920,154 @@ class NormalizeWriteRequest:
 
 
 @dataclass(frozen=True, kw_only=True)
+class WrittenRowLink:
+    """Maps one native row written by from_normalized() back to its source stored entry/turn."""
+    native_row: str
+    turn_index: int | None = None         # 0-based index in request.transcript.turns (None for session metadata)
+    entry_index: int | None = None        # 0-based index in turn.entries (None for turn-level metadata)
+    kept_index: int | None = None         # 0-based index in Compaction.kept when inside a compaction
+    turn_id: str | None = None
+    entry_id: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedWriteBoundary:
+    """Where a written native session's prefix ends, so the store skips normalizing it back and can rewind into it."""
+    through: str | None = None            # last native row ID written (None when empty)
+    rows: tuple[WrittenRowLink, ...] = () # written native rows in storage order, mapped to source entries
+    state: Mapping[str, Any] | None = None  # optional plain JSON-safe initial state for normalize_incremental
+
+
+@dataclass(frozen=True, kw_only=True)
 class NormalizeWriteResult:
     """Resumable native session built in memory by from_normalized()."""
     native_id: str
     files: tuple[NormalizedFile, ...]
     lost: tuple[str, ...] = ()
+    written: NormalizedWriteBoundary | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedRewind:
+    """One harness-recorded rewind applied BEFORE new rows/updates in the same incremental batch.
+
+    Driven strictly by the harness's own record (never by comparing histories):
+    - Cut-point mode (Codex history_base, Antigravity parent_references): set `cut_after_row`
+      (or `cut_before_first=True` for an empty reset) and `source_native_id` when cutting in an
+      earlier native session/rollout/trajectory; core marks entries after that row's recorded
+      position abandoned.
+    - Explicit-row mode (Claude's link walk): set `off_rows` and/or `on_rows` (native row IDs
+      that left or returned to the current history); core sets or clears `abandoned` on every
+      entry (including matching compaction `kept` entries) made from those rows.
+    """
+    cut_after_row: str | None = None
+    cut_before_first: bool = False
+    source_native_id: str | None = None   # defaults to current session.native_id
+    cut_by_row: str | None = None         # triggering row ID / replacement rollout ID (for dedup & audit)
+    off_rows: tuple[str, ...] = ()        # native row IDs taken off the current history
+    on_rows: tuple[str, ...] = ()         # native row IDs returned to the current history
+    at: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedRowRecord:
+    """One processed native row (0, 1 or several entries) in native storage order.
+
+    Zero-entry rows (metadata, turn_duration, unchanged CONFIG, etc.) are still emitted with
+    `entries=()` so core records their position in case a later rewind names that row.
+    """
+    native_row: str                       # opaque stable row ID scoped to native_id
+    native_id: str | None = None          # defaults to request.session.native_id
+    turn_id: str | None = None            # turn this row's entries belong to (may name a written row ID)
+    entries: tuple[Any, ...] = ()         # tuple[NormalizedEntry, ...], ordered by part_index (0, 1, ...)
+    pending: tuple[int, ...] = ()         # part_indexes in `entries` that may still be updated by later rows
+    digest: str | None = None             # optional verification digest (e.g. Codex)
+    end_offset: int | None = None         # optional segment-local byte offset (e.g. Codex)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedEntryUpdate:
+    """Update or late insertion of an entry for an earlier native row, preserving its original position.
+
+    `part_index=None` counts as 0. An update never changes an entry's `abandoned` mark.
+    When `caused_by_row` names the native row that contributed this revision (e.g. a later tool
+    result clearing `unanswered`), a rewind cutting `caused_by_row` automatically reverts it.
+    """
+    native_row: str
+    entry: Any                            # NormalizedEntry
+    part_index: int | None = 0
+    native_id: str | None = None          # defaults to request.session.native_id
+    turn_id: str | None = None            # needed if inserting into a previously zero-entry row
+    caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
+    pending: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedTurnMeta:
+    """Turn-level metadata declared when a turn starts or patched as facts settle (ended_at, end_state, usage, etc.).
+
+    `started_at` and `ended_at` fold independently so later updates never overwrite either.
+    `clear` names optional turn metadata fields to unset back to None (e.g. after an API error
+    whose reply continues, or a mid-turn rewind). `caused_by_row` ties a patch to its contributing
+    native row so a rewind cutting that row automatically reverts the patch.
+    """
+    id: str                               # turn ID scoped to native_id (or a written native row ID)
+    native_id: str | None = None          # defaults to request.session.native_id
+    kind: str | None = None               # 'prompt' | 'command' | 'preamble'
+    source: str | None = None             # 'person' | 'mv2' | 'harness' | 'schedule' | 'task_notice' | 'agent'
+    source_harness: str | None = None
+    source_format: str | None = None
+    started_at: str | None = None
+    ended_at: str | None = None
+    in_context: bool | None = None
+    end_state: str | None = None          # 'finished' | 'interrupted' | 'error'
+    end_reason: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    usage: Any = None                     # TokenUsage | None
+    native: Any = None                    # OpaquePayload | None
+    clear: tuple[str, ...] = ()           # optional field names to unset back to None
+    caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeIncrementalRequest:
+    """Stateful incremental sync request built by core for IncrementalNormalizerProvider.normalize_incremental()."""
+    session: SessionHandle
+    view: TranscriptView | None = None    # optional; adapters reading another native store (e.g. .db) ignore it
+    generation: str | None = None
+    environment: Mapping[str, str | None] = field(default_factory=dict)
+    delivered_ids: frozenset[str] = field(default_factory=frozenset)
+    launch_times: tuple[str, ...] = ()
+    state: Mapping[str, Any] | None = None          # prior plain JSON-safe adapter resume state
+    written_through: str | None = None              # last native row ID produced by from_normalized, if any
+    known_rows: frozenset[str] = field(default_factory=frozenset)  # stored row IDs for matching copied conversations
+    account: str | None = None
+    mcp_servers: tuple[str, ...] = ()
+    max_rows: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeIncrementalResult:
+    """One incremental sync batch returned by normalize_incremental().
+
+    Core applies `rewinds` first, then `rows` (in order), then `updates`, then `turns`,
+    and commits `state` atomically with the log and position record.
+    """
+    rewinds: tuple[NormalizedRewind, ...] = ()
+    rows: tuple[NormalizedRowRecord, ...] = ()
+    updates: tuple[NormalizedEntryUpdate, ...] = ()
+    turns: tuple[NormalizedTurnMeta, ...] = ()
+    matched_rows: tuple[str, ...] = ()    # copied row IDs matched against request.known_rows without re-normalizing
+    schema_version: int = 1
+    catalog_version: int = 1
+    cwd: str | None = None
+    title: str | None = None
+    system: str | None = None
+    lost: tuple[str, ...] = ()
+    state: Mapping[str, Any] | None = None  # plain JSON-safe adapter resume state
+    has_more: bool = False
+    unresolved: bool = False              # True when unrecorded cleanup left no unique watermark match (no rewind!)
 
 
 class NormalizerProvider(Protocol):
@@ -933,6 +1076,12 @@ class NormalizerProvider(Protocol):
     def to_normalized(self, request: NormalizeReadRequest, *,
                       reader: TranscriptReader | None = None) -> NormalizeReadResult: ...
     def from_normalized(self, request: NormalizeWriteRequest) -> NormalizeWriteResult: ...
+
+
+class IncrementalNormalizerProvider(Protocol):
+    """Optional: row-by-row incremental normalization and rewind reporting for the stored transcript (observe)."""
+    def normalize_incremental(self, request: NormalizeIncrementalRequest, *,
+                              reader: TranscriptReader | None = None) -> NormalizeIncrementalResult: ...
 
 
 class NormalizationViewProvider(Protocol):

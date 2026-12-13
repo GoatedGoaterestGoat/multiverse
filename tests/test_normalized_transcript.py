@@ -872,11 +872,35 @@ class NormalizedTranscriptSchemaTests(unittest.TestCase):
         """NormalizerProvider hooks must be observe in EFFECTS and NormalizedFile must reject paths escaping the harness home."""
         from multiverse.harnesses import types
 
-        for hook in ('normalization_options', 'normalization_view', 'to_normalized', 'from_normalized'):
+        for hook in ('normalization_options', 'normalization_view', 'to_normalized', 'normalize_incremental', 'from_normalized'):
             self.assertEqual(types.EFFECTS[hook], 'observe')
 
         good = types.NormalizedFile(path='projects/-repo/abc.jsonl', content=b'{}\n')
         self.assertEqual(good.path, 'projects/-repo/abc.jsonl')
+        boundary = types.NormalizedWriteBoundary(
+            through='row-2',
+            rows=(types.WrittenRowLink(native_row='row-1', turn_index=0, entry_index=0, turn_id='t1'),),
+            state={'offset': 12},
+        )
+        write_res = types.NormalizeWriteResult(native_id='sess-1', files=(good,), written=boundary)
+        self.assertEqual(write_res.written.through, 'row-2')
+        inc = types.NormalizeIncrementalResult(
+            rewinds=(types.NormalizedRewind(cut_after_row='row-1', off_rows=('row-2',)),),
+            rows=(types.NormalizedRowRecord(native_row='row-3', turn_id='t1', entries=()),),
+            updates=(types.NormalizedEntryUpdate(
+                native_row='row-1', part_index=None, caused_by_row='row-3',
+                entry=nt.Entry(body=nt.Text(parts=())),
+            ),),
+            turns=(types.NormalizedTurnMeta(
+                id='t1', started_at='2026-12-13T00:00:00Z', ended_at='2026-12-13T00:00:05Z',
+                end_state='finished', clear=('end_reason',), caused_by_row='row-3',
+            ),),
+            matched_rows=('row-0',),
+            state={'cursor': 'row-3'},
+        )
+        self.assertEqual(inc.rewinds[0].off_rows, ('row-2',))
+        self.assertEqual(inc.rows[0].native_row, 'row-3')
+        self.assertEqual(inc.turns[0].clear, ('end_reason',))
         for bad_path in ('', '/abs/path', '../escape', 'a/../b', 'a/./b', 'a\\b', 'a\x00b'):
             with self.subTest(bad_path=bad_path):
                 with self.assertRaises(ValueError):
