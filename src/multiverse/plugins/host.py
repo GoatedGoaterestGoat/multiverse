@@ -783,13 +783,18 @@ def status(root):
 
 
 def start(root):
-    """Start the supervisor in a tmux session mv2 owns, unless one runs already."""
+    """Start the supervisor in a tmux session mv2 owns, unless one runs already. ValueError, with nothing started,
+    when its tmux socket is one a launch refuses too: a relative path, or one too long."""
+    from ..runtime import paths
     from ..terminal.tmux import Tmux
     root = Path(root).resolve()
     if running(root):
         return {**status(root), "started": False}
+    chosen = os.environ.get("MV2_TMUX_SOCKET")
+    paths.socket_path(chosen or paths.run_directory() / "tmux.sock",
+                      variable="MV2_TMUX_SOCKET" if chosen else "MV2_RUN_DIR")
     meta = json.loads((root / "universe.json").read_text())
-    backend = Tmux(os.environ.get("MV2_TMUX_SOCKET"))
+    backend = Tmux(chosen)
     try:
         terminal = backend.create(f"mv2-plugins-{meta['id'][:8]}", root,
                                   loader.module_command("multiverse.plugins.host", root))
