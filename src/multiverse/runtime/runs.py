@@ -5,7 +5,8 @@ and its files, including when a plugin's worker dies. No agent lock spans a mode
 """
 import base64
 import copy
-from dataclasses import dataclass, fields, replace
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, fields, is_dataclass, replace
 import json
 import math
 import os
@@ -23,6 +24,7 @@ from uuid import uuid4
 from ..harnesses.base import PARENT_AGY, PARENT_CLAUDE
 from ..harnesses.types import (CommandSpec, ModelCheck, RunDirectory, RunFailure, RunFile, RunImage, RunLink,
                               RunMessage, RunOptions, RunOutcome, RunPlan, RunReply, RunRequest, RunRow, RunText)
+from ..normalized_transcript import SCHEMA_VERSION as NORMALIZED_SCHEMA_VERSION, Turn as NormalizedTurn
 from ..plugins import access, agent_files
 from ..store import is_file_replaced
 from . import effects, run_files, run_supervisor
@@ -63,13 +65,43 @@ def options(adapter, *, environment, root=None, plugin=None, agent_directory=Non
         return RunOptions(supported=False, reason='This harness has no one-shot run provider')
     try:
         value = effects.call(adapter, 'run_options', environment=_environment(environment))
-        if not isinstance(value, RunOptions) or type(value.supported) is not bool:
+        if (not isinstance(value, RunOptions) or type(value.supported) is not bool
+                or not isinstance(value.normalized_schemas, tuple)
+                or any(type(v) is not int or v < 1 for v in value.normalized_schemas)
+                or type(value.normalized_media) is not bool):
             raise TypeError
         return value
     except (RunFailure, access.Denied):
         raise
     except Exception:
         raise RunFailure('unavailable', 'The harness could not describe its one-shot run support') from None
+
+
+def _normalized_size(value, limit: int) -> int:
+    """Bounded byte-size estimate of a normalized Turn (including nested entries and media bytes)."""
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, (bool, int, float)):
+            continue
+        if isinstance(item, str):
+            total += len(item.encode())
+        elif isinstance(item, (bytes, bytearray)):
+            total += len(item)
+        elif isinstance(item, (tuple, list)):
+            stack.extend(item)
+        elif isinstance(item, MappingABC):
+            for k, v in item.items():
+                if isinstance(k, str):
+                    total += len(k.encode())
+                stack.append(v)
+        elif is_dataclass(item) and not isinstance(item, type):
+            for f in fields(item):
+                stack.append(getattr(item, f.name))
+        if total > limit:
+            return total
+    return total
 
 
 def _request(request, supported):
@@ -108,6 +140,10 @@ def _request(request, supported):
                     size += len(block.data) * 4 // 3 + 128
                 else:
                     raise RunFailure('invalid_request', 'Invalid run content block')
+        elif isinstance(message, NormalizedTurn):
+            if NORMALIZED_SCHEMA_VERSION not in (supported.normalized_schemas or ()):
+                raise RunFailure('invalid_request', 'This harness does not accept normalized turns in run_once')
+            size += _normalized_size(message, INPUT_BYTES - size + 1)
         else:
             raise RunFailure('invalid_request', 'Invalid run message')
         if size > INPUT_BYTES:

@@ -833,6 +833,7 @@ class NormalizedTurnSlice:
     kind: Literal['prompt', 'command', 'preamble']
     row_indexes: tuple[int, ...] = ()
     refs: tuple[str | None, ...] = ()
+    cursors: tuple[str, ...] = ()       # core public row cursors, in row_indexes order
     in_context: bool = True
     start: str = ''
     end: str = ''
@@ -854,15 +855,20 @@ class NormalizeReadRequest:
     delivered_ids: frozenset[str] = field(default_factory=frozenset)
     # Aware ISO launch timestamps recorded for this session (e.g. Claude wake-up clearing on restart).
     launch_times: tuple[str, ...] = ()
-    # Optional adapter-owned opaque resume state for incremental reads.
-    state: Any = None
+    # Optional adapter-owned opaque resume state (plain JSON-safe mapping so storage can persist it across processes).
+    state: Mapping[str, Any] | None = None
     account: str | None = None
     mcp_servers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
 class NormalizeReadResult:
-    """Adapter output for one bounded to_normalized() read; core wraps it into the envelope and page."""
+    """Adapter output for one bounded to_normalized() read; core wraps it into the envelope and page.
+
+    On an incremental read (`request.state is not None`), `turns` may also include earlier turns
+    modified by newly stored rows (such as a late tool result); callers replace those turns by ID.
+    `state`, when returned, must be plain JSON-safe data so it can be persisted across processes.
+    """
     turns: tuple['NormalizedTurn', ...] = ()
     schema_version: int = 1
     catalog_version: int = 1
@@ -871,7 +877,7 @@ class NormalizeReadResult:
     system: str | None = None
     lost: tuple[str, ...] = ()
     truncated_turns: bool = False  # True when stopped early on max_bytes before exhausting request.turns
-    state: Any = None
+    state: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -896,6 +902,7 @@ class NormalizeWriteRequest:
     transcript: 'NormalizedTranscript'
     model: str | None = None
     cwd: str | None = None
+    home: str | None = None             # explicit destination harness home when core overrides session_home(environment)
     settings: Mapping[str, Any] | None = None
     environment: Mapping[str, str | None] = field(default_factory=dict)
     provenance: TargetProvenance | None = None
