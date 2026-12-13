@@ -2433,7 +2433,16 @@ class ClaudeAdapter(ConfiguredAdapter):
 
     def check_model(self, model, *, effort=None, environment):
         """Whether a launch with `environment` can use `model` at `effort` (models.py)."""
-        return model_table.check(model, effort, environment)
+        checked = model_table.check(model, effort, environment)
+        if checked.ok and not checked.verified and 'models' in (getattr(self, 'settings', None) or {}):
+            # Claude reads names in any case. A known one must not pass as an ID mv2 hasn't heard of.
+            name = checked.model.lower().removesuffix(model_table.SUFFIX).strip()
+            if name in model_table.COMPUTED:
+                return replace(checked, ok=False, reason=f'Claude picks the model for {name!r} itself, so a model subset cannot use it')
+            if name in model_table.names(environment):
+                return replace(checked, ok=False, reason=f"{model!r} is a known Claude model in another spelling or under another "
+                               "provider's ID. Use its ID for this provider, in lower case, or its alias")
+        return checked
 
     def display_pane(self, text):
         """The live pane without Claude's input box rules, status rows and empty prompt (pane.py)."""

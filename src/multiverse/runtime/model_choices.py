@@ -14,6 +14,12 @@ def restricted(adapter):
     return 'models' in (getattr(adapter, 'settings', None) or {})
 
 
+def valid_effort(level):
+    """Check a literal effort level after resolving any request to use the native default."""
+    return (isinstance(level, str) and bool(level) and level != 'default'
+            and not any(char.isspace() or ord(char) < 32 for char in level))
+
+
 def _problem(root, adapter, reason):
     path = Path(root) / 'harnesses' / adapter.name / 'harness.json'
     return ModelChoicesError(f'{path}: settings.models: {reason}. Fix or remove this setting')
@@ -54,25 +60,35 @@ def _policy(root, adapter, environment, full=None):
         if not isinstance(options, dict) or set(options) - {'efforts'}:
             raise _problem(root, adapter, f'{name!r} must be an object with only the optional efforts list')
         selected = _check(adapter, name, None, environment)
-        if selected.ok is not True or selected.verified is not True or selected.model not in available:
-            raise _problem(root, adapter, f'model {name!r} is not in the available catalog')
+        if not selected.ok:
+            raise _problem(root, adapter, selected.reason or f'model {name!r} is not available')
+        item = available.get(selected.model)
+        if not selected.verified and item is None and selected.model == name.strip() and selected.effort is None:
+            item = ModelInfo(id=selected.model, name=selected.model, inputs=())
+        elif not selected.verified or item is None:
+            raise _problem(root, adapter, selected.reason or f'model {name!r} is not in the available catalog')
         if selected.model in allowed:
             raise _problem(root, adapter, f'{name!r} names a model already listed as {selected.model!r}')
-        item = available[selected.model]
         levels = options.get('efforts', item.efforts)
         if 'efforts' in options:
-            if (not isinstance(levels, list) or not levels or any(not isinstance(level, str) for level in levels)
+            if (not isinstance(levels, list) or not levels or not all(map(valid_effort, levels))
                     or len(set(levels)) != len(levels)):
-                raise _problem(root, adapter, f'{name!r}.efforts must be a nonempty list of distinct level names')
+                raise _problem(root, adapter, f'{name!r}.efforts must be a nonempty list of distinct level names '
+                               'without whitespace or control characters. The name "default" is reserved')
+        if selected.verified:
             obsolete = [level for level in levels if level not in item.efforts]
             if obsolete:
                 raise _problem(root, adapter, f'{name!r} no longer offers effort {", ".join(map(repr, obsolete))}')
-        levels = tuple(level for level in item.efforts if level in levels)
+            levels = tuple(level for level in item.efforts if level in levels)
+        else:
+            levels = tuple(levels)
         allowed[item.id] = replace(item, efforts=levels,
                                    default_effort=item.default_effort if item.default_effort in levels else None)
         effort_unset[item.id] = 'efforts' not in options
-    return replace(full, models=tuple(allowed[item.id] for item in full.models if item.id in allowed),
-                   free_form=False), effort_unset
+    unverified = tuple(name for name in allowed if name not in available)
+    order = [name for name in available if name in allowed] + list(unverified)
+    return replace(full, models=tuple(allowed[name] for name in order),
+                   free_form=False), effort_unset, unverified
 
 
 def catalog(root, adapter, *, environment):
@@ -86,14 +102,15 @@ def catalog(root, adapter, *, environment):
 
 
 def validate_settings(root, adapter, *, environment):
-    """Check a configured subset and model default without requiring an omitted effort to be chosen."""
+    """Check the subset and configured default, and return the unverified model IDs."""
     if not restricted(adapter):
-        return
-    found, _ = _policy(root, adapter, environment)
+        return ()
+    found, _, unverified = _policy(root, adapter, environment)
     if adapter.default_model:
         default = _check(adapter, adapter.default_model, None, environment)
-        if not default.ok or not default.verified or default.model not in {item.id for item in found.models}:
+        if not default.ok or default.model not in {item.id for item in found.models}:
             raise _problem(root, adapter, f'configured settings.model {adapter.default_model!r} is outside this subset')
+    return unverified
 
 
 def check(root, adapter, model, *, effort=None, environment):
@@ -113,21 +130,25 @@ def check(root, adapter, model, *, effort=None, environment):
     found = _check(adapter, model, effort, environment)
     if not narrowed or not found.ok:
         return found
-    chosen, effort_unset = policy
+    chosen, effort_unset, _ = policy
     item = next((item for item in chosen.models if item.id == found.model), None)
     path = Path(root) / 'harnesses' / adapter.name / 'harness.json'
-    if not found.verified or item is None:
+    if item is None or (not found.verified and (found.model != model.strip() or found.effort != effort)):
         return replace(found, ok=False, reason=f'Model {model!r} is not allowed by {path}; choose a model from '
                        + names)
     if effort is None and not effort_unset[item.id]:
         return replace(found, ok=False, effort=None,
                        reason=f'Choose an effort for {item.id} from {", ".join(item.efforts)}; '
                        f'the native default cannot be verified against {path}')
-    if effort is not None and effort not in item.efforts:
+    if effort is not None and (found.verified or not effort_unset[item.id]) and effort not in item.efforts:
         return replace(found, ok=False, reason=f'Effort {effort!r} for {item.id} is not allowed by {path}; '
                        f'choose an effort from {", ".join(item.efforts)}')
     # A default_effort from the table is not an observation of an omitted native effort.
-    return replace(found, effort=effort)
+    if found.verified:
+        return replace(found, effort=effort)
+    level = f' with effort {effort!r}' if effort is not None else ''
+    return replace(found, reason=f"mv2 could not verify model {item.id!r}{level} against its catalog. "
+                                 'The harness decides whether it can use this choice.')
 
 
 
@@ -174,6 +195,8 @@ def saved_choice(root, adapter, properties, *, model=None, effort=None):
         raise ValueError(reason)
     if narrowed and selected is not None:
         selected = checked.model
+    if narrowed and not checked.verified:
+        notices.append(checked.reason)
     return selected, chosen_effort, notices
 
 
@@ -186,17 +209,19 @@ def for_launch(root, harness):
     full = _catalog(adapter, environment)
     narrowed = restricted(adapter)
     if narrowed:
-        found, effort_unset = _policy(root, adapter, environment, full)
+        found, effort_unset, unverified = _policy(root, adapter, environment, full)
     elif full is None:
         return None
     else:
         found, effort_unset = full, {item.id: True for item in full.models}
+        unverified = ()
     configured = _check(adapter, adapter.default_model, None, environment) if adapter.default_model else None
-    default_model = (configured.model if configured and configured.ok and configured.verified
+    default_model = (configured.model if configured and configured.ok
                      and any(item.id == configured.model for item in found.models) else None)
     # A configured model can supply the model while the person still has to choose an effort.
     unset = not narrowed or default_model is not None
-    return {'models': [{**asdict(item), 'effort_unset': effort_unset[item.id]} for item in found.models],
+    return {'models': [{**asdict(item), 'effort_unset': effort_unset[item.id], 'verified': item.id not in unverified}
+                       for item in found.models],
             'free_form': found.free_form, 'narrowed': narrowed, 'unset': unset,
             'default_model': default_model, 'problems': []}
 
@@ -261,8 +286,9 @@ def default_fields(root, properties, cache):
 
 def require_command(root, adapter, model, effort, environment, command):
     """Final preparation and automatic fallback must keep the admitted canonical choice."""
+    notice = None
     if not restricted(adapter):
-        return
+        return []
     for candidate in (command, command.fallback):
         if candidate is None:
             continue
@@ -272,3 +298,6 @@ def require_command(root, adapter, model, effort, environment, command):
             raise ValueError(result.reason or 'The prepared command is outside the model subset')
         if result.model != model:
             raise ValueError('The prepared command changes the resolved model; choose its allowed canonical ID')
+        if not result.verified:
+            notice = result.reason
+    return [notice] if notice else []

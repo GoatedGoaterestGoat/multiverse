@@ -1333,9 +1333,10 @@ class Model:
     name: str                        # display name
     family: str | None = None        # "opus", "sonnet", "haiku", "fable"
     aliases: tuple = ()              # names that resolve to it for this provider ("sonnet")
-    efforts: tuple = ()              # the efforts it takes, low to high; () when it takes none
+    efforts: tuple = ()              # the efforts it takes, low to high; () when it takes none, or when mv2 doesn't
+                                     # know them (an unverified model the person's list names: ModelCheck.verified)
     default_effort: str | None = None
-    inputs: tuple = ("text",)        # "text", plus "image" where it takes images
+    inputs: tuple = ("text",)        # "text", plus "image" where it takes images; () when mv2 doesn't know
     context_window: int | None = None
     long_context_window: int | None = None   # with the "[1m]" suffix, where the model supports it
     max_output_tokens: int | None = None
@@ -1361,8 +1362,8 @@ class ModelCheck:
     model: str | None = None         # the resolved ID, when it resolves
     effort: str | None = None        # the effort a run would use: the given one when the model takes it, the
                                      # model's default_effort when none was given, None when it takes none
-    verified: bool = False           # True when the model is in the catalog; False when ok only because the
-                                     # harness also takes models it doesn't list (reason says so)
+    verified: bool = False           # True when the model is in mv2's table; False when ok only because the harness
+                                     # also takes others, or the person's list names this one (reason says so)
     reason: str | None = None        # why not ok, or why ok is unverified
 
 

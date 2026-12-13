@@ -508,8 +508,34 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     write(settings, {**base, "settings": {"model": spelling, "model_names": names}})
                     await draft()
                     self.assertEqual(menu()[0], f"default ({expected})", (spelling, names))
-            with self.subTest("a stale entry: no list, and the line names the settings file"):
-                write(settings, {**base, "settings": {"models": {"no-such-model": {}}}})
+            with self.subTest("a configured ID outside the table is selectable and marked unverified"):
+                write(settings, {**base, "settings": {"model": "claude-private", "models": {
+                    "claude-private": {"efforts": ["low", "medium"]}, "haiku": {}},
+                    "model_names": {"claude-private": "Team model"}}})
+                await draft()
+                self.assertEqual(menu(), ["default (Team model · unverified)", "Haiku 5.5 (claude-haiku-5-5)",
+                                          "Team model · unverified (claude-private)"])
+                await d.press("up", "tab")
+                await d.settle()
+                self.assertEqual(menu(), ["low", "medium"])
+                await d.press("down", "enter")
+                await d.settle()
+                self.assertEqual({k: created[-1][k] for k in ("model", "effort")},
+                                 {"model": "claude-private", "effort": "low"})
+            with self.subTest("a long unlisted ID wraps, and the list still shows its mark and every option"):
+                long = "claude-sonnet-6-20270115-preview"
+                write(settings, {**base, "settings": {"models": {"haiku": {}, long: {}, "claude-private": {}},
+                                                      "model_names": {long: "Sonnet 6 preview"}}})
+                await d.pilot.resize_terminal(40, 30)
+                await draft()
+                drawn = "\n".join("".join(part.text for part in strip)
+                                  for strip in d.app.screen._compositor.render_strips())
+                for shown in ("Sonnet 6 preview · unverified", f"({long})", "claude-private · unverified"):
+                    self.assertIn(shown, drawn)
+                self.assertLessEqual(d.app.query_one("#draft-menu", OptionList).region.right, d.app.size.width)
+                await d.pilot.resize_terminal(130, 30)
+            with self.subTest("a stale effort: no list, and the line names the settings file"):
+                write(settings, {**base, "settings": {"models": {"haiku": {"efforts": ["missing-effort"]}}}})
                 await draft()
                 self.assertEqual(menu(), [])
                 line = str(d.app.query_one("#selection").render())

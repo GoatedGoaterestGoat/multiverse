@@ -196,11 +196,13 @@ class AgentDraft(Draft):
             return f"choose a{'n' if field == 'effort' else ''} {field}"
         if field == "model" and not value and (configured := self.configured()):
             label = self.listed().get("default_label") or configured.get("name") or configured["id"]
-            return f"default ({clean(label)})"
+            suffix = " · unverified" if configured.get("verified") is False else ""
+            return f"default ({clean(label)}{suffix})"
         if field == "model" and value:
             model = next((m for m in self.listed()["models"] if m["id"] == value), None)
             name = clean(model.get("name") or value) if model else clean(value)
-            return name if name == clean(value) else f"{name} ({clean(value)})"
+            mark = " · unverified" if model and model.get("verified") is False else ""  # before a long ID wraps
+            return name + mark + ("" if name == clean(value) else f" ({clean(value)})")
         return clean(value) or "default"
 
     def choose(self, field, value):

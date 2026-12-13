@@ -183,8 +183,9 @@ class FleetView:
         if not table.content_region.y + table.header_height <= row_y < table.content_region.bottom:
             menu.display = False
             return
-        width = min(48, max(16, max(len(label) for label in labels) + 4))
-        height = min(10, len(labels) + 2)
+        width = min(48, self.size.width, max(16, max(cell_len(label) for label in labels) + 4))
+        rows = sum(len(Text(label).wrap(self.console, max(1, width - 4))) for label in labels)
+        height = min(10, rows + 2)
         x = max(0, min(x, self.size.width - width))
         y = row_y + 1
         if y + height > self.size.height - 2:
