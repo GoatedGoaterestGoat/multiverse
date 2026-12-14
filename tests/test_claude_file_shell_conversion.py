@@ -530,6 +530,14 @@ class WritingTest(unittest.TestCase):
         """The model names lines by them in its next edit."""
         step, _ = self.one(nt.ReadFileArgs(path='/a', start_line=9, end_line=10), nt.ReadFileDetail(start_line=9), content=text('x\ny'))
         self.assertEqual((step.input, step.result.content), ({'file_path': '/a', 'offset': 9, 'limit': 2}, '9\tx\n10\ty'))
+        for last, total, content, shown, lines in (  # the others don't count an empty line after the last line's own ending
+                (2, 2, 'x\ny\n', '1\tx\n2\ty', 2), (2, 5, 'x\ny\n', '1\tx\n2\ty', 2), (None, 2, 'x\ny\n', '1\tx\n2\ty', 2),
+                (2, 2, 'x\n\n', '1\tx\n2\t', 2), (3, 3, 'x\ny\n', '1\tx\n2\ty\n3\t', 3), (None, None, 'x\n', '1\tx\n2\t', 2)):
+            with self.subTest(content, last=last, total=total):
+                step, _ = self.one(nt.ReadFileArgs(path='/a'), nt.ReadFileDetail(start_line=1, end_line=last, total_lines=total),
+                                   harness='agy', content=text(content))
+                file = step.result.structured['file']
+                self.assertEqual((step.result.content, file['numLines'], file['totalLines']), (shown, lines, total or lines))
         step, _ = self.one(nt.ReadFileArgs(path='/a', byte_offset=10), nt.ReadFileDetail(byte_end=14), content=text('abcd'))
         self.assertEqual((step.name, step.input['command'], step.result.content), ('Bash', 'tail -c +11 /a | head -c 4', 'abcd'))
         pdf = nt.FilePart(mime_type='application/pdf', data=b'%PDF-1')

@@ -485,7 +485,10 @@ def _read_record_of(args, detail, parts, ctx):
         return Raw(content)
     if detail.truncated and ctx.harness != 'claude':
         ctx.lost('read_file', 'truncated')
-    return ReadResult('text', content, detail.start_line or args.start_line or 1, detail.total_lines, detail.truncated is True)
+    start, last = detail.start_line or args.start_line or 1, detail.total_lines if detail.end_line is None else detail.end_line
+    if last is not None and content.endswith('\n') and start + content.count('\n') > last:
+        content = content[:-1]  # the ending of the last line. Claude counts an empty line after it, and others don't
+    return ReadResult('text', content, start, detail.total_lines, detail.truncated is True)
 
 
 def _join_rows(given, record, rows):

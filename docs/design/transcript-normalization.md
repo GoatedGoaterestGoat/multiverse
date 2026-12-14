@@ -364,7 +364,6 @@ Into Claude:
 
 - An agent's message read from Antigravity loses its sender's name.
 - A command that expanded into a prompt loses the expansion when the source does not say whether the model saw it.
-- A file read that ends in a newline shows one blank line too many.
 - An encrypted Codex MCP result is written as an empty result, not as the sentence that says it was lost.
 - A restart does not clear pending wake-ups or another harness's schedules.
 - A prompt with an image marker and a file that is not an image is not split at the marker.
