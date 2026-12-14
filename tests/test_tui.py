@@ -2,6 +2,7 @@
 import asyncio
 import copy
 from contextlib import ExitStack, contextmanager
+from itertools import product
 from pathlib import Path
 import sys
 from threading import Event
@@ -140,6 +141,44 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.app._table_signature = None
                 self.app.populate_table()
                 await self.until(pilot, lambda: table.scroll_y == 1, "the new selection in view")
+
+    async def test_n_r_and_m_show_the_notices_a_launch_returned(self):
+        """A start that differs from what was saved says so; dropping the notice would look like a normal start."""
+        dropped = "Dropped recorded effort 'max'. Haiku takes none. The launch will use its default effort."
+        kept = "Kept its recorded CODEX_HOME unset."
+        agent = next(row for row in self.backend.agents if row["live"] == "stopped")
+        shown = lambda: "\n".join("".join(part.text for part in strip) for strip in
+                                  self.app.screen._compositor.render_strips())
+        toasts = lambda: list(self.app.screen.query("Toast"))
+        said = {"spawn": "Spawn agent complete.", "resume": "Resume agent complete.",
+                "send": "Message saved; queued: delivery and an answer may follow"}
+        for operation, notices in product(said, ([dropped, kept], [])):
+            real, line = getattr(DemoBackend, operation), " · ".join([said[operation], *notices])
+            fits = len(line) + 2  # the line has a cell of padding on each side
+            answer = lambda *args, **options: {**(real(self.backend, *args, **options) or {}), "notices": notices}
+            for width in ((fits, fits - 1) if notices else (60,)):
+                with self.subTest(operation=operation, notices=len(notices), width=width), \
+                        patch.object(self.backend, operation, answer):
+                    agent["live"] = "stopped" if operation == "resume" else "alive"
+                    self.app = MultiverseApp(self.backend.root, self.backend, refresh_interval=0)
+                    async with self.app.run_test(size=(width, 30), notifications=True) as pilot:
+                        await self.settle(pilot)
+                        self.app.selected_key = agent_key(agent)
+                        self.app.populate_table()
+                        await pilot.press({"spawn": "n", "resume": "r", "send": "m"}[operation])
+                        if operation == "spawn":
+                            await pilot.press("enter")
+                        elif operation == "send":
+                            self.app.screen.query_one("#field-text", TextArea).load_text("hello")
+                            await pilot.press("ctrl+enter")
+                        await self.until(pilot, lambda: said[operation] in self.status(), "the result")
+                        self.assertEqual(self.status(), line)
+                        if width < fits:  # the one-row line cuts them, so they are also shown whole
+                            await self.until(pilot, lambda: toasts() and "unset." in shown(), "the notices, whole")
+                        else:
+                            await self.settle(pilot)
+                            self.assertEqual(toasts(), [])
+                            self.assertEqual(kept in shown(), bool(notices))
 
     async def test_the_header_counts_only_kinds_with_agents_and_no_rate_limits(self):
         """A '0 live', a dangling ' · ' or a returning Claude rate-limit window in the header is easy to miss."""

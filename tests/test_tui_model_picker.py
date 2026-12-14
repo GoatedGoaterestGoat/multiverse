@@ -313,6 +313,8 @@ class ModelPickerTests(PickerCase):
                             await self.until(pilot, lambda: "word000" in drawn(), "the reason's start in a dialog")
                             await pilot.press("end")
                             await self.until(pilot, lambda: "word159" in drawn(), "the reason's end, scrolled to")
+                            self.assertEqual(str(self.app.screen.query_one(".detail-title").render()),
+                                             "Spawn agent failed")
                             self.assertEqual(notify.call_count, 0)
                             await pilot.press("enter")
                             await self.until(pilot, lambda: len(self.app.screen_stack) == 1, "the dialog closed")
@@ -321,6 +323,8 @@ class ModelPickerTests(PickerCase):
                             self.assertFalse(self.app.toast_fits("y" * 40, fits))  # its title takes 3 rows
                         else:
                             await self.until(pilot, lambda: reason in shown(), "the whole reason drawn")
+                            self.assertEqual((notify.call_args.kwargs["title"], notify.call_args.kwargs["severity"]),
+                                             ("Spawn agent", "error"))
                     self.assertEqual(self.app.draft.active, field)
                     self.assertEqual(self.menu(), [])
                     if reopen in ("key", "dialog"):

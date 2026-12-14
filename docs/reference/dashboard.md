@@ -102,7 +102,7 @@ Press `e` on an agent to choose the model and effort it launches with next time,
 - **`K`** asks for confirmation, then kills the agent. Its record and conversation are kept.
 - **`r`** resumes it, after the same [question about weaker limits](#create-agents-and-subverses) as a new agent.
 
-The bottom line shows each result, such as `worker has your message for its next turn.` [Messaging](../cli/messaging.md#read-the-result) explains each one.
+The bottom line shows each result, such as `worker has your message for its next turn.` When an agent starts with something other than what was saved, such as without its saved effort, the notice `mv2` prints follows the result of `n`, `r` or `m`. A notice too long for the line is also shown whole in a message over the dashboard. [Messaging](../cli/messaging.md#read-the-result) explains each one.
 
 **A damaged record.** An agent whose record file cannot be read shows as a row marked `⚠`, with `live` and `status` `unknown`. Its summary and the inspector name the file and the reason. The other agents are not affected, and the row recovers on the next refresh once the file is repaired or restored. Message, resume, move, delete and attach refuse such a row and say why. `K` does the same, except for an agent whose `runtime.json` is missing: `K` then asks for confirmation and finds the agent's tagged terminal to stop it. A folder with no agent record at all, only leftover files, shows as a leftover folder, and the inspector says what to do: `d` checks that no terminal is running for it, then moves the folder to the trash. For an agent whose `runtime.json` is missing, the inspector points to `K`. The [agents guide](../cli/agents.md#damaged-records) covers the same records from the CLI.
 
