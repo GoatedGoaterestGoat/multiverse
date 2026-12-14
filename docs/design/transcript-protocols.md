@@ -90,7 +90,8 @@ itself leaves the history, a forward turn read goes on before the first turn
 that holds the named turn's opening row or a later one. If the opening row went
 too, it goes on after what both histories share up to there. That can be inside
 an earlier turn which the rewind cut into, and that turn isn't given again, so
-read the last turn you kept once more. Without proof there is no resume cursor.
+read the last prompt turn before the resume place, and any turn after it, once
+more. Without proof there is no resume cursor.
 The resume cursor names a turn, as a page's own cursors do,
 so a second rewind before you use it is handled the same way.
 
