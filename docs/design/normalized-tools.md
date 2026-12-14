@@ -134,7 +134,7 @@ Covers Claude `AskUserQuestion`, Codex `request_user_input` and Antigravity `ask
 
 - **Arguments:** `questions` (required; each `question`, `options` of `label`, `description`, `preview`, and `id`, `header`, `multi_select`, `kind`, `description`, `is_secret`).
 - **Result (`AskQuestionDetail`):** `outcome` (answered, timeout, follow_up), `answers` (each `question_index`, `question_id`, `selected`, `free_text`, `note`, `skipped`, `selected_preview`), `free_response`, `afk_timeout_ms`.
-- **Into Antigravity:** an option is `label — description`; headers and IDs are dropped.
+- **Into Antigravity:** an option is `label — description`; headers and IDs are dropped. After a timeout or a follow-up, the answers given so far are kept and open questions are marked as such.
 - **From Antigravity:** headers `Q1`, `Q2` and IDs `q1`, `q2` are made up, since Claude and Codex require them.
 - **Into Codex:** several selected labels are joined, and `multi_select` is `lost`.
 

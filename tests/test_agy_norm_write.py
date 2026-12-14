@@ -637,6 +637,51 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(called, 'claude_mcp_task_control')
         self.assertIsNone(fmt.parse_mcp_name(called, ()))
 
+    def test_a_question_the_user_left_open_keeps_what_was_answered(self):
+        """Antigravity's model would take the answers given so far for the whole reply and go on, or never see them."""
+        def option(label, about=None):
+            return nt.QuestionOption(label=label, description=about)
+        args = nt.AskQuestionArgs(questions=(
+            nt.QuestionItem(id='c', question='Colour?', options=(option('Red', 'warm'), option('Blue'))),
+            nt.QuestionItem(id='s', question='Size?', options=(option('S'), option('L')))))
+        red, large = ((nt.QuestionAnswer(question_id=name, selected=(label,)),) for name, label in (('c', 'Red'), ('s', 'L')))
+        typed = (*red, nt.QuestionAnswer(question_id='s', free_text='No answer yet'))
+        so_far, more = 'A1: Red — warm\nA2 has no answer yet.', 'The user asked for more questions before you proceed.'
+        timed_out = nt.Interruption(kind='timed_out', started=True, timeout_ms=1000)
+
+        def detail(outcome, answers=(), **more):
+            return nt.AskQuestionDetail(outcome=outcome, answers=answers, **more)
+        for given, content, stopped, result, outcome, answered, reply in (
+                (detail('timeout', red), '', None, f'{so_far}\n\n{fmt.ASK_TIMEOUT}', 'timeout', {0: 'Red — warm'}, None),
+                (detail('timeout', red), '', timed_out, f'{so_far}\n\n{fmt.ASK_TIMEOUT}', 'timeout', {0: 'Red — warm'}, None),
+                (detail('timeout', large), '', None, f'A1 has no answer yet.\nA2: L\n\n{fmt.ASK_TIMEOUT}', 'timeout', {1: 'L'}, None),
+                (detail('timeout', typed), '', None, f'A1: Red — warm\nA2: No answer yet\n\n{fmt.ASK_TIMEOUT}', 'timeout',
+                 {0: 'Red — warm', 1: 'typed: No answer yet'}, None),
+                (detail('timeout', red), 'more', timed_out, f'{so_far}\n\nThe result also said:\nmore\n\n{fmt.ASK_TIMEOUT}',
+                 'timeout', {0: 'Red — warm'}, None),
+                (None, 'A1: half', timed_out, f'The result also said:\nA1: half\n\n{fmt.ASK_TIMEOUT}', 'timeout', {}, None),
+                (None, '', timed_out, fmt.ASK_TIMEOUT, 'timeout', {}, None),
+                (detail('follow_up', red), '', None, f'{so_far}\n\n{more}', 'follow_up', {0: 'Red — warm'}, None),
+                (detail('follow_up', red, free_response='why?'), 'more', None, f'{so_far}\n\nThe result also said:\nmore\n\n{more}'
+                 '\nThey also wrote: why?', 'follow_up', {0: 'Red — warm'}, 'why?'),
+                (detail('follow_up'), '', None, more, 'follow_up', {}, None),
+                (detail('answered'), '', None, 'A1: User Skipped\nA2: User Skipped', 'answered', {0: None, 1: None}, None)):
+            with self.subTest(result=result, stopped=stopped):
+                written = Written(pair(args, given, text(content) if content else (), interruption=stopped))
+                self.assertEqual(written.results(), [fmt.StepText(DONE, result, '')])
+                self.assertEqual('ask_question: afk_timeout_ms' in written.lost, stopped is not None)
+                back = norm_read.read_normalized_bytes(
+                    written.files[f'conversations/{written.id}.db'], native_id=written.id).transcript.turns[0].entries[-1].body
+                self.assertEqual((back.detail.outcome, back.detail.free_response, back.interruption), (outcome, reply, None))
+                self.assertEqual(back.content, text(content) if content else ())
+                self.assertEqual({each.question_index: f'typed: {each.free_text}' if each.free_text else next(iter(each.selected), None)
+                                  for each in back.detail.answers}, answered)
+        cancelled = Written(pair(args, detail('answered', red), interruption=nt.Interruption(kind='cancelled', by='user')))
+        self.assertEqual(cancelled.results(), [fmt.StepText(ERROR, so_far, 'user cancelled ask_question')])
+        never_asked = Written(pair(args, interruption=replace(timed_out, started=False))).results()[0]
+        self.assertEqual((never_asked.status, never_asked.result), (ERROR, ''))
+        self.assertIn('Permission prompt', never_asked.error)
+
     def test_exit_worktree_kept_on_remove_stays_foreign_and_restart_clears_schedules(self):
         """A non-removed exit_worktree must not claim git removal, and restarts clear pending schedules."""
         kept_exit = Written(pair(

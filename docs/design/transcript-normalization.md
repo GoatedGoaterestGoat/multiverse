@@ -362,10 +362,6 @@ Nothing in mv2 writes a session into another harness yet; a plugin can, through 
 
 
 
-Into Antigravity:
-
-- A question that timed out or was followed up loses the answers given so far.
-
 ## Commands for later
 
 A foreign pair can later become an `mv2` command the agent runs, with no change to the schema.

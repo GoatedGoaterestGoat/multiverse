@@ -1041,13 +1041,15 @@ def _ask(tool: _Tool) -> _MappedTool | None:
     if not questions:
         return None
     args = tools.AskQuestionArgs(questions=tuple(questions))
-    if fmt.split_result_prefix(tool.text or tool.error)[1] == fmt.ASK_TIMEOUT:
-        return _MappedTool(args, tools.AskQuestionDetail(outcome='timeout'))
-    if (answers := fmt.parse_answers(tool.text, [tuple(opt.label for opt in q.options) for q in questions])) is not None:
-        return _MappedTool(args, tools.AskQuestionDetail(outcome='answered', answers=tuple(
-            tools.QuestionAnswer(question_index=i, question_id=fmt.question_id(i), selected=item.selected,
-                                 free_text=item.free_text or None, skipped=item.skipped)
-            for i, item in enumerate(answers))))
+    asked = fmt.parse_asked(tool.text, [tuple(opt.label for opt in q.options) for q in questions])
+    if asked is None and not tool.text and fmt.split_result_prefix(tool.error)[1] == fmt.ASK_TIMEOUT:
+        asked = fmt.Asked('timeout')
+    if asked is not None:
+        return _MappedTool(args, tools.AskQuestionDetail(
+            outcome=asked.outcome, free_response=asked.reply, answers=tuple(
+                tools.QuestionAnswer(question_index=i, question_id=fmt.question_id(i), selected=item.selected,
+                                     free_text=item.free_text or None, skipped=item.skipped)
+                for i, item in enumerate(asked.answers) if item is not None)), _part_text(asked.other))
     return _MappedTool(args, tools.AskQuestionDetail(outcome=tool.raw_outcome), tool.raw_content)
 
 

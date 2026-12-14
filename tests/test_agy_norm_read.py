@@ -77,6 +77,17 @@ def body_text(body):
 
 
 class ToolTests(unittest.TestCase):
+    def test_a_failed_question_has_no_answers(self):
+        """An error can read like an answer, and would then count as what the user said. Antigravity stores its own timeout as
+        an error too, and only that text is taken from one."""
+        args = {'questions': [{'question': 'Colour?', 'options': ['Red'], 'is_multi_select': False}]}
+        for error, outcome in (('A1: Red', 'error'), ('The user asked for more questions before you proceed.', 'error'),
+                               (f'A1: Red\n\n{fmt.ASK_TIMEOUT}', 'error'), (fmt.ASK_TIMEOUT, 'timeout')):
+            with self.subTest(error=error):
+                _, found = body_pair('ask_question', args, '', status=STATUS.ERROR, error=error)
+                self.assertEqual((found.detail.outcome, found.detail.answers), (outcome, ()))
+                self.assertEqual(body_text(found), error if outcome == 'error' else '')
+
     def test_shell_specializations_are_exact(self):
         """Only native foreground sleep and the exact UTC command may become pause and current_time."""
         for cmd, output, name in (

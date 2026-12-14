@@ -1470,19 +1470,32 @@ class _Writer:
         if any(option.preview for question in args.questions for option in question.options):
             self.lose('ask_question: option previews')
 
+        detail = result.detail if result and isinstance(result.detail, nt.AskQuestionDetail) else None
+        answers = tuple(_answer(detail.answers, number, question.id, options[number])
+                        for number, question in enumerate(args.questions)) if detail else ()
+        stopped = result.interruption if result else None
+        if stopped and stopped.kind == 'timed_out' and stopped.started is not False:
+            # Running out of time is an ordinary result of this tool, with words of its own.
+            detail = replace(detail or nt.AskQuestionDetail(outcome='timeout'), outcome='timeout')
+            detail = replace(detail, afk_timeout_ms=detail.afk_timeout_ms or stopped.timeout_ms)
+            result = replace(result, detail=detail, interruption=None)
+        if detail and detail.afk_timeout_ms is not None:
+            self.lose('ask_question: afk_timeout_ms')
+
         def ok(detail: nt.AskQuestionDetail, body: _Body):
-            if detail.outcome == 'timeout':
-                return fmt.ASK_TIMEOUT
-            if detail.outcome == 'follow_up' or not detail.answers and detail.free_response:
-                if len(args.questions) == 1 and detail.free_response:
-                    return fmt.build_answers([fmt.Answer(free_text=detail.free_response)])
-                return detail.free_response or body.text
-            return fmt.build_answers([_answer(detail.answers, number, question.id, options[number])
-                                      for number, question in enumerate(args.questions)])
+            given, reply = answers, detail.free_response
+            if detail.outcome == 'answered' and not any(given) and reply and len(args.questions) == 1:
+                given, reply = (fmt.Answer(free_text=reply),), None
+            other = body.text if detail.outcome == 'follow_up' else '\n'.join(filter(None, (reply, body.text)))
+            return (fmt.build_asked(fmt.Asked(detail.outcome, given, reply, other))
+                    or fmt.build_answers([fmt.Answer(skipped=True)] * len(args.questions)))
+
+        def said(body: _Body) -> str:  # what was answered before the user gave up
+            return fmt.build_asked(fmt.Asked('stopped', answers, other=body.text))
 
         return self._native('ask_question', {'questions': [
             {'question': question.question, 'options': list(shown.values()), 'is_multi_select': bool(question.multi_select)}
-            for question, shown in zip(args.questions, options)]}, result, ok)
+            for question, shown in zip(args.questions, options)]}, result, ok, said=said)
 
     # Planning
 
@@ -1971,15 +1984,15 @@ def _file_command(change: nt.PatchOperation) -> str | None:
 
 
 def _answer(answers: Sequence[nt.QuestionAnswer], number: int, question_id: str | None,
-            options: Mapping[str, str]) -> fmt.Answer:
-    """What was answered to one question. Antigravity names a choice by the whole text it was shown."""
+            options: Mapping[str, str]) -> fmt.Answer | None:
+    """What was answered to one question, if it was. Antigravity names a choice by the whole text it was shown."""
     for position, answer in enumerate(answers):
         if answer.question_index == number or answer.question_index is None and (
                 answer.question_id == question_id if answer.question_id and question_id else position == number):
             typed = '; '.join(text for text in (answer.free_text, answer.note) if text)
-            return fmt.Answer(tuple(options.get(label, label) for label in answer.selected), typed,
-                              bool(answer.skipped) or not answer.selected and not typed)
-    return fmt.Answer(skipped=True)
+            if answer.selected or typed or answer.skipped:
+                return fmt.Answer(tuple(options.get(label, label) for label in answer.selected), typed, bool(answer.skipped))
+    return None
 
 
 def _memory_error(outcome: str, text: str, path: str | None, version: str | None = None) -> fmt.StepText:

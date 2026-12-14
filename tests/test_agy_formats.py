@@ -107,6 +107,13 @@ ROUND_TRIPS = {
         '[1] [fmt \\[std\\]](https://go.dev/fmt_(pkg))\n[2] [Untitled](https://x.test)\n\nNote: Source URLs are HTTP '
         'redirects; check where they resolve if you need the direct link.',
         'The search for "x" returned the following summary:\nNothing.']),
+    'asked': (lambda text: agy.parse_asked(text, [['Red', 'Blue'], ['S']]), agy.build_asked, [
+        'A1: Red\nA2: User Skipped', agy.ASK_TIMEOUT, f'A1: Red, or pink\nA2 has no answer yet.\n\n{agy.ASK_TIMEOUT}',
+        f'The result also said:\nA1: half\n\n{agy.ASK_TIMEOUT}',
+        'The user asked for more questions before you proceed.',
+        'The user asked for more questions before you proceed.\nThey also wrote: why these?\n\nAnd why now?',
+        'A1 has no answer yet.\nA2: S\n\nThe result also said:\nx\n\nThe user asked for more questions before you proceed.'
+        '\nThey also wrote: why?']),
     'plan result': (agy.parse_plan_result, agy.build_plan_result, ['Plan mode is on.', 'Plan mode is off.']),
     'image': (agy.parse_image, lambda paths: agy.build_image(*paths), [
         'Generated the image.', 'Generated image is saved at /b/cat v1.2.png.']),
@@ -555,6 +562,37 @@ class Questions(unittest.TestCase):
         self.assertEqual(agy.build_answers(answers), text)
         self.assertIsNone(agy.parse_answers('A1: Yes', options))
         self.assertIsNone(agy.parse_answers(agy.ASK_TIMEOUT, options))
+
+    def test_typed_words_that_quote_an_ending_stay_an_answer(self):
+        """The words for a timeout and a follow-up stand behind the answers, where a typed answer can hold them too."""
+        more = 'The user asked for more questions before you proceed.'
+        for typed in (f'see\n\n{agy.ASK_TIMEOUT} I was away', f'see\n\n{more} Why?', f'see {more}', 'A1 has no answer yet.'):
+            for asked in (agy.Asked('answered', (Answer((), typed),)), agy.Asked('timeout', (Answer((), typed),)),
+                          agy.Asked('follow_up', (Answer((), typed),), 'so, why?')):
+                with self.subTest(typed=typed, outcome=asked.outcome):
+                    self.assertEqual(agy.parse_asked(agy.build_asked(asked), [['Yes']]), asked)
+        # Only what stands behind the last answer ends the result, and only a question that was left is open.
+        quoted = agy.Asked('timeout', (Answer((), f'see\n\n{more}\nThey also wrote: so'), Answer(('S',))))
+        self.assertEqual(agy.parse_asked(agy.build_asked(quoted), [['Yes'], ['S']]), quoted)
+        self.assertIsNone(agy.parse_asked('A1: Yes\nA2 has no answer yet.', [['Yes'], ['S']]))
+
+    def test_no_reading_of_a_question_s_result_leaves_text_out(self):
+        """Typed words can hold a line that stands for an open question. What followed it was dropped, and nothing said so."""
+        options, line = [['Yes'], ['S']], 'A2 has no answer yet.'
+        for typed in (f'First\n{line}\nimportant tail', f'First\n{line}\n\nimportant tail', 'Yes, '):
+            for outcome in ('timeout', 'follow_up'):
+                with self.subTest(typed=typed, outcome=outcome):
+                    asked = agy.Asked(outcome, (Answer((), typed), None))
+                    self.assertEqual(agy.parse_asked(agy.build_asked(asked), options), asked)
+        answered = agy.Asked('answered', (Answer((), f'x\n{line}\nA3: y'), Answer(('S',)), Answer((), 'z')))
+        self.assertEqual(agy.parse_asked(agy.build_asked(answered), [*options, []]), answered)
+        # These can be read in two ways. Every word is in either.
+        for typed in (f'First\n{line}\n\n{agy.ASK_TIMEOUT}\ntail', f'First\nA2: S\n{line}',
+                      f'First\n{line}\n\nThe result also said:\ntail'):
+            with self.subTest(typed=typed):
+                text = agy.build_asked(agy.Asked('timeout', (Answer((), typed), None)))
+                found = agy.parse_asked(text, options)
+                self.assertEqual(agy.build_asked(found) if found else text, text)
 
 
 class Services(unittest.TestCase):

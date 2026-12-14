@@ -1204,6 +1204,15 @@ def search_query(query: str, allowed: Sequence[str] = (), blocked: Sequence[str]
 ASK_TIMEOUT = ('The user did not respond to the clarifying questions in time.\nYou should proceed by making reasonable '
                'assumptions or searching for the information if possible.')
 _OPTION_JOINT = ' — '
+# What Antigravity has no words for: a question still open when the user stopped, text beside the answers, and a user who wants
+# other questions first. An open question has no `A1: `, which any answer has, whatever was typed.
+_NOT_ANSWERED = ' has no answer yet.'
+_ASK_ALSO = 'The result also said:\n'
+_ASK_FOLLOW_UP = 'The user asked for more questions before you proceed.'
+_ASK_WROTE = '\nThey also wrote: '
+_ASK_OTHER = re.compile(rf'(?:\A|\n\n){_ASK_ALSO}')
+_ASK_ENDING = re.compile(rf'(?:\A|\n\n)(?:(?P<timeout>{re.escape(ASK_TIMEOUT)})|{re.escape(_ASK_FOLLOW_UP)}'
+                         rf'(?:{_ASK_WROTE}(?P<reply>.*))?)\Z', re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -1231,22 +1240,33 @@ def question_id(index: int) -> str:
 def parse_answers(text: str, options: Sequence[Sequence[str]]) -> tuple[Answer, ...] | None:
     """Each question's answer. `options` holds each question's choices, which tell picks from typed words."""
     text = split_result_prefix(text)[1]
-    starts = []
-    position = 0
-    for number in range(1, len(options) + 1):
+    starts = _answer_starts(text, len(options))
+    return _answers_at(text, starts, options) if starts else None
+
+
+def _answer_starts(text: str, count: int, *, some_open: bool = False) -> list[int] | None:
+    """Where each of `count` answers starts, with its `A1: `. With `some_open`, questions can also be without an answer."""
+    starts: list[int] = []
+    for number in range(1, count + 1):
         label = f'A{number}: '
-        if not text.startswith(label, position):
+        if some_open:
+            # The line of an open question is all there is to it, so the next one or the end of the answers follows.
+            following = rf'\nA{number + 1}(?:: |{re.escape(_NOT_ANSWERED)})' if number < count else (
+                rf'\Z|\n\n(?:{_ASK_ALSO}|{re.escape(ASK_TIMEOUT)}|{re.escape(_ASK_FOLLOW_UP)})')
+            label += rf'|A{number}{re.escape(_NOT_ANSWERED)}(?={following})'
+        found = re.compile(label).match(text) if number == 1 else re.compile(rf'\n(?:{label})').search(text, starts[-1])
+        if found is None:
             return None
-        starts.append(position + len(label))
-        following = text.find(f'\nA{number + 1}: ', position)
-        if number < len(options):
-            if following < 0:
-                return None
-            position = following + 1
-    if not starts:
-        return None
-    ends = [start - len(f'\nA{number}: ') for number, start in enumerate(starts[1:], 2)] + [len(text)]
-    return tuple(_parse_answer(text[start:end], choices) for start, end, choices in zip(starts, ends, options))
+        starts.append(found.start() + (number > 1))
+    return starts
+
+
+def _answers_at(text: str, starts: Sequence[int], options: Sequence[Sequence[str]]) -> tuple[Answer | None, ...]:
+    answers = []
+    for number, (start, end, choices) in enumerate(zip(starts, [*(start - 1 for start in starts[1:]), len(text)], options), 1):
+        label = f'A{number}: '
+        answers.append(_parse_answer(text[start + len(label):end], choices) if text.startswith(label, start) else None)
+    return tuple(answers)
 
 
 def _parse_answer(text: str, choices: Sequence[str]) -> Answer:
@@ -1255,7 +1275,8 @@ def _parse_answer(text: str, choices: Sequence[str]) -> Answer:
     selected = []
     while text:
         picks = [choice for choice in choices
-                 if choice and choice not in selected and (text == choice or text.startswith(choice + ', '))]
+                 if choice and choice not in selected and (text == choice or text.startswith(choice + ', ')
+                                                           and len(text) > len(choice) + 2)]
         if not picks:
             break
         pick = max(picks, key=len)
@@ -1265,10 +1286,59 @@ def _parse_answer(text: str, choices: Sequence[str]) -> Answer:
 
 
 def build_answers(answers: Sequence[Answer]) -> str:
-    return '\n'.join(
-        f'A{number}: ' + ('User Skipped' if answer.skipped else
-                          ', '.join((*answer.selected, *([answer.free_text] if answer.free_text else []))))
-        for number, answer in enumerate(answers, 1))
+    return '\n'.join(_build_answer(number, answer) for number, answer in enumerate(answers, 1))
+
+
+def _build_answer(number: int, answer: Answer | None) -> str:
+    if answer is None:
+        return f'A{number}{_NOT_ANSWERED}'
+    return f'A{number}: ' + ('User Skipped' if answer.skipped else
+                             ', '.join((*answer.selected, *([answer.free_text] if answer.free_text else []))))
+
+
+@dataclass(frozen=True)
+class Asked:
+    """How `ask_question` ended. `answers` is empty, or has one for each question and None for one that was still open."""
+    outcome: str  # 'answered', 'timeout', 'follow_up', or 'stopped' for the part of a cancelled call's result
+    answers: tuple[Answer | None, ...] = ()
+    reply: str | None = None  # what the user wrote when asking for other questions
+    other: str | None = None  # output that is no answer
+
+
+def parse_asked(text: str, options: Sequence[Sequence[str]]) -> Asked | None:
+    """The result of `ask_question`. `options` is as for `parse_answers`.
+
+    Typed words can hold the same lines as the result around them. A reading that would leave any text out is no reading.
+    """
+    text = split_result_prefix(text)[1]
+    starts = _answer_starts(text, len(options), some_open=True)
+    # What follows the answers is looked for behind the last one's label. Typed words before it can say the same.
+    last = starts[-1] if starts else 0
+    ending = _ASK_ENDING.search(text, last)
+    body = text[:ending.start()] if ending else text
+    other = _ASK_OTHER.search(body, last)
+    given = body[:other.start()] if other else body
+    if ending is None:  # every question was answered or skipped
+        starts = _answer_starts(given, len(options))
+    if given and not starts or not given and not ending:
+        return None
+    asked = Asked('answered' if ending is None else 'timeout' if ending['timeout'] else 'follow_up',
+                  _answers_at(given, starts, options) if given else (), ending['reply'] if ending else None,
+                  body[other.end():] if other else None)
+    return asked if build_asked(asked) == text else None
+
+
+def build_asked(asked: Asked) -> str:
+    """The result of `ask_question`. It says nothing of a limit, which Antigravity's own words leave out."""
+    parts = []
+    if any(asked.answers):
+        skipped = Answer(skipped=True) if asked.outcome == 'answered' else None
+        parts.append('\n'.join(_build_answer(number, answer or skipped) for number, answer in enumerate(asked.answers, 1)))
+    ending = {'timeout': ASK_TIMEOUT, 'follow_up': _ASK_FOLLOW_UP + (_ASK_WROTE + asked.reply if asked.reply else '')}.get(
+        asked.outcome)
+    if asked.other:
+        parts.append(_ASK_ALSO + asked.other if parts or ending else asked.other)
+    return '\n\n'.join([*parts, ending] if ending else parts)
 
 
 # update_steps
