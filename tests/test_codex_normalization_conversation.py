@@ -1,4 +1,5 @@
 """Typed read/write conversion of non-tool Codex conversational entries."""
+from dataclasses import replace
 import json
 import struct
 import unittest
@@ -208,8 +209,8 @@ class ConversationAssistantAndThinkingTests(unittest.TestCase):
             self.assertNotIn('secret-asst', str(mrows))
             self.assertEqual(len(mctx.lost), 1)
 
-    def test_thinking_respects_model_and_account_provenance_strictly(self):
-        """Signed Codex reasoning replays only to matching model/account/provider; foreign or mismatched thinking is UI-only."""
+    def test_thinking_survives_model_switch_with_verified_provenance(self):
+        """A model switch must keep encrypted reasoning without letting another harness, account or provider replay it."""
         reasoning_row = _row('response_item', {
             'type': 'reasoning', 'id': 'rs_1',
             'summary': [{'type': 'summary_text', 'text': 'plan step'}],
@@ -230,13 +231,21 @@ class ConversationAssistantAndThinkingTests(unittest.TestCase):
         self.assertEqual(same_rows[0]['payload']['encrypted_content'], 'enc-reasoning-blob')
         self.assertEqual(same_rows[1]['payload']['item']['type'], 'Reasoning')
 
-        # Different model -> UI-only display echo, never model item, never leaks ciphertext.
-        diff_ctx = _write_ctx(model='gpt-6.1-terra', account='acct-1', provider='openai')
-        diff_rows = conversation.write(thinking, ctx=diff_ctx)
-        self.assertEqual([r['type'] for r in diff_rows], ['event_msg'])
-        self.assertEqual(diff_rows[0]['payload']['item']['summary_text'], ['plan step'])
-        self.assertNotIn('enc-reasoning-blob', str(diff_rows))
-        self.assertEqual(len(diff_ctx.lost), 1)
+        switched = _write_ctx(model='gpt-6.1-terra')
+        switched_rows = conversation.write(thinking, ctx=switched)
+        self.assertEqual(switched.lost, [])
+        self.assertEqual(switched_rows[0]['type'], 'response_item')
+        self.assertEqual(switched_rows[0]['payload']['encrypted_content'], 'enc-reasoning-blob')
+
+        foreign = replace(thinking, body=replace(
+            thinking.body, opaque=replace(thinking.body.opaque, harness='claude')))
+        for entry, ctx in ((thinking, _write_ctx(provider='another')), (thinking, _write_ctx(account=None)),
+                           (thinking, _write_ctx(account='other')), (foreign, _write_ctx())):
+            rows = conversation.write(entry, ctx=ctx)
+            self.assertEqual([r['type'] for r in rows], ['event_msg'])
+            self.assertEqual(rows[0]['payload']['item']['summary_text'], ['plan step'])
+            self.assertNotIn('enc-reasoning-blob', str(rows))
+            self.assertEqual(len(ctx.lost), 1)
 
         # Redacted thinking with no readable text -> nothing emitted on mismatch, loss recorded.
         redacted_row = _row('response_item', {
@@ -244,6 +253,7 @@ class ConversationAssistantAndThinkingTests(unittest.TestCase):
         })
         redacted = conversation.read(redacted_row, ctx=_read_ctx(), label='response', source=None)[0]
         self.assertTrue(redacted.body.redacted)
+        self.assertEqual(conversation.write(redacted, ctx=switched)[0]['payload']['encrypted_content'], 'secret-only')
         other_acct = _write_ctx(model='gpt-6.3-astra', account='acct-other', provider='openai')
         self.assertEqual(conversation.write(redacted, ctx=other_acct), ())
         self.assertEqual(len(other_acct.lost), 1)

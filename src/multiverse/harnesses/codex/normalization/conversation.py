@@ -1079,7 +1079,7 @@ def _write_text(entry, *, ctx):
 def _write_thinking(entry, *, ctx):
     body = entry.body
     if body.opaque is not None:
-        if body.opaque.format == REASONING_FORMAT and ctx.matches(body.opaque, model=True):
+        if body.opaque.format == REASONING_FORMAT and ctx.matches(body.opaque):
             decoded = _decode_json(body.opaque)
             if decoded is not None and isinstance(decoded.get('encrypted_content'), str):
                 summary = decoded.get('summary') if isinstance(decoded.get('summary'), list) else []
@@ -1093,7 +1093,7 @@ def _write_thinking(entry, *, ctx):
                     payload['content'] = copy.deepcopy(decoded['content'])
                 item = messages.message_item(payload, item_id=ctx.new_id())
                 return ({'type': 'response_item', 'payload': payload}, _display_row(item))
-        ctx.lost.append('Omitted opaque thinking payload because target harness, account, provider or model did not match')
+        ctx.lost.append('Omitted opaque thinking payload because its format, harness, account or provider could not be verified')
 
     # Unencrypted same-harness, same-model Codex reasoning (e.g. local/open model).
     target_model = ctx.model or (ctx.target.model if ctx.target is not None else None)

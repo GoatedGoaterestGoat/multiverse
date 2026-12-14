@@ -17,7 +17,7 @@ def _checkpoint(entry, ctx, conversation, handlers):
     message = checkpoint.summary
     opaque = checkpoint.opaque
     markers = defaultdict(list)
-    # Unlike reasoning, a normalized checkpoint follows the account and
+    # Like encrypted reasoning, a normalized checkpoint follows the account and
     # provider across model changes. Raw RunRows keep their own stricter gate.
     if opaque and opaque.format == 'codex-compaction' and ctx.matches(opaque):
         for index, item in opaque.to_json():
