@@ -43,6 +43,39 @@ class FileToolsNormalizationTest(unittest.TestCase):
     def _ctx(self, cwd='/work'):
         return Context(cwd=cwd, model='gpt-6.1-terra', provider='openai', account='acct-1')
 
+    def test_multi_image_and_pdf_image_reads_without_pages_stay_foreign(self):
+        """Multi-image reads and PDF reads with rendered images (even when pages is omitted) must stay foreign pairs."""
+        img1 = n.ImagePart(mime_type='image/png', data=b'\x89PNG\x01')
+        img2 = n.ImagePart(mime_type='image/png', data=b'\x89PNG\x02')
+        cases = (
+            (n.ReadFileArgs(path='scan.tiff'), (img1, img2)),
+            (n.ReadFileArgs(path='spec.pdf'), (img1,)),
+            (n.ReadFileArgs(path='spec.pdf'), (img1, img2)),
+            (n.ReadFileArgs(path='shots/annotated.png'), (n.TextPart(text='Page 1'), img1)),
+            (n.ReadFileArgs(path='clip.mp3'), (n.AudioPart(mime_type='audio/mpeg', data=b'ID3'),)),
+        )
+        for args, parts in cases:
+            with self.subTest(path=args.path, count=len(parts)):
+                ctx = self._ctx()
+                call = n.ToolCall(call_id='mi-1', arguments=args)
+                res = n.ToolResult(call_id='mi-1', detail=n.ReadFileDetail(outcome='ok'), content=parts)
+                self.assertIsNone(file_tools.write(call, res, ctx=ctx))
+                self.assertEqual(ctx.lost, [])
+
+        from multiverse.harnesses.codex.normalization import target, tool_writer
+        ctx = self._ctx()
+        ctx.target = target.resolve(model=ctx.model, settings={})
+        call = n.ToolCall(call_id='pdf', arguments=n.ReadFileArgs(path='book.pdf'))
+        result = n.ToolResult(call_id='pdf', detail=n.ReadFileDetail(),
+                              content=(n.TextPart(text='Two pages'), img1, img2))
+        with mock_patch.object(media, 'write_parts', _fake_write_parts):
+            plan = tool_writer.project([n.Entry(body=b) for b in (call, result)], ctx, [file_tools])
+        self.assertEqual(plan[0][0][1]['name'], 'read_file')
+        blocks = plan[1][0][1]['output']
+        self.assertEqual(blocks[0]['text'], 'Two pages')
+        self.assertEqual([b['image_url'] for b in blocks if b['type'] == 'input_image'],
+                         [media.inline_part('image/png', i.data)['image_url'] for i in (img1, img2)])
+
     def test_view_image_round_trip_and_code_mode_nested(self):
         """view_image must round-trip inline images, attach path, emit JS image_url nested dict and ImageView display."""
         png = b'\x89PNG\r\n\x1a\n'

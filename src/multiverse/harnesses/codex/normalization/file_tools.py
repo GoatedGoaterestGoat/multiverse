@@ -183,23 +183,28 @@ def _write_read_file(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> t
     if args.pages is not None:
         return None
 
-    file_parts = [part for part in result.content if isinstance(part, n.FilePart)] if result is not None else []
+    content = result.content if result is not None else ()
+    file_parts = [part for part in content if isinstance(part, n.FilePart)]
+    has_image_part = any(isinstance(part, n.ImagePart) for part in content)
+    has_text_part = any(isinstance(part, n.TextPart) for part in content)
+    is_pdf_path = args.path.lower().endswith('.pdf')
+    # A single view_image cannot carry a PDF page set or its accompanying text.
+    if has_image_part and (is_pdf_path or len(content) != 1):
+        return None
+
     pdf_part = next(
         (part for part in file_parts
          if part.mime_type == 'application/pdf'
          or (part.mime_type is None and (part.path or args.path).lower().endswith('.pdf'))),
         None,
     )
-    has_image_part = result is not None and any(isinstance(part, n.ImagePart) for part in result.content)
-    has_text_part = result is not None and any(isinstance(part, n.TextPart) for part in result.content)
-
     is_error_or_raw = (result is not None and isinstance(result.detail, n.ReadFileDetail)
                        and result.detail.outcome in ('error', 'raw'))
     if pdf_part is not None:
         return _write_raw_pdf(call, result, pdf_part, ctx=ctx)
-    if file_parts:
+    if file_parts or any(not isinstance(part, (n.TextPart, n.ImagePart)) for part in content):
         return None
-    if (args.path.lower().endswith('.pdf') and (not has_text_part or is_error_or_raw) and not has_image_part
+    if (is_pdf_path and (not has_text_part or is_error_or_raw) and not has_image_part
             and args.start_line is None and args.end_line is None and args.byte_offset is None):
         return _write_raw_pdf(call, result, None, ctx=ctx)
 
