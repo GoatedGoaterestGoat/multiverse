@@ -583,6 +583,10 @@ def _write_exit_worktree(call: n.ToolCall, result: n.ToolResult | None, *, ctx) 
     detail = result.detail
     if not detail.worktree_path or detail.outcome == 'raw':
         return None
+    # Claude records a remove that kept the worktree as outcome='exited' with
+    # a non-empty explanation in content; never claim it was deleted on disk.
+    if detail.outcome == 'exited' and result.content:
+        return None
     force = bool(args.discard_changes or detail.discarded_files or detail.discarded_commits)
     remove_cmd = (f'git worktree remove --force {shlex.quote(detail.worktree_path)}'
                   if force else f'git worktree remove {shlex.quote(detail.worktree_path)}')

@@ -376,6 +376,20 @@ class FileToolsNormalizationTest(unittest.TestCase):
             self.assertIsNone(file_tools.write(call, bad_res, ctx=clean_ctx))
             self.assertEqual(clean_ctx.lost, [])
 
+    def test_exit_worktree_remove_with_retained_explanation_stays_foreign(self):
+        """ExitWorktree(remove) with outcome=exited and a retained-worktree explanation must never claim deletion."""
+        ctx = self._ctx()
+        call = n.ToolCall(call_id='wt-keep', arguments=n.ExitWorktreeArgs(action='remove'))
+        res = n.ToolResult(
+            call_id='wt-keep',
+            detail=n.ExitWorktreeDetail(
+                outcome='exited', original_dir='/repo', worktree_path='/wt/feat', branch='wt/feat',
+            ),
+            content=(n.TextPart(text='Worktree was kept because it was created outside this session.'),),
+        )
+        self.assertIsNone(file_tools.write(call, res, ctx=ctx))
+        self.assertEqual(ctx.lost, [])
+
     def test_enter_and_exit_worktree_mappings(self):
         """Creating or removing a worktree maps to git worktree shell commands; existing worktrees and keep stay foreign."""
         # Created worktree -> git worktree add <path> -b <branch>
