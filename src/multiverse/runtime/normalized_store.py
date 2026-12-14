@@ -4676,6 +4676,28 @@ def _combined_item_matches_turn_id(item: tuple[Any, ...], target_tid: str) -> bo
     return item[1].id == target_tid
 
 
+def _combined_turn_cursor(loaded, combined, pos, edge):
+    item = combined[pos]
+    if item[0] == 'view':
+        return transcripts._turn_cursor(loaded, item[1], item[2], edge)
+    overlap = None
+    if edge == 'after':
+        end = max((loaded.history_places[i] for i in item[3]), default=-1) if item[0] == 'partial' else -1
+        last = end
+        for earlier in range(pos):
+            loaded.snapshot.reader._check_deadline()
+            prior = combined[earlier]
+            indexes = prior[2] if prior[0] == 'view' else prior[3] if prior[0] == 'partial' else ()
+            if indexes:
+                last = max(last, max(loaded.history_places[i] for i in indexes))
+        if last > end:
+            overlap = transcripts._overlap_position(loaded, loaded.view.history[last])
+    return _pack_norm_cursor(
+        loaded.snapshot.universe_id, loaded.session.agent_id, loaded.generation,
+        turn_id=item[1], edge=edge, overlap=overlap,
+    )
+
+
 def _resolve_combined_boundary(
     loaded,
     groups,
@@ -4712,30 +4734,16 @@ def _resolve_combined_boundary(
         )
         if prev_pos is None:
             return transcripts._cursor(loaded)
-        item = combined[prev_pos]
-        if item[0] == 'view':
-            return transcripts._cursor(loaded, item[2][-1], history=True, turn=item[1].id, edge='after')
-        return _pack_norm_cursor(
-            loaded.snapshot.universe_id, loaded.session.agent_id,
-            loaded.generation, turn_id=item[1], edge='after',
-        )
-
-    def _cursor_at_turn(item, edge: str) -> str:
-        if item[0] == 'view':
-            return transcripts._turn_cursor(loaded, item[1], item[2], edge)
-        return _pack_norm_cursor(
-            loaded.snapshot.universe_id, loaded.session.agent_id,
-            loaded.generation, turn_id=item[1], edge=edge,
-        )
+        return _combined_turn_cursor(loaded, combined, prev_pos, 'after')
 
     def _resume_from_view_row(index: int | None) -> str | None:
         place = loaded.history_places.get(index)
         if place is None:
             return None
-        for item in combined:
+        for pos, item in enumerate(combined):
             indexes = item[2] if item[0] == 'view' else item[3] if item[0] == 'partial' else ()
             if any(loaded.history_places[i] >= place for i in indexes):
-                return _cursor_at_turn(item, 'before')
+                return _combined_turn_cursor(loaded, combined, pos, 'before')
         return None
 
     def _resume_from_stored_opening(turn_id: str) -> str | None:
@@ -4743,41 +4751,53 @@ def _resolve_combined_boundary(
         # a turn with a row at or beyond the old opening must be read again.
         if loaded.view.source.refs_reused or not combined:
             return None
+        reader = loaded.snapshot.reader
+        reader._check_deadline()
         _, opening, _, _, written_order = _fallback_row_lookup(idx, native_id, turn_id)
         if opening is None or written_order is not None:
             return None
+
         def _needs_replay(ref: str | None) -> bool:
+            reader._check_deadline()
             if ref is None:
                 return True
             row, row_seq, seq, _, written_order = _fallback_row_lookup(idx, native_id, ref)
             if row_seq is None or written_order is not None or row_seq >= opening:
                 return True
             # A row whose history membership changed may have been absent when the cursor was minted.
-            return any(
-                _is_row_abandoned(row or '', row_seq, seq, False, [rewind])
-                or not _is_row_abandoned(row or '', row_seq, seq, True, [rewind])
-                for rewind in rewinds
-            )
+            for rewind in rewinds:
+                reader._check_deadline()
+                if (_is_row_abandoned(row or '', row_seq, seq, False, [rewind])
+                        or not _is_row_abandoned(row or '', row_seq, seq, True, [rewind])):
+                    return True
+            return False
 
-        for item in combined:
+        for pos, item in enumerate(combined):
+            reader._check_deadline()
             indexes = item[2] if item[0] == 'view' else item[3] if item[0] == 'partial' else ()
             stored_rows = item[2] if item[0] != 'view' else ()
             if (any(_needs_replay(row) for row in stored_rows)
                     or any(_needs_replay(_view_row_id(loaded.view, i)) for i in indexes)):
-                return _cursor_at_turn(item, 'before')
-        return _cursor_at_turn(combined[-1], 'after')
+                return _combined_turn_cursor(loaded, combined, pos, 'before')
+        return _combined_turn_cursor(loaded, combined, len(combined) - 1, 'after')
 
-    def _resume_in_combined(resume: str | None, turn_id: str) -> str | None:
+    def _resume_in_combined(resume: str | None, saved: dict) -> str | None:
+        turn_id = saved['t']
+        last = transcripts._overlap_row(loaded, saved)
+        # If the page gave a later row that is gone, the opening alone cannot
+        # rule out a shortened earlier turn.
+        opening_proves_resume = 'l' not in saved or last in loaded.analysis.history_set
         recovered = transcripts._turn_anchor(resume)
         if recovered is None:
-            return _resume_from_stored_opening(turn_id)
+            return _resume_from_stored_opening(turn_id) if opening_proves_resume else None
         index = loaded.positions.get(recovered['p'])
         if recovered['e'] == 'after':
-            for item in combined:
+            for pos, item in enumerate(combined):
                 if item[0] == 'partial' and index in item[3]:
-                    return _cursor_at_turn(item, 'after')
+                    return _combined_turn_cursor(loaded, combined, pos, 'after')
             return resume
-        return _resume_from_view_row(index) or _resume_from_stored_opening(turn_id)
+        return (_resume_from_view_row(index)
+                or (_resume_from_stored_opening(turn_id) if opening_proves_resume else None))
 
     def _is_stored_row_rewound(nrow: str | None, row_seq: int, seq: int | None, wo: int | None) -> bool:
         if _is_row_abandoned(nrow or '', row_seq, seq, False, rewinds, written_ord=wo):
@@ -4786,6 +4806,18 @@ def _resolve_combined_boundary(
             if not _row_in_view_set(idx, native_id, nrow, history_row_ids, has_rotate=has_rotate):
                 return True
         return False
+
+    def _stored_overlap_retained(saved: dict) -> bool:
+        if 'l' not in saved or transcripts._overlap_row(loaded, saved) is not None:
+            return False
+        ref = None if loaded.view.source.refs_reused else transcripts._overlap_ref(saved)
+        if ref is not None:
+            row, row_seq, seq, _, wo = _fallback_row_lookup(idx, native_id, ref)
+            if row is not None and row_seq is not None:
+                if _is_stored_row_rewound(row, row_seq, seq, wo):
+                    raise transcripts.Changed('diverged', None, loaded.generation)
+                return True
+        raise transcripts.Changed('rewritten', None, loaded.generation)
 
     if isinstance(cursor, str) and cursor.startswith(NORM_CURSOR_PREFIX):
         start_cursor = _pack_norm_cursor(
@@ -4798,6 +4830,11 @@ def _resolve_combined_boundary(
         target_tid = payload.get('t')
         if payload.get('e') == 'start' or target_tid is None:
             return len(combined) if before else 0
+        if not before and 'l' in payload and not _stored_overlap_retained(payload):
+            last = transcripts._overlap_row(loaded, payload)
+            if last not in loaded.analysis.history_set:
+                resume = transcripts._lost_turn_resume(loaded, target_tid, None, last)
+                raise transcripts.Changed('diverged', _resume_in_combined(resume, payload), loaded.generation)
         for pos, item in enumerate(combined):
             if _combined_item_matches_turn_id(item, target_tid):
                 edge = payload.get('e')
@@ -4852,8 +4889,11 @@ def _resolve_combined_boundary(
         index = transcripts._resolve(loaded, cursor, history=True, forward_turn=forward_turn)
     except transcripts.Changed as exc:
         if forward_turn and exc.reason == 'diverged':
-            resume = _resume_in_combined(exc.resume, saved['t'])
+            resume = _resume_in_combined(exc.resume, saved)
             raise transcripts.Changed('diverged', resume, loaded.generation) from None
+        if forward_turn and exc.reason == 'rewritten' and exc.resume is None:
+            if _stored_overlap_retained(saved) and saved['p'] in loaded.positions:
+                raise transcripts.Changed('diverged', None, loaded.generation) from None
         if (exc.reason == 'rewritten' and exc.resume is None
                 and saved is not None and saved.get('r') is not None
                 and not loaded.view.source.refs_reused):
@@ -4861,8 +4901,9 @@ def _resolve_combined_boundary(
             if nrow is not None and rseq is not None:
                 if _is_stored_row_rewound(nrow, rseq, seq, wo):
                     if forward_turn:
-                        resume = transcripts._lost_turn_resume(loaded, saved['t'], None)
-                        resume = _resume_in_combined(resume, saved['t'])
+                        last = transcripts._overlap_row(loaded, saved)
+                        resume = transcripts._lost_turn_resume(loaded, saved['t'], None, last)
+                        resume = _resume_in_combined(resume, saved)
                     else:
                         resume = _resume_before_rseq(rseq)
                     raise transcripts.Changed('diverged', resume, loaded.generation) from None
@@ -4871,7 +4912,7 @@ def _resolve_combined_boundary(
                         and any(_combined_item_matches_turn_id(it, saved['t']) for it in combined)):
                     resume = _pack_norm_cursor(
                         loaded.snapshot.universe_id, loaded.session.agent_id,
-                        loaded.generation, turn_id=saved['t'], edge=saved['e'],
+                        loaded.generation, turn_id=saved['t'], edge=saved['e'], overlap=saved.get('l'),
                     )
                 else:
                     resume = transcripts._pack(transcripts.CURSOR_PREFIX, {
@@ -4903,17 +4944,21 @@ def _resolve_combined_boundary(
 
     if saved is not None and 't' in saved:
         tid, edge = saved['t'], saved['e']
-        for pos, item in enumerate(combined):
-            if _combined_item_matches_turn_id(item, tid):
-                return pos + (1 if edge == 'after' else 0)
+        combined_pos = next((pos for pos, item in enumerate(combined) if _combined_item_matches_turn_id(item, tid)),
+                            None)
         group_ids = {item.id: n for n, (item, _) in enumerate(groups)}
+        if not before and not _stored_overlap_retained(saved):
+            change = transcripts._forward_turn_change(
+                loaded, saved, index, turn_survives=combined_pos is not None or tid in group_ids)
+            if change is not None:
+                resume = _resume_in_combined(change.resume, saved) if change.reason == 'diverged' else None
+                raise transcripts.Changed(change.reason, resume, loaded.generation)
+        elif not before and combined_pos is None and tid not in group_ids:
+            raise transcripts.Changed('diverged', None, loaded.generation)
+        if combined_pos is not None:
+            return combined_pos + (1 if edge == 'after' else 0)
         if tid not in group_ids:
-            resume = None
-            if index in row_to_pos:
-                if before:
-                    resume = transcripts._cursor(loaded, index, history=True)
-                else:
-                    resume = _resume_from_view_row(index)
+            resume = transcripts._cursor(loaded, index, history=True) if index in row_to_pos else None
             raise transcripts.Changed('diverged', resume, loaded.generation)
         if index is not None and index in row_to_pos:
             return row_to_pos[index] + (1 if edge == 'after' else 0)
@@ -5090,6 +5135,7 @@ def _read_view_backed(
                         )
                         total_count = len(combined)
                     else:
+                        combined = None
                         slice_groups = (
                             groups[max(0, boundary - limit):boundary] if before is not None
                             else groups[boundary:boundary + limit]
@@ -5102,6 +5148,7 @@ def _read_view_backed(
                         return _assemble_view_page(
                             loaded, conv_fd, position, sess_pos, rewinds, _is_cause_active, idx,
                             total_count=total_count, boundary=boundary, window=window,
+                            combined=combined,
                             history_row_ids=history_row_ids, all_view_row_ids=all_view_row_ids,
                             vanished_present=bool(vanished_specs or partial_by_view_row),
                             after=after, before=before, max_bytes=max_bytes,
@@ -5148,6 +5195,7 @@ def _assemble_view_page(
     total_count: int,
     boundary: int,
     window: list[tuple[Any, ...]],
+    combined: list[tuple[Any, ...]] | None,
     history_row_ids: set[str],
     all_view_row_ids: set[str],
     vanished_present: bool = False,
@@ -5427,8 +5475,8 @@ def _assemble_view_page(
             next_cursor = transcripts._cursor(
                 loaded, last_item[2][-1], history=True, turn=last_item[1].id, edge='after')
         else:
-            next_cursor = _pack_norm_cursor(
-                snapshot.universe_id, session.agent_id, loaded.generation, turn_id=last_item[1], edge='after')
+            start = max(0, boundary - len(window)) if before is not None else boundary
+            next_cursor = _combined_turn_cursor(loaded, combined, start + chosen_positions[-1], 'after')
         if first_item[0] == 'view':
             previous = transcripts._cursor(
                 loaded, first_item[2][0], history=True, turn=first_item[1].id, edge='before')
@@ -5473,8 +5521,13 @@ def _assemble_view_page(
 # ---------------------------------------------------------------------------
 
 
-def _pack_norm_cursor(universe_id: str, agent_id: str, generation: str, *, turn_id: str | None, edge: str) -> str:
+def _pack_norm_cursor(
+    universe_id: str, agent_id: str, generation: str, *,
+    turn_id: str | None, edge: str, overlap=None,
+) -> str:
     payload = {'u': universe_id, 'a': agent_id, 'g': generation, 't': turn_id, 'e': edge}
+    if overlap is not None:
+        payload['l'] = overlap
     return transcripts._pack(NORM_CURSOR_PREFIX, payload)
 
 
@@ -5488,6 +5541,7 @@ def _unpack_norm_cursor(
     start_cursor: str | None = None,
 ) -> dict[str, Any]:
     data = transcripts._unpack(value, NORM_CURSOR_PREFIX)
+    transcripts._validate_overlap(data)
     if data.get('u') != universe_id or data.get('a') != agent_id:
         raise ValueError('Transcript cursor belongs to a different agent or universe')
     if data.get('g') != generation:
@@ -5771,6 +5825,7 @@ def _read_store_only(
                     target_tid: str | None = None
                     target_ref: str | None = None
                     edge: str | None = None
+                    data = {}
                     if value.startswith(NORM_CURSOR_PREFIX):
                         data = transcripts._unpack(value, NORM_CURSOR_PREFIX)
                         if data.get('u') != snapshot.universe_id or data.get('a') != session.agent_id:
@@ -5799,6 +5854,19 @@ def _read_store_only(
                     else:
                         target_tid = value
                         target_ref = value
+
+                    transcripts._validate_overlap(data)
+                    if before is None and 'l' in data:
+                        ref = transcripts._overlap_ref(data)
+                        if ref is None:
+                            raise transcripts.Changed('rewritten', None, selected_generation)
+                        row, rs, seq, _, wo = _fallback_row_lookup(idx, native_id, ref)
+                        if row is None or rs is None:
+                            raise transcripts.Changed('rewritten', None, selected_generation)
+                        active = (branch_filter(row, rs, seq, False, wo) if branch_filter is not None else
+                                  not _is_row_abandoned(row, rs, seq, False, rewinds, written_ord=wo))
+                        if not active or (tip_row_seq is not None and rs > tip_row_seq):
+                            raise transcripts.Changed('diverged', None, selected_generation)
 
                     ord_found, drseq = _find_turn_ord(target_tid) if target_tid is not None else (None, None)
                     if ord_found is None and target_ref is not None:

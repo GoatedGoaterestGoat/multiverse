@@ -600,7 +600,44 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
         value['d'] = True
     if turn is not None:
         value.update(t=turn, e=edge)
+        if edge == 'after' and (last := _grouped(loaded)[2].get(index)) is not None:
+            value['l'] = _overlap_position(loaded, last)
     return _pack(CURSOR_PREFIX, value)
+
+
+def _overlap_position(loaded, index):
+    row = loaded.view.rows[index]
+    ref = None if loaded.view.source.refs_reused else loaded.nearest[index]
+    anchor = [row.position, ref]
+    if ref is not None and row.ref is None:
+        anchor.append(True)  # The ref can open the old branch but cannot identify this row.
+    return anchor
+
+
+def _validate_overlap(saved):
+    if 'l' in saved:
+        last = saved['l']
+        if (saved.get('e') != 'after' or not isinstance(saved.get('t'), str) or not saved['t']
+                or not isinstance(last, list) or len(last) not in (2, 3)
+                or not isinstance(last[0], str) or not last[0]
+                or (len(last) == 3 and (last[2] is not True or last[1] is None))
+                or (last[1] is not None and (not isinstance(last[1], str) or not last[1]))):
+            raise ValueError('Invalid transcript turn cursor')
+
+
+def _overlap_ref(saved):
+    last = saved.get('l')
+    return last[1] if last is not None and len(last) == 2 else None
+
+
+def _overlap_row(loaded, saved):
+    last = saved.get('l')
+    if last is None:
+        return None
+    index = loaded.positions.get(last[0])
+    if index is None and not loaded.view.source.refs_reused:
+        index = loaded.refs.get(_overlap_ref(saved))
+    return index
 
 
 def _rewrite(loaded, nearest):
@@ -650,36 +687,94 @@ def _first_turn_from(loaded, groups, place):
     return next((n for n, (_, indexes) in enumerate(groups) if loaded.history_places[indexes[-1]] >= place), len(groups))
 
 
-def _lost_turn_resume(loaded, turn, index):
-    """Recover up to the turn's opening row. A late row can follow turns the old page never gave."""
-    opener, groups = loaded.refs.get(turn), _groups(loaded)
+def _lost_turn_resume(loaded, turn, index, last=None):
+    """Where a forward turn read goes on: before the first turn its pages never gave, or gave with a row that is gone.
+    They gave every turn that began up to `turn`'s opening row. A late row can follow turns they never gave.
+    `index`: the cursor's own row, None when it is no longer stored. `last`: the last row the pages gave, where that is another one."""
+    opener, groups, history = loaded.refs.get(turn), _groups(loaded), loaded.analysis.history_set
+    stays, numbers = index in history, {item.id: n for n, (item, _) in enumerate(groups)}
     if loaded.view.source.refs_reused:
-        if index is None:
+        if index is None or stays or last is not None and last not in history:
             return None
-        if opener not in loaded.analysis.history_set or opener >= index:
+        # A command can split a previously returned prompt turn. Stored row
+        # order alone cannot prove that the prompt kept all of its later rows.
+        through = index if last is None else max(index, last)
+        for i in range(through + 1):
+            loaded.snapshot.reader._check_deadline()
+            if loaded.view.rows[i].label in ('command', 'command_output'):
+                return None
+        if opener not in history or opener >= index:
             resume = _reused_diverged_resume(loaded, index)
             return None if resume is None else _before_turn(loaded, groups, _turn_boundary(loaded, groups, resume))
+    unproved = _before_turn(loaded, groups, 0) if stays else None  # nothing says which turns it had: all of them again
     if opener is None:
-        return None
-    if opener in loaded.analysis.history_set:
-        place = loaded.history_places[opener]
+        return unproved
+    if stays and turn in numbers:
+        number = numbers[turn] + 1
+    elif opener in history:
+        number = _first_turn_from(loaded, groups, loaded.history_places[opener])
     else:
         old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=turn)
         _validate_view(old)
         opening = loaded.view.rows[opener].position
         positions = set()
         for i in old.history:
+            loaded.snapshot.reader._check_deadline()
             position = old.rows[i].position
             if position == opening:
                 break
             positions.add(position)
         else:
-            return None
+            return unproved
         shared = next((i for i in reversed(loaded.view.history) if loaded.view.rows[i].position in positions), None)
         if shared is None:
-            return None
-        place = loaded.history_places[shared] + 1
-    return _before_turn(loaded, groups, _first_turn_from(loaded, groups, place))
+            return unproved
+        number = _first_turn_from(loaded, groups, loaded.history_places[shared] + 1)
+    if not loaded.view.source.refs_reused:
+        shortened = _first_shortened(loaded, numbers, opener, index if last is None else last, stays=stays)
+        if shortened is not None:
+            number = min(number, shortened)
+        elif last is not None:
+            return None  # An overlapping turn may have lost the recorded last row.
+    return _before_turn(loaded, groups, number)
+
+
+def _first_shortened(loaded, numbers, opener, last, *, stays):
+    """Find the first shortened turn among those the old pages gave, if the old tip is readable."""
+    ref = loaded.nearest[last] if last is not None else None
+    if ref is None:
+        return None
+    old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=ref)
+    _validate_view(old)
+    if old.tip != ref:
+        return None
+    now, opening = {loaded.view.rows[i].position for i in loaded.view.history}, loaded.view.rows[opener].position
+    unread, reached, found = set(), False, len(numbers)
+    for i, _, anchor in turn_anchors((i, old.rows[i].label) for i in old.history):
+        loaded.snapshot.reader._check_deadline()
+        if reached and i == anchor:
+            unread.add(anchor)  # a turn that began after the cursor's own
+        reached = reached or old.rows[i].position == opening
+        position = old.rows[i].position
+        if position not in now and anchor not in unread:
+            turn = 'preamble' if anchor is None else old.rows[anchor].ref
+            if stays and turn not in numbers and position in loaded.positions:
+                # An earlier turn is still stored but left the history. Its old
+                # position cannot be recovered from the current turn IDs.
+                return None
+            found = min(found, numbers.get(turn, found))
+    return found
+
+
+def _forward_turn_change(loaded, saved, index, *, turn_survives):
+    last = _overlap_row(loaded, saved)
+    if 'l' in saved and last is None:
+        # The file can lose a row through retention as well as a rewrite. Either
+        # way, the remaining cursor row cannot prove the prefix is still intact.
+        return Changed('rewritten', None, loaded.generation)
+    if not turn_survives or (last is not None and last not in loaded.analysis.history_set):
+        return Changed('diverged', _lost_turn_resume(loaded, saved['t'], index, last), loaded.generation)
+    return None
 
 
 def _resolve(loaded, value, *, history=False, forward_turn=False):
@@ -693,7 +788,8 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
         saved = None
     else:
         saved = _unpack(value, CURSOR_PREFIX)
-        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd'}
+        _validate_overlap(saved)
+        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd', 'l'}
                 or not {'u', 'a', 'g', 'p', 'r', 'h'} <= saved.keys()
                 or not isinstance(saved['g'], str) or type(saved['h']) is not bool
                 or saved.get('s') not in ('before', 'after')
@@ -712,6 +808,8 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
             return None
         index = loaded.positions.get(saved['p'])
         if index is None:
+            if forward_turn and 'l' in saved:
+                raise Changed('rewritten', None, loaded.generation)
             raise _rewrite(loaded, saved['r'])
     # An end cursor minted on a history row carries no d flag; if a rewind later discards it under refs_reused,
     # treat it as diverged, whereas a fresh end cursor minted while the raw tail is already off history has d=True.
@@ -719,7 +817,7 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
     if (history and index not in loaded.analysis.history_set
             and (not (saved and saved.get('b')) or (discarded_end and loaded.view.source.refs_reused))):
         if forward_turn and saved and 't' in saved:
-            raise Changed('diverged', _lost_turn_resume(loaded, saved['t'], index), loaded.generation)
+            raise _forward_turn_change(loaded, saved, index, turn_survives=False)
         if loaded.view.source.refs_reused:
             resume = _reused_diverged_resume(loaded, index)
         else:
@@ -815,7 +913,7 @@ def _row_page(loaded, order, *, after=None, before=None, limit=200, max_bytes=DE
             raise Unavailable('The harness returned invalid transcript bodies', state='error')
         values = dict(zip(selected, contents))
     history_set, context = loaded.analysis.history_set, loaded.analysis.context
-    _, turn_ids = _grouped(loaded)
+    _, turn_ids, _ = _grouped(loaded)
     result = tuple(Row(cursor=_cursor(loaded, i, history=history), ref=fact.ref, kind=fact.kind, label=fact.label,
                        source=fact.source, call_id=fact.call_id, abandoned=i not in history_set,
                        in_context=i in context, stop=fact.stop, ends_turn=fact.ends_turn, at=fact.at,
@@ -910,7 +1008,18 @@ def _grouped(loaded):
     if cached is not None:
         return cached
     groups = tuple(_build_groups(loaded))
-    result = (groups, {index: turn.id for turn, indexes in groups for index in indexes})
+    # A prompt can continue after a command that ran inside it. Record the
+    # farthest row given by earlier turns only when it outlasts this turn's end.
+    overlaps = {}
+    last_place = -1
+    for _, indexes in groups:
+        end = indexes[-1]
+        place = loaded.history_places[end]
+        if place < last_place:
+            overlaps[end] = loaded.view.history[last_place]
+        else:
+            last_place = place
+    result = (groups, {index: turn.id for turn, indexes in groups for index in indexes}, overlaps)
     with _VIEW_LOCK:
         if len(loaded.analysis.groups) >= VIEW_CACHE_SIZE:
             loaded.analysis.groups.pop(next(iter(loaded.analysis.groups)))
@@ -1039,7 +1148,7 @@ def _read_turn_references(root, directory, launch_id, native_id, generation, tra
         raise TurnIndexRequired
     loaded = _load(root, directory, generation=selected, snapshot=snap)
     project = native.adapter_hook(snap.adapter, 'project_turn_event')
-    groups, by_row = _grouped(loaded)
+    groups, by_row, _ = _grouped(loaded)
     anchors = {indexes[0]: turn for turn, indexes in groups if turn.kind in ('prompt', 'command')}
     results = []
     fallback = ()
@@ -1202,13 +1311,12 @@ def _turn_boundary(loaded, groups, anchor, *, before=False):
     saved = _turn_anchor(anchor)
     index = _resolve(loaded, anchor, history=True, forward_turn=not before)
     if saved is not None and 't' in saved:
+        if not before:
+            change = _forward_turn_change(loaded, saved, index, turn_survives=saved['t'] in ids)
+            if change is not None:
+                raise change
         if saved['t'] not in ids:
-            resume = None
-            if any(index in indexes for _, indexes in groups):
-                if before:
-                    resume = _cursor(loaded, index, history=True)
-                else:
-                    resume = _before_turn(loaded, groups, _first_turn_from(loaded, groups, loaded.history_places[index]))
+            resume = _cursor(loaded, index, history=True) if any(index in indexes for _, indexes in groups) else None
             raise Changed('diverged', resume, loaded.generation)
         return ids[saved['t']] + (saved['e'] == 'after')
     if index is None:

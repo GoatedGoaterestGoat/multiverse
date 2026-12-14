@@ -80,20 +80,21 @@ When history changed under a cursor, the read raises
 | --- | --- | --- |
 | `replaced` | The cursor's generation is no longer the agent's | The current generation's start |
 | `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none. None where the harness reuses refs |
-| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or before its turn when the rewind cut into that turn and its row is still there |
+| `diverged` | A row that was read is no longer on the history (a rewind) | A row read resumes from shared history. A forward turn read resumes before the first unread or shortened turn |
 
-A turn-page cursor can also diverge when its row stays on the history but the
-turn it named is gone. Going forwards, resume before the first turn that
-contains that row or a later one. Going backwards, resume just after the
-surviving row, so you read every turn that started by that point. If the row
-itself leaves the history, a forward turn read goes on before the first turn
-that holds the named turn's opening row or a later one. If the opening row went
-too, it goes on after what both histories share up to there. That can be inside
-an earlier turn which the rewind cut into, and that turn isn't given again, so
-read the last prompt turn before the resume place, and any turn after it, once
-more. Without proof there is no resume cursor.
-The resume cursor names a turn, as a page's own cursors do,
-so a second rewind before you use it is handled the same way.
+A turn-page cursor names its turn and the last row its pages gave, so it
+diverges whenever one of those turns lost a row, also when the cursor's own row
+stays: a prompt's turn can go on after a command that ran inside it, and the
+rewind can cut there. Going forwards, resume before the first turn that those
+pages never gave, or gave with a row that is gone. They gave every turn that
+began up to the named turn's opening row. If that row is gone too, they gave
+what both histories share before it. A late row, such as a command's output,
+proves nothing: it can follow turns they never gave. So no turn before the
+resume place lost a row (it can still have gained new ones). The follower drops
+the turns it kept after that place. A backward turn read whose cursor row
+survives resumes just after that row. Without proof there is no resume cursor.
+A forward resume is itself a turn-page cursor, so a second rewind before you
+use it is handled the same way.
 
 A place to resume is proved or not given. With none, read again from the
 start: the cursor's place is gone, and a guess could skip new rows without a
@@ -101,7 +102,9 @@ sign. A harness that can give a new row an old row's ref sets
 `TranscriptSource.refs_reused`, and core then never looks a cursor's place up
 by ref. If the cursor's row is still stored, the resume is after the last row on
 the history that was stored before it, or before that row's turn when the turn
-goes on or lost rows. Otherwise there is none.
+goes on or lost rows. A forward turn read restarts when the stored prefix
+contains a command. The command can overlap a prompt turn whose later rows
+the rewind removed. A cursor whose row is gone from storage also has no resume.
 
 ## Copies
 

@@ -1384,6 +1384,28 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             view = replace(view, rows=(*facts[3:5], *facts[7:]), history=(0, 2, 3), history_version=5)
             adapter.queue(native_id, NormalizeIncrementalResult(
                 rewinds=(NormalizedRewind(off_rows=('c2', 'o2')),), state={'stored': True}))
+
+            lookup, check_deadline = normalized_store._fallback_row_lookup, transcripts.ReadExecutor._check_deadline
+            expired = False
+
+            def lookup_until_opening(idx, nid, token):
+                nonlocal expired
+                self.assertFalse(expired, 'Recovery visited another stored row after the read deadline')
+                result = lookup(idx, nid, token)
+                if token == 'c2':
+                    expired = True
+                return result
+
+            def check_recovery_deadline(reader):
+                if expired:
+                    raise transcripts._ReadDeadline('Recovery budget exhausted')
+                check_deadline(reader)
+
+            with (patch.object(normalized_store, '_fallback_row_lookup', side_effect=lookup_until_opening),
+                  patch.object(transcripts.ReadExecutor, '_check_deadline', check_recovery_deadline),
+                  self.assertRaisesRegex(transcripts.Retry, 'Recovery budget exhausted')):
+                normalization.read_normalized(self.root, directory, after=command_page.next)
+
             with self.assertRaises(transcripts.Changed) as no_opener:
                 normalization.read_normalized(self.root, directory, after=command_page.next)
             self.assertEqual(no_opener.exception.reason, 'diverged')
@@ -1410,6 +1432,85 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertIsNotNone(restored.exception.resume)
             resumed = normalization.read_normalized(self.root, directory, after=restored.exception.resume)
             self.assertEqual([turn.id for turn in resumed.transcript.turns], ['p2', 'p3'])
+
+    def test_view_backed_forward_cursor_detects_rewinds_with_vanished_turns(self):
+        """A matching turn ID in a reconstructed page cannot hide a rewind of a row the page gave."""
+        from dataclasses import replace
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        layouts = (
+            (('old', 'prompt', 'old'), ('p', 'prompt', 'p'), ('a', 'response', 'p'),
+             ('cmd', 'command', 'cmd'), ('out', 'command_output', 'cmd'),
+             ('late', 'response', 'p'), ('q', 'prompt', 'q')),
+            (('old', 'prompt', 'old'), ('p', 'prompt', 'p'), ('cmd', 'command', 'cmd'),
+             ('q', 'prompt', 'q'), ('a', 'response', 'q'), ('r', 'prompt', 'r'),
+             ('out', 'command_output', 'cmd')),
+        )
+        for layout, dropped, expected in zip(layouts, ('late', 'cmd'), (['p', 'cmd', 'q'], ['q', 'r'])):
+            with self.subTest(dropped=dropped):
+                directory, native_id = self._make_agent()
+                adapter = FakeIncrementalAdapter(self.work / 'native-home')
+                facts = tuple(RowFact(position=f'pos:{i}', ref=ref, kind='fixture', label=label)
+                              for i, (ref, label, _) in enumerate(layout))
+                old_length = len(facts) - (dropped == 'late')
+                old = TranscriptView(
+                    source=TranscriptSource(state='supported', home=adapter.home, format='fixture'),
+                    rows=facts, history=tuple(range(old_length)), context_from=0,
+                    tip=facts[old_length - 1].ref, gap=None, history_version=0,
+                )
+                old_tips = {fact.ref: replace(old, history=tuple(range(i + 1)), tip=fact.ref)
+                            for i, fact in enumerate(facts[:old_length])}
+                view = old
+                adapter.transcript_view = lambda *args, tip=None, **kwargs: old_tips.get(tip, view)
+                adapter.queue(native_id, NormalizeIncrementalResult(
+                    turns=tuple(NormalizedTurnMeta(id=ref, kind=label)
+                                for ref, label, _ in layout if label in ('prompt', 'command')),
+                    rows=tuple(NormalizedRowRecord(
+                        native_row=ref, turn_id=tid,
+                        entries=((_prompt_entry if label == 'prompt' else _text_entry)(ref, ref=ref),),
+                    ) for ref, label, tid in layout),
+                    state={'stored': True},
+                ))
+                with patch('multiverse.harnesses.load', return_value=adapter):
+                    page = normalization.read_normalized(self.root, directory, limit=3)
+                    self.assertEqual([turn.id for turn in page.transcript.turns], ['old', 'p', 'cmd'])
+                    if dropped == 'late':
+                        partial_rows = tuple(fact for fact in facts if fact.ref not in ('old', 'cmd', 'q'))
+                        view = replace(old, rows=partial_rows, history=tuple(range(len(partial_rows))))
+                        partial = normalization.read_normalized(self.root, directory, limit=3)
+                        self.assertEqual([turn.id for turn in partial.transcript.turns], ['old', 'p', 'cmd'])
+                        partial_cursor = transcripts._unpack(partial.next, normalized_store.NORM_CURSOR_PREFIX)
+                        self.assertEqual(partial_cursor['l'], ['pos:5', 'late'])
+                        clean_rows = tuple(fact for fact in facts if fact.ref not in ('old', 'late'))
+                        view = replace(old, rows=clean_rows, history=tuple(range(len(clean_rows))), tip='q')
+                        for cursor in (page.next, partial.next):
+                            kept = normalization.read_normalized(self.root, directory, after=cursor)
+                            self.assertEqual([turn.id for turn in kept.transcript.turns], ['q'])
+                    # Cleanup removes the first turn from the view, forcing combined cursor resolution.
+                    view = replace(old, rows=facts[1:],
+                                   history=tuple(i for i, fact in enumerate(facts[1:]) if fact.ref != dropped),
+                                   tip=facts[-1].ref, history_version=1)
+                    adapter.queue(native_id, NormalizeIncrementalResult(
+                        rewinds=(NormalizedRewind(off_rows=(dropped,)),), state={'stored': True}))
+                    with self.assertRaises(transcripts.Changed) as cut:
+                        normalization.read_normalized(self.root, directory, after=page.next)
+                    self.assertEqual(cut.exception.reason, 'diverged')
+                    self.assertIsNotNone(cut.exception.resume)
+                    resumed = normalization.read_normalized(self.root, directory, after=cut.exception.resume)
+                    self.assertEqual([turn.id for turn in resumed.transcript.turns], expected)
+                    self.assertNotIn(dropped, [entry.ref for turn in resumed.transcript.turns for entry in turn.entries])
+                    if dropped == 'late':
+                        with self.assertRaises(transcripts.Changed) as partial_cut:
+                            normalization.read_normalized(self.root, directory, after=partial.next)
+                        self.assertEqual(partial_cut.exception.reason, 'diverged')
+                        self.assertIsNotNone(partial_cut.exception.resume)
+                        replay = normalization.read_normalized(self.root, directory, after=partial_cut.exception.resume)
+                        self.assertEqual([turn.id for turn in replay.transcript.turns], expected)
+
+                        view = replace(view, rows=clean_rows, history=tuple(range(len(clean_rows))))
+                        with self.assertRaises(transcripts.Changed) as cleaned_cut:
+                            normalization.read_normalized(self.root, directory, after=page.next)
+                        self.assertEqual((cleaned_cut.exception.reason, cleaned_cut.exception.resume), ('diverged', None))
 
     def test_view_backed_history_cursors_diverged_tips_gap_summary_compaction_and_aliases(self):
         """View-backed stored reads inherit bidirectional cursors, diverged resume, tip/gap/summary, stored-order compaction in_context, sync-vs-view retry and double-rewind row_aliases."""

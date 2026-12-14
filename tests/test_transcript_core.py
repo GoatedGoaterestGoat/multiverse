@@ -507,9 +507,150 @@ class TranscriptCoreTest(BaseTest):
         with self.assertRaises(t.Changed) as changed_reused:
             t.turns(self.root, self.directory, after=first_reused.next)
         self.assertEqual(changed_reused.exception.reason, 'diverged')
-        self.assertIsNotNone(changed_reused.exception.resume)
+        self.assertIsNone(changed_reused.exception.resume)
         resumed = t.turns(self.root, self.directory, after=changed_reused.exception.resume)
-        self.assertEqual([turn.id for turn in resumed.turns], ['r1', 'r2', 'r4'])
+        self.assertEqual([turn.id for turn in resumed.turns], ['r0', 'r1', 'r2', 'r4'])
+
+    def test_reused_refs_restart_when_a_rewind_can_shorten_an_earlier_prompt(self):
+        """A discarded command can hide the later rows lost by an earlier prompt turn."""
+        facts = self.set_rows(['prompt', 'response', 'command', 'command_output', 'response', 'response',
+                               'prompt', 'response', 'prompt', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, source=replace(view.source, refs_reused=True), history=tuple(range(8)), tip='r7')
+        self.provider.views[self.native_id] = old
+        page = t.turns(self.root, self.directory)
+        self.assertEqual([(turn.id, turn.rows) for turn in page.turns], [('r0', 4), ('r2', 2), ('r6', 2)])
+        self.assertNotIn('l', t._unpack(page.next, t.CURSOR_PREFIX))
+
+        rows = (*facts[:2], *(replace(row, ref=None) for row in facts[2:8]),
+                replace(facts[8], ref='r2'), replace(facts[9], ref='r3'))
+        self.provider.views[self.native_id] = replace(old, rows=rows, history=(0, 1, 8, 9), tip='r3', history_version=1)
+        with self.assertRaises(t.Changed) as cut:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual((cut.exception.reason, cut.exception.resume), ('diverged', None))
+        resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
+        self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r0', 2), ('r2', 2)])
+
+    def test_reused_refs_cannot_resume_when_a_turn_cursor_row_survives_its_turn(self):
+        """A surviving row cannot prove which previous turn owned it once its opener is gone."""
+        facts = self.set_rows(['prompt', 'response', 'prompt', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, source=replace(view.source, refs_reused=True))
+        self.provider.views[self.native_id] = old
+        page = t.turns(self.root, self.directory)
+        rows = (*facts[:2], replace(facts[2], ref=None), facts[3])
+        self.provider.views[self.native_id] = replace(old, rows=rows, history=(0, 1, 3), history_version=1)
+        with self.assertRaises(t.Changed) as reshaped:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual((reshaped.exception.reason, reshaped.exception.resume), ('diverged', None))
+
+    def test_forward_turn_resume_replays_a_turn_shortened_by_a_rewind(self):
+        """A cursor past the cut must replay a shortened turn, without skipping the first new prompt."""
+        self.set_rows(['prompt', 'response', 'prompt', 'response', 'response',
+                       'prompt', 'response', 'prompt', 'prompt', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, history=tuple(range(7)), tip='r6')
+        self.provider.views[self.native_id] = old
+        self.provider.views[(self.native_id, 'r6')] = old
+        self.provider.views[(self.native_id, 'r5')] = replace(view, history=tuple(range(6)), tip='r5')
+        saved = t.turns(self.root, self.directory, limit=3)
+        self.assertEqual([(turn.id, turn.rows) for turn in saved.turns], [('r0', 2), ('r2', 3), ('r5', 2)])
+
+        for kept, expected in ((4, [('r2', 2), ('r7', 1), ('r8', 2)]), (5, [('r7', 1), ('r8', 2)])):
+            with self.subTest(kept=kept):
+                self.provider.views[self.native_id] = replace(
+                    view, history=(*range(kept), 7, 8, 9), history_version=1)
+                with self.assertRaises(t.Changed) as lost:
+                    t.turns(self.root, self.directory, after=saved.next)
+                self.assertEqual(lost.exception.reason, 'diverged')
+                page = t.turns(self.root, self.directory, after=lost.exception.resume)
+                self.assertEqual([(turn.id, turn.rows) for turn in page.turns], expected)
+
+    def test_turn_page_detects_a_cut_past_its_own_row(self):
+        """A command cursor must notice that the earlier prompt turn lost its later response."""
+        self.set_rows(['prompt', 'response', 'command', 'command_output', 'response', 'prompt', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, history=tuple(range(5)), tip='r4')
+        self.provider.views[(self.native_id, 'r4')] = old
+        for reused in (False, True):
+            with self.subTest(refs_reused=reused):
+                source = replace(old.source, refs_reused=reused)
+                self.provider.views[self.native_id] = replace(old, source=source)
+                page = t.turns(self.root, self.directory, limit=2)
+                cursor = t._unpack(page.next, t.CURSOR_PREFIX)
+                self.assertEqual((cursor['p'], cursor['l']), ('3:original', ['4:original', None if reused else 'r4']))
+                old_cursor = t._pack(t.CURSOR_PREFIX, {key: value for key, value in cursor.items() if key != 'l'})
+                self.assertEqual(t.turns(self.root, self.directory, after=old_cursor).turns, ())
+                if not reused:
+                    self.provider.views[self.native_id] = replace(
+                        view, rows=(*view.rows[:4], replace(view.rows[4], position='4:copied'), *view.rows[5:]))
+                    continued = t.turns(self.root, self.directory, after=page.next)
+                    self.assertEqual([turn.id for turn in continued.turns], ['r5'])
+                self.provider.views[self.native_id] = replace(
+                    view, source=source, history=(0, 1, 2, 3, 5, 6), history_version=1)
+                with self.assertRaises(t.Changed) as cut:
+                    t.turns(self.root, self.directory, after=page.next)
+                self.assertEqual(cut.exception.reason, 'diverged')
+                if reused:
+                    self.assertIsNone(cut.exception.resume)
+                else:
+                    resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
+                    self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r0', 2), ('r2', 2), ('r5', 2)])
+                    self.provider.views[self.native_id] = replace(view, history=(2, 3, 5, 6), history_version=2)
+                    with self.assertRaises(t.Changed) as dropped_turn:
+                        t.turns(self.root, self.directory, after=page.next)
+                    self.assertIsNone(dropped_turn.exception.resume)
+
+                    del self.provider.views[(self.native_id, 'r4')]
+                    with self.assertRaises(t.Changed) as unproved:
+                        t.turns(self.root, self.directory, after=page.next)
+                    self.assertEqual((unproved.exception.reason, unproved.exception.resume), ('diverged', None))
+                    # A removed position is different from an old cursor that omitted the position.
+                    self.provider.views[self.native_id] = replace(
+                        view, rows=(*view.rows[:4], *view.rows[5:]), history=tuple(range(6)))
+                    with self.assertRaises(t.Changed) as missing:
+                        t.turns(self.root, self.directory, after=page.next)
+                    self.assertEqual((missing.exception.reason, missing.exception.resume), ('rewritten', None))
+
+    def test_turn_page_recovers_a_shortened_turn_ending_with_a_ref_less_row(self):
+        """A neighboring ref opens the old branch but cannot locate a missing unreferenced row."""
+        facts = self.set_rows(['prompt', 'response', 'command', 'command_output', 'response',
+                               'meta', 'prompt', 'response'])
+        view = replace(self.provider.views[self.native_id],
+                       rows=(*facts[:5], replace(facts[5], ref=None), *facts[6:]))
+        old = replace(view, history=tuple(range(6)), tip='r4')
+        self.provider.views[self.native_id] = old
+        self.provider.views[(self.native_id, 'r4')] = old
+        page = t.turns(self.root, self.directory, limit=2)
+        self.assertEqual(t._unpack(page.next, t.CURSOR_PREFIX)['l'], ['5:original', 'r4', True])
+
+        self.provider.views[self.native_id] = replace(view, history=(0, 1, 2, 3, 6, 7), history_version=1)
+        with self.assertRaises(t.Changed) as cut:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual(cut.exception.reason, 'diverged')
+        resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
+        self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r0', 2), ('r2', 2), ('r6', 2)])
+
+        self.provider.views[self.native_id] = replace(
+            view, rows=(*view.rows[:5], *view.rows[6:]), history=tuple(range(7)))
+        with self.assertRaises(t.Changed) as missing:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual((missing.exception.reason, missing.exception.resume), ('rewritten', None))
+
+    def test_forward_turn_resume_does_not_treat_late_output_as_a_turn_boundary(self):
+        """A surviving command output must not make unseen prompt turns count as read."""
+        self.set_rows(['prompt', 'response', 'command', 'prompt', 'response', 'prompt', 'command_output', 'response'])
+        old = self.provider.views[self.native_id]
+        self.provider.views[(self.native_id, 'r2')] = replace(old, history=(0, 1, 2), tip='r2')
+        self.provider.views[(self.native_id, 'r6')] = replace(old, history=tuple(range(7)), tip='r6')
+        page = t.turns(self.root, self.directory, limit=2)
+        self.assertEqual([turn.id for turn in page.turns], ['r0', 'r2'])
+        self.provider.views[self.native_id] = replace(old, history=(0, 1, 3, 4, 5, 6, 7), history_version=1)
+        with self.assertRaises(t.Changed) as cut:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual(cut.exception.reason, 'diverged')
+        resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
+        self.assertEqual([turn.id for turn in resumed.turns], ['r3', 'r5'])
 
     def test_turn_cursor_diverges_when_its_row_survives_in_another_turn(self):
         """A follower must see the reshaped turn when the saved turn's opener drops out of history."""

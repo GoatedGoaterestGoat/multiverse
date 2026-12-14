@@ -1202,10 +1202,10 @@ class SecretMissing(Error):
 class TranscriptChanged(Error):
     """The transcript changed under a cursor (1.13). `reason`: "replaced" (the agent is on another generation
     now, after a /clear; `resume` is its start), "rewritten" (the bytes before the cursor changed; `resume` is the
-    same place found again by the nearest ref, or None), or "diverged" (a history read's cursor row is no longer
-    on the history; `resume` is after the last row both histories share, or None). With None, read again from the
-    start and drop what you had. `generation` is the current one. Later 1.x minors may add reasons; treat an
-    unknown one as "replaced"."""
+    same place found again by the nearest ref, or None), or "diverged" (a row that was read is no longer on the
+    history; `resume` is after the last row both histories share, for turns before the first one that changed, or
+    None). With None, read again from the start and drop what you had. `generation` is the current one. Later 1.x
+    minors may add reasons; treat an unknown one as "replaced"."""
 
     def __init__(self, message, *, reason, resume=None, generation=None):
         super().__init__(message)
