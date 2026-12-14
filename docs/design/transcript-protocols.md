@@ -290,7 +290,9 @@ result of a copied call stays with the copy.
   comes right after it, so it is abandoned exactly when that row is.
 
 A row is **in context** when the latest compaction on the history kept it:
-from the latest boundary on, or every row when there was none. The model may
+from the latest boundary on, or every row when there was none. The latest is
+the one stored last: after Claude's "Summarize from here", an older boundary
+that it kept follows it in the history. The model may
 still receive less (Claude's server-side context editing, thinking a model
 drops).
 

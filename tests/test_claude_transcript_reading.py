@@ -1130,6 +1130,11 @@ class ClaudeTranscriptReadingTest(BaseTest):
                 index, analysis = self.read()
                 self.assertEqual([index.entries[i].ref for i in analysis.history.rows], refs)
                 self.assertEqual((analysis.history.tip, analysis.history.gap), ('new', None))
+                # In context from the latest boundary on, also where an older one that it kept comes after it.
+                boundaries = [ref for ref in refs if ref.startswith('b')]
+                begins = refs.index(max(boundaries)) if boundaries else 0
+                self.assertEqual([index.entries[i].ref for i in analysis.history.rows if i in analysis.context], refs[begins:])
+                self.assertEqual(t.context_from(index.entries, analysis.history), begins)  # what core is told
         # With the oldest rows lost, a compaction whose summary the rewind dropped can't start the history for them.
         lost = [person('p1', 'lost'), *since[1:], person('new', 'a1')]
         for case, rows, refs, gap, named in [

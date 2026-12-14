@@ -1405,18 +1405,22 @@ def walk(entries, tip=None, labelled=None, check=None):
     return History(rows, start, gap, summary)
 
 
+def _latest_boundary(entries, history):
+    """Where the history's latest compaction begins, as an index into it; 0 when there is none. The latest is the one Claude
+    stored last: an older one that it kept can come after it in the history."""
+    marks = [i for i, index in enumerate(history.rows) if entries[index].kind == 'system/compact_boundary']
+    return max(marks, key=history.rows.__getitem__, default=0)
+
+
 def in_context(entries, history):
     """Indexes of the history's rows from its latest compaction on (Claude's summary, or a boundary and what a
     hook stored after it); every history row when the session never compacted."""
-    rows = list(history.rows)
-    marks = [i for i, index in enumerate(rows) if entries[index].kind == 'system/compact_boundary']
-    return set(rows[marks[-1]:]) if marks else set(rows)
+    return set(history.rows[_latest_boundary(entries, history):])
 
 
 def context_from(entries, history):
     """The index into the history of the first row in context: its latest compaction boundary (0 when none)."""
-    marks = [i for i, index in enumerate(history.rows) if entries[index].kind == 'system/compact_boundary']
-    return marks[-1] if marks else 0
+    return _latest_boundary(entries, history)
 
 
 class CantTell(Exception):
