@@ -641,6 +641,18 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     with self.assertRaises(ValueError):
                         read(after='x:5')  # its name in the other harness's session
 
+    def test_a_written_session_that_only_the_background_saw_is_read_without_its_file(self):
+        """The store answers for a deleted file only when it saw that file. The background sync reads a written session before
+        Claude adds a row, and if it doesn't say so, the conversation can't be read once the file is gone."""
+        turns = (nt.Turn(id='x:0', kind='prompt', source='person', source_harness='codex', started_at=at(0), entries=(
+            said(0, nt.Prompt(parts=part('Build'), source='person', started_turn=True), 'user'), said(1, nt.Text(parts=part('Built'))))),)
+        source, _ = self.written(turns)
+        with self.assertRaises(core.Unavailable):  # before the file is there: that is no proof
+            self.read()
+        self.stored(source)
+        self.sync()
+        self.assertEqual([[entry.ref for entry in turn.entries] for turn in self.without_the_file()], [['x:0', 'x:1']])
+
     def test_each_written_row_names_the_entry_it_is_from(self):
         """A rewind into a written session goes to one of its rows. Tied to another entry, it would cut the stored
         conversation at the wrong place, with nothing to show for it."""

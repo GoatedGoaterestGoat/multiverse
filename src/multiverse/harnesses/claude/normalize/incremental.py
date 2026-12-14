@@ -69,7 +69,8 @@ def normalize(request, index, line, check=None):
         rewinds=rewinds, rows=made.records(named), updates=tuple(made.updates), turns=tuple(made.turns),
         matched_rows=tuple(items[i].ref for i in named if items[i].ref in request.known_rows),
         schema_version=nt.SCHEMA_VERSION, catalog_version=nt.CATALOG_VERSION, gap=current.gap, summary=current.summary,
-        lost=made.lost, state=state, has_more=more, unresolved=unresolved, **said)
+        lost=made.lost, state=state, has_more=more, unresolved=unresolved,
+        written_matched=request.written_through in rows.refs, **said)
 
 
 # The rows of a transcript, and which of them belong together.
