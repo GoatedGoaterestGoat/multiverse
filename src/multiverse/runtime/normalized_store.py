@@ -4536,11 +4536,7 @@ def _resolve_combined_boundary(
                 return _boundary_for_rseq(rseq, side_after=True)
         # Fall through to native row-ref / canonical error resolution.
 
-    saved = (
-        transcripts._unpack(cursor, transcripts.CURSOR_PREFIX)
-        if isinstance(cursor, str) and cursor.startswith(transcripts.CURSOR_PREFIX)
-        else None
-    )
+    saved = transcripts._turn_anchor(cursor)
     if saved is not None and isinstance(saved.get('p'), str) and saved['p'].startswith('norm:'):
         # Validate identically to transcripts._resolve, then place by the cursor's stored ROW_SEQ.
         if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b'}
@@ -4613,16 +4609,30 @@ def _resolve_combined_boundary(
                 row_to_pos[i] = pos
 
     if saved is not None and 't' in saved:
-        tid = saved.get('t')
-        edge = saved.get('e')
-        if not isinstance(tid, str) or edge not in ('before', 'after'):
-            raise ValueError('Unknown transcript turn cursor')
+        tid, edge = saved['t'], saved['e']
         for pos, item in enumerate(combined):
             if _combined_item_matches_turn_id(item, tid):
                 return pos + (1 if edge == 'after' else 0)
         group_ids = {item.id: n for n, (item, _) in enumerate(groups)}
         if tid not in group_ids:
-            raise ValueError('Unknown transcript turn cursor')
+            resume = None
+            if index in row_to_pos:
+                if before:
+                    resume = transcripts._cursor(loaded, index, history=True)
+                else:
+                    place = loaded.history_places[index]
+                    pos = min(pos for i, pos in row_to_pos.items() if loaded.history_places[i] >= place)
+                    item = combined[pos]
+                    if item[0] == 'view':
+                        resume = transcripts._cursor(
+                            loaded, first_row_by_pos[pos], history=True, side='before', turn=item[1].id, edge='before',
+                        )
+                    else:
+                        resume = _pack_norm_cursor(
+                            loaded.snapshot.universe_id, loaded.session.agent_id,
+                            loaded.generation, turn_id=item[1], edge='before',
+                        )
+            raise transcripts.Changed('diverged', resume, loaded.generation)
         if index is not None and index in row_to_pos:
             return row_to_pos[index] + (1 if edge == 'after' else 0)
         view_boundary = group_ids[tid] + (1 if edge == 'after' else 0)

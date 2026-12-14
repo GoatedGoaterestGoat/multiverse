@@ -433,6 +433,43 @@ class TranscriptCoreTest(BaseTest):
             with self.subTest(bad), self.assertRaises(ValueError):
                 t.rows(self.root, self.directory, after=bad)
 
+    def test_turn_cursor_diverges_when_its_row_survives_in_another_turn(self):
+        """A follower must see the reshaped turn when the saved turn's opener drops out of history."""
+        self.set_rows(['prompt', 'response', 'prompt', 'command', 'command_output', 'response', 'prompt', 'response'])
+        first = t.turns(self.root, self.directory, limit=2)
+        self.assertEqual([turn.id for turn in first.turns], ['r0', 'r2'])
+        old = self.provider.views[self.native_id]
+        self.provider.views[self.native_id] = replace(old, history=(0, 1, 3, 4, 5, 6, 7), history_version=1)
+
+        for direction, expected in (
+            ('after', [('r0', 3), ('r3', 2), ('r6', 2)]),
+            ('before', [('r0', 3), ('r3', 2)]),
+        ):
+            with self.assertRaises(t.Changed) as caught:
+                t.turns(self.root, self.directory, **{direction: first.next})
+            self.assertEqual(caught.exception.reason, 'diverged')
+            self.assertIsNotNone(caught.exception.resume)
+            resumed = t.turns(self.root, self.directory, **{direction: caught.exception.resume})
+            self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], expected)
+
+        # A later command output can join a turn that opened before the containing turn.
+        self.set_rows(['prompt', 'command', 'response', 'prompt', 'command_output'])
+        first = t.turns(self.root, self.directory, limit=1)
+        old = self.provider.views[self.native_id]
+        self.provider.views[self.native_id] = replace(old, history=(1, 2, 3, 4), history_version=1)
+        with self.assertRaises(t.Changed) as caught:
+            t.turns(self.root, self.directory, after=first.next)
+        self.assertIsNotNone(caught.exception.resume)
+        resumed = t.turns(self.root, self.directory, after=caught.exception.resume)
+        self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r1', 2), ('preamble', 1), ('r3', 1)])
+
+        saved = t._unpack(first.next, t.CURSOR_PREFIX)
+        for override in ({'e': 'wrong'}, {'a': str(uuid4())}):
+            bad = t._pack(t.CURSOR_PREFIX, {**saved, **override})
+            with self.assertRaises(ValueError) as rejected:
+                t.turns(self.root, self.directory, after=bad)
+            self.assertNotIsInstance(rejected.exception, t.Changed)
+
     def test_turns_group_only_labels_and_need_native_end_evidence(self):
         """A mid-turn command must not take the prompt's later response or mark that prompt finished from idle status."""
         facts = self.set_rows(['meta', 'prompt', 'response', 'command', 'command_output', 'compaction', 'response'])

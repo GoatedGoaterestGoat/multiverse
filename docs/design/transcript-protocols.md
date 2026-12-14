@@ -82,6 +82,11 @@ When history changed under a cursor, the read raises
 | `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none. None where the harness reuses refs |
 | `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or before its turn when the rewind cut into that turn |
 
+A turn-page cursor can also diverge when its row stays on the history but the
+turn it named is gone. Going forwards, resume before the first turn that
+contains that row or a later one. Going backwards, resume just after the
+surviving row, so you read every turn that started by that point.
+
 A place to resume is proved or not given. With none, read again from the
 start: the cursor's place is gone, and a guess could skip new rows without a
 sign. A harness that can give a new row an old row's ref sets

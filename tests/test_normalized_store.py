@@ -1283,6 +1283,53 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertEqual([e.ref for e in pw2.transcript.turns[0].entries], ['r-call'])
             self.assertTrue(pw2.transcript.turns[0].entries[0].body.unanswered)
 
+    def test_normalized_turn_cursor_diverges_when_only_its_opening_row_leaves_history(self):
+        """A combined store and view page must resume before the turn now holding the cursor's live row."""
+        from dataclasses import replace
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        directory, native_id = self._make_agent()
+        adapter = FakeIncrementalAdapter(self.work / 'native-home')
+        layout = (
+            ('p0', 'prompt', 'p0'), ('a0', 'response', 'p0'),
+            ('p1', 'prompt', 'p1'), ('a1', 'response', 'p1'),
+            ('p2', 'prompt', 'p2'), ('c2', 'command', 'c2'), ('o2', 'command_output', 'c2'),
+            ('a2', 'response', 'p1'), ('p3', 'prompt', 'p3'),
+        )
+        facts = tuple(
+            RowFact(position=str(i), ref=ref, kind='user' if label in ('prompt', 'command') else 'assistant', label=label)
+            for i, (ref, label, _) in enumerate(layout)
+        )
+        view = TranscriptView(
+            source=TranscriptSource(state='supported', home=adapter.home, format='fixture'),
+            rows=facts, history=tuple(range(len(facts))), context_from=0,
+            tip='p3', gap=None, history_version=0,
+        )
+        adapter.transcript_view = lambda *args, **kwargs: view
+        adapter.queue(native_id, NormalizeIncrementalResult(
+            turns=tuple(NormalizedTurnMeta(id=ref, kind=label)
+                        for ref, label, _ in layout if label in ('prompt', 'command')),
+            rows=tuple(NormalizedRowRecord(
+                native_row=ref, turn_id=tid,
+                entries=((_prompt_entry if label == 'prompt' else _text_entry)(ref, ref=ref),),
+            ) for ref, label, tid in layout),
+            state={'stored': True},
+        ))
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            first = normalization.read_normalized(self.root, directory, limit=3)
+            self.assertEqual([turn.id for turn in first.transcript.turns], ['p0', 'p1', 'p2'])
+            # Cleanup reconstructs p1 from its stored opener and the surviving a1 and a2.
+            view = replace(view, rows=facts[3:], history=(0, 2, 3, 4, 5), history_version=1)
+            for direction, expected in (('after', ['p1', 'c2', 'p3']), ('before', ['p0', 'p1', 'c2'])):
+                with self.assertRaises(transcripts.Changed) as caught:
+                    normalization.read_normalized(self.root, directory, **{direction: first.next})
+                self.assertEqual(caught.exception.reason, 'diverged')
+                self.assertIsNotNone(caught.exception.resume)
+                resumed = normalization.read_normalized(self.root, directory, **{direction: caught.exception.resume})
+                self.assertEqual([turn.id for turn in resumed.transcript.turns], expected)
+                retained = next(turn for turn in resumed.transcript.turns if turn.id == 'p1')
+                self.assertEqual([entry.ref for entry in retained.entries], ['p1', 'a1', 'a2'])
+
     def test_view_backed_history_cursors_diverged_tips_gap_summary_compaction_and_aliases(self):
         """View-backed stored reads inherit bidirectional cursors, diverged resume, tip/gap/summary, stored-order compaction in_context, sync-vs-view retry and double-rewind row_aliases."""
         from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView

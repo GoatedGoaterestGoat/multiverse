@@ -1120,6 +1120,18 @@ def stored_turn_rows(root, directory, storage, after, through, *, since=None, fi
     return StoredTurnRange(through=through, rows=tuple(rows)), generation, snap.universe_id
 
 
+def _turn_anchor(anchor):
+    if not isinstance(anchor, str) or not anchor.startswith(CURSOR_PREFIX):
+        return None
+    saved = _unpack(anchor, CURSOR_PREFIX)
+    if 't' in saved or 'e' in saved:
+        if (not isinstance(saved.get('t'), str) or not saved['t']
+                or saved.get('e') not in ('before', 'after')
+                or not isinstance(saved.get('p'), str) or not saved['p']):
+            raise ValueError('Invalid transcript turn cursor')
+    return saved
+
+
 def _turn_boundary(loaded, groups, anchor, *, before=False):
     if anchor is None:
         return 0
@@ -1128,11 +1140,20 @@ def _turn_boundary(loaded, groups, anchor, *, before=False):
     ids = {item.id: n for n, (item, _) in enumerate(groups)}
     if anchor in ids:
         return ids[anchor] + (0 if before else 1)
-    saved = _unpack(anchor, CURSOR_PREFIX) if isinstance(anchor, str) and anchor.startswith(CURSOR_PREFIX) else None
+    saved = _turn_anchor(anchor)
     index = _resolve(loaded, anchor, history=True)
     if saved is not None and 't' in saved:
-        if not isinstance(saved['t'], str) or saved['t'] not in ids or saved.get('e') not in ('before', 'after'):
-            raise ValueError('Unknown transcript turn cursor')
+        if saved['t'] not in ids:
+            resume = None
+            if any(index in indexes for _, indexes in groups):
+                if before:
+                    resume = _cursor(loaded, index, history=True)
+                else:
+                    place = loaded.history_places[index]
+                    first = next(indexes[0] for _, indexes in groups
+                                 if loaded.history_places[indexes[-1]] >= place)
+                    resume = _cursor(loaded, first, history=True, side='before')
+            raise Changed('diverged', resume, loaded.generation)
         return ids[saved['t']] + (saved['e'] == 'after')
     if index is None:
         return 0
