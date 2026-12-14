@@ -759,6 +759,26 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.sync()
         self.assertEqual([[entry.ref for entry in turn.entries] for turn in self.without_the_file()], [['x:0', 'x:1']])
 
+    def test_a_written_session_cannot_be_written_back_under_its_own_session_id(self):
+        """A Claude session converted from Codex still reports source_harness='codex' on its turns; writing it back under its own Claude session_id must still be refused so it cannot overwrite the source file."""
+        talk = (
+            said(1, nt.Prompt(parts=part('Build'), source='person', started_turn=True), 'user'),
+            said(5, nt.Text(parts=part('Built'))),
+        )
+        source, _ = self.written((nt.Turn(
+            id='x:1', kind='prompt', source='person', source_harness='codex',
+            started_at=talk[0].at, ended_at=at(5), end_state='finished', model='gpt-6', entries=talk,
+        ),))
+        self.stored(source)
+        whole = normalization.read_normalized(self.root, self.agent).transcript
+        self.assertEqual(whole.session_id, self.native)
+        self.assertEqual({turn.source_harness for turn in whole.turns}, {'codex'})
+        with self.assertRaisesRegex(ValueError, 'native_id must differ'):
+            normalization.write_normalized(
+                self.root, harnesses.load(self.root, 'claude'), whole,
+                cwd=str(self.work), native_id=self.native, home=str(self.storage),
+            )
+
     def test_each_written_row_names_the_entry_it_is_from(self):
         """A rewind into a written session goes to one of its rows. Tied to another entry, it would cut the stored
         conversation at the wrong place, with nothing to show for it."""
