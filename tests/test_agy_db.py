@@ -396,7 +396,8 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual([header.idx for header in headers], list(range(2, 505)))
             head = headers[0]
             self.assertEqual(head, db.StepHeader(2, kinds.GENERIC, RUNNING, True, 'call', 'read_file',
-                                                proto.CortexStepSource.MODEL, '1970-01-01T00:00:10.5Z', True))
+                                                proto.CortexStepSource.MODEL, '1970-01-01T00:00:10.5Z', True,
+                                                modified_call_id='call', modified_tool_name='read_file'))
             self.assertEqual(storage.moment(head.created_at), datetime.fromtimestamp(10.5, tz=timezone.utc))
             self.assertEqual(headers[1], db.StepHeader(3, kinds.USER_INPUT, DONE, False, None, None, None, None, False))
             self.assertEqual(list(snapshot.step_headers()), headers)
@@ -921,3 +922,28 @@ class DatabaseTests(unittest.TestCase):
                 pass
             self.assertGreaterEqual(mocked.call_count, 1)
             self.assertLess(mocked.call_count, db._IMMUTABLE_OPEN_RETRIES + 1)
+
+    def test_database_positions_ignore_status_and_payload_changes(self):
+        """DB positions chain trajectory, step index, type and creation time so clearing or completion never moves cursors."""
+        kinds = proto.CortexStepType
+        before = db.database_positions('traj-1', (
+            (0, kinds.USER_INPUT, '2026-12-13T10:00:00Z'),
+            (1, kinds.PLANNER_RESPONSE, '2026-12-13T10:00:01Z'),
+        ))
+        same = db.database_positions('traj-1', (
+            (0, kinds.USER_INPUT, '2026-12-13T10:00:00Z'),
+            (1, kinds.PLANNER_RESPONSE, '2026-12-13T10:00:01Z'),
+        ))
+        self.assertEqual(before, same)
+        self.assertNotEqual(
+            before,
+            db.database_positions('traj-2', ((0, kinds.USER_INPUT, '2026-12-13T10:00:00Z'), (1, kinds.PLANNER_RESPONSE, '2026-12-13T10:00:01Z'))),
+        )
+        self.assertNotEqual(
+            before,
+            db.database_positions('traj-1', ((0, kinds.USER_INPUT, '2026-12-13T10:00:00Z'), (1, kinds.PLANNER_RESPONSE, '2026-12-13T10:00:02Z'))),
+        )
+        self.assertEqual(
+            db.database_positions('traj-1', ((0, kinds.USER_INPUT, '2026-12-13T10:00:00Z'), (1, kinds.PLANNER_RESPONSE, '2026-12-13T10:00:01Z')), through=0),
+            {0: before[0]},
+        )

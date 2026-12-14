@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import struct
 import time
 
 from ..types import (
@@ -654,17 +653,15 @@ def _view_from_db(
     stamp = snapshot.stamp
     entries: list[_RowEntry] = []
     tracker = _TurnTracker()
-    chain_hasher = hashlib.sha256(stamp.trajectory_id.encode())
+    chain_hasher = agy_db.position_hasher(stamp.trajectory_id)
 
     for row in snapshot.steps(reader=reader):
         _deadline(reader)
         if len(entries) >= MAX_ROWS:
             raise Unreadable('Antigravity transcript exceeds the indexed row limit')
         rev = agy_db.step_revision(row)
-        chain_hasher.update(struct.pack('>qq', row.idx, rev.status))
-        chain_hasher.update(rev.body_digest)
-        chain_hex = chain_hasher.hexdigest()
-        position = f'{row.idx}:{chain_hex}'
+        position = agy_db.step_position(chain_hasher, row.idx, row.step_type, agy_db.step_created_at(row))
+        chain_hex = position.split(':', 1)[1]
 
         doc, call_id = _db_row_classification_dict(row)
         step_index = row.idx

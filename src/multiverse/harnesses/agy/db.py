@@ -223,6 +223,8 @@ class StepHeader:
     source: int | None
     created_at: str | None
     has_task_details: bool
+    modified_call_id: str | None = None
+    modified_tool_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -324,6 +326,38 @@ def step_revision(row: StepRow) -> StepRevision:
         if blob is not None:
             digest.update(blob)
     return StepRevision(row.status, digest.digest())
+
+
+def step_created_at(row: StepRow) -> str | None:
+    """Return the ISO-8601 UTC creation timestamp from `row.metadata`, or None."""
+    return _created_at(row.decode_metadata())
+
+
+def position_hasher(trajectory_id: str):
+    """Start a trajectory position chain for DB-backed Antigravity views."""
+    return hashlib.sha256(trajectory_id.encode('utf-8'))
+
+
+def step_position(chain, idx: int, step_type: int, created_at: str | None) -> str:
+    """Advance `chain` with one step's number, type and creation time and return its position."""
+    stamp = (created_at or '').encode('utf-8')
+    chain.update(struct.pack('>qqq', idx, step_type, len(stamp)))
+    chain.update(stamp)
+    return f'{idx}:{chain.hexdigest()}'
+
+
+def database_positions(trajectory_id: str, steps: Iterable[tuple[int, int, str | None]], *,
+                       reader: TranscriptReader | None = None,
+                       through: int | None = None) -> dict[int, str]:
+    """Compute stable DB positions from trajectory_id and each step's (idx, step_type, created_at)."""
+    chain = position_hasher(trajectory_id)
+    positions: dict[int, str] = {}
+    for idx, step_type, created_at in steps:
+        if through is not None and idx > through:
+            break
+        _check(reader)
+        positions[idx] = step_position(chain, idx, step_type, created_at)
+    return positions
 
 
 def _get(message: proto.Message | None, field: str):
@@ -797,8 +831,11 @@ class Database:
             _validate_step(row)
             metadata = row.decode_metadata()
             call_id, tool_name = _call_identity(metadata)
+            modified = _get(metadata, 'modified_tool_call')
             yield StepHeader(idx, kind, status, bool(subtrajectory), call_id, tool_name, _get(metadata, 'source'),
-                             _created_at(metadata), task is not None)
+                             _created_at(metadata), task is not None,
+                             modified_call_id=_get(modified, 'id') or None,
+                             modified_tool_name=_get(modified, 'name') or None)
 
     def steps_by_index(self, indices: Iterable[int], *, reader: TranscriptReader | None = None) -> dict[int, StepRow]:
         """Fetch the existing rows among the given step indices."""

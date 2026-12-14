@@ -2,9 +2,12 @@
 import json
 from dataclasses import replace
 from unittest.mock import patch
+from uuid import uuid4
 
 from multiverse import normalized_transcript as n
-from multiverse.harnesses.agy import AgyAdapter, db, norm_formats as fmt, norm_read, proto
+from multiverse.harnesses.agy import (
+    AgyAdapter, db, norm_formats as fmt, norm_read, proto, transcripts as agy_transcripts,
+)
 from multiverse.harnesses.types import (
     NormalizedTurnSlice, NormalizeIncrementalRequest, NormalizeReadRequest, SessionHandle, TargetProvenance,
     TranscriptUnavailable,
@@ -258,9 +261,9 @@ class AgyProviderTests(PluginTestCase):
         previous = normalization.read_normalized(self.root, self.worker, before=caught_up.previous, limit=1)
         self.assertEqual([turn.id for turn in previous.transcript.turns], ['step-6'])
 
-        # Actual DB rewrites must still invalidate cursors, even while the old JSONL is present.
+        # Actual DB rewrites rotate trajectory_id and must still invalidate cursors while the old JSONL is present.
         rows[1] = planner(1, response='rewritten earlier answer')
-        self.conversation.write_bytes(db.write_database(META, [*rows, *db_only]))
+        self.conversation.write_bytes(db.write_database(replace(META, trajectory_id='rewritten'), [*rows, *db_only]))
         with self.assertRaises(transcripts.Changed) as changed:
             normalization.read_normalized(self.root, self.worker, after=caught_up.next)
         self.assertEqual(changed.exception.reason, 'rewritten')
@@ -1129,3 +1132,495 @@ class AgyProviderTests(PluginTestCase):
         turn_refs = {link.native_row.split(':', 1)[1]: link.turn_ref for link in written.written.rows}
         self.assertEqual(turn_refs['step-0'], 'step-0')
         self.assertEqual(turn_refs['step-4'], 'step-4')
+
+    def _seed_clearable_conversation(self):
+        task_sender = f'{ID}/task-1'
+        times = [f'1970-01-01T00:01:{40 + i:02d}Z' for i in range(7)]
+        task_envelope = (
+            f'[Message] timestamp={times[2]} sender={task_sender} '
+            'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-1" finished with result:\nBackground build passed'
+        )
+        full_rows = [
+            prompt(0, 'first question'),
+            planner(1, response='first answer'),
+            step(2, STEP.SYSTEM_MESSAGE, ('system_message', {
+                'message': task_envelope, 'event_type': 'task_notification',
+                'agent_message': {'sender': task_sender, 'content': 'Task id "task-1" finished with result:\nBackground build passed', 'priority': 3},
+            }), metadata={'source': proto.CortexStepSource.SYSTEM}),
+            planner(3, response='task reply'),
+            step(4, STEP.CHECKPOINT, ('checkpoint', {'session_summary': 'compacted summary', 'included_step_index_end': 3}),
+                 metadata={'source': proto.CortexStepSource.SYSTEM}),
+            prompt(5, 'current question'),
+            planner(6, response='current answer'),
+        ]
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        jsonl_rows = (
+            dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', status='DONE', created_at=times[0], content='first question'),
+            dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', created_at=times[1], content='first answer'),
+            dict(step_index=2, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE', created_at=times[2], content=task_envelope),
+            dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL', status='DONE', created_at=times[3], content='task reply'),
+            dict(step_index=4, type='CHECKPOINT', source='SYSTEM', status='DONE', created_at=times[4], content='compacted summary'),
+            dict(step_index=5, type='USER_INPUT', source='USER_EXPLICIT', status='DONE', created_at=times[5], content='current question'),
+            dict(step_index=6, type='PLANNER_RESPONSE', source='MODEL', status='DONE', created_at=times[6], content='current answer'),
+        )
+        log.write_text(''.join(json.dumps(item) + '\n' for item in jsonl_rows))
+
+        def cleared_stub(idx, kind, source=proto.CortexStepSource.MODEL):
+            meta = {'created_at': {'seconds': 100 + idx}, 'source': source}
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        cleared_rows = [
+            step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'first question'}),
+                 status=STATUS.CLEARED, metadata={'source': proto.CortexStepSource.USER_EXPLICIT}),
+            cleared_stub(1, STEP.PLANNER_RESPONSE),
+            cleared_stub(2, STEP.SYSTEM_MESSAGE, proto.CortexStepSource.SYSTEM),
+            cleared_stub(3, STEP.PLANNER_RESPONSE),
+            cleared_stub(4, STEP.CHECKPOINT, proto.CortexStepSource.SYSTEM),
+            full_rows[5],
+            full_rows[6],
+        ]
+        return full_rows, cleared_rows
+
+    def test_clearing_old_steps_preserves_stored_turns_entries_and_cursors(self):
+        """Antigravity CLEARED eviction must leave already-stored turns, entries and cursors intact."""
+        full_rows, cleared_rows = self._seed_clearable_conversation()
+        self._replace_history(full_rows)
+        before = normalization.read_normalized(self.root, self.worker)
+        first_page = normalization.read_normalized(self.root, self.worker, limit=1)
+        self.assertEqual([turn.id for turn in before.transcript.turns], ['step-0', 'step-2', 'step-5'])
+
+        self._replace_history(cleared_rows)
+        after = normalization.read_normalized(self.root, self.worker)
+        self.assertEqual(after.transcript.turns, before.transcript.turns)
+        following = normalization.read_normalized(self.root, self.worker, after=first_page.next)
+        self.assertEqual([turn.id for turn in following.transcript.turns], ['step-2', 'step-5'])
+        self.assertTrue(normalization.read_normalized(self.root, self.worker, after=before.next).at_end)
+
+    def test_first_read_after_clearing_matches_ordinary_turns_and_recovers_log_text(self):
+        """A first read after CLEARED eviction matches ordinary turn IDs and recovers stripped text from JSONL."""
+        _, cleared_rows = self._seed_clearable_conversation()
+        self._replace_history(cleared_rows)
+        ordinary = transcripts.turns(self.root, self.worker)
+        stored = normalization.read_normalized(self.root, self.worker)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+        self.assertEqual([turn.id for turn in ordinary.turns], ['step-0', 'step-2', 'step-5'])
+        self.assertEqual([turn.id for turn in stored.transcript.turns], [turn.id for turn in ordinary.turns])
+        self.assertEqual([turn.id for turn in direct.turns], [turn.id for turn in ordinary.turns])
+        self.assertEqual([turn.in_context for turn in stored.transcript.turns], [False, True, True])
+        self.assertEqual([entry.in_context for entry in stored.transcript.turns[1].entries], [False, False, True])
+        self.assertTrue(all(not entry.abandoned for turn in stored.transcript.turns for entry in turn.entries))
+        texts = [body.parts[0].text for body in _parts(stored.transcript, 'text')]
+        self.assertEqual(texts, ['first answer', 'task reply', 'current answer'])
+        compactions = _parts(stored.transcript, 'compaction')
+        self.assertEqual([item.summary for item in compactions], ['compacted summary'])
+        self.assertTrue(any('cleared step payload' in item for item in direct.lost))
+
+    def test_cleared_wrapped_task_notice_survives_whole_and_shell_eviction_and_deleted_db(self):
+        """Wrapped JSONL task notices recover their prompt and turn ID after whole or shell clearing and DB deletion."""
+        intro = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+            'It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n'
+        )
+        for shell in (False, True):
+            with self.subTest(shell=shell):
+                identity = str(uuid4())
+                worker = self.agent(f'wrapped-{identity[:8]}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                _, rows = self._seed_clearable_conversation()
+                src_log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                lines = [json.loads(line) for line in src_log.read_text().splitlines()]
+                lines[2]['content'] = f"{intro}{lines[2]['content']}\n</SYSTEM_MESSAGE>"
+                dst_log = self.home / 'brain' / identity / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                dst_log.parent.mkdir(parents=True, exist_ok=True)
+                dst_log.write_text(''.join(json.dumps(item) + '\n' for item in lines))
+                if shell:
+                    rows[2] = db.StepRow.from_step(2, proto.CortexStep.build(
+                        type=STEP.SYSTEM_MESSAGE, status=STATUS.CLEARED,
+                        metadata={'created_at': {'seconds': 102}, 'source': proto.CortexStepSource.SYSTEM},
+                        system_message={'agent_message': {'priority': 3}},
+                    ))
+                self._replace_history(rows, trajectory=identity, identity=identity)
+                there = normalization.read_normalized(self.root, worker).transcript.turns
+                self.assertEqual([turn.id for turn in there], ['step-0', 'step-2', 'step-5'])
+                self.assertEqual(there[1].source, 'task_notice')
+                self.assertEqual(there[1].entries[0].kind, 'task_notice')
+                (self.home / 'conversations' / f'{identity}.db').unlink()
+                with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+                    gone = normalization.read_normalized(self.root, worker).transcript.turns
+                self.assertEqual([(turn.id, turn.source) for turn in gone],
+                                 [(turn.id, turn.source) for turn in there])
+                self.assertEqual([entry.kind for entry in gone[1].entries],
+                                 [entry.kind for entry in there[1].entries])
+
+    def test_cleared_system_shell_carries_event_type_render_info_and_agent_message(self):
+        """A cleared system_message shell keeps event_type, render_info and agent_message when recovering log text."""
+        intro = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+            'It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n'
+        )
+        task_env = (
+            '[Message] timestamp=1970-01-01T00:01:42Z sender=foreign-task-7 '
+            'priority=MESSAGE_PRIORITY_HIGH content=Build finished'
+        )
+        cron_env = (
+            '[Message] timestamp=1970-01-01T00:01:44Z sender=sched-1 '
+            'priority=MESSAGE_PRIORITY_HIGH content=Check CI'
+        )
+        rows = [
+            prompt(0, 'first'),
+            planner(1, response='first reply'),
+            db.StepRow.from_step(2, proto.CortexStep.build(
+                type=STEP.SYSTEM_MESSAGE, status=STATUS.CLEARED,
+                metadata={'created_at': {'seconds': 102}, 'source': proto.CortexStepSource.SYSTEM},
+                system_message={'event_type': 'task_notification',
+                                'agent_message': {'sender': 'foreign-task-7', 'priority': 3}},
+            )),
+            planner(3, response='task reply'),
+            db.StepRow.from_step(4, proto.CortexStep.build(
+                type=STEP.SYSTEM_MESSAGE, status=STATUS.CLEARED,
+                metadata={'created_at': {'seconds': 104}, 'source': proto.CortexStepSource.SYSTEM},
+                system_message={'event_type': 'task_notification', 'render_info': {'title': 'Cron trigger #3'},
+                                'agent_message': {'sender': 'sched-1', 'priority': 3}},
+            )),
+            planner(5, response='cron reply'),
+            db.StepRow.from_step(6, proto.CortexStep.build(
+                type=STEP.SYSTEM_MESSAGE, status=STATUS.CLEARED,
+                metadata={'created_at': {'seconds': 106}, 'source': proto.CortexStepSource.SYSTEM},
+                system_message={'event_type': 'agent_message',
+                                'agent_message': {'sender': 'worker-peer', 'recipient': 'lead-agent', 'priority': 3}},
+            )),
+            planner(7, response='peer reply'),
+        ]
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(''.join(json.dumps(item) + '\n' for item in (
+            dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
+                 created_at='1970-01-01T00:01:40Z', content='first'),
+            dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:41Z', content='first reply'),
+            dict(step_index=2, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE',
+                 created_at='1970-01-01T00:01:42Z', content=f'{intro}{task_env}\n</SYSTEM_MESSAGE>'),
+            dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:43Z', content='task reply'),
+            dict(step_index=4, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE',
+                 created_at='1970-01-01T00:01:44Z', content=f'{intro}{cron_env}\n</SYSTEM_MESSAGE>'),
+            dict(step_index=5, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:45Z', content='cron reply'),
+            dict(step_index=6, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE',
+                 created_at='1970-01-01T00:01:46Z', content=f'{intro}ready to merge\n</SYSTEM_MESSAGE>'),
+            dict(step_index=7, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:47Z', content='peer reply'),
+        )))
+        self._replace_history(rows)
+        session = self._session()
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=session))
+        stored = normalization.read_normalized(self.root, self.worker).transcript
+        for doc in (direct, stored):
+            self.assertEqual([turn.id for turn in doc.turns], ['step-0', 'step-2', 'step-4', 'step-6'])
+            self.assertEqual([turn.source for turn in doc.turns[1:]], ['task_notice', 'schedule', 'agent'])
+            task_entry, cron_entry, peer_entry = (turn.entries[0] for turn in doc.turns[1:])
+            self.assertEqual((task_entry.kind, task_entry.body.task_id), ('task_notice', 'foreign-task-7'))
+            self.assertEqual((cron_entry.kind, cron_entry.body.kind, cron_entry.body.iteration),
+                             ('scheduled_prompt', 'cron', 3))
+            self.assertEqual((peer_entry.kind, peer_entry.body.sender, peer_entry.body.recipient),
+                             ('agent_message', 'worker-peer', 'lead-agent'))
+
+    def test_checkpoint_at_batch_boundary_persists_compacted_state(self):
+        """A CHECKPOINT at the end of a store batch keeps the prior turn closed for a following SDK prompt."""
+        rows = [
+            prompt(0, 'open turn'),
+            step(1, STEP.CHECKPOINT, ('checkpoint', {'session_summary': 'compacted', 'included_step_index_end': 0})),
+            prompt(2, 'sdk follow-up', source=proto.CortexStepSource.SYSTEM_SDK),
+            planner(3, response='sdk reply'),
+        ]
+        self._replace_history(rows)
+        session = self._session()
+        _, _, has_more = normalized_store.sync_session_slice(
+            self.root, self.worker, self.adapter, session, max_rows=2, max_batches=1)
+        self.assertTrue(has_more)
+        there = normalization.read_normalized(self.root, self.worker).transcript.turns
+        self.assertEqual([turn.id for turn in there], ['step-0', 'step-2'])
+        self.conversation.unlink()
+        with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+            gone = normalization.read_normalized(self.root, self.worker).transcript.turns
+        self.assertEqual([turn.id for turn in gone], ['step-0', 'step-2'])
+
+    def test_cleared_planner_recovers_the_original_end_state_before_a_cleared_notice(self):
+        """Cold reads recover interrupted or failed cleared replies so a following cleared notice still opens its turn."""
+        cases = (
+            (STATUS.CANCELED, 'interrupted', None),
+            (STATUS.INTERRUPTED, 'interrupted', 'shutdown'),
+        )
+        for status, expected_end, reason in cases:
+            for text in ('partial answer', ''):
+                with self.subTest(status=status, text=text):
+                    identity = str(uuid4())
+                    worker = self.agent(f'cleared-{identity[:8]}', harness='agy', native_id=identity,
+                                        native_session_home=str(self.home), native_session_provider='agy')
+                    session = self._session(identity, worker)
+                    task_sender = f'{identity}/task-1'
+                    task_envelope = (
+                        f'[Message] timestamp=1970-01-01T00:01:42Z sender={task_sender} '
+                        'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-1" finished with result:\ndone'
+                    )
+                    notice = step(2, STEP.SYSTEM_MESSAGE, ('system_message', {
+                        'message': task_envelope, 'event_type': 'task_notification',
+                        'agent_message': {'sender': task_sender,
+                                          'content': 'Task id "task-1" finished with result:\ndone', 'priority': 3},
+                    }), metadata={'source': proto.CortexStepSource.SYSTEM})
+                    rows = [prompt(0, 'first'), planner(1, response=text, status=status),
+                            notice, planner(3, response='after notice')]
+                    self._replace_history(rows, trajectory=identity, identity=identity)
+                    request = NormalizeReadRequest(session=session)
+                    baseline = self.adapter.to_normalized(request)
+                    self.assertEqual([turn.id for turn in baseline.turns], ['step-0', 'step-2'])
+                    self.assertEqual((baseline.turns[0].end_state, baseline.turns[0].end_reason), (expected_end, reason))
+                    self.assertEqual((baseline.turns[1].source, baseline.turns[1].started_at),
+                                     ('task_notice', '1970-01-01T00:01:42Z'))
+
+                    log = self.home / 'brain' / identity / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                    log.parent.mkdir(parents=True)
+                    log.write_text(''.join(json.dumps(row) + '\n' for row in (
+                        dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT',
+                             created_at='1970-01-01T00:01:40Z', status='DONE', content='first'),
+                        dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL',
+                             created_at='1970-01-01T00:01:41Z', status=status.name, content=text),
+                        dict(step_index=2, type='SYSTEM_MESSAGE', source='SYSTEM',
+                             created_at='1970-01-01T00:01:42Z', status='DONE', content=task_envelope),
+                        dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL',
+                             created_at='1970-01-01T00:01:43Z', status='DONE', content='after notice'),
+                    )))
+                    rows[1] = db.StepRow.from_step(1, proto.CortexStep.build(
+                        type=STEP.PLANNER_RESPONSE, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 101}},
+                    ))
+                    rows[2] = db.StepRow.from_step(2, proto.CortexStep.build(
+                        type=STEP.SYSTEM_MESSAGE, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 102}},
+                    ))
+                    self._replace_history(rows, trajectory=identity, identity=identity)
+                    view = self.adapter.normalization_view(session)
+                    self.assertEqual(view.rows[1].turn_end_state, expected_end)
+                    self.assertEqual((view.rows[2].label, view.rows[2].source), ('prompt', 'task-notification'))
+                    recovered = self.adapter.to_normalized(request)
+                    first = normalization.read_normalized(self.root, worker, limit=1)
+                    self.assertFalse(first.at_end)
+                    second = normalization.read_normalized(self.root, worker, after=first.next, limit=1)
+                    for turns in (recovered.turns, first.transcript.turns + second.transcript.turns):
+                        self.assertEqual([(turn.id, turn.end_state) for turn in turns],
+                                         [('step-0', expected_end), ('step-2', 'finished')])
+                        self.assertEqual((turns[0].end_state, turns[0].end_reason, turns[0].ended_at),
+                                         (baseline.turns[0].end_state, baseline.turns[0].end_reason,
+                                          baseline.turns[0].ended_at))
+                        self.assertEqual((turns[1].source, turns[1].started_at),
+                                         (baseline.turns[1].source, baseline.turns[1].started_at))
+                        self.assertEqual([part.text for entry in turns[0].entries if entry.kind == 'text'
+                                          for part in entry.body.parts], [text] if text else [])
+
+        # Cleared ERROR and INVALID replies also recover error end state from the log line on direct read
+        # (and via normalization_view once agy/transcripts.py emits stop='error' with auto-retry handling).
+        for status in (STATUS.ERROR, STATUS.INVALID):
+            with self.subTest(status=status):
+                identity = str(uuid4())
+                worker = self.agent(f'cleared-err-{identity[:8]}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                session = self._session(identity, worker)
+                log = self.home / 'brain' / identity / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                log.parent.mkdir(parents=True)
+                log.write_text(json.dumps(dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL',
+                                               created_at='1970-01-01T00:01:41Z', status=status.name, content='')) + '\n')
+                self._replace_history([
+                    prompt(0, 'first'),
+                    db.StepRow.from_step(1, proto.CortexStep.build(
+                        type=STEP.PLANNER_RESPONSE, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 101}})),
+                ], trajectory=identity, identity=identity)
+                self.assertEqual(self.adapter.to_normalized(NormalizeReadRequest(session=session)).turns[0].end_state,
+                                 'error')
+
+    def test_cleared_error_before_retained_notice_or_retry(self):
+        """A retained task notice opens a turn after a cleared error while an automatic retry stays in the same turn."""
+        real_jsonl = agy_transcripts._view_from_jsonl
+
+        def with_error_stop(*args, **kwargs):
+            view = real_jsonl(*args, **kwargs)
+            rows = tuple(
+                replace(row, stop='error', ends_turn=False) if row.ref == 'step-1' else row
+                for row in view.rows
+            )
+            return replace(view, rows=rows)
+
+        for status in (STATUS.ERROR, STATUS.INVALID):
+            for notice_follows in (False, True):
+                with self.subTest(status=status, notice_follows=notice_follows):
+                    identity = str(uuid4())
+                    worker = self.agent(f'error-recovery-{identity[:8]}', harness='agy', native_id=identity,
+                                        native_session_home=str(self.home), native_session_provider='agy')
+                    session = self._session(identity, worker)
+                    task_text = (
+                        f'[Message] timestamp=1970-01-01T00:01:42Z sender={identity}/task-1 '
+                        'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-1" finished with result:\ndone'
+                    )
+                    failed = db.StepRow.from_step(1, proto.CortexStep.build(
+                        type=STEP.PLANNER_RESPONSE, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 101}},
+                    ))
+                    rows = [prompt(0, 'first'), failed]
+                    logged = [(0, 'USER_INPUT', 'USER_EXPLICIT', 'DONE', 'first'),
+                              (1, 'PLANNER_RESPONSE', 'MODEL', status.name, '')]
+                    if notice_follows:
+                        rows.append(system(2, task_text, event='task_notification'))
+                        logged.append((2, 'SYSTEM_MESSAGE', 'SYSTEM', 'DONE', task_text))
+                    reply = len(rows)
+                    rows.append(planner(reply, response='answer'))
+                    logged.append((reply, 'PLANNER_RESPONSE', 'MODEL', 'DONE', 'answer'))
+                    log = self.home / 'brain' / identity / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                    log.parent.mkdir(parents=True)
+                    log.write_text(''.join(json.dumps(dict(step_index=idx, type=kind, source=source, status=state,
+                                                           created_at=f'1970-01-01T00:01:{40 + idx}Z', content=content))
+                                           + '\n' for idx, kind, source, state, content in logged))
+                    self._replace_history(rows, trajectory=identity, identity=identity)
+
+                    expected = ([('step-0', 'error'), ('step-2', 'finished')] if notice_follows
+                                else [('step-0', 'finished')])
+                    with patch.object(agy_transcripts, '_view_from_jsonl', side_effect=with_error_stop):
+                        direct = self.adapter.to_normalized(NormalizeReadRequest(session=session))
+                        stored = normalization.read_normalized(self.root, worker)
+                    self.assertTrue(stored.at_end)
+                    for turns in (direct.turns, stored.transcript.turns):
+                        self.assertEqual([(turn.id, turn.end_state) for turn in turns], expected)
+
+    def test_partially_cleared_planner_with_text_and_stripped_tools_keeps_turn_open(self):
+        """A cleared reply keeping text without tool calls stays open when the log records tool_calls."""
+        shell = call('run_command', {'CommandLine': 'echo working'})
+        task_text = (
+            f'[Message] timestamp=1970-01-01T00:01:43Z sender={ID}/task-1 '
+            'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-1" finished with result:\ndone'
+        )
+        rows = [
+            prompt(0, 'first'),
+            planner(1, response='working on it', status=STATUS.CLEARED),
+            result(2, shell, fmt.build_shell(fmt.Shell('completed', 'working', 0)), status=STATUS.CLEARED),
+            system(3, task_text, event='task_notification'),
+            planner(4, response='all done'),
+        ]
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(''.join(json.dumps(item) + '\n' for item in (
+            dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
+                 created_at='1970-01-01T00:01:40Z', content='first'),
+            dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:41Z', content='working on it',
+                 tool_calls=[{'id': shell.get('id'), 'name': 'run_command'}]),
+            dict(step_index=2, type='GENERIC', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:42Z', content='working'),
+            dict(step_index=3, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE',
+                 created_at='1970-01-01T00:01:43Z', content=task_text),
+            dict(step_index=4, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:44Z', content='all done'),
+        )))
+        self._replace_history(rows)
+        session = self._session()
+        ordinary = transcripts.turns(self.root, self.worker)
+        self.assertEqual([turn.id for turn in ordinary.turns], ['step-0'])
+        view = self.adapter.normalization_view(session)
+        self.assertFalse(view.rows[1].ends_turn)
+        self.assertIsNone(view.rows[1].turn_end_state)
+        self.assertEqual(view.rows[3].label, 'meta')
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=session))
+        stored = normalization.read_normalized(self.root, self.worker).transcript
+        self.conversation.unlink()
+        with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+            gone = normalization.read_normalized(self.root, self.worker).transcript
+        for doc in (direct, stored, gone):
+            self.assertEqual([turn.id for turn in doc.turns], ['step-0'])
+            self.assertEqual(doc.turns[0].end_state, 'finished')
+
+    def test_empty_cleared_result_is_a_zero_entry_history_row(self):
+        """Cold store sync keeps the native watermark without inventing an active result."""
+        metadata = proto.CortexStepMetadata.build(created_at={'seconds': 101}, source=proto.CortexStepSource.MODEL)
+        stub = db.StepRow(1, STEP.GENERIC, STATUS.CLEARED, metadata=metadata.to_bytes())
+        self._replace_history([prompt(0, 'question'), stub, planner(2, response='answer')])
+        session = self._session()
+        batch = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=session))
+        self.assertEqual((batch.rows[1].native_row, batch.rows[1].entries), (f'{ID}:step-1', ()))
+        view = self.adapter.normalization_view(session)
+        self.assertIn(1, view.history)
+        page = normalization.read_normalized(self.root, self.worker)
+        self.assertEqual(_parts(page.transcript, 'tool_result'), [])
+        self.assertIn('cleared tool result could not be recovered', page.transcript.lost)
+
+    def test_cleared_result_pairing_survives_store_batch_boundaries(self):
+        """A split batch must preserve both live-result precedence and ambiguous cleared results."""
+        cases = (
+            (None, False, ('call',), False),
+            (STATUS.DONE, False, ('step-2-call-1', 'call'), False),
+            (STATUS.DONE, True, ('step-2-call-1', 'call'), False),
+            (STATUS.CLEARED, False, ('step-2-call-1', 'step-3-call-1'), True),
+        )
+        for following, modified_id, result_ids, unanswered in cases:
+            with self.subTest(following=following, modified_id=modified_id):
+                identity = str(uuid4())
+                worker = self.agent(f'cleared-tools-{identity[:8]}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                session = self._session(identity, worker)
+                shell = call('run_command', {'CommandLine': 'echo result'})
+                rows = [prompt(0, 'run'), planner(1, shell), result(2, shell, 'evicted', status=STATUS.CLEARED)]
+                if following is not None:
+                    native = call('run_command', {'CommandLine': 'echo result'}, id='different-id') if modified_id else shell
+                    rows.extend((result(3, native, fmt.build_shell(fmt.Shell('completed', 'result', 0)),
+                                        status=following, modified=shell if modified_id else None),
+                                 planner(4, response='finished')))
+                self._replace_history(rows, trajectory=identity, identity=identity)
+                direct = self.adapter.to_normalized(NormalizeReadRequest(session=session))
+                _, _, has_more = normalized_store.sync_session_slice(
+                    self.root, worker, self.adapter, session, max_rows=3, max_batches=1)
+                self.assertEqual(has_more, following is not None)
+                cold = normalization.read_normalized(self.root, worker).transcript
+                for doc in (direct, cold):
+                    tool_call, = _parts(doc, 'tool_call')
+                    self.assertEqual((tool_call.call_id, tool_call.unanswered), ('call', unanswered))
+                    self.assertEqual(tuple(item.call_id for item in _parts(doc, 'tool_result')), result_ids)
+
+    def test_background_step_completion_keeps_normalized_cursors_valid(self):
+        """A background step finishing in place must not move positions or break a cursor after it."""
+        shell = call('run_command', {'CommandLine': 'sleep 1'})
+        bg = proto.TaskDetails.build(id=f'{ID}/task-bg')
+        running_rows = [
+            prompt(0, 'start bg'),
+            planner(1, shell),
+            result(2, shell, f'Tool is running as a background task with task id: {ID}/task-bg',
+                   status=STATUS.RUNNING, task_details=bg),
+            planner(3, response='started'),
+            prompt(4, 'later prompt'),
+            planner(5, response='later reply'),
+        ]
+        self._replace_history(running_rows)
+        self.assertFalse(self.adapter.normalization_view(self._session()).source.stable_rows)
+        self.assertFalse(self.adapter.transcript_view(self._session()).source.stable_rows)
+        first_page = normalization.read_normalized(self.root, self.worker, limit=1)
+        ordinary_first = transcripts.turns(self.root, self.worker, limit=1)
+        before_end = normalization.read_normalized(self.root, self.worker)
+        self.assertEqual([turn.id for turn in before_end.transcript.turns], ['step-0', 'step-4'])
+
+        done_rows = list(running_rows)
+        done_rows[2] = result(2, shell, fmt.build_shell(fmt.Shell('completed', 'bg done', 0)), status=STATUS.DONE)
+        self._replace_history(done_rows)
+        after_first = normalization.read_normalized(self.root, self.worker, after=first_page.next)
+        self.assertEqual([turn.id for turn in after_first.transcript.turns], ['step-4'])
+        self.assertEqual([turn.id for turn in transcripts.turns(self.root, self.worker, after=ordinary_first.next).turns], ['step-4'])
+        self.assertTrue(normalization.read_normalized(self.root, self.worker, after=before_end.next).at_end)
+        refreshed = normalization.read_normalized(self.root, self.worker)
+        self.assertIn('bg done', _parts(refreshed.transcript, 'tool_result')[0].content[0].text)
+
+    def test_slash_command_opens_a_prompt_turn_while_keeping_user_command_entry(self):
+        """Antigravity slash commands like /compact open a prompt turn in all views while preserving UserCommand."""
+        slash = step(0, STEP.USER_INPUT, ('user_input', {
+            'user_response': '/compact focus on tests',
+            'items': [{'item': {'slash_command': {'info': {'name': 'compact'}}}}, {'text': 'focus on tests'}],
+        }), metadata={'source': proto.CortexStepSource.USER_EXPLICIT})
+        self._replace_history([slash, planner(1, response='compacted')])
+        ordinary = transcripts.turns(self.root, self.worker)
+        stored = normalization.read_normalized(self.root, self.worker)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+        self.assertEqual([(t.id, t.kind) for t in ordinary.turns], [('step-0', 'prompt')])
+        self.assertEqual([(t.id, t.kind) for t in stored.transcript.turns], [('step-0', 'prompt')])
+        self.assertEqual([(t.id, t.kind) for t in direct.turns], [('step-0', 'prompt')])
+        self.assertEqual([entry.kind for entry in stored.transcript.turns[0].entries][:2], ['user_command', 'prompt'])

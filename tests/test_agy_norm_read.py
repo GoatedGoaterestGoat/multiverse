@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import sqlite3
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from isolation import isolate
@@ -343,8 +344,8 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([part.text for part in replies[0].content], ['permission denied', 'partial'])
         self.assertEqual(body_text(replies[1]), 'invalid pattern')
 
-    def test_modern_results_left_by_cleared_planners_stay_off_history(self):
-        """Clearing the planner cannot resurrect its tool result as a synthesized live exchange."""
+    def test_modern_results_left_by_cleared_planners_do_not_synthesize_calls(self):
+        """Clearing the planner keeps its result on history without synthesizing a fake tool call."""
         native = call('run_command', {'CommandLine': 'echo past'})
         retained = result(2, native, fmt.build_shell(fmt.Shell('completed', 'past', 0)))
         for cleared in (db.StepRow(1, STEP.PLANNER_RESPONSE, STATUS.CLEARED),
@@ -354,13 +355,15 @@ class ToolTests(unittest.TestCase):
                                  step(3, STEP.WAIT, ('wait', {'duration_ms': 500})))
                 past, = [entry for entry in entries(page) if entry.ref == 'step-2']
                 self.assertEqual((past.kind, past.body.tool, body_text(past.body)), ('tool_result', 'shell', 'past'))
-                self.assertTrue(past.abandoned)
-                self.assertFalse(past.in_context)
+                self.assertFalse(past.abandoned)
+                self.assertTrue(past.in_context)
                 self.assertEqual(past.body.native.data, retained.step_payload)
                 if cleared.step_payload is not None:
                     old_call, = [entry for entry in entries(page) if entry.ref == 'step-1']
                     self.assertEqual(old_call.body.call_id, past.body.call_id)
-                    self.assertTrue(old_call.abandoned)
+                    self.assertFalse(old_call.abandoned)
+                else:
+                    self.assertEqual([entry for entry in entries(page) if entry.ref == 'step-1'], [])
                 legacy = [entry for entry in entries(page) if entry.ref == 'step-3']
                 self.assertEqual([entry.kind for entry in legacy], ['tool_call', 'tool_result'])
                 self.assertTrue(all(entry.in_context and not entry.abandoned for entry in legacy))
@@ -382,6 +385,30 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual((reply.body.call_id, reply.body.tool), (live.body.call_id, 'shell'))
                 self.assertTrue(live.in_context and reply.in_context)
 
+    def test_empty_cleared_result_reports_a_loss_without_an_entry(self):
+        """A routing-only GENERIC stub carries no evidence of a successful tool result."""
+        metadata = {'created_at': {'seconds': 101}, 'source': SOURCE.MODEL}
+        stub = db.StepRow.from_step(1, proto.CortexStep.build(
+            type=STEP.GENERIC, status=STATUS.CLEARED, metadata=metadata,
+        ))
+        for row in (stub, replace(stub, step_payload=None)):
+            with self.subTest(payload_present=row.step_payload is not None):
+                page = read_rows(prompt(0, 'input'), row, planner(2, response='answer'))
+                self.assertEqual([(entry.ref, entry.kind) for entry in entries(page)],
+                                 [('step-0', 'prompt'), ('step-2', 'text')])
+                self.assertIn('cleared tool result could not be recovered', page.transcript.lost)
+
+    def test_single_cleared_result_still_answers_its_call(self):
+        """A retained call ID must survive eviction of its sole result's status."""
+        native = call('run_command', {'CommandLine': 'echo done'})
+        completed = result(2, native, fmt.build_shell(fmt.Shell('completed', 'done', 0)))
+        for row in (completed, replace(completed, status=STATUS.CLEARED)):
+            with self.subTest(status=row.status):
+                page = read_rows(prompt(0, 'input'), planner(1, native), row)
+                tool_call, tool_result = [entry.body for entry in entries(page) if entry.kind.startswith('tool_')]
+                self.assertFalse(tool_call.unanswered)
+                self.assertEqual((tool_call.call_id, tool_result.call_id), (native.get('id'), native.get('id')))
+
     def test_cleared_result_does_not_consume_live_call(self):
         """A cleared result can precede the live result for a reused call ID."""
         native = call('run_command', {'CommandLine': 'echo current'})
@@ -390,8 +417,9 @@ class ToolTests(unittest.TestCase):
                          result(3, native, fmt.build_shell(fmt.Shell('completed', 'current', 0))))
         live, past, reply = [entry for entry in entries(page) if entry.kind.startswith('tool_')]
         self.assertEqual([entry.kind for entry in (live, past, reply)], ['tool_call', 'tool_result', 'tool_result'])
-        self.assertTrue(past.abandoned)
+        self.assertFalse(past.abandoned)
         self.assertFalse(live.body.unanswered)
+        self.assertNotEqual(past.body.call_id, live.body.call_id)
         self.assertEqual(reply.body.call_id, live.body.call_id)
         self.assertEqual(body_text(reply.body), 'current')
 

@@ -291,6 +291,8 @@ The record can name a row that made no entry, or the point before the first row,
 
 A change the harness did not record, such as rows removed by its clean-up, is never treated as a rewind. The stored entries stay, and reading continues from the last stored row, found by its ID.
 
+Antigravity's clean-up empties old steps in place instead of removing them. What was stored before stays whole. On a first read after it, every turn is there, with what the database still has and the text from Antigravity's log.
+
 ## The Plugin API
 
 ### Reading
@@ -345,6 +347,7 @@ A version check of a harness covers, for this design:
 - A Code Mode script with no recorded action, and most scripts still running at their result, are foreign pairs outside Codex.
 - A command Claude ran inside a worktree is written elsewhere with no folder shown.
 - Antigravity stores a failed MCP call and a server's error the same way, so the two are told apart only by known texts.
+- An Antigravity step that was emptied before mv2 first read it has no thinking and no native tool data, and a background step's final state is unknown. If the log lacks the step too, it can't start a turn, and it counts as part of the turn before it.
 - Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
 - A memory call that passes through Claude comes back as a regular file call.
 - After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.

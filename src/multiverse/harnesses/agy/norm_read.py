@@ -11,6 +11,7 @@ import json
 import math
 import mimetypes
 import os
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -448,6 +449,15 @@ class _Step:
             self.kind not in _NON_TOOLS and (self.call is not None or self.modified_call is not None)
         )
 
+    @property
+    def empty_cleared_generic(self) -> bool:
+        if self.kind != StepType.GENERIC or self.status != Status.CLEARED:
+            return False
+        messages = (self.call, self.modified_call, _get(self.payload, 'generic'),
+                    _get(self.payload, 'task_details'), _get(self.payload, 'error'))
+        return not (self.row.task_details or self.row.error_details
+                    or any(message is not None and message.fields for message in messages))
+
 
 _NON_TOOLS = {
     StepType.USER_INPUT, StepType.PLANNER_RESPONSE, StepType.SYSTEM_MESSAGE, StepType.CHECKPOINT,
@@ -469,17 +479,16 @@ class _Pair:
 
     @property
     def abandoned(self) -> bool:
-        result = self.result_step
-        return self.call_step.status == Status.CLEARED or (
-            result is not None and (result.status == Status.CLEARED
-                                    or result is self.call_step and result.kind == StepType.GENERIC)
-        )
+        return False
 
 
-def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = ()) -> tuple[dict[int, list[_Pair]], dict[int, _Pair]]:
+def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = (), *,
+                competing_result: Callable[[_Pair], bool] | None = None,
+                ) -> tuple[dict[int, list[_Pair]], dict[int, _Pair]]:
     calls: dict[int, list[_Pair]] = defaultdict(list)
     results: dict[int, _Pair] = {}
     pending: dict[tuple[str, bool], deque[_Pair]] = defaultdict(deque)
+    cleared_results: list[tuple[_Step, tuple[str, ...], set[str]]] = []
     used: set[str] = set()
     for pair in prior:
         used.add(pair.call_id)
@@ -524,18 +533,40 @@ def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = ()) -> tuple[dict
                 calls[step.row.idx].append(pair)
                 if alias:
                     pending[alias, step.status == Status.CLEARED].append(pair)
-        elif step.is_tool:
+        elif step.is_tool and not step.empty_cleared_generic:
             original, modified = step.call, step.modified_call
             reply = _get(step.result, 'tool_result_step')
             aliases = tuple(alias for alias in (_get(original, 'id'), _get(modified, 'id'), _get(reply, 'call_id'))
                             if alias)
             names = {name for name in (_get(original, 'name'), _get(modified, 'name'),
                                        _get(_get(reply, 'function_result'), 'name')) if name}
-            matched = take(aliases, names, step.status == Status.CLEARED)
+            cleared = step.status == Status.CLEARED
+            matched = take(aliases, names, cleared)
+            if matched is None and cleared and aliases:
+                cleared_results.append((step, aliases, names))
             matched = matched or _Pair(step, original or modified,
                                        identify(aliases[0] if aliases else None, f'{step.ref}-call'))
             matched.result_step = step
             results[step.row.idx] = matched
+    # Give live results first use of their compatible calls. A cleared result
+    # can then restore a pair when it is the sole candidate for a live call.
+    candidates: dict[tuple[int, int | None], list[tuple[_Step, _Pair]]] = defaultdict(list)
+    for step, aliases, names in cleared_results:
+        matches = [
+            pair for alias in dict.fromkeys(aliases) for pair in pending.get((alias, False), ())
+            if pair.call_step.row.idx < step.row.idx
+            and (not names or not (name := _get(pair.native_call, 'name')) or name in names)
+        ]
+        if len(matches) == 1:
+            pair, = matches
+            call_idx = pair.call_step.row.idx
+            if competing_result is None or not competing_result(pair):
+                candidates[call_idx, pair.ordinal].append((step, pair))
+    for matches in candidates.values():
+        if len(matches) == 1:
+            step, pair = matches[0]
+            pair.result_step = step
+            results[step.row.idx] = pair
     return calls, results
 
 
@@ -1610,10 +1641,30 @@ def _system_event(step: _Step, value: proto.Message) -> _SystemEvent:
         source = 'agent'
     return _SystemEvent(event, message, note, delivery, stop_hook, source)
 
+_LOGGED_SYSTEM_MESSAGE = re.compile(
+    r'The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n\n'
+    r'<SYSTEM_MESSAGE>\n(?P<text>.*)\n</SYSTEM_MESSAGE>\s*',
+    re.DOTALL,
+)
+_CLEARED_LOST = 'cleared step payload recovered without native payload, thinking, or full tool data'
+
+
+def _logged_text(doc: Mapping[str, Any] | None) -> str:
+    if not isinstance(doc, Mapping):
+        return ''
+    for key in ('content', 'response', 'text'):
+        value = doc.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ''
+
+
 class _Reader:
     def __init__(self, steps: list[_Step], media: _Media, cwd: str | None, servers: tuple[str, ...], account: str | None,
                  complete: bool, generation_models: Mapping[int, str], *, prior: tuple[_Pair, ...] = (),
-                 checkpoint_indices: Callable[[int, int], Iterable[int]] | None = None):
+                 checkpoint_indices: Callable[[int, int], Iterable[int]] | None = None,
+                 cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
+                 competing_result: Callable[[_Pair], bool] | None = None):
         self.steps = steps
         self.media = media
         self.cwd = cwd
@@ -1622,9 +1673,10 @@ class _Reader:
         self.generation_models = generation_models
         self.turns: list[_Turn] = []
         self.current: _Turn | None = None
-        self.calls, self.results = _pair_steps(steps, prior)
+        self.calls, self.results = _pair_steps(steps, prior, competing_result=competing_result)
         self.checkpoint = -1
         self.checkpoint_indices = checkpoint_indices
+        self.cleared_log = cleared_log or {}
         self.title: str | None = None
         self.schedules: dict[str, int] = {}
         self.tasks: dict[str, tuple[str, nt.TaskKind]] = {}
@@ -1666,7 +1718,6 @@ class _Reader:
             return
         target = turn if turn is not None else self._turn(step)
         indexed = len(bodies) > 1 or step.kind == StepType.PLANNER_RESPONSE
-        abandoned = abandoned or step.status == Status.CLEARED
         for index, (body, role) in enumerate(bodies):
             target.has_assistant |= role == 'assistant' and not abandoned
             target.entries.append((step.row.idx, nt.Entry(
@@ -1680,10 +1731,30 @@ class _Reader:
         return (self.current is not None and self.current.kind != 'preamble'
                 and self.current.end_state is None and not self.current.compacted)
 
+    def _cleared_log(self, step: _Step) -> Mapping[str, Any] | None:
+        return self.cleared_log.get(step.row.idx) if step.status == Status.CLEARED else None
+
+    def _ended_as(self, step: _Step) -> int:
+        """How a step ended. A cleared one no longer says, but its log line does."""
+        logged = self._cleared_log(step)
+        if not logged:
+            return step.status
+        saved = str(logged.get('status') or '').upper()
+        if saved == 'CANCELLED':
+            return Status.CANCELED
+        return Status.__members__.get(saved, step.status)
+
+    def _lose_cleared(self) -> None:
+        self.media.lost.append(_CLEARED_LOST)
+
     def _user(self, step: _Step) -> None:
         value = _get(step.payload, 'user_input')
         if value is None:
-            return
+            logged_text = _logged_text(self._cleared_log(step))
+            if not logged_text:
+                return
+            value = proto.CortexStepUserInput.build(user_response=logged_text)
+            self._lose_cleared()
         source = _user_source(step)
         response = value.get('user_response') or value.get('query') or ''
         items = ''.join(item.get('text', '') for item in value.get('items'))
@@ -1691,7 +1762,7 @@ class _Reader:
         command = any(isinstance(body, nt.UserCommand) for body in scoped)
         new_turn = source == 'person' or not self._open_turn()
         if new_turn:
-            self._start(step, source, 'command' if command else 'prompt')
+            self._start(step, source, 'prompt')
         bodies: list[tuple[nt.EntryBody, nt.Role]] = [
             (body, 'user' if isinstance(body, nt.UserCommand) else 'harness') for body in scoped
         ]
@@ -1709,17 +1780,21 @@ class _Reader:
 
     def _planner(self, step: _Step) -> None:
         response = _get(step.payload, 'planner_response')
-        if response is None:
+        if response is None and step.status != Status.CLEARED:
             return
         model, effort, provider, usage = _reply_metadata(step, self.generation_models.get(step.row.idx))
         bodies: list[tuple[nt.EntryBody, nt.Role]] = []
-        if reasoning := _thinking(response, model, provider, self.account):
-            bodies.append((reasoning, 'assistant'))
-        text = response.get('response') or ''
-        media = self.media.parts(response.get('media'))
-        if text or media:
-            bodies.append((nt.Text(parts=_part_text(text) + media), 'assistant'))
-        stop = response.get('stop_reason')
+        text = ''
+        media: tuple[nt.Part, ...] = ()
+        stop = None
+        if response is not None:
+            if reasoning := _thinking(response, model, provider, self.account):
+                bodies.append((reasoning, 'assistant'))
+            text = response.get('response') or ''
+            media = self.media.parts(response.get('media'))
+            if text or media:
+                bodies.append((nt.Text(parts=_part_text(text) + media), 'assistant'))
+            stop = response.get('stop_reason')
         turn = self._turn(step)
         pairs = self.calls.get(step.row.idx, ())
         for pair in pairs:
@@ -1730,25 +1805,32 @@ class _Reader:
             pair.turn = turn
             pair.part = len(bodies)
             bodies.append((call, 'assistant'))
-        if step.status != Status.CLEARED:
-            if model:
-                turn.model, turn.effort = model, effort
-            turn.add_usage(usage)
+        logged_text = ''
+        logged = self._cleared_log(step) if step.status == Status.CLEARED else None
+        logged_tools = bool(isinstance(logged, Mapping) and isinstance(logged.get('tool_calls'), list)
+                            and logged['tool_calls'])
+        if step.status == Status.CLEARED and not bodies:
+            logged_text = _logged_text(logged)
+            if logged_text:
+                bodies.append((nt.Text(parts=_part_text(logged_text)), 'assistant'))
+            self._lose_cleared()
+        if model:
+            turn.model, turn.effort = model, effort
+        turn.add_usage(usage)
         stop_name = _STOPS.get(stop, str(stop)) if stop else None
         if not bodies and usage is not None:
             bodies.append((nt.Text(), 'assistant'))
         self._add(step, bodies, turn=turn, model=model, effort=effort, stop=stop_name, usage=usage)
-        if step.status == Status.CLEARED:
-            return
-        if step.status == Status.INTERRUPTED or stop == 16:
-            turn.end(step, 'interrupted', 'shutdown' if step.status == Status.INTERRUPTED else 'client_canceled')
-        elif step.status == Status.CANCELED:
+        ended = self._ended_as(step)
+        if ended == Status.INTERRUPTED or stop == 16:
+            turn.end(step, 'interrupted', 'shutdown' if ended == Status.INTERRUPTED else 'client_canceled')
+        elif ended == Status.CANCELED:
             turn.end(step, 'interrupted', step.error or None)
-        elif step.status in _ERRORS:
+        elif ended in _ERRORS:
             turn.end(step, 'error', step.error or stop_name)
-        elif pairs:
+        elif pairs or logged_tools:
             turn.end(step, None)
-        elif text or media or stop:
+        elif text or media or stop or logged_text:
             turn.end(step, 'finished')
 
     def _result(self, step: _Step) -> None:
@@ -1764,10 +1846,10 @@ class _Reader:
         result = pair.result
         if result is None:
             return
+        if step.status == Status.CLEARED:
+            self._lose_cleared()
         bodies.append((result, 'harness'))
-        self._add(step, bodies, turn=turn, native=False, abandoned=pair.abandoned)
-        if pair.abandoned:
-            return
+        self._add(step, bodies, turn=turn, native=False)
         detail = result.detail
         task_id, kind = _task_id(step), None
         if isinstance(detail, tools.ShellDetail):
@@ -1785,8 +1867,20 @@ class _Reader:
 
     def _system(self, step: _Step) -> None:
         value = _get(step.payload, 'system_message')
-        if value is None:
+        # Emptying leaves nothing, or a shell without the text.
+        logged_text = '' if value is not None and value.get('message') else _logged_text(self._cleared_log(step))
+        if value is None and not logged_text:
             return
+        if logged_text:
+            # The log wraps what the database held in an introduction and a <SYSTEM_MESSAGE> block.
+            wrapped = _LOGGED_SYSTEM_MESSAGE.fullmatch(logged_text)
+            fields: dict[str, Any] = {'message': wrapped['text'] if wrapped else logged_text}
+            if value is not None:
+                for key in ('event_type', 'render_info', 'agent_message'):
+                    if (existing := value.get(key)) is not None:
+                        fields[key] = existing
+            value = proto.CortexStepSystemMessage.build(**fields)
+            self._lose_cleared()
         parsed = _system_event(step, value)
         event, structured, note = parsed.event, parsed.message, parsed.note
         if note.kind == 'wake_ping':
@@ -1849,6 +1943,21 @@ class _Reader:
     def _compaction(self, step: _Step) -> None:
         checkpoint = _get(step.payload, 'checkpoint')
         if checkpoint is None:
+            if step.status != Status.CLEARED:
+                return
+            self.checkpoint = step.row.idx
+            indices = (self.checkpoint_indices(0, step.row.idx - 1) if self.checkpoint_indices is not None
+                       else (item.row.idx for item in self.steps if item.row.idx < step.row.idx))
+            summary = _logged_text(self._cleared_log(step)) or None
+            body = nt.Compaction(
+                trigger='harness', summary=summary,
+                covers=tuple(f'step-{index}' for index in indices if index < step.row.idx),
+                kept=(),
+            )
+            self._lose_cleared()
+            self._add(step, [(body, 'harness')], native=False)
+            if self.current is not None:
+                self.current.compacted = True
             return
         self.checkpoint = step.row.idx
         self.title = checkpoint.get('conversation_title') or self.title
@@ -1875,7 +1984,7 @@ class _Reader:
             kept=tuple(kept),
         )
         self._add(step, [(body, 'harness')], native=False)
-        if step.status != Status.CLEARED and self.current is not None:
+        if self.current is not None:
             self.current.compacted = True
 
     def convert_step(self, step: _Step) -> None:
@@ -1900,6 +2009,8 @@ class _Reader:
             self._add(step, [(nt.HarnessNote(content=_part_text(error), topic='error'), 'harness')])
             if self.current is not None and step.status in _ERRORS:
                 self.current.end(step, 'error', error)
+        elif step.empty_cleared_generic:
+            self.media.lost.append('cleared tool result could not be recovered')
         elif step.row.idx in self.results:
             self._result(step)
 
@@ -1973,6 +2084,7 @@ def _read_transcript(snapshot: db.Database, media: _Media, identity: str, genera
                      reader: TranscriptReader | None = None,
                      through: int | None = None,
                      revisions: dict[int, db.StepRevision] | None = None,
+                     cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
                      ) -> tuple[nt.NormalizedTranscript, bool, int | None]:
     steps: list[_Step] = []
     complete = True
@@ -1999,7 +2111,8 @@ def _read_transcript(snapshot: db.Database, media: _Media, identity: str, genera
             steps.append(step)
         # The metadata pass needs turn boundaries and revisions, without generation names.
         generation_models = _generation_models(snapshot, steps) if revisions is None else {}
-        adapter = _Reader(steps, media, cwd, servers, account, complete or revisions is not None, generation_models)
+        adapter = _Reader(steps, media, cwd, servers, account, complete or revisions is not None, generation_models,
+                          cleared_log=cleared_log)
         turns = adapter.convert(reader=reader)
     except proto.InvalidProto as error:
         raise db.Unreadable('Invalid Antigravity transcript protobuf') from error

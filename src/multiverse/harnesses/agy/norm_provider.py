@@ -1,12 +1,12 @@
 """The Antigravity normalization hooks used by core and the Plugin API."""
 from bisect import bisect_right
 from collections import Counter, OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
+import json
 from pathlib import Path
-import struct
 from threading import Lock
 from typing import Any
 
@@ -103,19 +103,11 @@ def _native_row(trajectory: str, idx: int) -> str:
     return f'{trajectory}:step-{idx}'
 
 
-def _database_positions(trajectory: str, revisions: dict[int, db.StepRevision],
-                        reader: TranscriptReader | None, *, through: int | None = None) -> dict[int, str]:
-    digest = hashlib.sha256(trajectory.encode())
-    positions = {}
-    for index, revision in revisions.items():
-        if through is not None and index > through:
-            break
-        if reader is not None:
-            reader.check()
-        digest.update(struct.pack('>qq', index, revision.status))
-        digest.update(revision.body_digest)
-        positions[index] = f'{index}:{digest.hexdigest()}'
-    return positions
+def _same_second(left: str | None, right: str | None) -> bool:
+    a, b = storage.moment(left), storage.moment(right)
+    if a is None or b is None:
+        return left == right
+    return int(a.timestamp()) == int(b.timestamp())
 
 
 @dataclass(frozen=True)
@@ -151,7 +143,7 @@ def _wire_value(data: bytes | memoryview | None, number: int) -> memoryview | No
 
 def _planner_transition(row: db.StepRow) -> tuple[bool, nt.TurnEndState | None]:
     planner = _wire_value(row.step_payload, 20)
-    if planner is None or row.status == _STATUS.CLEARED:
+    if planner is None:
         return False, None
     if row.status in norm_read._ERRORS:
         return False, 'error'
@@ -185,17 +177,12 @@ def _background_row(row: db.StepRow) -> bool:
 
 
 def _boundary(step: norm_read._Step, open_turn: bool) -> tuple[str | None, str | None]:
-    if step.status == _STATUS.CLEARED:
-        return None, None
     if step.kind == _STEPS.USER_INPUT:
         value = norm_read._get(step.payload, 'user_input')
         if value is not None:
             source = norm_read._user_source(step)
             if source == 'person' or not open_turn:
-                scopes = (item.get('item') for item in value.get('items'))
-                commands = (norm_read._get(scope, 'slash_command') for scope in scopes)
-                is_command = any(norm_read._get(norm_read._get(command, 'info'), 'name') for command in commands)
-                return ('command' if is_command else 'prompt'), _VIEW_SOURCES.get(source)
+                return 'prompt', _VIEW_SOURCES.get(source)
     elif (value := norm_read._get(step.payload, 'system_message')) is not None:
         event = norm_read._system_event(step, value)
         if event.note.kind != 'wake_ping' and event.source != 'harness' and (event.stop_hook or not open_turn):
@@ -212,7 +199,7 @@ def written_turn_refs(rows: Sequence[db.StepRow]) -> tuple[dict[int, tuple[str, 
     for row in rows:
         idx, kind, status = row.idx, row.step_type, row.status
         label, end_state, continues = None, None, False
-        if kind in (_STEPS.USER_INPUT, _STEPS.SYSTEM_MESSAGE) and status != _STATUS.CLEARED:
+        if kind in (_STEPS.USER_INPUT, _STEPS.SYSTEM_MESSAGE):
             label, _ = _boundary(norm_read._Step.from_row(row, preserve_native=False), open_turn)
         elif kind == _STEPS.PLANNER_RESPONSE:
             continues, end_state = _planner_transition(row)
@@ -223,7 +210,7 @@ def written_turn_refs(rows: Sequence[db.StepRow]) -> tuple[dict[int, tuple[str, 
                 end_state = 'interrupted'
         if label:
             open_turn, turn_kind = True, label
-        elif kind == _STEPS.CHECKPOINT and status != _STATUS.CLEARED:
+        elif kind == _STEPS.CHECKPOINT:
             label = 'compaction'
             open_turn, turn_kind = False, None
         else:
@@ -296,6 +283,63 @@ def _unconfirmed_log_cut(logged: transcripts.AgyView, cuts: list[int],
     return None
 
 
+def _cleared_jsonl_rows(home: str, identity: str, snapshot: db.Database,
+                        cleared: Mapping[int, tuple[int, str | None]],
+                        reader: TranscriptReader | None) -> dict[int, dict[str, Any]]:
+    """Read surviving JSONL rows for CLEARED steps matching (idx, type, created_at to the second)."""
+    if not cleared:
+        return {}
+    name, handle, info = transcripts._open_transcript_file(home, identity, 'transcript_full.jsonl')
+    if handle is None or info is None:
+        return {}
+    logged = transcripts._view_from_jsonl(name, handle, info, home, identity, tip=None,
+                                          enrich_from_db=False, reader=reader)
+    parents = _parents(snapshot)
+    cuts = sorted(parent.through for parent in parents
+                  if parent.kind in _REWIND_REFERENCE_TYPES and parent.same_conversation(identity))
+    unconfirmed_cut = _unconfirmed_log_cut(logged, cuts, reader)
+    by_step: dict[int, int | None] = {}
+    for place in logged.history:
+        _check(reader)
+        entry = logged._entries[place]
+        step_idx = entry.step_idx
+        if step_idx is None or step_idx not in cleared:
+            continue
+        if unconfirmed_cut is not None and step_idx > unconfirmed_cut:
+            continue
+        step_type, created_at = cleared[step_idx]
+        if entry.fact.kind != db.STEP_TYPE_NAMES.get(step_type) or not _same_second(entry.fact.at, created_at):
+            continue
+        by_step[step_idx] = place if step_idx not in by_step else None
+    if not any(place is not None for place in by_step.values()):
+        return {}
+    _, body_handle, body_info = transcripts._open_transcript_file(home, identity, name)
+    if body_handle is None or body_info is None:
+        return {}
+    with body_handle:
+        if transcripts._signature(body_info) != logged._signature:
+            return {}
+        recovered: dict[int, dict[str, Any]] = {}
+        for step_idx, place in by_step.items():
+            if place is None:
+                continue
+            _check(reader)
+            entry = logged._entries[place]
+            if entry.size > transcripts.BODY_LIMIT:
+                continue
+            body_handle.seek(entry.offset)
+            raw = body_handle.read(entry.size)
+            if len(raw) != entry.size or hashlib.sha256(raw).hexdigest() != entry.digest:
+                continue
+            try:
+                doc = json.loads(raw.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                continue
+            if isinstance(doc, dict):
+                recovered[step_idx] = doc
+        return recovered
+
+
 def _build_history(snapshot: db.Database, home: str, identity: str, logged: transcripts.AgyView | None,
                    reader: TranscriptReader | None) -> _HistoryView:
     stamp = snapshot.stamp
@@ -307,14 +351,14 @@ def _build_history(snapshot: db.Database, home: str, identity: str, logged: tran
     planner_transitions = {}
     background = set()
 
-    def visit(row: db.StepRow) -> None:
+    for row in snapshot.steps(reader=reader):
         if row.step_type == _STEPS.PLANNER_RESPONSE:
             planner_transitions[row.idx] = _planner_transition(row)
         elif row.step_type == _STEPS.GENERIC and row.status == _STATUS.RUNNING and _background_row(row):
             background.add(row.idx)
 
-    revisions = snapshot.step_revisions(reader=reader, visit=visit)
-    positions = _database_positions(stamp.trajectory_id, revisions, reader)
+    step_keys = tuple((header.idx, header.step_type, header.created_at) for header in headers)
+    positions = db.database_positions(stamp.trajectory_id, step_keys, reader=reader)
     stable = []
     for header in headers:
         _check(reader)
@@ -322,8 +366,8 @@ def _build_history(snapshot: db.Database, home: str, identity: str, logged: tran
             break
         stable.append(header)
     routing = snapshot.steps_by_index(
-        (header.idx for header in stable if header.step_type in (_STEPS.USER_INPUT, _STEPS.SYSTEM_MESSAGE)
-         and header.status != _STATUS.CLEARED), reader=reader,
+        (header.idx for header in stable if header.step_type in (_STEPS.USER_INPUT, _STEPS.SYSTEM_MESSAGE)),
+        reader=reader,
     )
     logged_rows: dict[str, RowFact | None] = {}
     cuts = sorted(parent.through for parent in parents
@@ -349,19 +393,32 @@ def _build_history(snapshot: db.Database, home: str, identity: str, logged: tran
         previous = logged_rows.get(ref) if unconfirmed_cut is None or idx <= unconfirmed_cut else None
         if previous is not None and cuts and idx > cuts[0] and previous.kind != kind_name:
             previous = None
+        cleared_log = (previous if status == _STATUS.CLEARED and previous is not None
+                       and previous.kind == kind_name and _same_second(previous.at, header.created_at) else None)
         place = len(rows)
         position = positions[idx]
         label, source = None, None
         if row := routing.get(idx):
             label, source = _boundary(norm_read._Step.from_row(row, preserve_native=False), open_turn)
+        if label is None and cleared_log is not None and cleared_log.label in ('prompt', 'command'):
+            label, source = cleared_log.label, cleared_log.source
         continues, end_state = planner_transitions.get(idx, (False, None))
+        if cleared_log is not None:
+            # Carry the error even when the ordinary view leaves ends_turn False for auto-retries.
+            if cleared_log.ends_turn or cleared_log.stop == 'error':
+                if cleared_log.stop in ('interrupted', 'error'):
+                    end_state = cleared_log.stop
+                elif not continues and end_state is None:
+                    end_state = 'finished'
+            elif end_state == 'finished':
+                end_state = None
         if kind == _STEPS.ERROR_MESSAGE and status in norm_read._ERRORS:
             end_state = 'error'
         elif kind == _STEPS.GENERIC and header.call_id and status in (_STATUS.CANCELED, _STATUS.INTERRUPTED):
             end_state = 'interrupted'
         if label:
             open_turn, turn_kind = True, label
-        elif kind == _STEPS.CHECKPOINT and status != _STATUS.CLEARED:
+        elif kind == _STEPS.CHECKPOINT:
             label = 'compaction'
             checkpoints.append(place)
             open_turn, turn_kind = False, None
@@ -384,14 +441,15 @@ def _build_history(snapshot: db.Database, home: str, identity: str, logged: tran
 
     known_positions = set(positions.values()) | {position for position, _ in aliases}
     for parent in parents:
-        inherited = _database_positions(parent.trajectory, revisions, reader, through=parent.through)
+        inherited = db.database_positions(parent.trajectory, step_keys, reader=reader, through=parent.through)
         for idx, position in inherited.items():
             if idx in places and position not in known_positions:
                 aliases.append((position, places[idx]))
                 known_positions.add(position)
 
     full = _DatabaseView(
-        source=TranscriptSource(state='supported', home=home, format=norm_read._FORMAT, refs_reused=True),
+        source=TranscriptSource(state='supported', home=home, format=norm_read._FORMAT,
+                                refs_reused=True, stable_rows=False),
         rows=tuple(rows), history=tuple(range(len(rows))), stamp=stamp,
         gap=logged.gap if logged else None, history_version=logged.history_version if logged else 0,
         summary=logged.summary if logged else None, context_from=checkpoints[-1] if checkpoints else 0,
@@ -541,9 +599,16 @@ def to_normalized(request: NormalizeReadRequest, *, reader: TranscriptReader | N
         if isinstance(request.view, _DatabaseView) and request.view.stamp != snapshot.stamp:
             raise TranscriptRowsChanged()
         media = norm_read._Media(identity, Path(home), None, request.include_media)
+        through = _history_tip(request)
+        cleared = {
+            header.idx: (header.step_type, header.created_at)
+            for header in snapshot.step_headers(reader=reader)
+            if header.status == _STATUS.CLEARED and (through is None or header.idx <= through)
+        }
+        cleared_log = _cleared_jsonl_rows(home, identity, snapshot, cleared, reader) if cleared else None
         transcript, complete, tip = norm_read._read_transcript(
             snapshot, media, identity, request.generation, request.mcp_servers, request.session.workspace,
-            request.account, reader=reader, through=_history_tip(request),
+            request.account, reader=reader, through=through, cleared_log=cleared_log,
         )
         turns = _select_turns(transcript.turns, request, reader)
         transcript = replace(transcript, turns=turns, partial=request.partial)
@@ -756,6 +821,7 @@ class _Batch:
     def __init__(self, snapshot: db.Database, request: NormalizeIncrementalRequest, identity: str,
                  home: str, origins: _Origins, ranges: list[list], reader: TranscriptReader | None):
         self.snapshot = snapshot
+        self._tool_results: dict[str, list[db.StepHeader]] | None = None
         self.request = request
         self.identity = identity
         self.home = Path(home)
@@ -885,6 +951,32 @@ class _Batch:
             else:
                 del self.background[idx]
 
+    def _competing_tool_result(self, pair: norm_read._Pair, first: int, last: int) -> bool:
+        native = pair.native_call
+        if native is None or not (call_id := native.get('id')):
+            return False
+        name = native.get('name')
+        call_idx = pair.call_step.row.idx
+        if self._tool_results is None:
+            index: dict[str, list[db.StepHeader]] = {}
+            for header in self.snapshot.step_headers(reader=self.reader):
+                if header.step_type in norm_read._NON_TOOLS:
+                    continue
+                for alias in {header.call_id, header.modified_call_id}:
+                    if alias:
+                        index.setdefault(alias, []).append(header)
+            self._tool_results = index
+        # In-batch pairing handles live results and duplicate cleared results
+        # there. Check the rest of the snapshot before treating a cleared
+        # result as the sole answer to its call.
+        return any(
+            header.idx > call_idx
+            and (header.idx > last or header.status == _STATUS.CLEARED and header.idx < first)
+            and (not name or not (header.tool_name or header.modified_tool_name)
+                 or name in (header.tool_name, header.modified_tool_name))
+            for header in self._tool_results.get(call_id, ())
+        )
+
     def process(self, steps: list[norm_read._Step], *, emit: bool, refresh_background: bool = False) -> None:
         indices = {call.step_idx for call in self.calls.values()}
         if refresh_background:
@@ -893,9 +985,16 @@ class _Batch:
         previous = {idx: norm_read._Step.from_row(row, preserve_native=emit)
                     for idx, row in self.snapshot.steps_by_index(indices, reader=self.reader).items()}
         media = norm_read._Media(self.identity, self.home, None, emit)
+        cleared = {step.row.idx: (step.kind, step.at) for step in steps if step.status == _STATUS.CLEARED}
+        cleared_log = (_cleared_jsonl_rows(str(self.home), self.identity, self.snapshot, cleared, self.reader)
+                       if cleared else None)
+        def competing_result(pair: norm_read._Pair) -> bool:
+            return self._competing_tool_result(pair, steps[0].row.idx, steps[-1].row.idx)
+
         engine = norm_read._Reader(steps, media, self.cwd, tuple(self.servers), self.request.account, True,
                                   _models(self.snapshot, steps, self.identity),
-                                  prior=self._restore_pairs(previous), checkpoint_indices=self._checkpoint_indices)
+                                  prior=self._restore_pairs(previous), checkpoint_indices=self._checkpoint_indices,
+                                  cleared_log=cleared_log, competing_result=competing_result if steps else None)
         engine.tasks.update(self.tasks)
         engine.schedules = self.schedules | engine.schedules
         engine.current = self.current
