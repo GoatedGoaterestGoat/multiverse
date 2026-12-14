@@ -655,6 +655,9 @@ row is gone, in every view the adapter returns for that transcript. Such an
 adapter lists stored rows in the order they were written, and never puts a
 discarded row back on the history: core relies on both to find a safe place when
 the row is still stored.
+
+Set `TranscriptSource.position_tips` when the view hook accepts an internal `TranscriptPositionTip` alongside plain tip refs. End the returned history at that exact row in the pinned session, or raise `TranscriptRowsChanged` if the stored position is missing or ambiguous.
+
 A turn edge with a reported row can retry that read within the existing event
 deadline. The working status can publish while the row is still being proved.
 

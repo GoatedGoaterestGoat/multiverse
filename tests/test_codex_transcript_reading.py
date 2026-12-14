@@ -10,7 +10,7 @@ from uuid import uuid4
 from multiverse import harnesses, normalized_transcript as n
 from multiverse.harnesses.codex import transcripts as t
 from multiverse.harnesses.types import (NormalizedTurnSlice, NormalizeReadRequest, NormalizeWriteRequest,
-                                        SessionHandle, TargetProvenance, TranscriptRowsChanged, TurnEnded,
+                                        SessionHandle, TargetProvenance, TranscriptPositionTip, TranscriptRowsChanged, TurnEnded,
                                         TurnJoined, TurnProjection, TurnStarted)
 from multiverse.runtime import transcripts as core
 from multiverse.store import write
@@ -852,21 +852,195 @@ class CodexTranscriptReadingTest(BaseTest):
         self.assertEqual(view.source.state, 'supported')
         self.assertTrue(t.readable(self.session))
         self.assertEqual(view.rows[:5], before.rows[:5])
-        self.assertEqual([row.preview for row in view.rows if row.label == 'prompt'], ['α', 'kept', 'last'])
+        def prompts(selection):
+            return [selection.rows[i].preview for i in selection.history if selection.rows[i].label == 'prompt']
+
+        self.assertEqual(prompts(view), ['α', 'kept', 'last'])
+        self.assertCountEqual([row.preview for row in view.rows if row.label == 'prompt'],
+                              ['α', 'discarded', 'kept', 'gone', 'last', 'unused'])
         self.assertEqual(view.source.size, first['end_byte_offset'] + second['end_byte_offset'] + active.stat().st_size)
+        active_rows = view.history
         indexes = [12, 2, 5, 7, 12]
-        rows = t.bodies(self.session, view, indexes, max_bytes=1 << 20)
+        rows = t.bodies(self.session, view, [active_rows[i] for i in indexes], max_bytes=1 << 20)
         self.assertEqual([row['ordinal'] for row in rows], indexes)
         self.assertEqual(rows[2]['payload']['history_base'], first)
         self.assertEqual(rows[1]['payload']['id'], 'α')
-        with self.assertRaises(TranscriptRowsChanged):
-            t.bodies(self.session, before, [7], max_bytes=1 << 20)
-        groups = tuple(NormalizedTurnSlice(id=str(i), kind='prompt', row_indexes=tuple(range(i, i + 5)))
+        self.assertEqual(t.bodies(self.session, before, [6], max_bytes=1 << 20)[0]['payload']['id'], 'discarded')
+        groups = tuple(NormalizedTurnSlice(id=str(i), kind='prompt', row_indexes=active_rows[i:i + 5])
                        for i in (0, 5, 10))
         page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=groups, view=view))
         self.assertEqual([turn.entries[0].body.parts[0].text for turn in page.turns], ['α', 'kept', 'last'])
-        self.assertTrue(unused.exists())
+        for tip, expected in [('discarded', ['α', 'discarded']), ('gone', ['α', 'kept', 'gone']),
+                              ('unused', ['α', 'unused'])]:
+            with self.subTest(tip=tip):
+                self.assertEqual(prompts(t.view(self.session, tip=tip)), expected)
+        unused.write_bytes(b'invalid header\n')
+        current = t.view(self.session)
+        self.assertEqual(prompts(current), ['α', 'kept', 'last'])
+        self.assertNotIn('unused', [row.ref for row in current.rows])
         self.assertFalse(path.exists())
+
+    def test_revert_resumes_a_follower_at_the_retained_prefix(self):
+        """A discarded row and turn stay addressable by their old cursors after the selected branch changes."""
+        agent = self.root / 'state' / 'agents' / self.session.agent_id
+        write(agent / 'properties.json', {'id': agent.name, 'name': 'worker', 'harness': 'codex',
+              'workspace': str(self.work), 'native_session_id': self.native, 'native_session_home': str(self.home)})
+        write(agent / 'runtime.json', {'launch_id': str(uuid4()), 'state': 'running', 'status': 'idle'})
+
+        def turn(ref):
+            return [event('task_started', turn_id=ref), message(ref, id=ref),
+                    event('user_message', message=ref), event('task_complete', turn_id=ref)]
+
+        _, base = self.segment(turn('kept'))
+        self.segment(turn('kept') + turn('discarded'))
+        old_rows = core.rows(self.root, agent, history=True, bodies=False)
+        old_turns = core.turns(self.root, agent)
+        kept = next(row.cursor for row in old_rows.rows if row.ref == 'kept')
+        replacement, _ = self.segment(turn('replacement'), base=base, rollout=str(uuid4()))
+        self.select_rollout(replacement)
+        for read, cursor, key in ((core.rows, old_rows.next, 'rows'),
+                                  (core.turns, old_turns.next, 'turns')):
+            with self.subTest(read=key), self.assertRaises(core.Changed) as result:
+                read(self.root, agent, after=cursor, **({'history': True, 'bodies': False} if key == 'rows' else {}))
+            self.assertEqual(result.exception.reason, 'diverged')
+            self.assertIsNotNone(result.exception.resume)
+            page = read(self.root, agent, after=result.exception.resume,
+                        **({'history': True, 'bodies': False} if key == 'rows' else {}))
+            refs = ([row.ref for row in page.rows if row.ref] if key == 'rows'
+                    else [item.id for item in page.turns])
+            self.assertEqual(refs, ['replacement'] if key == 'rows' else ['kept', 'replacement'], key)
+        page = core.rows(self.root, agent, history=True, bodies=False)
+        self.assertEqual(next(row.cursor for row in page.rows if row.ref == 'kept'), kept)
+        self.assertEqual([turn.id for turn in core.turns(self.root, agent, tip='discarded').turns if turn.kind == 'prompt'],
+                         ['kept', 'discarded'])
+
+        # Native refs can be reused after a rewind. A cursor still knows
+        # which physical occurrence was discarded.
+        rotated = turn('replacement')
+        rotated[1]['payload']['id'] = 'discarded'
+        self.segment(rotated, base=base, rollout=t._rollout_id(replacement, self.native))
+        with self.assertRaises(core.Changed) as ambiguous:
+            core.rows(self.root, agent, after=old_rows.next, history=True, bodies=False)
+        self.assertEqual(ambiguous.exception.reason, 'diverged')
+        resumed = core.rows(self.root, agent, after=ambiguous.exception.resume, history=True)
+        prompts = [row.data['payload']['content'][0]['text'] for row in resumed.rows if row.label == 'prompt']
+        self.assertEqual(prompts, ['replacement'])
+
+        chosen = core.turns(self.root, agent, tip='discarded')
+        self.assertEqual([turn.preview for turn in chosen.turns if turn.kind == 'prompt'], ['kept', 'replacement'])
+
+        real_view = t.view
+        original = self.path.read_bytes()
+        for missing in (True, False):
+            def unavailable_exact(session, *, tip=None, reader=None):
+                if isinstance(tip, TranscriptPositionTip):
+                    if missing:
+                        # The row disappears after the front view has been loaded.
+                        self.path.write_bytes(original[:base['end_byte_offset']])
+                    else:
+                        # A provider that returns the current branch proves no old position.
+                        tip = None
+                return real_view(session, tip=tip, reader=reader)
+
+            with self.subTest(missing=missing):
+                self.path.write_bytes(original)
+                with patch.object(t, 'view', side_effect=unavailable_exact):
+                    with self.assertRaises(core.Changed) as result:
+                        core.rows(self.root, agent, after=old_rows.next, history=True, bodies=False)
+                self.assertEqual((result.exception.reason, result.exception.resume), ('diverged', None))
+
+        # If the old row vanished before this read began, the matching ref
+        # now belongs only to the replacement. It cannot recover the old cursor.
+        for retained_base in (base, None):
+            with self.subTest(retained_base=retained_base is not None):
+                self.path.write_bytes(original[:base['end_byte_offset']])
+                if retained_base is None:
+                    self.path.unlink()
+                self.segment(rotated, base=retained_base, rollout=t._rollout_id(replacement, self.native))
+                with self.assertRaises(core.Changed) as result:
+                    core.rows(self.root, agent, after=old_rows.next, history=True, bodies=False)
+                self.assertEqual((result.exception.reason, result.exception.resume), ('rewritten', None))
+
+    def test_history_end_can_follow_an_append_before_a_discarded_raw_tail(self):
+        """The raw tail can be on a sibling that sorts after the selected rollout."""
+        agent = self.root / 'state' / 'agents' / self.session.agent_id
+        write(agent / 'properties.json', {'id': agent.name, 'name': 'worker', 'harness': 'codex',
+              'workspace': str(self.work), 'native_session_id': self.native, 'native_session_home': str(self.home)})
+        write(agent / 'runtime.json', {'launch_id': str(uuid4()), 'state': 'running', 'status': 'idle'})
+
+        def turn(ref):
+            return [event('task_started', turn_id=ref), message(ref, id=ref),
+                    event('user_message', message=ref), event('task_complete', turn_id=ref)]
+
+        _, base = self.segment(turn('kept'))
+        active_id = '12345678-0000-4000-8000-000000000001'
+        discarded_id = '12345678-0000-4000-8000-000000000002'
+        active, _ = self.segment(turn('present'), base=base, rollout=active_id)
+        db = self.select_rollout(active)
+        header = core.rows(self.root, agent, kinds=('session_meta',), bodies=False).rows[-1].cursor
+        old = core._unpack(header, core.CURSOR_PREFIX)
+        old['p'] = old['p'].rsplit(':', 1)[0]
+        old_header = core._pack(core.CURSOR_PREFIX, old)
+
+        discarded, _ = self.segment(turn('discarded'), base=base, rollout=discarded_id)
+        db.execute('UPDATE threads SET rollout_path = ?', (str(discarded),))
+        db.commit()
+        with self.assertRaises(core.Changed) as ambiguous:
+            core.rows(self.root, agent, after=old_header, bodies=False)
+        self.assertEqual((ambiguous.exception.reason, ambiguous.exception.resume), ('rewritten', None))
+        raw = core.rows(self.root, agent, after=header, labels=('prompt',), bodies=False)
+        self.assertEqual([row.ref for row in raw.rows], ['present', 'discarded'])
+
+        db.execute('UPDATE threads SET rollout_path = ?', (str(active),))
+        db.commit()
+        view = t.view(self.session)
+        self.assertLess(view.history[-1], len(view.rows) - 1)
+        info = core.info(self.root, agent)
+        self.assertEqual(info.state, 'supported')  # The sibling headers have identical bytes.
+        end = info.end
+        page = core.rows(self.root, agent, history=True, bodies=False, labels=('prompt',))
+        token = core._unpack(page.next, core.CURSOR_PREFIX)
+        token['p'] = token['p'].rsplit(':', 1)[0]
+        old_cursor = core._pack(core.CURSOR_PREFIX, token)
+
+        self.segment(turn('present') + turn('arrived'), base=base, rollout=active_id)
+        for cursor in (end, old_cursor):
+            following = core.rows(self.root, agent, after=cursor, history=True, bodies=False, labels=('prompt',))
+            self.assertEqual([row.ref for row in following.rows], ['arrived'])
+        self.assertEqual([turn.id for turn in core.turns(self.root, agent, after=end).turns], ['arrived'])
+        self.assertEqual(core.rows(self.root, agent, after=end, bodies=False).rows, ())
+        raw_tail = core.rows(self.root, agent, before=end, labels=('prompt',), limit=1, bodies=False)
+        self.assertEqual([row.ref for row in raw_tail.rows], ['discarded'])
+
+        db.execute('UPDATE threads SET rollout_path = ?', (str(discarded),))
+        db.commit()
+        with self.assertRaises(core.Changed) as changed:
+            core.rows(self.root, agent, after=end, history=True, bodies=False)
+        self.assertEqual(changed.exception.reason, 'diverged')
+        followed = core.rows(self.root, agent, after=changed.exception.resume, history=True,
+                             labels=('prompt',), bodies=False)
+        self.assertEqual([row.ref for row in followed.rows], ['discarded'])
+
+    def test_original_and_reset_do_not_share_an_old_raw_cursor(self):
+        """Identical original and reset headers cannot recover an unqualified physical boundary."""
+        agent = self.root / 'state' / 'agents' / self.session.agent_id
+        write(agent / 'properties.json', {'id': agent.name, 'name': 'worker', 'harness': 'codex',
+              'workspace': str(self.work), 'native_session_id': self.native, 'native_session_home': str(self.home)})
+        write(agent / 'runtime.json', {'launch_id': str(uuid4()), 'state': 'running', 'status': 'idle'})
+        self.segment([message('original', id='original')])
+        header = core.rows(self.root, agent, kinds=('session_meta',), bodies=False).rows[0].cursor
+        old = core._unpack(header, core.CURSOR_PREFIX)
+        if old['p'].count(':') == 2:
+            old['p'] = old['p'].rsplit(':', 1)[0]
+        old_header = core._pack(core.CURSOR_PREFIX, old)
+
+        reset, _ = self.segment([message('reset', id='reset')], rollout=str(uuid4()))
+        self.select_rollout(reset)
+        with self.assertRaises(core.Changed) as ambiguous:
+            core.rows(self.root, agent, after=old_header, bodies=False)
+        self.assertEqual((ambiguous.exception.reason, ambiguous.exception.resume), ('rewritten', None))
+        raw = core.rows(self.root, agent, after=header, kinds=('response_item/message',), bodies=False)
+        self.assertEqual([row.ref for row in raw.rows], ['original', 'reset'])
 
     def test_revert_reuses_only_the_verified_chain(self):
         """Repeated body reads must not rebuild every position or reuse a changed ancestor."""
@@ -881,13 +1055,13 @@ class CodexTranscriptReadingTest(BaseTest):
         self.assertIsNot(segments[0], fresh[0])
         view = t.view(self.session)
         self.assertEqual(view.rows[-1].position, first[-1].fact.position)
-        self.assertEqual(t.bodies(self.session, view, [3], max_bytes=4096)[0]['ordinal'], 3)
+        self.assertEqual(t.bodies(self.session, view, [view.history[-1]], max_bytes=4096)[0]['ordinal'], 3)
 
         self.segment([message('new'), message('discarded')])
         changed = t.view(self.session)
         self.assertNotEqual(changed.rows[-1].position, first[-1].fact.position)
         with self.assertRaises(TranscriptRowsChanged):
-            t.bodies(self.session, view, [3], max_bytes=4096)
+            t.bodies(self.session, view, [view.history[-1]], max_bytes=4096)
         with patch.object(t, 'MAX_ROWS', 3), patch.object(t, '_last_chain', None):
             self.assertEqual(t.view(self.session).rows, changed.rows)
             self.assertIsNone(t._last_chain)
@@ -978,7 +1152,7 @@ class CodexTranscriptReadingTest(BaseTest):
         self.assertEqual(len(original.rows), 3)
         child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
         db = self.select_rollout(child)
-        self.assertEqual(len(t.view(self.session).rows), 4)
+        self.assertEqual(len(t.view(self.session).history), 4)
         child.unlink()
         self.assertEqual(t.view(self.session).source.state, 'error')
         with self.assertRaises(TranscriptRowsChanged):
@@ -1032,8 +1206,8 @@ class CodexTranscriptReadingTest(BaseTest):
         child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
         self.select_rollout(self.path)
         db = self.select_rollout(child, directory)
-        self.assertEqual(len(t.view(self.session).rows), 2)
-        self.assertEqual(len(t.view(session).rows), 4)
+        self.assertEqual(len(t.view(self.session).history), 2)
+        self.assertEqual(len(t.view(session).history), 4)
         outside = directory / child.name
         outside.write_bytes(child.read_bytes())
         db.execute('UPDATE threads SET rollout_path = ?', (str(outside),))
@@ -1047,11 +1221,11 @@ class CodexTranscriptReadingTest(BaseTest):
         empty, _ = self.segment([], rollout=str(uuid4()))
         db = self.select_rollout(child)
         view = t.view(self.session)
-        self.assertEqual(len(view.rows), 4)
+        self.assertEqual(len(view.history), 4)
         original = self.path.read_bytes()
         self.path.write_bytes(original.replace(b'first', b'other'))
         with self.assertRaises(TranscriptRowsChanged):
-            t.bodies(self.session, view, [3], max_bytes=1 << 20)
+            t.bodies(self.session, view, [view.history[-1]], max_bytes=1 << 20)
         self.path.write_bytes(original)
         real = t.read_bodies
 
@@ -1062,9 +1236,9 @@ class CodexTranscriptReadingTest(BaseTest):
 
         with patch.object(t, 'read_bodies', side_effect=switched):
             with self.assertRaises(TranscriptRowsChanged):
-                t.bodies(self.session, view, [3], max_bytes=1 << 20)
+                t.bodies(self.session, view, [view.history[-1]], max_bytes=1 << 20)
         db.close()
-        self.assertEqual(len(t.view(self.session).rows), 1)
+        self.assertEqual(len(t.view(self.session).history), 1)
         self.assertFalse((self.home / 'state_5.sqlite-wal').exists())
 
     def test_saved_rollout_index_proves_prefix_before_reusing_rows(self):

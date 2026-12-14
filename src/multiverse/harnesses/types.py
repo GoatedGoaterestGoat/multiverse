@@ -766,6 +766,9 @@ class TranscriptSource:
     # discarded rows never return to history, so core can derive a diverged resume from stored order.
     refs_reused: bool = False
     native_absent: bool | None = None  # True: native file confirmed absent; False: present but refused (forbids store fallback)
+    # The view hook accepts an internal exact position. Plain refs cannot
+    # recover a rewritten cursor because another branch may reuse them.
+    position_tips: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -841,8 +844,14 @@ class TranscriptReader(Protocol):
     def check(self) -> None: ...
 
 
+@dataclass(frozen=True, kw_only=True)
+class TranscriptPositionTip:
+    """Internal tip at a stored row, including rows without a native ref."""
+    position: str
+
+
 class TranscriptProvider(Protocol):
-    def transcript_view(self, session: SessionHandle, *, tip: str | None = None,
+    def transcript_view(self, session: SessionHandle, *, tip: str | TranscriptPositionTip | None = None,
                         reader: TranscriptReader | None = None) -> TranscriptView: ...
     def transcript_bodies(self, session: SessionHandle, view: TranscriptView,
                           indexes: Sequence[int], *, max_bytes: int,
