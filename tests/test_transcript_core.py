@@ -637,6 +637,25 @@ class TranscriptCoreTest(BaseTest):
             t.turns(self.root, self.directory, after=page.next)
         self.assertEqual((missing.exception.reason, missing.exception.resume), ('rewritten', None))
 
+    def test_turn_resume_ignores_a_removed_turn_the_follower_never_read(self):
+        """An unread prompt removed before a late command output must not force a restart from the beginning."""
+        self.set_rows(['prompt', 'command', 'prompt', 'response', 'prompt', 'response',
+                       'command_output', 'prompt', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, history=tuple(range(7)), tip='r6')
+        self.provider.views[self.native_id] = old
+        self.provider.views[(self.native_id, 'r6')] = old
+        page = t.turns(self.root, self.directory, limit=3)
+        self.assertEqual([turn.id for turn in page.turns], ['r0', 'r1', 'r2'])
+
+        self.provider.views[self.native_id] = replace(view, history=(0, 1, 2, 3, 7, 8), history_version=1)
+        with self.assertRaises(t.Changed) as cut:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual(cut.exception.reason, 'diverged')
+        self.assertIsNotNone(cut.exception.resume)
+        resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
+        self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r1', 1), ('r2', 2), ('r7', 2)])
+
     def test_forward_turn_resume_does_not_treat_late_output_as_a_turn_boundary(self):
         """A surviving command output must not make unseen prompt turns count as read."""
         self.set_rows(['prompt', 'response', 'command', 'prompt', 'response', 'prompt', 'command_output', 'response'])

@@ -1523,6 +1523,15 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         with self.assertRaises(transcripts.Changed) as cleaned_cut:
                             normalization.read_normalized(self.root, directory, after=page.next)
                         self.assertEqual((cleaned_cut.exception.reason, cleaned_cut.exception.resume), ('diverged', None))
+                        # A missing native file must not let either cursor bypass the stored rewind check.
+                        gone = transcripts.Unavailable('Native file gone', native_absent=True)
+                        with (patch.object(adapter, 'normalize_incremental', side_effect=gone),
+                              patch.object(adapter, 'transcript_view', side_effect=gone)):
+                            for cursor in (page.next, partial.next):
+                                with self.assertRaises(transcripts.Changed) as stored_cut:
+                                    normalization.read_normalized(self.root, directory, after=cursor)
+                                self.assertEqual((stored_cut.exception.reason, stored_cut.exception.resume),
+                                                 ('diverged', None))
 
     def test_view_backed_history_cursors_diverged_tips_gap_summary_compaction_and_aliases(self):
         """View-backed stored reads inherit bidirectional cursors, diverged resume, tip/gap/summary, stored-order compaction in_context, sync-vs-view retry and double-rewind row_aliases."""
