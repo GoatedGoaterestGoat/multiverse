@@ -16,11 +16,18 @@ The transcript protocols (reading rows by cursor, labels, turns, model metadata,
 - **Pi reading, model metadata and one-shot runs.** Pi still needs providers for these transcript protocols.
 - **Install by seeding a new session.** A generic fallback for harnesses without an in-process compaction hook: start a new session from the compacted rows and rebind the agent to it. It costs a restart and the agent's in-memory state.
 - **Interrupt:** stop the current turn without ending the session. Today the only option is kill.
-- **Pending prompt:** read what a waiting agent is waiting on (a permission request, a question). Answering it remotely, for example approving from remote control, comes after that, and is security-sensitive.
 - **Native compaction trigger:** ask the harness to compact now, where it supports it.
 - **Fork:** start a new agent from another agent's conversation so far.
-- **Live rename,** and switching model or effort mid-session.
-- **Normalized conversation entries** (the transcript design's third step): a harness-neutral view of rows, plus cross-harness conversion.
+- **Switching model or effort mid-session.** `mv2 set-model` saves the choice for the agent's next resume. Changing it in a running session needs the harness's own command, which differs between harnesses.
+
+## Normalized transcripts
+
+The harness-neutral transcript, its stored copy and the session writers are designed in [transcript-normalization.md](transcript-normalization.md), which also lists their current limits.
+
+- **Row-level liveness of the stored transcript.** The plugin host normalizes a conversation once per finished turn. Watching the transcript file and normalizing rows as they are written would let a plugin follow a turn while it runs. Wanted when the remote control plugin is reworked. It needs no change to the schema or the store.
+- **Starting an agent on a written session.** A writer builds a session of another harness from a normalized transcript, and today only a plugin can ask for one. Installing that session into the harness's home and starting an agent on it would let a person move an agent from one harness to another.
+- **Tree compaction on the normalized transcript.** The compaction plugin reads Claude's rows directly. Porting it to the normalized transcript would bring it to Codex and Antigravity CLI.
+- **mv2 commands for harness-only tools.** A schedule, a watch and a notification exist as tools in some harnesses only, so a written session can only describe them. `mv2 schedule`, a watch command and `mv2 notify` would give every harness the same thing to call.
 
 ## Harnesses
 
