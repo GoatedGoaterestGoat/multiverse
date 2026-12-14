@@ -471,6 +471,29 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             'prompt', 'tool_call', 'tool_result', 'compaction', 'text', 'scheduled_prompt'])
         self.assertIsNone(turn.entries[-1].body.schedule_id)  # nothing pending was known
 
+    def test_what_mv2_delivered_right_after_an_interruption_is_a_prompt(self):
+        """After Esc, Claude stores mv2's message as one from an unnamed session. Read as an agent's, the person's own words
+        reach another harness's model as a task from an unknown agent. Only the ID says that mv2 sent it."""
+        source, peer = Stored(), {'kind': 'peer', 'from': 'unknown', 'verifiedPeerPid': 1}
+        marks = {'isMeta': True, 'promptSource': 'system', 'turnOrigin': 'peer'}
+        source.prompt('Start', **HUMAN)
+        source.result('a', 'A', source.say('m1', call('a', x=1)))
+        source.add('attachment', attachment={'type': 'queued_command', 'prompt': 'Faster', 'origin': {**peer, 'msg_id': 'sent-1'}})
+        source.hidden('[Request interrupted by user]')
+        source.prompt('Look again', origin={**peer, 'msg_id': 'sent-2'}, **marks)
+        source.say('m2', text('Yes'))
+        source.prompt('Hello', origin={**peer, 'msg_id': 'not-ours'}, **marks)
+        self.stored(source)
+        direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
+        with patch.object(normalization, '_delivered_ids', return_value=frozenset(('sent-1', 'sent-2'))):
+            found = [self.read().turns]
+            with direct:
+                found.append(self.read().turns)
+        for turns in found:
+            self.assertEqual([(turn.source, [(entry.kind, getattr(entry.body, 'source', None)) for entry in turn.entries
+                                             if entry.kind in ('prompt', 'agent_message')]) for turn in turns], [
+                ('person', [('prompt', 'person'), ('prompt', 'mv2')]), ('mv2', [('prompt', 'mv2')]), ('agent', [('agent_message', None)])])
+
     def test_a_copy_of_a_conversation_shares_what_is_stored(self):
         """Claude copies the rows since the last compaction under their names when it forks. Normalized again, they would be
         there twice, and the copy can start inside a turn whose prompt it doesn't have."""

@@ -54,7 +54,8 @@ def normalize(request, index, line, check=None):
 
     run, history = _run(rows, current, first, request.max_rows, check)
     named = [i for i in run if items[i].ref]
-    made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=request.known_rows)
+    made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=request.known_rows,
+                delivered=request.delivered_ids)
     made.read(state, line, transcripts.ticker(check) or (lambda: None))
     stop = run[-1] + 1 if run else first
     more = stop < len(items) or any(i >= first for i in rows.left[:bisect_left(rows.left, stop)])
@@ -297,8 +298,8 @@ def _needed(rows, history, run, tracked):
 # What the rows of a run say.
 
 class _Run:
-    def __init__(self, rows, history, run, *, written, copied):
-        self.rows, self.history, self.run = rows, history, run
+    def __init__(self, rows, history, run, *, written, copied, delivered):
+        self.rows, self.history, self.run, self.delivered = rows, history, run, delivered
         self.written, self.copied = written, copied  # the last row that mv2 wrote, and the names of rows the store has already
         self.updates, self.turns, self.tracked, self.lost, self.cwd = [], [], [], (), None
         self._entries = {}  # a row of the run: its entries
@@ -309,7 +310,7 @@ class _Run:
     def read(self, state, line, tick):
         if not self.run:
             return
-        rows, reader = self.rows, Reader(apart=self.rows.apart)
+        rows, reader = self.rows, Reader(apart=self.rows.apart, delivered=self.delivered)
         reader.cwd = state.get('cwd')
         if self.history.cut is not None:  # any later row can look into this table, also in a turn that began after the cut
             reader.ctx.schedules.take_up(rows.cut[2].get('schedules', ()))  # a state from before they were kept has none

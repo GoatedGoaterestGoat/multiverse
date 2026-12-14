@@ -82,16 +82,16 @@ def read(lines, *, tip=None, subagent=False, check=None):
     return replace(reader.transcript(), tip=history.tip, gap=history.gap, summary=history.summary)
 
 
-def walk(items, history, line, *, wanted=None, cursors=None, check=None):
+def walk(items, history, line, *, wanted=None, cursors=None, delivered=(), check=None):
     """The Reader of a transcript whose rows are indexed: `items` are its entries, `history` the indexes of those on its
     history, and `line(index)` is one of its lines.
 
     `wanted`: the row each turn began with (None: the preamble), when only some are asked for. No other line is then loaded
     than the ones those turns need: a result that came late, what a compaction kept, and what was said of another turn
-    between their rows. `cursors` names the place of a row, by its index."""
+    between their rows. `cursors` names the place of a row, by its index. `delivered`: as for `Reader`."""
     on = set(history)
     chosen = on if wanted is None else _needed(items, on, set(wanted))
-    reader, cursors = Reader(), cursors or {}
+    reader, cursors = Reader(delivered=delivered), cursors or {}
     for index, item in enumerate(items):
         if check is not None:
             check()
@@ -216,9 +216,11 @@ class _Call:
 class Reader:
     """The conversation as far as its rows have come."""
 
-    def __init__(self, *, ctx=None, subagent=False, apart=None):
-        """`apart(call, result)`: whether a turn began between these two rows, also on a branch that isn't read."""
+    def __init__(self, *, ctx=None, subagent=False, apart=None, delivered=()):
+        """`apart(call, result)`: whether a turn began between these two rows, also on a branch that isn't read. `delivered`:
+        the IDs of the messages that mv2 delivered."""
         self.ctx, self.subagent, self._apart = ctx or Context(), subagent, apart or (lambda call, result: False)
+        self._delivered = delivered
         self._schedules = self.ctx.schedules
         self.title, self.cwd, self.session, self.system = None, None, None, None
         self._turns, self._from = [], 0  # `_from`: the row of the latest compaction
@@ -352,7 +354,7 @@ class Reader:
             self._prompt_over()
         who = SOURCES.get(source, 'person')
         text = transcripts._text((row.get('message') or {}).get('content'))
-        if _by_mv2(origin, text):
+        if _by_mv2(origin, text, self._delivered):
             who = 'mv2'
         elif _unframed(text)[0]:
             who = 'harness'
@@ -663,18 +665,19 @@ class Reader:
             framed, content = _unframed(text)
         # Claude can store a hook's feedback with none of its marks.
         hook = topic in ('hook', 'goal') and kind is None and label not in ('prompt', 'mid_turn')
+        mine = _by_mv2(origin, text, self._delivered)
         if kind == 'task-notification' or text.startswith(('<task-notification>', '[SYSTEM NOTIFICATION')):
             body, values = bodies.read_notice(text, started) or (None, None)
             topic, event = 'task', None
-        elif kind in ('peer', 'coordinator') and not _by_mv2(origin, text) or text.startswith(ANOTHER):
+        elif kind in ('peer', 'coordinator') and not mine or text.startswith(ANOTHER):
             body, values = bodies.read_message(text, origin, started)
         elif text.startswith(FORKED) and kind is None:
             body = nt.AgentMessage(relation='coordinator', content=media.to_parts(content), started_turn=started)
             values = {'plain': True}
-        elif framed is not None or not item.meta and kind != 'auto-continuation' and not hook:
+        elif framed is not None or mine and kind == 'peer' or not item.meta and kind != 'auto-continuation' and not hook:
             parts, native['images'] = bodies.read_prompt(content, row.get('imagePasteIds'))
             native['frame'] = framed
-            source = 'mv2' if _by_mv2(origin, text) else 'harness' if framed or kind == 'plugin' else 'person'
+            source = 'mv2' if mine else 'harness' if framed or kind == 'plugin' else 'person'
             if source == 'person' and kind is None and label not in ('prompt', 'mid_turn'):
                 source = None
             body = nt.Prompt(parts=parts, source=source, started_turn=started)
@@ -906,14 +909,15 @@ def _unframed(text):
     return said.get('plugin', None if kind is None else ''), said['text']
 
 
-def _by_mv2(origin, text):
-    """Whether mv2 delivered a message. Before it had an origin of its own, it was a peer or had none."""
+def _by_mv2(origin, text, delivered=()):
+    """Whether mv2 delivered a message. Before it had an origin of its own, it was a peer or had none. It is still a peer right
+    after the person pressed Esc, and what the person sent with mv2 then doesn't say so: its ID does."""
     name, text = _unframed(text)
     if name:
         return name == 'multiverse'
     if origin.get('kind') == 'plugin':
         return origin.get('name') == 'multiverse'
-    return origin.get('kind') in (None, 'peer') and MV2.match(text) is not None
+    return origin.get('kind') in (None, 'peer') and (MV2.match(text) is not None or origin.get('msg_id') in delivered)
 
 
 def _topic(row, text):
