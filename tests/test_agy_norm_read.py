@@ -103,6 +103,11 @@ class ToolTests(unittest.TestCase):
         _, cut = body_pair('run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('killed', 'partial')),
                            status=STATUS.INTERRUPTED)
         self.assertEqual(cut.detail.outcome, 'interrupted')
+        background_call, background_result = body_pair(
+            'run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('completed', exit_code=0)),
+            task_details={'id': 'background-task'},
+        )
+        self.assertEqual((background_call.tool, background_result.tool), ('shell', 'shell'))
         self.assertEqual(body_text(cut), 'partial')
 
     def test_shell_preserves_exit_despite_native_error_status(self):

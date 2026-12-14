@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cached_property
@@ -385,6 +385,22 @@ class _Step:
     meta: proto.Message | None
     preserve_native: bool
 
+    @classmethod
+    def from_row(cls, row: db.StepRow, *, preserve_native: bool) -> _Step:
+        payload = row.decode_payload()
+        return cls(row, payload, row.decode_metadata() or _get(payload, 'metadata'), preserve_native)
+
+    @property
+    def background(self) -> bool:
+        return self.is_tool and self.status == Status.RUNNING and (
+            self.row.task_details is not None or _task_id(self) is not None
+            or fmt.parse_background(_get(self.result, 'result', '')) is not None
+        )
+
+    @property
+    def stable(self) -> bool:
+        return self.status not in _ACTIVE or self.kind == StepType.GENERIC and self.background
+
     @property
     def ref(self) -> str:
         return f'step-{self.row.idx}'
@@ -447,6 +463,9 @@ class _Pair:
     result_step: _Step | None = None
     result: nt.ToolResult | None = None
     turn: _Turn | None = None
+    part: int | None = None
+    ordinal: int | None = None
+    backgrounded: bool = False
 
     @property
     def abandoned(self) -> bool:
@@ -457,11 +476,15 @@ class _Pair:
         )
 
 
-def _pair_steps(steps: list[_Step]) -> tuple[dict[int, list[_Pair]], dict[int, _Pair]]:
+def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = ()) -> tuple[dict[int, list[_Pair]], dict[int, _Pair]]:
     calls: dict[int, list[_Pair]] = defaultdict(list)
     results: dict[int, _Pair] = {}
     pending: dict[tuple[str, bool], deque[_Pair]] = defaultdict(deque)
     used: set[str] = set()
+    for pair in prior:
+        used.add(pair.call_id)
+        if pair.result_step is None and (alias := _get(pair.native_call, 'id')):
+            pending[alias, pair.call_step.status == Status.CLEARED].append(pair)
 
     def identify(alias: str | None, ref: str) -> str:
         candidate = alias or ref
@@ -497,7 +520,7 @@ def _pair_steps(steps: list[_Step]) -> tuple[dict[int, list[_Pair]], dict[int, _
         if step.kind == StepType.PLANNER_RESPONSE:
             for number, call in enumerate(_get(_get(step.payload, 'planner_response'), 'tool_calls', ())):
                 alias = call.get('id')
-                pair = _Pair(step, call, identify(alias, f'{step.ref}-call-{number}'))
+                pair = _Pair(step, call, identify(alias, f'{step.ref}-call-{number}'), ordinal=number)
                 calls[step.row.idx].append(pair)
                 if alias:
                     pending[alias, step.status == Status.CLEARED].append(pair)
@@ -737,12 +760,13 @@ def _shell(tool: _Tool) -> _MappedTool | None:
         if stored_shell and stored_shell.exit_code is not None:
             shell = stored_shell
     full_output = _get(step.result if step else None, 'full_output_uri')
-    if (shell and tool.status == Status.DONE and not tool.failure and not tool.interruption
+    foreground = not (tool.pair.backgrounded or _task_id(step))
+    if (foreground and shell and tool.status == Status.DONE and not tool.failure and not tool.interruption
             and shell.state == 'completed' and shell.exit_code == 0 and shell.cut is None
             and not shell.notes and not shell.prefix.hook_notices and not full_output):
         if at := fmt.parse_current_time(command, shell.output):
             return _MappedTool(tools.CurrentTimeArgs(), tools.CurrentTimeDetail(outcome='ok', time=at))
-    if tool.name == 'run_command' and (duration := fmt.parse_sleep(command)) is not None:
+    if foreground and tool.name == 'run_command' and (duration := fmt.parse_sleep(command)) is not None:
         completed = tool.text and shell and shell.state == 'completed' and shell.exit_code == 0 and not tool.interruption
         interrupted = (shell and shell.state == 'killed') or tool.status == Status.INTERRUPTED
         if completed or interrupted:
@@ -1346,13 +1370,8 @@ def _tool_entries(pair: _Pair, media: _Media, schedules: dict[str, int],
     return call, result
 
 
-def _generation_models(snapshot: db.Database, steps: list[_Step]) -> dict[int, str]:
-    executions = {step.row.idx: _get(step.meta, 'execution_id')
-                  for step in steps if step.kind == StepType.PLANNER_RESPONSE}
-    if not executions:
-        return {}
-
-    models_by_step: dict[int, set[str]] = defaultdict(set)
+def _generation_model_index(snapshot: db.Database) -> dict[int, set[tuple[str, str | None]]]:
+    index: dict[int, set[tuple[str, str | None]]] = defaultdict(set)
     for row in snapshot.gen_metadata():
         if row.data is None:
             continue
@@ -1365,12 +1384,26 @@ def _generation_models(snapshot: db.Database, steps: list[_Step]) -> dict[int, s
         if name is None or not models.split_model_effort(name)[0]:
             continue
         execution = record.get('execution_id')
-        # gen_metadata.idx is the generation's own index. A generation can
-        # describe several steps, and injected steps need not have a chat model.
-        for index in record.get('step_indices'):
-            if index in executions and (not execution or not executions[index] or execution == executions[index]):
-                models_by_step[index].add(name.strip())
-    return {index: next(iter(names)) for index, names in models_by_step.items() if len(names) == 1}
+        for step_index in record.get('step_indices'):
+            index[step_index].add((name.strip(), execution))
+    return index
+
+
+def _generation_models(snapshot: db.Database, steps: list[_Step], *,
+                       index: Mapping[int, set[tuple[str, str | None]]] | None = None) -> dict[int, str]:
+    executions = {step.row.idx: _get(step.meta, 'execution_id')
+                  for step in steps if step.kind == StepType.PLANNER_RESPONSE}
+    if not executions:
+        return {}
+    if index is None:
+        index = _generation_model_index(snapshot)
+    resolved = {}
+    for step_index, execution in executions.items():
+        names = {name for name, owner in index.get(step_index, ())
+                 if not execution or not owner or execution == owner}
+        if len(names) == 1:
+            resolved[step_index] = next(iter(names))
+    return resolved
 
 
 def _reply_metadata(step: _Step, generation_model: str | None) -> tuple[
@@ -1422,6 +1455,8 @@ class _Turn:
     model: str | None = None
     effort: str | None = None
     usage: dict[str, int | float] = field(default_factory=dict)
+    has_assistant: bool = False
+    compacted: bool = False
 
     def normalized(self, checkpoint: int) -> nt.Turn:
         entries = tuple(
@@ -1532,9 +1567,53 @@ def _mv2_delivery(
     return (), False
 
 
+
+def _user_source(step: _Step) -> nt.TurnSource:
+    source = _get(step.meta, 'source')
+    if source == Source.SYSTEM_SDK:
+        return 'mv2'
+    return 'person' if source in (None, Source.UNSPECIFIED, Source.USER_EXPLICIT) else 'harness'
+
+
+@dataclass(frozen=True)
+class _SystemEvent:
+    event: str
+    message: proto.Message | None
+    note: fmt.SystemNote
+    delivery: tuple[str, ...]
+    stop_hook: bool
+    source: nt.TurnSource
+
+
+def _system_event(step: _Step, value: proto.Message) -> _SystemEvent:
+    event = value.get('event_type', '')
+    render = value.get('render_info') or step.row.decode_render_info()
+    message = value.get('agent_message')
+    text = value.get('message', '')
+    if not text and _get(message, 'sender'):
+        text = fmt.build_envelope(fmt.Envelope(message.get('sender'), message.get('content', ''),
+                                               priority=_message_priority(message),
+                                               sent_at=_timestamp(message.get('timestamp'))))
+    note = fmt.parse_system_message(text, event, _get(render, 'title', ''))
+    delivery, stop_hook = _mv2_delivery(text, note, event, message)
+    envelope = note.envelope
+    source: nt.TurnSource = 'harness'
+    if delivery:
+        source = 'mv2'
+    elif note.kind in ('task_notice', 'still_running'):
+        source = 'task_notice'
+    elif note.kind == 'scheduled_prompt':
+        source = 'schedule'
+    elif note.kind == 'agent_message' or event == 'agent_message' and (
+        (envelope.sender if envelope else _get(message, 'sender')) != 'system'
+    ):
+        source = 'agent'
+    return _SystemEvent(event, message, note, delivery, stop_hook, source)
+
 class _Reader:
     def __init__(self, steps: list[_Step], media: _Media, cwd: str | None, servers: tuple[str, ...], account: str | None,
-                 complete: bool, generation_models: Mapping[int, str]):
+                 complete: bool, generation_models: Mapping[int, str], *, prior: tuple[_Pair, ...] = (),
+                 checkpoint_indices: Callable[[int, int], Iterable[int]] | None = None):
         self.steps = steps
         self.media = media
         self.cwd = cwd
@@ -1543,8 +1622,9 @@ class _Reader:
         self.generation_models = generation_models
         self.turns: list[_Turn] = []
         self.current: _Turn | None = None
-        self.calls, self.results = _pair_steps(steps)
+        self.calls, self.results = _pair_steps(steps, prior)
         self.checkpoint = -1
+        self.checkpoint_indices = checkpoint_indices
         self.title: str | None = None
         self.schedules: dict[str, int] = {}
         self.tasks: dict[str, tuple[str, nt.TaskKind]] = {}
@@ -1567,9 +1647,7 @@ class _Reader:
 
     def _start(self, step: _Step, source: nt.TurnSource, kind: nt.TurnKind) -> _Turn:
         previous = self.current
-        if previous is not None and previous.end_state is None and any(
-            entry.role == 'assistant' for _, entry in previous.entries
-        ):
+        if previous is not None and previous.end_state is None and previous.has_assistant:
             previous.end_state = 'interrupted'
             previous.end_reason = 'newer_turn'
             previous.ended_at = step.at
@@ -1590,6 +1668,7 @@ class _Reader:
         indexed = len(bodies) > 1 or step.kind == StepType.PLANNER_RESPONSE
         abandoned = abandoned or step.status == Status.CLEARED
         for index, (body, role) in enumerate(bodies):
+            target.has_assistant |= role == 'assistant' and not abandoned
             target.entries.append((step.row.idx, nt.Entry(
                 body=body, role=role, ref=step.ref, part_index=index if indexed else None,
                 group_id=step.ref if indexed else None, cursor=step.ref, at=step.at, working_dir=self.cwd,
@@ -1597,19 +1676,20 @@ class _Reader:
                 native=step.native if native and index == 0 else None, abandoned=abandoned, in_context=not abandoned,
             )))
 
+    def _open_turn(self) -> bool:
+        return (self.current is not None and self.current.kind != 'preamble'
+                and self.current.end_state is None and not self.current.compacted)
+
     def _user(self, step: _Step) -> None:
         value = _get(step.payload, 'user_input')
         if value is None:
             return
-        source_id = _get(step.meta, 'source')
-        source = ('mv2' if source_id == Source.SYSTEM_SDK else 'person'
-                  if source_id in (None, Source.UNSPECIFIED, Source.USER_EXPLICIT) else 'harness')
+        source = _user_source(step)
         response = value.get('user_response') or value.get('query') or ''
         items = ''.join(item.get('text', '') for item in value.get('items'))
         scoped = _scope_entries(value, response, items)
         command = any(isinstance(body, nt.UserCommand) for body in scoped)
-        open_turn = self.current is not None and self.current.kind != 'preamble' and self.current.end_state is None
-        new_turn = source == 'person' or not open_turn
+        new_turn = source == 'person' or not self._open_turn()
         if new_turn:
             self._start(step, source, 'command' if command else 'prompt')
         bodies: list[tuple[nt.EntryBody, nt.Role]] = [
@@ -1648,6 +1728,7 @@ class _Reader:
                 continue
             call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers)
             pair.turn = turn
+            pair.part = len(bodies)
             bodies.append((call, 'assistant'))
         if step.status != Status.CLEARED:
             if model:
@@ -1706,21 +1787,14 @@ class _Reader:
         value = _get(step.payload, 'system_message')
         if value is None:
             return
-        event = value.get('event_type', '')
-        render = value.get('render_info') or step.row.decode_render_info()
-        structured = value.get('agent_message')
-        text = value.get('message', '')
-        if not text and _get(structured, 'sender'):
-            text = fmt.build_envelope(fmt.Envelope(structured.get('sender'), structured.get('content', ''),
-                                                   priority=_message_priority(structured),
-                                                   sent_at=_timestamp(structured.get('timestamp'))))
-        note = fmt.parse_system_message(text, event, _get(render, 'title', ''))
+        parsed = _system_event(step, value)
+        event, structured, note = parsed.event, parsed.message, parsed.note
         if note.kind == 'wake_ping':
             return
         envelope = note.envelope
         media = self.media.parts(value.get('media'))
-        open_turn = self.current is not None and self.current.kind != 'preamble' and self.current.end_state is None
-        delivery, stop_hook = _mv2_delivery(text, note, event, structured)
+        open_turn = self._open_turn()
+        delivery, stop_hook = parsed.delivery, parsed.stop_hook
         if delivery:
             started = stop_hook or not open_turn
             if started:
@@ -1731,15 +1805,7 @@ class _Reader:
             return
 
         parts = _part_text(note.text) + media
-        source: nt.TurnSource = 'harness'
-        if note.kind in ('task_notice', 'still_running'):
-            source = 'task_notice'
-        elif note.kind == 'scheduled_prompt':
-            source = 'schedule'
-        elif note.kind == 'agent_message' or event == 'agent_message' and (
-            (envelope.sender if envelope else _get(structured, 'sender')) != 'system'
-        ):
-            source = 'agent'
+        source = parsed.source
         started_turn = source != 'harness' and not open_turn
         if started_turn:
             self._start(step, source, 'prompt')
@@ -1789,8 +1855,9 @@ class _Reader:
         indices = checkpoint.get('included_step_indices')
         first, last = checkpoint.get('included_step_index_start'), checkpoint.get('included_step_index_end')
         if not indices and last is not None:
-            indices = tuple(item.row.idx for item in self.steps
-                            if (first or 0) <= item.row.idx <= last and item.row.idx < step.row.idx)
+            start, stop = first or 0, min(last, step.row.idx - 1)
+            indices = (self.checkpoint_indices(start, stop) if self.checkpoint_indices is not None
+                       else (item.row.idx for item in self.steps if start <= item.row.idx <= stop))
         kept = []
         for parent, name in ((False, 'captured_user_requests'), (True, 'captured_parent_messages')):
             for record in checkpoint.get(name):
@@ -1808,34 +1875,39 @@ class _Reader:
             kept=tuple(kept),
         )
         self._add(step, [(body, 'harness')], native=False)
+        if step.status != Status.CLEARED and self.current is not None:
+            self.current.compacted = True
+
+    def convert_step(self, step: _Step) -> None:
+        if step.kind == StepType.USER_INPUT:
+            self._user(step)
+        elif step.kind == StepType.PLANNER_RESPONSE:
+            self._planner(step)
+        elif step.kind == StepType.SYSTEM_MESSAGE:
+            self._system(step)
+        elif step.kind == StepType.CHECKPOINT:
+            self._compaction(step)
+        elif step.kind in (StepType.DIRECTORY_RULES, StepType.CONFIG):
+            kind = 'directory_rules' if step.kind == StepType.DIRECTORY_RULES else 'config'
+            message = _get(step.payload, kind)
+            text = _get(message, 'content') if kind == 'directory_rules' else None
+            self._add(step, [(nt.SessionContext(kind=kind, text=text, opaque=step.native), 'harness')],
+                      native=False)
+        elif step.kind == StepType.ERROR_MESSAGE:
+            message = _get(step.payload, 'error_message')
+            detail = _get(message, 'error')
+            error = _get(detail, 'short_error') or step.error or _get(detail, 'user_error_message')
+            self._add(step, [(nt.HarnessNote(content=_part_text(error), topic='error'), 'harness')])
+            if self.current is not None and step.status in _ERRORS:
+                self.current.end(step, 'error', error)
+        elif step.row.idx in self.results:
+            self._result(step)
 
     def convert(self, *, reader: TranscriptReader | None = None) -> tuple[nt.Turn, ...]:
         for step in self.steps:
             if reader is not None:
                 reader.check()
-            if step.kind == StepType.USER_INPUT:
-                self._user(step)
-            elif step.kind == StepType.PLANNER_RESPONSE:
-                self._planner(step)
-            elif step.kind == StepType.SYSTEM_MESSAGE:
-                self._system(step)
-            elif step.kind == StepType.CHECKPOINT:
-                self._compaction(step)
-            elif step.kind in (StepType.DIRECTORY_RULES, StepType.CONFIG):
-                kind = 'directory_rules' if step.kind == StepType.DIRECTORY_RULES else 'config'
-                message = _get(step.payload, kind)
-                text = _get(message, 'content') if kind == 'directory_rules' else None
-                self._add(step, [(nt.SessionContext(kind=kind, text=text, opaque=step.native), 'harness')],
-                          native=False)
-            elif step.kind == StepType.ERROR_MESSAGE:
-                message = _get(step.payload, 'error_message')
-                detail = _get(message, 'error')
-                error = _get(detail, 'short_error') or step.error or _get(detail, 'user_error_message')
-                self._add(step, [(nt.HarnessNote(content=_part_text(error), topic='error'), 'harness')])
-                if self.current is not None and step.status in _ERRORS:
-                    self.current.end(step, 'error', error)
-            elif step.row.idx in self.results:
-                self._result(step)
+            self.convert_step(step)
         return tuple(turn.normalized(self.checkpoint) for turn in self.turns if turn.entries)
 
 
@@ -1915,13 +1987,11 @@ def _read_transcript(snapshot: db.Database, media: _Media, identity: str, genera
                 revisions[row.idx] = db.step_revision(row)
             if not complete:
                 continue
-            payload = row.decode_payload()
-            step = _Step(row, payload, row.decode_metadata() or _get(payload, 'metadata'), preserve_native=media.include)
-            if row.status in _ACTIVE and step.kind != StepType.EPHEMERAL_MESSAGE and not (
-                row.status == Status.RUNNING and step.is_tool and (
-                    _task_id(step) or fmt.parse_background(_get(step.result, 'result', ''))
-                )
-            ):
+            step = _Step.from_row(row, preserve_native=media.include)
+            stable = step.stable if revisions is not None else (
+                step.status not in _ACTIVE or step.kind == StepType.EPHEMERAL_MESSAGE or step.background
+            )
+            if not stable:
                 complete = False
                 if revisions is None:
                     break
@@ -1929,7 +1999,7 @@ def _read_transcript(snapshot: db.Database, media: _Media, identity: str, genera
             steps.append(step)
         # The metadata pass needs turn boundaries and revisions, without generation names.
         generation_models = _generation_models(snapshot, steps) if revisions is None else {}
-        adapter = _Reader(steps, media, cwd, servers, account, complete, generation_models)
+        adapter = _Reader(steps, media, cwd, servers, account, complete or revisions is not None, generation_models)
         turns = adapter.convert(reader=reader)
     except proto.InvalidProto as error:
         raise db.Unreadable('Invalid Antigravity transcript protobuf') from error

@@ -3,7 +3,7 @@
 SQLite reads closed databases in immutable mode. Live snapshots use a private
 in-memory image with the WAL's committed frames applied.
 """
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import astuple, dataclass, replace
 from datetime import datetime, timezone
@@ -805,10 +805,15 @@ class Database:
         return {row.idx: row for row in map(_step_row, self._selected_rows(_STEP_COLUMNS, indices, reader))}
 
     def step_revisions(self, indices: Iterable[int] | None = None, *,
-                       reader: TranscriptReader | None = None) -> dict[int, StepRevision]:
-        """Fingerprint raw records by index so another snapshot can detect rewrites."""
-        return {row.idx: step_revision(row)
-                for row in map(_step_row, self._selected_rows(_STEP_COLUMNS, indices, reader))}
+                       reader: TranscriptReader | None = None,
+                       visit: Callable[[StepRow], None] | None = None) -> dict[int, StepRevision]:
+        """Fingerprint raw rows, optionally inspecting them during the same scan."""
+        revisions = {}
+        for row in map(_step_row, self._selected_rows(_STEP_COLUMNS, indices, reader)):
+            revisions[row.idx] = step_revision(row)
+            if visit is not None:
+                visit(row)
+        return revisions
 
     def revisions(self) -> dict[int, StepRevision]:
         return self.step_revisions()
@@ -968,15 +973,7 @@ def _open_image(data: bytes | bytearray, wal: bytes | bytearray, *, signatures: 
 
 
 @contextmanager
-def open_database(home: str | os.PathLike, native_id: str, *,
-                  reader: TranscriptReader | None = None) -> Iterator[Database | None]:
-    """Open the exact conversation ID under home, or yield None for clean absence.
-
-    Conversation paths below the supplied home must be free of symlinks.
-    A closed database must remain unchanged through the end of the context.
-    """
-    name = f'{normalize_session_id(native_id)}.db'
-    _check(reader)
+def _conversation_directory(home: str | os.PathLike):
     with ExitStack() as dirs:
         try:
             root = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
@@ -988,6 +985,44 @@ def open_database(home: str | os.PathLike, native_id: str, *,
             return
         except OSError as error:
             raise Unreadable("Antigravity database files can't be read safely") from error
+        yield root, directory
+
+
+def database_signatures(home: str | os.PathLike, native_id: str, *,
+                        reader: TranscriptReader | None = None) -> _SnapshotSignatures:
+    """Identify an already validated snapshot without opening SQLite or copying its files."""
+    name = f'{normalize_session_id(native_id)}.db'
+    _check(reader)
+    with _conversation_directory(home) as directories, ExitStack() as files:
+        if directories is None:
+            return None, None
+        _, directory = directories
+        try:
+            _, info = _open_file(files, directory, name)
+            if info is None:
+                return None, None
+            _, wal = _open_file(files, directory, name + '-wal')
+        except OSError as error:
+            raise Unreadable("Antigravity database files can't be read safely") from error
+        _check(reader)
+        return _signature(info), _signature(wal)
+
+
+@contextmanager
+def open_database(home: str | os.PathLike, native_id: str, *,
+                  reader: TranscriptReader | None = None) -> Iterator[Database | None]:
+    """Open the exact conversation ID under home, or yield None for clean absence.
+
+    Conversation paths below the supplied home must be free of symlinks.
+    A closed database must remain unchanged through the end of the context.
+    """
+    name = f'{normalize_session_id(native_id)}.db'
+    _check(reader)
+    with _conversation_directory(home) as directories:
+        if directories is None:
+            yield None
+            return
+        root, directory = directories
         for attempt in range(_SNAPSHOT_ATTEMPTS):
             with ExitStack() as files:
                 _check(reader)

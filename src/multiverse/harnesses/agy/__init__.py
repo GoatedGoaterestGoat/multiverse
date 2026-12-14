@@ -2230,6 +2230,10 @@ class AgyAdapter(ConfiguredAdapter):
         from .norm_provider import to_normalized
         return to_normalized(request, reader=reader)
 
+    def normalize_incremental(self, request, *, reader=None):
+        from .norm_provider import normalize_incremental
+        return normalize_incremental(request, reader=reader)
+
     def from_normalized(self, request):
         from .norm_provider import from_normalized
         return from_normalized(request)

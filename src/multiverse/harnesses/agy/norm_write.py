@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from ... import normalized_transcript as nt
 from ...session_ids import normalize_session_id
+from ..types import NormalizedWriteBoundary, WrittenRowLink
 from . import db, models, proto, storage
 from . import norm_formats as fmt
 from .norm_media import Limits, MediaStore, Placed
@@ -188,10 +189,14 @@ _TYPED_ARGS = {name: _fields(text) for name, text in {
 
 @dataclass(frozen=True)
 class WrittenSession:
-    """A new conversation: its ID, its files by path relative to Antigravity's home, and what could not be carried."""
+    """A new conversation: its ID, its files by path relative to Antigravity's home, and what could not be carried.
+
+    `written` links each step to the entries it was made of, so the store need not read the conversation back.
+    """
     native_id: str
     files: dict[str, bytes]
-    lost: tuple[str, ...] = ()
+    lost: tuple[str, ...]
+    written: NormalizedWriteBoundary
 
 
 def write_normalized_session(
@@ -424,6 +429,7 @@ class _Writer:
     native_id: str
     trajectory_id: str = field(default_factory=lambda: str(uuid4()))
     rows: list[db.StepRow] = field(default_factory=list)
+    links: list[tuple[int, WrittenRowLink]] = field(default_factory=list)
 
     def __post_init__(self):
         self._lost: Counter[str] = Counter()
@@ -433,6 +439,11 @@ class _Writer:
         self.last_checkpoint: tuple[int, int] | None = None  # its number and its index
         self.harness: str | None = None
         self.execution = ''
+        self.turn = 0  # the index of the turn being written
+        self.sources: Sequence[nt.Entry] = ()  # the entries the next step is made of
+        self.places: dict[int, dict[str, Any]] = {}  # where each entry is, by the entry's `id`
+        for number in range(len(self.transcript.turns)):  # a result can be in a later turn than its call
+            self._locate(number)
         entries = [entry for turn in self.transcript.turns for entry in turn.entries if not entry.abandoned]
         self.used_ids = {entry.body.call_id for entry in entries if isinstance(entry.body, (nt.ToolCall, nt.ToolResult))}
         self.given_ids: set[str] = set()
@@ -485,10 +496,17 @@ class _Writer:
             reply += 1
         return answers
 
+    def _locate(self, number: int) -> None:
+        """Note where a turn's entries are."""
+        turn = self.transcript.turns[number]
+        for index, entry in enumerate(turn.entries):
+            self.places[id(entry)] = dict(turn_index=number, entry_index=index, turn_id=turn.id)
+
     # The whole conversation
 
     def write(self, cwd: str | None) -> WrittenSession:
-        for turn in self.transcript.turns:
+        for self.turn, turn in enumerate(self.transcript.turns):
+            self._locate(self.turn)  # again, as two turns can share an entry
             self.harness, self.execution = turn.source_harness, str(uuid4())
             self.now = _parse_time(turn.started_at) or self.now
             first = len(self.rows)
@@ -499,7 +517,26 @@ class _Writer:
             trajectory_metadata_blob=self._trajectory_metadata(cwd))
         files = {f'conversations/{self.native_id}.db': data, **self.media.files}
         lost = tuple(text if count == 1 else f'{text} ({count} times)' for text, count in self._lost.items())
-        return WrittenSession(self.native_id, files, lost)
+        return WrittenSession(self.native_id, files, lost, self._boundary())
+
+    def _boundary(self) -> NormalizedWriteBoundary:
+        """Where the written steps end, in the row IDs and the state that `normalize_incremental` goes on from."""
+        from .norm_provider import written_turn_refs
+
+        last = len(self.rows) - 1
+        turns, preamble_started_at = written_turn_refs(self.rows)
+        links = tuple(
+            replace(link, turn_ref=turn[0], turn_kind=turn[1]) if (turn := turns.get(index)) is not None else link
+            for index, link in self.links
+        )
+        return NormalizedWriteBoundary(
+            through=self._row(last) if self.rows else None, rows=links,
+            state=dict(version=1, trajectory_id=self.trajectory_id, last_step_idx=last,
+                       ranges=[[self.trajectory_id, last]] if self.rows else []),
+            preamble_started_at=preamble_started_at)
+
+    def _row(self, index: int) -> str:
+        return f'{self.trajectory_id}:step-{index}'
 
     def _trajectory_metadata(self, cwd: str | None) -> bytes:
         """A `CortexTrajectoryMetadata`, whose created_at (2) has no name in `proto`."""
@@ -561,6 +598,7 @@ class _Writer:
         else:  # a failed call doesn't fail its turn
             status, marked = Status.ERROR, rows[last].status in (Status.ERROR, Status.INVALID)
         if not marked:
+            self.sources = ()
             self.add(StepType.PLANNER_RESPONSE, status, at=turn.ended_at, source=Source.MODEL,
                      error=turn.end_reason or '', planner_response={})
 
@@ -591,6 +629,9 @@ class _Writer:
                       error=kept or (dict(short_error=error) if error else None), **payload)
         step = base.replace(**values) if base else proto.CortexStep.build(**values)
         self.rows.append(db.StepRow.from_step(index, step))
+        places = [self.places[id(entry)] for entry in self.sources] or [
+            dict(turn_index=self.turn, turn_id=self.transcript.turns[self.turn].id)]
+        self.links += [(index, WrittenRowLink(native_row=self._row(index), **place)) for place in places]
         if self.same and ref:
             self.refs.setdefault(ref, index)
         return index
@@ -628,7 +669,7 @@ class _Writer:
         """One PLANNER_RESPONSE with the calls it made, their results, and what those started."""
         first = members[0]
         signed = self._signed_for_target(members)
-        calls: list[tuple[proto.Message, _Native, nt.Entry | None, bool]] = []
+        calls: list[tuple[proto.Message, _Native, nt.Entry | None, bool, nt.Entry]] = []
         self.next_result = len(self.rows) + 1
         for entry in members:
             if isinstance(entry.body, nt.ToolCall):
@@ -639,7 +680,7 @@ class _Writer:
                     unchanged = self._unchanged(chat_call, entry.body, result)
                     if not signed and (chat_call.get('thought_signature') or chat_call.get('thinking_signature')):
                         chat_call = chat_call.replace(thought_signature=None, thinking_signature=None)
-                    calls.append((chat_call, native, result, unchanged))
+                    calls.append((chat_call, native, result, unchanged, result or entry))
                     self.next_result += native.answered
         texts, media = [], []
         for entry in members:
@@ -660,13 +701,16 @@ class _Writer:
                               **_usage(usage))
         if any(response.values()) or planner.get('thinking') or planner.get('thinking_signature') or base and usage:
             dropped = base is not None and base.get('status') in _DROPPED
+            self.sources = members
             self.add(StepType.PLANNER_RESPONSE, base.get('status') if dropped else Status.DONE, at=first.at,
                      source=Source.MODEL, base=base, metadata=metadata, ref=first.ref, content_id=content_id,
                      error=_short_error(base) if dropped else '', planner_response=planner)
-        for call, native, result, unchanged in calls:
+        for call, native, result, unchanged, source in calls:
             if native.answered:
+                self.sources = (source,)
                 self._result(call, native, result or first, unchanged)
-        for _, native, result, _ in calls:
+        for _, native, result, _, source in calls:
+            self.sources = (source,)
             for notice in native.notices:
                 self._system(notice.message, 'task_notification', at=(result or first).at, sender=notice.sender,
                              content=notice.content, media=notice.media)
@@ -805,6 +849,7 @@ class _Writer:
     # Everything that isn't a reply
 
     def _other(self, entries: tuple[nt.Entry, ...]) -> None:
+        self.sources = entries
         if self._restored_prompt(entries):
             return
         together: nt.Entry | None = None
@@ -812,6 +857,7 @@ class _Writer:
             body = entry.body
             if entry is together:
                 continue
+            self.sources = (entry,)
             if isinstance(body, nt.Prompt):
                 self._person(entry, *self._prompt_body(body), mv2=body.source in ('mv2', 'harness'))
             elif isinstance(body, nt.Text):  # a message that isn't the assistant's
@@ -821,6 +867,7 @@ class _Writer:
                 typed = (body.args or '').strip()
                 with_it = next((other for other in entries if isinstance(other.body, nt.Prompt) and fmt.prompt_text(
                     getattr(part, 'text', None) for part in other.body.parts).strip() == typed), None)
+                self.sources = (entry, with_it) if with_it else (entry,)
                 if self._command(entry, body, with_it.body if with_it else None):
                     together = with_it
             elif isinstance(body, nt.UserShell):
@@ -1018,14 +1065,24 @@ class _Writer:
                     included_step_index_end=index or None)
         base, content_id = self._base(entry, body.opaque or entry.native), str(uuid4())
         stored = base.get('checkpoint') if base else None
-        kept: Sequence[nt.Entry] = body.kept
+        kept: Sequence[nt.Entry] = [item for item in body.kept if not item.abandoned]
+        # What was kept is found through the compaction, also where it is the very entry of an earlier turn.
+        place = self.places[id(entry)]
+        self.places |= {id(item): {'kept_index': position, **place} for position, item in enumerate(body.kept)}
         if stored and (stored.get('session_summary') or stored.get('memory_summary')) == body.summary:
-            captured = {name: [self._captured(item.body) for item in body.kept if isinstance(item.body, kind)]
-                        for name, kind in (('captured_user_requests', nt.Prompt), ('captured_parent_messages', nt.AgentMessage))
-                        if stored.get(name)}
+            asked, told = ([self._captured(item.body) for item in kept if isinstance(item.body, kind)]
+                           for kind in (nt.Prompt, nt.AgentMessage))
+            # What people asked can be in an older list of plain texts, in this one or in both. The older is read when the
+            # other is empty, so a request that was rewound has to leave both.
+            before = [item.get('text', '') for item in stored.get('captured_user_requests')]
+            texts, plain = [item.get('text', '') for item in asked], stored.get('user_requests')
+            if plain and not (before and before == texts):
+                plain = texts
+            captured = dict(captured_user_requests=asked if before or not plain else (), captured_parent_messages=told,
+                            user_requests=plain)
             checkpoint: Any = stored.replace(included_step_indices=(), render_user_message_step_index=None, **span, **captured,
                                              **_given(summary_content_id=stored.get('summary_content_id') and content_id))
-            kept = ()
+            inside, kept = kept, ()
         else:
             base = None
             summary = body.summary
@@ -1035,11 +1092,12 @@ class _Writer:
             if body.instructions:
                 self.lose('compaction: instructions')
             # What people asked goes in the checkpoint's own list, and anything else that was kept follows it.
-            asked = [item for item in body.kept if isinstance(item.body, nt.Prompt) and item.body.source != 'harness'
-                     and item.body.parts and all(isinstance(part, nt.TextPart) for part in item.body.parts)]
-            kept = [item for item in body.kept if item not in asked]
+            inside = [item for item in kept if isinstance(item.body, nt.Prompt) and item.body.source != 'harness'
+                      and item.body.parts and all(isinstance(part, nt.TextPart) for part in item.body.parts)]
+            kept = [item for item in kept if item not in inside]
             checkpoint = dict(**span, session_summary=summary, render_latest_checkpoint=True,
-                              user_requests=[self._prompt(item.body.parts)[0] for item in asked])
+                              user_requests=[self._prompt(item.body.parts)[0] for item in inside])
+        self.sources = (entry, *inside)
         self.add(StepType.CHECKPOINT, Status.DONE, at=entry.at, source=Source.SYSTEM, base=base, ref=entry.ref,
                  content_id=content_id, checkpoint=checkpoint)
         self.last_checkpoint = number, index

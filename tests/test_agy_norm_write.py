@@ -73,6 +73,14 @@ class Written:
     def kinds(self):
         return [step.get('type') for step in self.steps]
 
+    def links(self):
+        """For each step in order, its type and the (turn, entry, kept) indexes of what it was made of."""
+        found = [(row.step_type, []) for row in self.rows]
+        for link in self.session.written.rows:
+            index = int(link.native_row.removeprefix(f'{self.meta.trajectory_id}:step-'))
+            found[index][1].append((link.turn_index, link.entry_index, link.kept_index))
+        return found
+
     def of(self, kind):
         return [step for step in self.steps if step.get('type') == kind]
 
@@ -262,6 +270,73 @@ class SessionTests(unittest.TestCase):
                                                       nt.OtherToolDetail(outcome='ok'), text('ok'))])
         self.assertEqual(written.prompts()[0][0], 'cut �')
         self.assertEqual(written.calls(), [('x', {'�': ['\U0001f600']})])
+
+
+class BoundaryTests(unittest.TestCase):
+    """What the store is told about a written conversation, which it never reads back."""
+
+    def setUp(self):
+        isolate(self)
+
+    def test_where_the_written_part_ends(self):
+        """Its trajectory ID is not the conversation's. Told the wrong one, the next sync would take the whole conversation
+        for a rewind."""
+        for turns, last in (([], -1), ([[prompt('go'), said('ok')], [prompt('more')]], 2)):
+            with self.subTest(last=last):
+                written = Written(*turns)
+                boundary, trajectory = written.session.written, written.meta.trajectory_id
+                self.assertNotEqual(trajectory, written.id)
+                rows = [f'{trajectory}:step-{index}' for index in range(last + 1)]
+                self.assertEqual([link.native_row for link in boundary.rows], rows)
+                self.assertEqual(boundary.through, rows[-1] if rows else None)
+                self.assertEqual(json.loads(json.dumps(boundary.state)), {
+                    'version': 1, 'trajectory_id': trajectory, 'last_step_idx': last,
+                    'ranges': [[trajectory, last]] if rows else []})
+
+    def test_each_step_is_linked_to_every_entry_in_it(self):
+        """A rewind into the written part drops the entries of the steps it cuts, so a wrong or missing link loses another
+        entry or brings one back."""
+        patch_call = pair(nt.PatchFilesArgs(operations=(nt.PatchDelete(path='a'), nt.PatchDelete(path='b'))),
+                          nt.PatchFilesDetail(outcome='applied'), call_id='patch')
+        spawn = pair(nt.SpawnAgentArgs(prompt='look'), nt.SpawnAgentDetail(outcome='completed', agents=(
+            nt.SpawnedAgent(agent_id='a1'),)), text('found it'), call_id='spawn', group_id='both')
+        late = pair(nt.ShellArgs(command='ls'), nt.ShellDetail(state='completed'), call_id='late', group_id='both')
+        screen_only = nt.Entry(body=nt.UserCommand(name='/model', args='opus', model_saw=False), role='user')
+        first = nt.Turn(id='first', source_harness='claude', entries=(
+            replace(prompt('dropped'), abandoned=True), screen_only, prompt('go'),
+            nt.Entry(body=nt.Thinking(text='hm'), role='assistant'), said('looking'), *patch_call, *spawn, late[0]))
+        second = nt.Turn(id='second', source_harness='claude', end_state='interrupted', entries=(late[1], prompt('wait'), said('yes')))
+        written = Written(first, second)
+        self.assertEqual(written.links(), [
+            (USER, [(0, 2, None)]),
+            (PLANNER, [(0, 3, None), (0, 4, None), (0, 5, None)]),
+            (TOOL, [(0, 6, None)]), (TOOL, [(0, 6, None)]),  # two commands for one patch
+            (PLANNER, [(0, 7, None), (0, 9, None)]),
+            (TOOL, [(0, 8, None)]), (TOOL, [(1, 0, None)]),  # the second result came a turn later
+            (SYSTEM, [(0, 8, None)]),  # the subagent's answer
+            (USER, [(1, 1, None)]), (PLANNER, [(1, 2, None)]),
+            (PLANNER, [(1, None, None)])])  # the mark of an interrupted turn is no entry's
+        self.assertEqual({link.turn_id for link in written.session.written.rows if link.turn_index == 1}, {'second'})
+
+    def test_a_command_and_its_prompt_share_a_step(self):
+        """Linked to the command alone, the prompt would be taken for one the new conversation doesn't hold."""
+        command = nt.Entry(body=nt.UserCommand(name='review', args='main', expansion='Review it.'), role='user', ref='s')
+        for expansion in ('Review it.', 'Changed.'):  # put back as it was, then written anew
+            item = {'item': {'slash_command': {'info': {'name': 'review', 'model_facing_text': expansion, 'type': 2}}}}
+            stored = proto.CortexStep.build(type=USER, status=DONE, metadata={'source': 4}, user_input={
+                'user_response': '/review main', 'items': [item, {'text': 'main'}]})
+            with self.subTest(expansion=expansion):
+                written = Written([replace(command, native=payload(stored, 'agy-step-v1')), prompt('main', ref='s')], harness='agy')
+                self.assertEqual(written.links(), [(USER, [(0, 0, None), (0, 1, None)])])
+
+    def test_what_a_compaction_kept_is_linked_through_it(self):
+        """What was kept can be the very entry of an earlier turn, and something rewound since must not come back with it."""
+        asked, rewound = prompt('build it'), replace(prompt('never mind'), abandoned=True)
+        body = nt.Compaction(summary='Built.', kept=(rewound, said('kept reply'), asked))
+        written = Written([asked, nt.Entry(body=body, role='harness')], [asked])
+        self.assertEqual(written.links(), [
+            (USER, [(0, 0, None)]), (CHECKPOINT, [(0, 1, None), (0, 1, 2)]), (PLANNER, [(0, 1, 1)]), (USER, [(1, 0, None)])])
+        self.assertEqual(written.of(CHECKPOINT)[0].get('checkpoint').get('user_requests'), ('build it',))
 
 
 class EntryTests(unittest.TestCase):
@@ -857,6 +932,31 @@ class SameHarnessTests(unittest.TestCase):
         self.assertNotIn(b'brain/old', data)
         self.assertIn(told, data)
 
+    def test_a_rewound_request_leaves_every_list_of_a_checkpoint(self):
+        """Antigravity can hold what people asked twice, and the second list is read when the first is empty. So a request
+        taken out of one only comes back as a live instruction."""
+        def captured(*words):
+            return [{'text': each} for each in words]
+        rows = (  # the stored lists, the requests still live, and the lists to write
+            ((), ('old', 'new'), ('new',), ((), ('new',))),
+            ((), ('old',), (), ((), ())),
+            (('old',), ('old',), (), ((), ())),
+            (('old', 'new'), ('old', 'new'), ('new',), (('new',), ('new',))),
+            (('one', 'two'), ('a shorter list',), ('one', 'two'), (('one', 'two'), ('a shorter list',))),  # none rewound
+        )
+        for first, second, live, expected in rows:
+            with self.subTest(first=first, second=second, live=live):
+                stored = proto.CortexStep.build(type=CHECKPOINT, status=DONE, checkpoint={
+                    'session_summary': 'Built.', 'captured_user_requests': captured(*first), 'user_requests': second,
+                    'captured_parent_messages': captured('rewound message')})
+                message = nt.Entry(body=nt.AgentMessage(content=text('rewound message')), role='harness', abandoned=True)
+                kept = (message, *(replace(prompt(each), abandoned=each not in live) for each in first or second))
+                body = nt.Compaction(summary='Built.', opaque=payload(stored, 'agy-step-v1'), kept=kept)
+                checkpoint = Written([nt.Entry(body=body)], harness='agy').of(CHECKPOINT)[0].get('checkpoint')
+                self.assertEqual((tuple(item.get('text') for item in checkpoint.get('captured_user_requests')),
+                                  checkpoint.get('user_requests')), expected)
+                self.assertFalse(checkpoint.get('captured_parent_messages'))
+
     def test_goals_antigravity_ended_itself_stay_commands(self):
         """Turned into plain text, a finished goal would lose its command though nothing can start it again."""
         def goal(args):
@@ -1081,6 +1181,26 @@ class MediaTests(unittest.TestCase):
         path, = (path for path in written.files if path.startswith('brain/'))
         self.assertEqual(written.results()[0].result, f'Generated image is saved at {HOME}/{path}.')
         self.assertEqual(written.of(TOOL)[0].get('generic').get('result').get('media')[0].get('uri'), f'file://{HOME}/{path}')
+
+    def test_written_boundary_names_preamble_and_split_turns_with_turn_ref(self):
+        """Each written link must record the target Antigravity turn ID, including preambles and split source turns."""
+        preamble = nt.Turn(id='src-pre', kind='preamble', source='harness', source_harness='codex', entries=(
+            nt.Entry(body=nt.HarnessNote(content=text('before first turn'), topic='system'), role='harness',
+                     at='2026-12-13T10:00:00Z'),
+        ))
+        split = nt.Turn(id='src-split', kind='prompt', source='person', source_harness='codex', entries=(
+            nt.Entry(body=nt.Prompt(parts=text('part one'), source='person'), role='user', at='2026-12-13T10:00:01Z'),
+            nt.Entry(body=nt.Text(parts=text('reply one')), role='assistant', at='2026-12-13T10:00:02Z'),
+            nt.Entry(body=nt.Prompt(parts=text('part two'), source='person'), role='user', at='2026-12-13T10:00:03Z'),
+            nt.Entry(body=nt.Text(parts=text('reply two')), role='assistant', at='2026-12-13T10:00:04Z'),
+        ))
+        written = Written(preamble, split)
+        self.assertEqual(
+            [(link.native_row.split(':', 1)[1], link.turn_ref, link.turn_kind) for link in written.session.written.rows],
+            [('step-0', 'preamble', 'preamble'), ('step-1', 'step-1', 'prompt'), ('step-2', 'step-1', 'prompt'),
+             ('step-3', 'step-3', 'prompt'), ('step-4', 'step-3', 'prompt')],
+        )
+        self.assertEqual(written.session.written.preamble_started_at, '2026-12-13T10:00:00Z')
 
 
 if __name__ == '__main__':

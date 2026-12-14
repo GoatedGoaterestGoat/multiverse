@@ -73,6 +73,21 @@ class WireTests(unittest.TestCase):
             with self.subTest(literal=literal), self.assertRaises(proto.InvalidProto):
                 proto.decode_fields(bytes.fromhex(literal))
 
+    def test_parent_reference_keeps_signed_empty_reset_index(self):
+        """A literal native reference must retain -1 as an empty rewind boundary."""
+        encoded = bytes.fromhex('0a017410ffffffffffffffffff011804200e2801320163')
+        reference = proto.CortexTrajectoryReference.parse(encoded)
+        self.assertEqual(reference.get('trajectory_id'), 't')
+        self.assertEqual(reference.get('step_index'), -1)
+        self.assertEqual(reference.get('trajectory_type'), 4)
+        self.assertEqual(reference.get('step_type'), proto.CortexStepType.USER_INPUT)
+        self.assertEqual(reference.get('reference_type'), proto.CortexTrajectoryReferenceType.PRUNE)
+        self.assertEqual(reference.get('conversation_id'), 'c')
+        self.assertEqual(proto.CortexTrajectoryReference.build(
+            trajectory_id='t', step_index=-1, trajectory_type=4, step_type=proto.CortexStepType.USER_INPUT,
+            reference_type=proto.CortexTrajectoryReferenceType.PRUNE, conversation_id='c',
+        ).to_bytes(), encoded)
+
     def test_edits_preserve_original_wire_fields(self):
         """Unknown fields and nonminimal encodings must survive editing same-harness payloads."""
         before = bytes.fromhex('1201610a0171a0860081002b08002c')

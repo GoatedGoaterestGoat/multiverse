@@ -240,7 +240,7 @@ The resumable conversation is `conversations/<uuid>.db`, a SQLite file of protob
 - **The reader never writes to Antigravity's folder.** A closed database is opened read-only and immutable. A database in write-ahead mode is read without creating side files or triggering a checkpoint.
 - **It fails closed** on a database version or step format it does not know.
 - **A step can change in place** from running to done, so the reader does not assume an append-only file.
-- A step's index matches the JSONL transcript's step index, so one reference names the same step in both.
+- A step's index matches the JSONL log's step index until a rewind. After one, the log keeps the discarded steps and repeats their numbers, so the database decides.
 
 ## The stored transcript
 

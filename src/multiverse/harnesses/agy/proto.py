@@ -178,6 +178,16 @@ def encode_field(number: int, wire: WireType, value: int | bytes) -> bytes:
     raise ValueError('An end group must have a matching start group')
 
 
+class CortexTrajectoryReferenceType(IntEnum):
+    UNSPECIFIED = 0
+    PRUNE = 1
+    FORK = 2
+    BATTLE_MODE = 3
+    THOUGHT_REWRITE = 4
+    BATTLE_MODE_REFERENCE_BACKUP = 5
+    SUBAGENT_FORK = 6
+
+
 class CortexStepType(IntEnum):
     UNSPECIFIED = 0
     FINISH = 2
@@ -893,6 +903,15 @@ SourceTrajectoryStepInfo = _message('SourceTrajectoryStepInfo', '''
 2 step_index uint32
 3 metadata_index uint32
 4 cascade_id string
+''')
+
+CortexTrajectoryReference = _message('CortexTrajectoryReference', '''
+1 trajectory_id string
+2 step_index int32
+3 trajectory_type int32
+4 step_type int32
+5 reference_type int32
+6 conversation_id string
 ''')
 
 CortexStepMetadata = _message('CortexStepMetadata', '''
