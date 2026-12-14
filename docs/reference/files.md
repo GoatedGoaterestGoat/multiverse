@@ -27,7 +27,7 @@ project/
     workflows/NAME/
       entry.json
       prompt.md
-    views/default.json         # dashboard title, accent, columns and widgets
+    views/default.json         # dashboard title, accent, columns, sort order and widgets
     artifacts/                 # optional files that view widgets show
     state/
       agents/UUID/             # one directory per agent
@@ -241,6 +241,7 @@ This file sets how the dashboard shows this universe. Every field is optional. S
 | `title` | Name on the universe's row. It defaults to `universe.json` `name`. |
 | `accent` | `#rrggbb`, or `auto` for a color picked from the universe ID. |
 | `columns` | Agent columns, in order: `name`, `harness`, `live`, `status`, `focus`, `context`, `cost`, `phase`, `summary`, `id`, `universe`, `task`, `updated_at`. `activity` and `tokens` are aliases of `status` and `context`. `name` always shows. The default is `name`, `harness`, `live`, `status`, `context`, `phase`, `summary`. The universe the dashboard opens at sets the columns for the whole tree. |
+| `sort` | What this universe's own agents are sorted by, in the dashboard: one or a list of `name`, `status`, `phase`, `last_activity`, `created_at`, with `-` before one to reverse it. The default is `-created_at`, the oldest first; the bundled templates set `name`. See [sort agents](dashboard.md#sort-agents). |
 | `widgets` | Up to 32 panels shown when you open this universe. |
 
 | Widget `type` | Fields |

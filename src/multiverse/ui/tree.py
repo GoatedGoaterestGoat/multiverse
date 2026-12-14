@@ -1,4 +1,5 @@
 """The dashboard's rows: a snapshot projected to folder rows, their keys and counts."""
+from datetime import datetime
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -49,6 +50,44 @@ def counts(items):
             "waiting": sum(a.get("status") == "waiting" for a in items),
             "focused": sum(bool(a.get("focus")) for a in items), "retired": sum(bool(a.get("retired")) for a in items),
             "unknown": sum(a.get("live") == "unknown" for a in items)}
+
+
+def _place(*values):
+    """A field's values in their order; one that isn't listed has no place."""
+    return lambda value: values.index(value) if value in values else None
+
+
+def _newest(value):
+    """A time's place, the latest first; None when it isn't a timestamp with its time zone."""
+    try:
+        at = datetime.fromisoformat(value)
+        return -at.timestamp() if at.tzinfo else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+_status, _phase = _place("waiting", "working", "idle", "disconnected", "unknown", "-"), _place(
+    "blocked", "working", "starting", "done")
+# What a view's `sort` can name, and each agent's place by it: None (nothing to sort by) is always last.
+SORTS = {
+    "name": lambda agent: clean(agent.get("name", "")).casefold(),
+    "status": lambda agent: _status(agent.get("status")),
+    "phase": lambda agent: _phase(agent.get("phase")),
+    "last_activity": lambda agent: (float("-inf") if agent.get("active_now")
+                                    else _newest(agent.get("status_changed_at"))),
+    "created_at": lambda agent: _newest(agent.get("created_at")),
+}
+
+
+def ordered(agents, sort):
+    """Agents by each of `sort`'s fields in turn (`-` before one reverses it), then by ID."""
+    agents = sorted(agents, key=lambda agent: agent["id"])
+    for field in reversed(sort):  # sorting is stable, so the first field, sorted last, decides
+        placed = [(SORTS[field.removeprefix("-")](agent), agent) for agent in agents]
+        agents = [agent for place, agent in sorted((pair for pair in placed if pair[0] is not None),
+                                                   key=lambda pair: pair[0], reverse=field.startswith("-"))]
+        agents += [agent for place, agent in placed if place is None]
+    return agents
 
 
 def group_key(path):

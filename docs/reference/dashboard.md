@@ -141,6 +141,7 @@ Each universe can style its folder and its portal in `views/default.json`:
   "title": "Review",
   "accent": "#cba6f7",
   "columns": ["name", "live", "status", "phase", "summary"],
+  "sort": ["status", "name"],
   "widgets": [
     {"type": "markdown", "title": "Scope", "text": "**Goal:** review the login change."},
     {"type": "table", "title": "Findings", "columns": ["ID", "Status"], "rows": [["F-1", "open"]]},
@@ -154,8 +155,25 @@ Each universe can style its folder and its portal in `views/default.json`:
 | `title` | The folder and portal title |
 | `accent` | A hex color, or `auto` to pick one from the universe's ID |
 | `columns` | Agent columns, in order. The top universe's choice applies to the whole tree. `unread` adds each agent's unread inbox count to its name, `blocked_on` what a blocked agent waits on to its summary, and `effort` an agent's effort to its Model cell, instead of a column each. Both bundled templates turn `blocked_on` on. `Silicon23` also turns on `unread` and `model`, in place of `harness`, and leaves `context` out; `base` leaves those off and shows `context` |
+| `sort` | What this universe's own agents are sorted by: a field, or a list of them, each breaking the ties of the one before. See [sort agents](#sort-agents). Both bundled templates set `name`. Without it, the oldest agent comes first |
 | `replace` | `false` keeps every core column core's own, even where a plugin's column would stand in for it. The default is `true` |
 | `widgets` | Optional panels in this universe's portal: `markdown` (`title`, `text`), `table` (`title`, `columns`, `rows`) and `artifacts` (`title`, `items` with `label`, `path`, optional `description`) |
+
+### Sort agents
+
+`sort` names one field, or several in order: `["status", "name"]` sorts by status, and agents with the same status by name. A `-` before a field reverses it, as in `"-name"`.
+
+| Field | Order |
+| --- | --- |
+| `name` | A to Z. Letter case doesn't count |
+| `status` | `waiting`, `working`, `idle`, `disconnected`, `unknown`, then stopped agents |
+| `phase` | `blocked`, `working`, `starting`, `done` |
+| `last_activity` | Working agents, then the latest status change first |
+| `created_at` | The newest first. Without `sort`, agents go by `-created_at`, the oldest first |
+
+An agent whose field has no place in the order, such as a retired agent's phase or a time that isn't known, comes after the others, reversed or not. Agents still tied are sorted by ID.
+
+Each universe sorts its own agents, and the order holds in every dashboard that shows them: a subverse without `sort` lists its oldest agent first, whatever its parent uses. Subverses stay under their parent. Sorting by `status`, `phase` or `last_activity` moves rows as agents work; the selection stays on its agent. A mistake in `sort` shows as an error among that universe's widgets, and its agents are listed as if it weren't set. `mv2 list` doesn't use this setting.
 
 Artifact paths are relative to the universe directory and must stay inside it. Text and Markdown files preview in the dashboard. Other files open in your system's viewer when you choose the link.
 
