@@ -452,6 +452,20 @@ def _parts(content, server):
     return tuple(parts)
 
 
+ITEM_LOST = 'Result lost in transcript; call the tool again if you need it.'
+
+
+def readable(result, ctx):
+    """The result with a sentence in place of each item that another harness stored encrypted."""
+    parts = []
+    for part in result.content:
+        if part.kind == 'opaque' and part.harness != 'claude':
+            ctx.lost('mcp_call', 'an encrypted item of the result')
+            part = nt.TextPart(text=ITEM_LOST)
+        parts.append(part)
+    return replace(result, content=tuple(parts))
+
+
 def _content(parts, server, ctx):
     blocks = []
     for part in parts:

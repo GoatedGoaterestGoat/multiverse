@@ -364,7 +364,6 @@ Into Claude:
 
 - An agent's message read from Antigravity loses its sender's name.
 - A command that expanded into a prompt loses the expansion when the source does not say whether the model saw it.
-- An encrypted Codex MCP result is written as an empty result, not as the sentence that says it was lost.
 - A restart does not clear pending wake-ups or another harness's schedules.
 - A prompt with an image marker and a file that is not an image is not split at the marker.
 - An unknown tool's original is kept on the call and the result, not where Codex and Antigravity keep it, so it is not restored across them.

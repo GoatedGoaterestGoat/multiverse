@@ -264,6 +264,8 @@ def write(call, result, ctx):
 
     Claude's text can need a value that another harness doesn't state. Such a call becomes a foreign pair: no call may stop a
     conversion, and none may say what nobody knows."""
+    if call.tool == 'mcp_call' and result is not None:
+        result = mcp.readable(result, ctx)
     held = _Held(ctx, call.call_id)
     try:
         steps = _steps(call, result, held)

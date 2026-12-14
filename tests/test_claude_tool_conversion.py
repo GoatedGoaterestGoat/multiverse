@@ -152,6 +152,19 @@ class ToolConversionTest(unittest.TestCase):
             self.assertEqual(sorted(line.split(': ')[1] for line in lost),
                              ['reason is left out', 'the output before the interruption is left out'])
 
+    def test_an_encrypted_item_of_an_mcp_result_says_that_it_is_lost(self):
+        """Without the sentence the model is told that the tool gave nothing, or only a part without a sign that more was there."""
+        sealed = nt.OpaquePayload(format='codex-mcp-content-v1', data=b'{"encrypted_content": "x"}', harness='codex')
+        said = 'Result lost in transcript; call the tool again if you need it.'
+        blocks = [{'type': 'text', 'text': 'Found 1'}, {'type': 'text', 'text': said}]
+        for outcome, parts, content in (
+                ('ok', (sealed,), said), ('ok', (*text('Found 1'), sealed), blocks), ('tool_error', (sealed,), said),
+                ('error', (sealed,), said)):
+            with self.subTest(outcome=outcome, parts=len(parts)):
+                (step,), lost = write(nt.McpCallArgs(server='s', tool='t'), nt.McpCallDetail(outcome=outcome), content=parts)
+                self.assertEqual((step.name, step.result.content), ('mcp__s__t', content))
+                self.assertEqual(lost, ('mcp_call: an encrypted item of the result is left out',))
+
     def test_a_secret_payload_is_not_given_to_the_model(self):
         sealed = nt.OpaquePayload(format='codex', data=b'sealed', harness='codex')
         (step,), lost = write(nt.OtherToolArgs(name='notes', arguments={'a': 1}, native=sealed),
