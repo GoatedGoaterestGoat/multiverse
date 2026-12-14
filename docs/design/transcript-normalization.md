@@ -352,7 +352,7 @@ A version check of a harness covers, for this design:
 - A memory call that passes through Claude comes back as a regular file call.
 - After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.
 - With a Claude session's file gone, a stored read leaves out the empty opening block that the direct read lists.
-- When a prompt is typed while a tool runs and is then left by a rewind, a stored read of that Claude conversation can miss the tool's result or show its call as unanswered. In a fork stored at the same time as its original, the result can also be read twice or stand in another turn.
+- In a forked Claude conversation, when a prompt is typed while a tool runs and is then left by a rewind, a stored read can miss the tool's result or show its call as unanswered. In a fork stored at the same time as its original, the result can also be read twice or stand in another turn. Without a fork this needs rows of a shape Claude has not been seen to write, such as two results in one row.
 - A reader that reports copied rows and a cut in one first read can lose the rows a fork shares with its original. No reader of today does.
 - Thinking written back within Claude was checked live only from Haiku as the source model, not from Opus, another account, Bedrock or Vertex.
 
