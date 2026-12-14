@@ -796,12 +796,58 @@ def _stored_text(step: _Step | None, fallback: str) -> str:
     return text
 
 
+_LOGGED_RESULT_HEADER = re.compile(
+    r'^Created At: \d{4}-\d{2}-\d{2}T[^\n]+\n(?:Completed At: \d{4}-\d{2}-\d{2}T[^\n]+\n)?'
+)
+_LOGGED_ERROR_PREFIX = 'Encountered error in step execution: '
+
+
+def _logged_string(value: Any) -> str:
+    if not isinstance(value, str):
+        return ''
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return ''
+    return value
+
+
+def _ended_status(status: int, logged: Mapping[str, Any] | None) -> int:
+    if not isinstance(logged, Mapping):
+        return status
+    saved = str(logged.get('status') or '').upper()
+    if saved == 'CANCELLED':
+        return Status.CANCELED
+    return Status.__members__.get(saved, status)
+
+
+def _logged_result(step: _Step | None, logged: Mapping[str, Any] | None) -> tuple[int, str, str] | None:
+    """Recover (status, stored_text, error) from a verified GENERIC log line when DB fields were cleared."""
+    if step is None or step.kind != StepType.GENERIC or step.status != Status.CLEARED or not isinstance(logged, Mapping):
+        return None
+    ended = _ended_status(step.status, logged)
+    db_text = _get(step.result, 'result')
+    db_error = step.error
+    logged_text = _LOGGED_RESULT_HEADER.sub('', _logged_string(logged.get('content')), count=1)
+    if ended == Status.RUNNING and not fmt.parse_background(logged_text):
+        logged_text = ''
+    logged_error = _logged_string(logged.get('error'))
+    if ended in _ERRORS and logged_error and logged_text in (logged_error, f'{_LOGGED_ERROR_PREFIX}{logged_error}'):
+        logged_text = ''
+    text = db_text if db_text is not None else logged_text
+    error = db_error or logged_error
+    if ended == step.status and text == (db_text or '') and error == db_error:
+        return None
+    return ended, text, error
+
+
 @dataclass
 class _Tool:
     pair: _Pair
     media: _Media
     schedules: dict[str, int]
     servers: tuple[str, ...]
+    logged: Mapping[str, Any] | None = None
     name: str = field(init=False)
     args: _Args = field(init=False)
     text: str = field(init=False)
@@ -810,10 +856,13 @@ class _Tool:
     legacy_error: str | None = field(init=False)
     legacy_rejected: bool = field(init=False)
     interruption: nt.Interruption | None = field(init=False)
+    _status: int | None = field(init=False)
 
     def __post_init__(self):
         self.name = _tool_name(self.pair)
         step = self.step
+        recovered = _logged_result(step, self.logged)
+        self._status = recovered[0] if recovered is not None else (step.status if step is not None else None)
         legacy = _legacy(step)
         legacy_args = legacy.arguments
         native_args = _json(_get(self.pair.native_call, 'arguments_json'))
@@ -825,9 +874,9 @@ class _Tool:
             generic = _get(step.payload if step else None, 'generic')
             native_args = _map_entries(generic, 'args') or legacy_args or None
         self.args = _Args(native_args)
-        self.stored = _stored_text(step, legacy.output)
+        self.stored = recovered[1] if recovered is not None else _stored_text(step, legacy.output)
         self.text = '' if self.status in _HIDDEN_OUTPUT else self.stored
-        short = step.error if step else ''
+        short = recovered[2] if recovered is not None else (step.error if step else '')
         self.legacy_error = legacy.error
         self.legacy_rejected = legacy.rejected
         self.error = (short if self.status in _ERRORS else '') or legacy.error or ''
@@ -838,7 +887,7 @@ class _Tool:
         )
         interrupt = None
         if step is not None:
-            saved = fmt.StepText(step.status, self.stored, short if keep_reason else '')
+            saved = fmt.StepText(self.status, self.stored, short if keep_reason else '')
             interrupt = fmt.read_step(self.name, saved).interruption
         self.interruption = (
             nt.Interruption(kind=interrupt.kind, by=interrupt.by, reason=interrupt.reason,
@@ -854,7 +903,7 @@ class _Tool:
 
     @property
     def status(self) -> int | None:
-        return self.step.status if self.step is not None else None
+        return self._status
 
     @property
     def payload(self) -> proto.Message | None:
@@ -1533,9 +1582,10 @@ def _task_id(step: _Step | None) -> str | None:
 
 
 def _tool_entries(pair: _Pair, media: _Media, schedules: dict[str, int],
-                  servers: tuple[str, ...]) -> tuple[nt.ToolCall, nt.ToolResult | None]:
+                  servers: tuple[str, ...], *,
+                  logged: Mapping[str, Any] | None = None) -> tuple[nt.ToolCall, nt.ToolResult | None]:
     try:
-        native = _Tool(pair, media, schedules, servers)
+        native = _Tool(pair, media, schedules, servers, logged=logged)
         mapper = _MAPPERS.get(native.name)
         if mapper is None and fmt.parse_mcp_name(native.name, servers):
             mapper = _mcp
@@ -1824,8 +1874,7 @@ def _logged_text(doc: Mapping[str, Any] | None) -> str:
     if not isinstance(doc, Mapping):
         return ''
     for key in ('content', 'response', 'text'):
-        value = doc.get(key)
-        if isinstance(value, str) and value:
+        if value := _logged_string(doc.get(key)):
             return value
     return ''
 
@@ -1860,7 +1909,9 @@ class _Reader:
             step = pair.result_step
             name = _tool_name(pair)
             if name == 'schedule':
-                schedule = fmt.parse_scheduled(_get(step.result, 'result', ''))
+                recovered = _logged_result(step, self._cleared_log(step))
+                raw_text = recovered[1] if recovered is not None else _get(step.result, 'result', '')
+                schedule = fmt.parse_scheduled(raw_text)
                 task_id = (schedule.task_id if schedule else None) or _task_id(step)
                 if task_id is not None:
                     self.schedules[task_id] = step.row.idx
@@ -1904,18 +1955,12 @@ class _Reader:
         return (self.current is not None and self.current.kind != 'preamble'
                 and self.current.end_state is None and not self.current.compacted)
 
-    def _cleared_log(self, step: _Step) -> Mapping[str, Any] | None:
-        return self.cleared_log.get(step.row.idx) if step.status == Status.CLEARED else None
+    def _cleared_log(self, step: _Step | None) -> Mapping[str, Any] | None:
+        return self.cleared_log.get(step.row.idx) if step is not None and step.status == Status.CLEARED else None
 
     def _ended_as(self, step: _Step) -> int:
         """How a step ended. A cleared one no longer says, but its log line does."""
-        logged = self._cleared_log(step)
-        if not logged:
-            return step.status
-        saved = str(logged.get('status') or '').upper()
-        if saved == 'CANCELLED':
-            return Status.CANCELED
-        return Status.__members__.get(saved, step.status)
+        return _ended_status(step.status, self._cleared_log(step))
 
     def _lose_cleared(self) -> None:
         self.media.lost.append(_CLEARED_LOST)
@@ -1982,7 +2027,8 @@ class _Reader:
             # Beyond an in-flight row, the prefix cannot prove that a result is absent.
             if pair.result_step is None and not self.complete:
                 continue
-            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers)
+            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers,
+                                              logged=self._cleared_log(pair.result_step))
             pair.turn = turn
             pair.part = len(bodies)
             bodies.append((call, 'assistant'))
@@ -2014,7 +2060,8 @@ class _Reader:
         turn = pair.turn or self._turn(step)
         bodies: list[tuple[nt.EntryBody, nt.Role]] = []
         if pair.result is None:
-            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers)
+            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers,
+                                              logged=self._cleared_log(step))
             # A legacy step can hold both sides of the exchange. A modern
             # result without its planner call only survives as a history row.
             if step.kind != StepType.GENERIC:
@@ -2036,9 +2083,13 @@ class _Reader:
             task_id, kind = detail.task_id or task_id, 'workflow'
         if task_id and kind:
             self.tasks[task_id] = (result.call_id, kind)
-        if step.status == Status.INTERRUPTED:
+        ended = step.status
+        if (step.kind == StepType.GENERIC and ended == Status.CLEARED
+                and db._call_identity(step.row.decode_metadata())[0]):
+            ended = self._ended_as(step)
+        if ended == Status.INTERRUPTED:
             turn.end(step, 'interrupted', 'shutdown')
-        elif step.status == Status.CANCELED:
+        elif ended == Status.CANCELED:
             turn.end(step, 'interrupted', 'user' if result.interruption and result.interruption.by == 'user' else None)
 
     def _system(self, step: _Step) -> None:

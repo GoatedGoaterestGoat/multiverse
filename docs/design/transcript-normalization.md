@@ -348,7 +348,7 @@ A version check of a harness covers, for this design:
 - A Code Mode script with no recorded action, and most scripts still running at their result, are foreign pairs outside Codex.
 - A command Claude ran inside a worktree is written elsewhere with no folder shown.
 - Antigravity stores a failed MCP call and a server's error the same way, so the two are told apart only by known texts.
-- An Antigravity step that was emptied before mv2 first read it has no thinking and no native tool data, and a background step's final state is unknown. If the log lacks the step too, it can't start a turn, and it counts as part of the turn before it.
+- An Antigravity step emptied before mv2 first read it gets its text, its tool calls and its tool output back from the log, but has no thinking, media or native step data, and a background step's final state is unknown. Tool calls come back only when the log and the database agree on their count, order and tool names; otherwise the results stay without their calls. If the log lacks an emptied step, it can't start a turn and counts as part of the turn before it.
 - Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
 - A memory call that passes through Claude comes back as a regular file call.
 - With a Claude session's file gone, a stored read leaves out the empty opening block that the direct read lists.

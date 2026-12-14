@@ -595,6 +595,85 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual([e for e in refused.turns[0].entries if e.kind == 'tool_call'], [])
                 self.assertIn(read._CLEARED_LOST, refused.lost)
 
+    def test_cleared_tool_results_match_pre_clearing_read_across_done_error_and_background(self):
+        """A cleared GENERIC step read from its verified log line gives what the same step gave before clearing."""
+        header = 'Created At: 2026-12-14T01:00:00Z\nCompleted At: 2026-12-14T01:00:01Z\n'
+        done_out = fmt.build_shell(fmt.Shell('completed', 'hello world', 0))
+        sleep_out = fmt.build_shell(fmt.Shell('completed', '', 0))
+        bg_out = fmt.build_background(fmt.Background(f'{ID}/task-9', output='started'))
+        err_msg = 'file not found'
+
+        c_done = call('run_command', {'CommandLine': 'echo hello'}, id='c-done')
+        c_err = call('edit_file', {'Path': '/tmp/a.py', 'Target': 'x', 'Replacement': 'y'}, id='c-err')
+        c_bg = call('run_command', {'CommandLine': 'long_job'}, id='c-bg')
+        c_sleep = call('run_command', {'CommandLine': 'sleep 1'}, id='c-sleep')
+        notice_text = (
+            f'[Message] timestamp=1970-01-01T00:01:46Z sender={ID}/task-9 '
+            'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-9" finished with result:\nall good'
+        )
+        live_rows = [
+            prompt(0, 'run tools'),
+            planner(1, c_done, c_err, c_bg, c_sleep),
+            result(2, c_done, done_out),
+            result(3, c_err, None, status=STATUS.ERROR, error=err_msg),
+            result(4, c_bg, bg_out, status=STATUS.RUNNING, task_details=proto.TaskDetails.build(id=f'{ID}/task-9')),
+            result(5, c_sleep, sleep_out),
+            system(6, notice_text, event='task_notification'),
+            planner(7, response='finished'),
+        ]
+
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        cleared_rows = [
+            prompt(0, 'run tools'),
+            cleared_step(1, STEP.PLANNER_RESPONSE),
+            cleared_step(2, STEP.GENERIC, tool_id='c-done', tool_name='run_command'),
+            cleared_step(3, STEP.GENERIC, tool_id='c-err', tool_name='edit_file'),
+            cleared_step(4, STEP.GENERIC, tool_id='c-bg', tool_name='run_command'),
+            cleared_step(5, STEP.GENERIC, tool_id='c-sleep', tool_name='run_command'),
+            system(6, notice_text, event='task_notification'),
+            planner(7, response='finished'),
+        ]
+        cleared_log = {
+            1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hello'}},
+                {'name': 'edit_file', 'args': {'Path': '/tmp/a.py', 'Target': 'x', 'Replacement': 'y'}},
+                {'name': 'run_command', 'args': {'CommandLine': 'long_job'}},
+                {'name': 'run_command', 'args': {'CommandLine': 'sleep 1'}},
+            ]},
+            2: {'status': 'DONE', 'content': f'{header}{done_out}'},
+            3: {'status': 'ERROR', 'content': f'{header}Encountered error in step execution: {err_msg}', 'error': err_msg},
+            4: {'status': 'RUNNING', 'content': f'{header}{bg_out}'},
+            5: {'status': 'DONE', 'content': f'{header}{sleep_out}'},
+        }
+
+        def read_with_log(rows, log):
+            raw = db.write_database(META, rows)
+            with db.open_bytes(raw) as snap:
+                headers = tuple(snap.step_headers())
+                following = read._following_from_headers(headers, {h.idx: i for i, h in enumerate(headers)})
+                media = read._Media(ID, None, None, False)
+                tx, _, _ = read._read_transcript(snap, media, ID, None, (), None, None,
+                                                 cleared_log=log, following_tools=following)
+                return replace(tx, lost=tuple(dict.fromkeys(media.lost)))
+
+        before = read_with_log(live_rows, None)
+        after = read_with_log(cleared_rows, cleared_log)
+
+        def shape(tx):
+            return [
+                (e.ref, e.kind, e.body)
+                for e in tx.turns[0].entries
+                if e.kind in ('tool_call', 'tool_result', 'task_notice')
+            ]
+
+        self.assertEqual(shape(after), shape(before))
+        self.assertIn(read._CLEARED_LOST, after.lost)
+
     def test_legacy_url_rejection_wins_over_a_populated_document(self):
         """An old URL step can carry document data even though the user rejected the fetch."""
         page = read_rows(

@@ -285,15 +285,20 @@ def _unconfirmed_log_cut(logged: transcripts.AgyView, cuts: list[int],
 
 def _cleared_jsonl_rows(home: str, identity: str, snapshot: db.Database,
                         cleared: Mapping[int, tuple[int, str | None]],
-                        reader: TranscriptReader | None) -> dict[int, dict[str, Any]]:
+                        reader: TranscriptReader | None, *,
+                        logged: transcripts.AgyView | None = None,
+                        status_only: bool = False) -> dict[int, dict[str, Any]]:
     """Read surviving JSONL rows for CLEARED steps matching (idx, type, created_at to the second)."""
     if not cleared:
         return {}
-    name, handle, info = transcripts._open_transcript_file(home, identity, 'transcript_full.jsonl')
-    if handle is None or info is None:
+    if logged is None:
+        name, handle, info = transcripts._open_transcript_file(home, identity, 'transcript_full.jsonl')
+        if handle is None or info is None:
+            return {}
+        logged = transcripts._view_from_jsonl(name, handle, info, home, identity, tip=None,
+                                              enrich_from_db=False, reader=reader)
+    if logged.transcript_name is None:
         return {}
-    logged = transcripts._view_from_jsonl(name, handle, info, home, identity, tip=None,
-                                          enrich_from_db=False, reader=reader)
     parents = _parents(snapshot)
     cuts = sorted(parent.through for parent in parents
                   if parent.kind in _REWIND_REFERENCE_TYPES and parent.same_conversation(identity))
@@ -303,7 +308,7 @@ def _cleared_jsonl_rows(home: str, identity: str, snapshot: db.Database,
         _check(reader)
         entry = logged._entries[place]
         step_idx = entry.step_idx
-        if step_idx is None or step_idx not in cleared:
+        if entry.from_db or step_idx is None or step_idx not in cleared:
             continue
         if unconfirmed_cut is not None and step_idx > unconfirmed_cut:
             continue
@@ -313,7 +318,7 @@ def _cleared_jsonl_rows(home: str, identity: str, snapshot: db.Database,
         by_step[step_idx] = place if step_idx not in by_step else None
     if not any(place is not None for place in by_step.values()):
         return {}
-    _, body_handle, body_info = transcripts._open_transcript_file(home, identity, name)
+    _, body_handle, body_info = transcripts._open_transcript_file(home, identity, logged.transcript_name)
     if body_handle is None or body_info is None:
         return {}
     with body_handle:
@@ -336,7 +341,7 @@ def _cleared_jsonl_rows(home: str, identity: str, snapshot: db.Database,
             except (UnicodeDecodeError, ValueError, RecursionError):
                 continue
             if isinstance(doc, dict):
-                recovered[step_idx] = doc
+                recovered[step_idx] = {'status': doc.get('status')} if status_only else doc
         return recovered
 
 
@@ -369,6 +374,10 @@ def _build_history(snapshot: db.Database, home: str, identity: str, logged: tran
         (header.idx for header in stable if header.step_type in (_STEPS.USER_INPUT, _STEPS.SYSTEM_MESSAGE)),
         reader=reader,
     )
+    recovered_results = _cleared_jsonl_rows(home, identity, snapshot, {
+        header.idx: (header.step_type, header.created_at) for header in stable
+        if header.step_type == _STEPS.GENERIC and header.status == _STATUS.CLEARED and header.call_id
+    }, reader, logged=logged, status_only=True) if logged is not None else {}
     logged_rows: dict[str, RowFact | None] = {}
     cuts = sorted(parent.through for parent in parents
                   if parent.kind in _REWIND_REFERENCE_TYPES and parent.same_conversation(identity))
@@ -414,8 +423,9 @@ def _build_history(snapshot: db.Database, home: str, identity: str, logged: tran
                 end_state = None
         if kind == _STEPS.ERROR_MESSAGE and status in norm_read._ERRORS:
             end_state = 'error'
-        elif kind == _STEPS.GENERIC and header.call_id and status in (_STATUS.CANCELED, _STATUS.INTERRUPTED):
-            end_state = 'interrupted'
+        elif kind == _STEPS.GENERIC and header.call_id:
+            if norm_read._ended_status(status, recovered_results.get(idx)) in (_STATUS.CANCELED, _STATUS.INTERRUPTED):
+                end_state = 'interrupted'
         if label:
             open_turn, turn_kind = True, label
         elif kind == _STEPS.CHECKPOINT:
@@ -1029,6 +1039,10 @@ class _Batch:
         media = norm_read._Media(self.identity, self.home, None, emit)
         cleared = {step.row.idx: (step.kind, db.step_created_at(step.row))
                    for step in steps if step.status == _STATUS.CLEARED}
+        if refresh_background:
+            for idx in self.background:
+                if (prev := previous.get(idx)) is not None and prev.status == _STATUS.CLEARED:
+                    cleared[idx] = (prev.kind, db.step_created_at(prev.row))
         cleared_log = (_cleared_jsonl_rows(str(self.home), self.identity, self.snapshot, cleared, self.reader)
                        if cleared else None)
         def competing_result(pair: norm_read._Pair) -> bool:
@@ -1068,7 +1082,8 @@ class _Batch:
             unanswered, _ = norm_read._tool_entries(
                 replace(pair, result_step=None, result=None), engine.media, engine.schedules, engine.servers)
             if unanswered.tool != pair.result.tool:
-                call, _ = norm_read._tool_entries(pair, engine.media, engine.schedules, engine.servers)
+                call, _ = norm_read._tool_entries(pair, engine.media, engine.schedules, engine.servers,
+                                                  logged=engine._cleared_log(pair.result_step))
                 step = pair.call_step
                 model, effort, _, usage = norm_read._reply_metadata(
                     step, _models(self.snapshot, [step], self.identity).get(idx))
