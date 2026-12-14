@@ -48,7 +48,7 @@ There is no free-form per-harness field. Data that only one harness understands,
 
 | Field | Holds |
 | --- | --- |
-| `id`, `kind` | the turn's ID and kind (prompt or command), from the transcript protocols |
+| `id`, `kind` | the turn's ID and kind (prompt, command, or preamble for what comes before the first turn), from the transcript protocols |
 | `source` | who started it: person, mv2, agent, task notice, schedule, harness |
 | `source_harness`, `source_format` | the harness and format the turn was read from |
 | `started_at`, `ended_at` | times |
@@ -316,7 +316,7 @@ Antigravity's clean-up empties old steps in place instead of removing them. What
 
 - **`model` and `settings` default per target harness:** that harness's own default model, and its own configuration. For Claude, `settings` can hold `version`, the Claude Code version the rows name, and `memory_dir`, the folder of its memory files.
 - **The call builds and returns.** It writes nothing to disk and needs only permission to read transcripts.
-- **It always makes a new session,** with new IDs.
+- **It always makes a new session.** It never overwrites or edits one. The session gets a new ID unless the caller names one with `native_id=`.
 
 ### One-shot runs
 

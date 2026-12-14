@@ -336,7 +336,7 @@ Covers Codex `clock.sleep`, and legacy Antigravity `wait` and `wait_5_seconds` (
 Covers Codex `clock.curr_time`.
 
 - **Arguments:** none.
-- **Result:** `outcome` (ok), `time` (UTC).
+- **Result:** `outcome` (ok), `time` (UTC, as `YYYY-MM-DD HH:MM:SS UTC`; every reader keeps the ` UTC` and every writer writes it once).
 - **Into Claude and Antigravity:** a shell call of exactly `date -u '+%Y-%m-%d %H:%M:%S UTC'`. Only that exact command with a clean result reads back as `current_time`.
 
 ### `monitor`
