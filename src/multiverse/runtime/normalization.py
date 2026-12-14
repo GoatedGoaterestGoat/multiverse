@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import os
+import time
 from pathlib import Path
 from types import MappingProxyType
 
@@ -38,7 +39,8 @@ from ..store import open_regular, read as read_json, retry_missing
 from . import effects, model_choices, native, run_environment, transcripts
 
 ENV_BYTES = 1 << 20
-_LAUNCH_REQUEST_MAX_BYTES = 8 * 1024 * 1024  # matches mailbox ledger cap; valid launch requests with argv/env can exceed 256 KiB
+_LAUNCH_REQUEST_MAX_BYTES = 8 * 1024 * 1024  # valid launch requests with argv/env can exceed 256 KiB
+_DELIVERY_LOCK_WAIT = 2.0
 IDENTITY = frozenset((*PARENT_CLAUDE, *PARENT_AGY, 'CLAUDE_CODE_ENABLE_FUNCTION_HOOKS', 'CODEX_THREAD_ID'))
 
 
@@ -101,19 +103,36 @@ def options(adapter, *, environment=None) -> NormalizationOptions:
     return value
 
 
-def _delivered_ids(directory: Path, native_id: str | None, *, reader=None) -> frozenset[str]:
+def _delivered_ids(directory: Path, native_id: str | None, *, reader=None, blocking=True) -> frozenset[str]:
     """Wire message/attempt IDs submitted to `native_id` in this agent's delivery ledger."""
     if reader is not None:
         reader.check()
     if not native_id:
         return frozenset()
-    try:
-        from ..universe import mailbox
-        snapshot = mailbox.delivery_observation_snapshot(directory)
-    except (OSError, ValueError, KeyError):
-        return frozenset()
+    from ..universe import mailbox
+
+    deadline = time.monotonic() + _DELIVERY_LOCK_WAIT
+    while True:
+        try:
+            snapshot = mailbox.delivery_observation_snapshot(directory, growing=True)
+            break
+        except BlockingIOError:
+            if not blocking:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise transcripts.Retry('The inbox delivery record is busy; retry shortly') from None
+            time.sleep(min(.01, remaining))
+            if reader is not None:
+                reader.check()
+        except (OSError, ValueError, KeyError, RecursionError) as error:
+            if isinstance(error, (FileNotFoundError, NotADirectoryError)) and not directory.is_dir():
+                raise AgentGone(f'Agent folder {directory} is gone; it was removed or moved') from None
+            raise transcripts.Unavailable('The inbox delivery record could not be read', state='error') from None
+    if reader is not None:
+        reader.check()
     found: set[str] = set()
-    for idx, (logical, state) in enumerate((snapshot or {}).items()):
+    for idx, (logical, state) in enumerate(snapshot.items(), start=1):
         if reader is not None and idx % 64 == 0:
             reader.check()
         if not isinstance(state, dict):
@@ -428,7 +447,7 @@ def _read_direct(
         from_end=before is not None,
         include_media=include_media,
         environment=env,
-        delivered_ids=_delivered_ids(loaded.snapshot.directory, loaded.session.native_id),
+        delivered_ids=_delivered_ids(loaded.snapshot.directory, loaded.session.native_id, reader=loaded.snapshot.reader),
         launch_times=_launch_times(loaded.snapshot.directory),
     )
 

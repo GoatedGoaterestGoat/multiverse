@@ -102,7 +102,7 @@ A prompt is text given to the agent as its input. Its `source` says who gave it.
 
 - **A person's prompt** is an ordered list of parts. An attached image sits at the exact place it was pasted: the text is split at each of the harness's image markers, and the markers themselves are not stored. A writer joins the parts and adds its own markers. Only a marker matched to a stored image is a marker.
 - **A message mv2 delivered** is a prompt with source mv2, and its text is kept as delivered, including the `Message from` line. It is written as that harness stores a real delivery: Claude a user row with mv2's plugin origin, Antigravity a user input with the SDK source and no wake-up ping, Codex an ordinary user message. On every harness the model receives an ordinary user message. Nothing from the live delivery is copied: no queue rows, delivery IDs or receipts.
-- **On Codex** the transcript does not mark a delivery. The reader knows one only by joining the row's client ID to mv2's own delivery records.
+- **On Codex** the transcript does not mark a delivery. The reader identifies one by joining the row's client ID to mv2's saved delivery history, including large inboxes. A busy inbox can ask the reader to retry.
 - **A reply to an asynchronous question** is a person's prompt that also holds the question's ID, the question and the answer. Codex gets its own wrapper; the others get an ordinary prompt stating both.
 
 ### `user_command`

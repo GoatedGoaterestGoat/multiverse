@@ -38,7 +38,7 @@ def _kind(value):
 
 @dataclass
 class ReadBudget:
-    remaining: int
+    remaining: int | None  # None keeps strict decoding without a byte cap for growing files.
     files: int = 1024
 
 
@@ -56,9 +56,10 @@ def _object(path, *, missing_ok=False, growing=False, budget=None):
     path = Path(path)
     max_bytes = None if growing else MAX_BYTES
     if budget is not None:
-        if budget.remaining <= 0 or budget.files <= 0:
+        if budget.files <= 0 or (budget.remaining is not None and budget.remaining <= 0):
             raise RecordError(path, 'ledger read budget exhausted')
-        max_bytes = min(MAX_BYTES, budget.remaining)
+        if budget.remaining is not None:
+            max_bytes = min(MAX_BYTES, budget.remaining)
         budget.files -= 1
     try:
         with open_replaced(path) as stream:
@@ -66,7 +67,7 @@ def _object(path, *, missing_ok=False, growing=False, budget=None):
             if max_bytes is not None and size > max_bytes:
                 raise RecordError(path, f"larger than {max_bytes // (1024 * 1024)} MiB")
             raw = stream.read(size if max_bytes is None else max_bytes + 1)
-            if budget is not None:
+            if budget is not None and budget.remaining is not None:
                 budget.remaining -= len(raw)
         if max_bytes is not None and len(raw) > max_bytes:
             raise RecordError(path, f"larger than {max_bytes // (1024 * 1024)} MiB")

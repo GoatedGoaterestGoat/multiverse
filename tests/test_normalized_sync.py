@@ -62,6 +62,25 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
         self._env.stop()
         self._tmp.cleanup()
 
+    def test_inbox_read_yields_if_the_agent_was_removed_after_selection(self):
+        """A removed agent should leave the sync queue without a delivery error."""
+        directory = _make_agent(self.root, 'removed', str(uuid4()), self.work / 'store')
+
+        class Adapter:
+            name = 'claude'
+            family = 'claude'
+
+            def normalize_incremental(self, request, *, reader=None):
+                raise AssertionError('The removed agent cannot be read')
+
+        def load_then_remove(*args):
+            directory.rename(self.work / 'removed')
+            return Adapter()
+
+        with patch('multiverse.harnesses.load', side_effect=load_then_remove):
+            self.assertEqual(normalized_sync._sync_agent_once(self.root, directory), 'd')
+        self.assertFalse(directory.exists())
+
     def test_supervise_starts_and_joins_normalized_sync_lane_on_stop(self):
         """host.supervise must start normalized_sync.run_loop and join it before returning on stop."""
         started = threading.Event()

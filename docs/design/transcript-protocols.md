@@ -408,7 +408,7 @@ with `transcripts.read`.
   the launch's task)
   or `harness` (anything else). `message` is the mv2 message ID for a message,
   from which a plugin reads its sender, and null otherwise; mv2 matches the
-  delivery from its own records, including one the harness took in after
+  delivery from its own records, even in a large inbox, including one the harness took in after
   moving to a later conversation of the same launch (a `/clear` typed while it
   was queued), and never adds the ID to the row or anything the agent sees.
   `first_task` marks the start of the turn that ran the launch's task, when

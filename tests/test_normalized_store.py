@@ -26,7 +26,7 @@ from multiverse.harnesses.types import (
     WrittenRowLink,
 )
 from multiverse.runtime import normalization, normalized_store, transcripts
-from multiverse.store import read as read_json, write as write_json
+from multiverse.store import lock, read as read_json, write as write_json
 from multiverse.universe import agents
 from test_multiverse import BaseTest
 
@@ -1086,6 +1086,21 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertEqual(page.transcript.turns[1].entries[0].body.parts[1].data, new_png)
             self.assertNotIn(old_sha, opened_media)
             self.assertIn(new_sha, opened_media)
+
+    def test_background_sync_yields_when_delivery_attribution_is_busy(self):
+        """One agent's inbox lock must not stall the background worker's other agents."""
+        from multiverse.harnesses.types import SessionHandle
+
+        agent_dir, nid = self._make_agent(harness='claude')
+        adapter = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        session = SessionHandle(
+            agent_id=agent_dir.name, harness='claude', workspace=str(self.work),
+            native_id=nid, home=str(self.work / 'native-home'),
+        )
+        with lock(agent_dir / '.inbox.lock'), patch.object(normalization, '_DELIVERY_LOCK_WAIT', 0):
+            with self.assertRaises(BlockingIOError):
+                normalized_store.sync_session_slice(self.root, agent_dir, adapter, session, blocking=False)
+        self.assertEqual(adapter.seen_requests, [])
 
     def test_deadline_bounds_prep_lock_wait_and_streaming_log_reads(self):
         """An expired reader aborts sync_session before prep scans, a held store lock cannot outwait the reader deadline, and _read_log_records streams bounded chunks with reader checks."""

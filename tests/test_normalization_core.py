@@ -27,8 +27,8 @@ from multiverse.harnesses.types import (
 )
 from multiverse.runtime import normalization, runs, transcripts
 from uuid import uuid4
-from multiverse.store import write as write_json
-from multiverse.universe import mailbox
+from multiverse.store import lock, write as write_json
+from multiverse.universe import mailbox, records
 from test_multiverse import BaseTest
 
 
@@ -164,6 +164,37 @@ class NormalizationCoreTests(BaseTest):
         })
         write_json(agent_dir / 'runtime.json', {'launch_id': 'launch-1', 'state': 'running', 'status': 'idle'})
         return agent_dir, native_id
+
+    def test_normalized_read_attributes_deliveries_from_a_growing_inbox(self):
+        """An inbox ledger over the receipt read limit still identifies delivered prompts."""
+        agent_dir, native_id = self._make_agent()
+        delivered = mailbox.append_message(agent_dir, 'hello', {'name': 'sender'}, 'follow-up')
+        held = mailbox.append_message(agent_dir, 'held', {'name': 'sender'})
+        ledger = agent_dir / 'inbox-state.json'
+        attempt = {'native_session_id': native_id, 'mode': 'follow-up', 'state': 'ok'}
+        write_json(ledger, {
+            delivered['id']: {'attempts': [{**attempt, 'native_message_id': 'wire-delivered'}],
+                              'padding': 'x' * records.MAX_BYTES},
+            held['id']: {'attempts': [{**attempt, 'native_message_id': 'wire-inbox-only'}]},
+            'unsaved': {'attempts': [{**attempt, 'native_message_id': 'wire-unsaved'}]},
+        })
+        self.assertGreater(ledger.stat().st_size, records.MAX_BYTES)
+        with self.assertRaisesRegex(ValueError, 'larger than'):
+            mailbox.delivery_observation_snapshot(agent_dir)
+        adapter = FakeNormalizerAdapter(self.work / 'store')
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            normalization.read_normalized(self.root, agent_dir)
+        self.assertEqual(adapter.seen_reads[-1].delivered_ids, frozenset({'wire-delivered'}))
+
+    def test_normalized_read_retries_when_delivery_attribution_is_busy(self):
+        """A held inbox lock must defer attribution before the adapter reads any rows."""
+        agent_dir, _ = self._make_agent()
+        adapter = FakeNormalizerAdapter(self.work / 'store')
+        with patch('multiverse.harnesses.load', return_value=adapter), \
+             lock(agent_dir / '.inbox.lock'), patch.object(normalization, '_DELIVERY_LOCK_WAIT', 0):
+            with self.assertRaisesRegex(transcripts.Retry, 'inbox delivery record is busy'):
+                normalization.read_normalized(self.root, agent_dir)
+        self.assertEqual(adapter.seen_reads, [])
 
     def test_read_normalized_pages_whole_turns_respects_max_bytes_and_scopes_deliveries(self):
         """Whole-turn paging, max_bytes truncation (forward and before), envelope fields and scoped delivered_ids must align with transcript_turns."""

@@ -3847,7 +3847,7 @@ def sync_session_slice(
     harness = getattr(adapter, 'family', None) or getattr(adapter, 'name', session.harness)
     native_id = session.native_id
     env = _build_incremental_env(adapter, session)
-    delivered_ids = normalization._delivered_ids(agent_dir, native_id, reader=reader)
+    delivered_ids = normalization._delivered_ids(agent_dir, native_id, reader=reader, blocking=blocking)
     launch_times = normalization._launch_times(agent_dir, reader=reader)
 
     with _store_lock(agent_dir, create=True, blocking=blocking, reader=reader) as store_fd:
