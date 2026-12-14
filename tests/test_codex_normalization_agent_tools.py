@@ -88,6 +88,28 @@ class UserToolsTest(unittest.TestCase):
         self.assertTrue(any('multi_select' in msg for msg in fctx.lost))
         self.assertTrue(any('preview' in msg for msg in fctx.lost))
 
+    def test_questions_keep_partial_answers(self):
+        """Follow-up and timeout replies must stay distinct from a final answer, including when content is empty."""
+        call = n.ToolCall(call_id='q', arguments=n.AskQuestionArgs(
+            questions=(n.QuestionItem(question='Which?', id='choice'),)))
+        answers = (n.QuestionAnswer(question_id='choice', selected=('A',), free_text='later', note='tentative'),)
+        for outcome in ('follow_up', 'timeout'):
+            detail = n.AskQuestionDetail(outcome=outcome, answers=answers,
+                                         afk_timeout_ms=5000 if outcome == 'timeout' else None)
+            for content in ((), (n.TextPart(text='request_user_input extra context'),)):
+                with self.subTest(outcome=outcome, content=bool(content)):
+                    partial = replace(detail, free_response='please ask again') if content else detail
+                    result = n.ToolResult(call_id='q', detail=partial, content=content)
+                    (native,) = agent_tools.write(call, result, ctx=_write_ctx())
+                    explanation, record = native.output.rsplit('\n', 1)
+                    self.assertTrue(explanation)
+                    if content:
+                        self.assertIn(content[0].text, explanation)
+                    self.assertEqual(json.loads(record), n.to_data(partial))
+                    read = agent_tools.read(native.call, _fn_output('q', native.output), None, ctx=_read_ctx())
+                    self.assertEqual(read.result.detail.outcome, 'raw')
+                    self.assertEqual(read.result.content, (n.TextPart(text=native.output),))
+
     def test_async_question_and_message_user_follow_target_namespace_and_display(self):
         """Async user tools switch namespaces by model catalog and project async AgentMessage display items."""
         q_call = calls.tool_call('request_user_input_async', {

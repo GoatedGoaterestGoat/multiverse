@@ -326,17 +326,16 @@ def _write_ask_question(call, result, *, ctx):
         if lost_selected_preview:
             ctx.lost.append('Codex request_user_input omitted selected_preview')
         return (Native(call=native_call, output=_json({'answers': answers_map})),)
-    if detail.outcome == 'timeout':
-        ctx.lost.append('Codex request_user_input has no structured timeout result')
+    if detail.outcome in ('timeout', 'follow_up'):
+        # A native answers map alone would present a partial reply as final.
+        ctx.lost.append(f'Codex request_user_input has no structured {detail.outcome} result')
         text = _content_text(result.content)
-        if not text:
-            text = (f'request_user_input timed out after {detail.afk_timeout_ms}ms'
-                    if detail.afk_timeout_ms is not None else 'request_user_input timed out')
-        return (Native(call=native_call, output=text),)
-    if detail.outcome == 'follow_up':
-        ctx.lost.append('Codex request_user_input has no follow_up outcome')
-        text = _content_text(result.content) or detail.free_response or ''
-        return (Native(call=native_call, output=text),)
+        if any(not isinstance(part, n.TextPart) for part in result.content):
+            ctx.lost.append('Codex request_user_input omitted non-text result parts')
+        # A result starting with request_user_input is read as a native error.
+        heading = 'Timed out waiting for user input' if detail.outcome == 'timeout' else 'Follow-up requested'
+        lines = [heading, text, _json(n.to_data(detail))]
+        return (Native(call=native_call, output='\n'.join(line for line in lines if line)),)
     return (Native(call=native_call, output=_content_text(result.content)),)
 
 

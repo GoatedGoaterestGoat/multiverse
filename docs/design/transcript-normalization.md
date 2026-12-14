@@ -364,7 +364,6 @@ Nothing in mv2 writes a session into another harness yet; a plugin can, through 
 
 Into Codex:
 
-- A question that timed out or was followed up loses the answers given so far.
 - A foreign tool whose name is already taken is not always renamed, and loses its namespace.
 
 Into Antigravity:
