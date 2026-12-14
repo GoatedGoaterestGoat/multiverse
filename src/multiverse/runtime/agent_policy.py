@@ -194,9 +194,10 @@ def project_rows(rows, *, only=None):
             for path in agents.record_paths(Path(scope)):
                 try:
                     data = records.properties(path)
+                    identity = records.require_agent_id(path, data)
                 except records.RecordError:
                     continue
-                known.setdefault(data['id'], data)
+                known.setdefault(identity, data)
     predecessors = {}
     for scope, known in by_scope.items():
         for row in known.values():
