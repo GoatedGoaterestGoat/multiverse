@@ -639,7 +639,7 @@ def build_sleep(duration_ms: float) -> str:
 
 
 def parse_current_time(command: str, output: str) -> str | None:
-    """The UTC time a `CURRENT_TIME_COMMAND` call printed, as `YYYY-MM-DD HH:MM:SS`."""
+    """The UTC time a `CURRENT_TIME_COMMAND` call printed, as `YYYY-MM-DD HH:MM:SS UTC`."""
     match = re.fullmatch(r'([0-9]{4}-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]) UTC\n?', output)
     if match is None or command != CURRENT_TIME_COMMAND:
         return None
@@ -647,12 +647,12 @@ def parse_current_time(command: str, output: str) -> str | None:
         datetime.fromisoformat(match[1])
     except ValueError:
         return None
-    return match[1]
+    return f'{match[1]} UTC'
 
 
 def build_current_time(time: str) -> str:
-    """The command's output for a `YYYY-MM-DD HH:MM:SS` time."""
-    return f'{time} UTC\n'
+    """The command's output for a `YYYY-MM-DD HH:MM:SS UTC` (or bare UTC) time."""
+    return f"{time.removesuffix(' UTC')} UTC\n"
 
 
 def worktree_add(path: str, branch: str) -> str:

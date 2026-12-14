@@ -405,7 +405,9 @@ class Shells(unittest.TestCase):
             [5_000, 500, *[None] * 6])
         self.assertEqual([agy.build_sleep(ms) for ms in (5_000, 500)], ['sleep 5', 'sleep 0.5'])
         clock = agy.CURRENT_TIME_COMMAND
-        self.assertEqual(agy.parse_current_time(clock, agy.build_current_time('2026-12-12 09:00:00')), '2026-12-12 09:00:00')
+        self.assertEqual(agy.parse_current_time(clock, agy.build_current_time('2026-12-12 09:00:00 UTC')),
+                         '2026-12-12 09:00:00 UTC')
+        self.assertEqual(agy.build_current_time('2026-12-12 09:00:00'), '2026-12-12 09:00:00 UTC\n')
         for output in ('date: illegal option', '9999-92-89 88:88:90 UTC', '2026-02-29 09:00:00 UTC', '2026-12-12 09:00:0５ UTC'):
             self.assertIsNone(agy.parse_current_time(clock, output))
         self.assertIsNone(agy.parse_current_time(clock + ' && ls', '2026-12-12 09:00:00 UTC'))

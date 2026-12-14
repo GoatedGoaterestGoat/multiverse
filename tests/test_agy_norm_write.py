@@ -501,7 +501,9 @@ class ToolTests(unittest.TestCase):
             (nt.LoadSkillArgs(name='s'), nt.LoadSkillDetail(outcome='loaded', skill_dir='/s'), text('Do it.\n'),
              [('read_file', {'Path': '/s/SKILL.md'})], ['Showing lines 1-1 of 1\n1: Do it.']),
             (nt.CurrentTimeArgs(), nt.CurrentTimeDetail(outcome='ok', time='2026-12-12T10:00:00Z'), (),
-             [run(fmt.CURRENT_TIME_COMMAND)], [ran(fmt.build_current_time('2026-12-12 10:00:00'))]),
+             [run(fmt.CURRENT_TIME_COMMAND)], [ran(fmt.build_current_time('2026-12-12 10:00:00 UTC'))]),
+            (nt.CurrentTimeArgs(), nt.CurrentTimeDetail(outcome='ok', time='2026-12-12 10:00:00 UTC'), (),
+             [run(fmt.CURRENT_TIME_COMMAND)], [ran('2026-12-12 10:00:00 UTC\n')]),
             (nt.StructuredOutputArgs(output={'n': 1}), nt.StructuredOutputDetail(outcome='ok'), (), [('finish', {'n': 1})],
              [fmt.FINISHED]),
         )

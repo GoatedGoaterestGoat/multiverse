@@ -100,7 +100,7 @@ class ToolTests(unittest.TestCase):
                     self.assertEqual(found.arguments.duration_ms, 2500)
                     self.assertEqual(reply.detail.outcome, 'completed')
                 else:
-                    self.assertEqual(reply.detail.time, '2026-12-12 03:04:05')
+                    self.assertEqual(reply.detail.time, '2026-12-12 03:04:05 UTC')
         _, cut = body_pair('run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('killed', 'partial')),
                            status=STATUS.INTERRUPTED)
         self.assertEqual(cut.detail.outcome, 'interrupted')
