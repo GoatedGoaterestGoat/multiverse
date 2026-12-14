@@ -176,6 +176,17 @@ class ToolConversionTest(unittest.TestCase):
             self.assertEqual((result.detail, result.content),
                              (nt.StopAgentDetail(outcome='none_active', previous_status='completed'), ()))
 
+    def test_the_only_fact_of_a_foreign_result_reaches_the_model(self):
+        """The outcome is left out where it says nothing beside another fact. That fact went with it, so a result that had no
+        content either was empty, and nothing was told as lost."""
+        detail = nt.GenerateImageDetail(outcome='ok', saved_paths=('/a.png',))
+        for parts, content in (((), '{"saved_paths":["/a.png"]}'), (text('Made.'), [
+                {'type': 'text', 'text': 'Made.'}, {'type': 'text', 'text': '{"saved_paths":["/a.png"]}'}])):
+            (step,), lost = write(nt.GenerateImageArgs(prompt='A cat'), detail, content=parts)
+            self.assertEqual((step.result.content, lost), (content, ()))
+        (step,), _ = write(nt.GenerateImageArgs(prompt='A cat'), nt.GenerateImageDetail(outcome='ok'))
+        self.assertEqual(step.result.content, 'ok')
+
     def test_an_encrypted_item_of_an_mcp_result_says_that_it_is_lost(self):
         """Without the sentence the model is told that the tool gave nothing, or only a part without a sign that more was there."""
         sealed = nt.OpaquePayload(format='codex-mcp-content-v1', data=b'{"encrypted_content": "x"}', harness='codex')
