@@ -223,14 +223,21 @@ def prepare_image(data, mime_type=None, *, detail=None, path=None, lost=None):
         webp_lossless=True,
     )
     if result.ok:
-        if (lost is not None and result.original_width is not None and result.original_height is not None
-                and (result.width, result.height) != (result.original_width, result.original_height)):
-            lost.append(
-                f'Resized image{_location(path)} from {result.original_width}x{result.original_height} '
-                f'to {result.width}x{result.height} for Codex'
+        if lost is not None:
+            resized = (
+                result.original_width is not None and result.original_height is not None
+                and (result.width, result.height) != (result.original_width, result.original_height)
             )
-        if lost is not None and result.animated and result.changed:
-            lost.append(f'Converted animated image{_location(path)} to static {result.mime_type} for Codex')
+            flattened = bool(result.animated and result.changed)
+            if resized:
+                lost.append(
+                    f'Resized image{_location(path)} from {result.original_width}x{result.original_height} '
+                    f'to {result.width}x{result.height} for Codex'
+                )
+            if flattened:
+                lost.append(f'Converted animated image{_location(path)} to static {result.mime_type} for Codex')
+            if result.changed and result.data != data and not resized and not flattened:
+                lost.append(f'Re-encoded image{_location(path)} as {result.mime_type} for Codex')
         return result.mime_type, result.data, effective_detail
 
     if lost is not None:
