@@ -186,12 +186,17 @@ def read(selected, *, conversation, handlers, header=None, generation=None, part
         if key not in anchors or fact.label in ('prompt', 'command'):
             kind = 'preamble' if key == 'preamble' else 'command' if fact.label == 'command' else 'prompt'
             anchors[key] = ((turn_kinds or {}).get(key, kind), ctx)
+        # Public cursors depend on the agent and generation. Only in-memory
+        # input without a native view needs a local row number.
+        group = None
+        if len(batch) > 1:
+            group = getattr(fact, 'native_row', None) or f'row:{i}'
         for j, entry in enumerate(batch):
             if realtime and entry.ref:
                 input_ids.add(entry.ref)
             grouped[key].append(replace(entry, at=string(fact.at) or entry.at, ref=fact.ref or entry.ref, cursor=fact.cursor,
                                         part_index=entry.part_index if entry.part_index is not None else j,
-                                        group_id=entry.group_id or (fact.cursor if len(batch)>1 else None),
+                                        group_id=entry.group_id or group,
                                         working_dir=ctx.cwd or None, phase=string(entry.phase) if entry.role == 'assistant' else None,
                                         stop=fact.stop, abandoned=fact.abandoned, in_context=fact.in_context))
     turns = tuple(_finish(entries, anchors[key][0], key, anchors[key][1], starts, ends, usage,

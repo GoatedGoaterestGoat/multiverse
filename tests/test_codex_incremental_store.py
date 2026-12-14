@@ -13,9 +13,10 @@ from uuid import uuid4
 import multiverse.normalized_transcript as nt
 from multiverse import harnesses
 from multiverse.harnesses.codex import transcript_state, transcripts as codex_transcripts
-from multiverse.harnesses.codex.normalization import calls, cells, display
+from multiverse.harnesses.codex.normalization import calls, cells, display, messages
 from multiverse.harnesses.types import (
-    NormalizeIncrementalResult, NormalizedRowRecord, NormalizedTurnMeta, SessionHandle,
+    NormalizeIncrementalResult, NormalizeReadRequest, NormalizedRowRecord, NormalizedTurnMeta,
+    NormalizedTurnSlice, SessionHandle,
 )
 from multiverse.runtime import normalization, normalized_store, normalized_sync, transcripts
 from multiverse.store import read as read_json, write as write_json
@@ -233,6 +234,27 @@ class CodexIncrementalStoreTest(BaseTest):
             error = refused.exception
             self.assertEqual((error.state, error.retry, str(error)), (state, retry, source.reason))
             self.assertEqual(normalized_sync._sync_agent_once(self.root, agent_dir), worker)
+
+    def test_multipart_group_is_the_physical_row_in_direct_and_stored_reads(self):
+        """A cursor can change between reads of the same parts without changing their group."""
+        agent, nid = self._agent()
+        injected = messages.message('developer', [
+            {'type': 'input_text', 'text': 'policy'}, {'type': 'input_text', 'text': 'hook'},
+        ], annotations=[
+            ('permissions.instructions', {'type': 'harness', 'hook': False}),
+            ('hooks.additional_context', {'type': 'harness', 'hook': True}),
+        ])
+        path, _ = self.segment([{'type': 'response_item', 'payload': injected}])
+        self.select_rollout(path)
+        session = SessionHandle(agent.name, 'codex', str(self.work), native_id=nid, home=str(self.home))
+        view = self.adapter.transcript_view(session)
+        stored, = normalization.read_normalized(self.root, agent).transcript.turns
+        self.assertEqual([e.group_id for e in stored.entries], [view.row_ids[1]] * 2)
+        for cursors in (('public-cursor',), ()):
+            group = NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(1,), cursors=cursors)
+            direct, = self.adapter.to_normalized(NormalizeReadRequest(session=session, view=view, turns=(group,))).turns
+            self.assertEqual([e.group_id for e in direct.entries], [e.group_id for e in stored.entries])
+            self.assertEqual([e.cursor for e in direct.entries], [next(iter(cursors), None)] * 2)
 
     def test_instructions_after_start_keep_preamble_provenance(self):
         """A task can start before its instructions without owning the public preamble."""
