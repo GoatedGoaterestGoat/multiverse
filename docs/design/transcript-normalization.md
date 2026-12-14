@@ -350,7 +350,6 @@ A version check of a harness covers, for this design:
 - An Antigravity step that was emptied before mv2 first read it has no thinking and no native tool data, and a background step's final state is unknown. If the log lacks the step too, it can't start a turn, and it counts as part of the turn before it.
 - Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
 - A memory call that passes through Claude comes back as a regular file call.
-- After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.
 - With a Claude session's file gone, a stored read leaves out the empty opening block that the direct read lists.
 - In a forked Claude conversation, when a prompt is typed while a tool runs and is then left by a rewind, a stored read can miss the tool's result or show its call as unanswered. In a fork stored at the same time as its original, the result can also be read twice or stand in another turn. Without a fork this needs rows of a shape Claude has not been seen to write, such as two results in one row.
 - A reader that reports copied rows and a cut in one first read can lose the rows a fork shares with its original. No reader of today does.

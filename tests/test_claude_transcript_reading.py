@@ -1188,9 +1188,16 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('its boundary is no start: the gap is named', lost, ['b4', 'p1', 'a1', 'new'], 'lost', None),
             ('with its summary it is one, though the rows that replaced are there too: a gap would stop tree compaction for good',
              [*lost[:-1], person('new', 's4')], ['b4', 'p1', 'a1', 'p2', 'a2', 'p3', 'a3', 's4', 'new'], None, 's4'),
-            ('nor does it put its rows before a later one that is',
+            ('a later one whose summary stands for them: what is left before it stays, since no rewind took it off',
              [*lost, call('x1', 'new', [], 'm4'), keeps('b5', 'x1', []), note('s5', 'b5'), person('last', 's5')],
-             ['b5', 's5', 'last'], None, 's5')]:
+             ['b4', 'p1', 'a1', 'new', 'x1', 'b5', 's5', 'last'], None, 's5'),
+            ('the same with its parallel calls and their results, which the links pass by',
+             [person('p1', 'lost'), call('a1', 'p1', ['c1'], 'm1'), call('a2', 'a1', ['c2'], 'm1'), result('r1', 'a1', 'c1'),
+              result('r2', 'a2', 'c2'), person('p2', 'r1'), keeps('b5', 'p2', []), note('s5', 'b5'), person('last', 's5')],
+             ['p1', 'a1', 'a2', 'r1', 'r2', 'p2', 'b5', 's5', 'last'], None, 's5'),
+            ('two of Claude\'s own: the oldest one\'s summary is named, which stands for the missing rows alone',
+             [keeps('b4', 'lost', []), note('s4', 'b4'), person('p2', 's4'), keeps('b5', 'p2', []), note('s5', 'b5'),
+              person('last', 's5')], ['b4', 's4', 'p2', 'b5', 's5', 'last'], None, 's4')]:
             with self.subTest(case):
                 self.write(rows)
                 index, analysis = self.read()

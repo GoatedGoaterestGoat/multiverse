@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 11
+ROW_DERIVATION = 12
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1247,8 +1247,9 @@ class History:
     a row without a ref is on it when the nearest row with a ref before it is.
 
     `gap` is a parent Claude never stored (its writes failed for a while), or a link back into rows the walk already
-    passed: an automatic compaction's boundary links to a row Claude stored after its summary. Behind Claude's own
-    compaction a gap doesn't matter, and the history starts at Claude's summary. The rows a compaction keeps
+    passed: an automatic compaction's boundary links to a row Claude stored after its summary. Behind one of Claude's own
+    compactions it isn't reported: `summary` names the summary of the oldest one, which stands for what is missing. The
+    rows before that compaction that the links reach are on the history all the same. The rows a compaction keeps
     (`preservedMessages`) come right after its summary, as Claude rebuilds the session, though on disk they keep their
     old parents before the boundary. `tip` is the ref asked for, else the newest leaf the walk started from.
     `replaced` are the rows that "Summarize from here" replaced: after the rows it kept, and not in context.
@@ -1358,7 +1359,7 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
         if item.kind == 'system/compact_boundary':
             boundaries.append(item)
             if summaries.get(item.ref) in seen:
-                claude = (len(walked), item)
+                claude = item
             if item.ref not in held and (summaries.get(item.ref) in seen or item.ref in anchors):
                 hold(item, len(item.preserved))
             # What this compaction found left of an earlier one's kept rows: only those it names, where it kept that
@@ -1375,17 +1376,13 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
     position = {ref: float(index) for ref, index in order.items()}
     summary = None
     if gap and claude is not None:
-        count, boundary = claude
-        summary = summaries[boundary.ref]
-        walked, gap = walked[:count], None
-        boundaries = boundaries[:boundaries.index(boundary) + 1]
+        summary, gap = summaries[claude.ref], None
     # A compaction's kept rows are in the live session, wherever their old parents lead.
     seen = set(walked)
     for boundary in boundaries:
         seen |= {ref for ref in held.get(boundary.ref, ()) if ref in by_ref}
     responses = {by_ref[ref].response for ref in seen} - {None}
-    seen |= {ref for ref, item in by_ref.items() if item.response in responses
-             and (summary is None or position[ref] > position[summary] or ref in seen)}
+    seen |= {ref for ref, item in by_ref.items() if item.response in responses}
     calls = {call for ref in seen for call in by_ref[ref].calls}
 
     def answers(item):

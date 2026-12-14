@@ -69,12 +69,20 @@ class Session:
             self.view = [(boundary, True), (summary, True), *(each for each in self.view[cut:] if each[0][0] not in 'bs' or not each[1])]
         self.behind.add(boundary if first else summary)  # a rewind to right behind one is in the table of cases
 
+    def install(self):
+        """A plugin's compaction: no row of it is marked as a summary."""
+        link, self.before, self.view = self.live()[-1], [*self.before, *(ref for ref, _ in self.view)], []
+        boundary = self.row('b', None, type='system', subtype='compact_boundary', logicalParentUuid=link)
+        self.view = [(boundary, True), (self.row('k', boundary, type='user', message={'role': 'user', 'content': 'So far'}), True)]
+
     def step(self):
         live = self.live()
         prompts = [i for i, ref in enumerate(live) if ref[0] == 'p' and not (i and live[i - 1] in self.behind)]
-        what = self.random.choice(['turn', 'turn', 'rewind', 'from', 'from', 'up to', 'all', 'unseen rewind'])
+        what = self.random.choice(['turn', 'turn', 'rewind', 'from', 'from', 'up to', 'all', 'unseen rewind', 'install'])
         if what == 'turn' or not prompts:
             return self.turn()
+        if what == 'install':
+            return self.install()
         at = self.random.choice(prompts)
         if what == 'all':
             return self.compact(live[-1], [], None, False)
@@ -139,6 +147,30 @@ class ClaudeSummarizedRowsTest(BaseTest):
         with patch.object(t, 'walk', side_effect=real) as walk:
             t.walk(entries(session.rows))
         self.assertEqual(walk.call_count, 21)
+
+    def test_a_file_claude_cleaned_up_loses_only_the_rows_that_are_gone(self):
+        """Claude can drop the rows before a compaction from a large file. Turns after a plugin's compaction then read as
+        rewound once Claude compacted again, and nobody would see that they are missing."""
+        cleaned = 0
+        for seed in range(1500):
+            session = Session(seed)
+            session.turn()
+            for _ in range(session.random.randint(2, 8)):
+                session.step()
+            rows, whole = session.rows, entries(session.rows)
+            marks = [i for i, row in enumerate(rows) if row.get('subtype') == 'compact_boundary']
+            if not marks:
+                continue
+            first = session.random.choice(marks)  # what Claude keeps from before it: the rows it names
+            named = (rows[first].get('compactMetadata') or {}).get('preservedMessages', {}).get('uuids', ())
+            left = [i for i, row in enumerate(rows) if i >= first or row.get('uuid') in named]
+            here = {rows[i].get('uuid') for i in left}
+            if len(left) == len(rows) or any(rows[i].get('parentUuid') not in here | {None} for i in left if i > first):
+                continue  # no row is gone, or a later rewind went to one that is: Claude can't do that
+            cleaned += 1
+            history, after = t.walk(whole), t.walk(entries([rows[i] for i in left]))
+            self.assertEqual([left[i] for i in after.rows], [i for i in history.rows if i in left], f'seed {seed}')
+        self.assertGreater(cleaned, 300)
 
     def test_a_damaged_file_never_stops_the_walk(self):
         """Any exception here makes an agent's whole transcript unreadable, and nothing else tries links like these."""

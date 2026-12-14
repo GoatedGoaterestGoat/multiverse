@@ -1253,8 +1253,9 @@ class TranscriptInfo:
     updated_at: str | None = None
     tip: str | None = None         # the tip the counts below used (None: the newest leaf)
     gap: str | None = None         # ref of a parent the history needs and the harness never stored
-    summary: str | None = None     # 1.14: ref of the harness's own compaction summary the history starts at, when
-    #                                what came before it was never stored (then the only record of it); else None
+    summary: str | None = None     # 1.14: ref of the harness's own compaction summary, when something before it was
+    #                                never stored or is gone (then the only record of it; turns it covers can
+    #                                still be on the history); else None
     turns: int | None = None
     context_rows: int | None = None
     context_turns: int | None = None
