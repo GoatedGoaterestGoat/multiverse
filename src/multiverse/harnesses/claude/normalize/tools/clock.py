@@ -8,11 +8,11 @@ from decimal import Decimal
 import re
 
 from ..... import normalized_transcript as nt
-from ..results import Interruption
+from ..results import Interruption, text_of
 from .shell import STOPPED, ShellResult
 
 TIME_COMMAND = "date -u '+%Y-%m-%d %H:%M:%S UTC'"
-_TIME = re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC')
+_TIME = re.compile(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d( UTC)?')
 _SLEEP = re.compile(r'sleep (\d+(?:\.\d{1,3})?)')
 
 
@@ -27,7 +27,7 @@ def _settle(given, record, ctx):
     command, ran = given['command'], isinstance(record, ShellResult) and not (
         record.exit_code and not record.interrupted or record.background or record.killed or record.timed_out_after)
     if command == TIME_COMMAND:
-        return nt.CurrentTimeArgs() if ran and _TIME.fullmatch(record.output) else None
+        return nt.CurrentTimeArgs() if ran and (shown := _TIME.fullmatch(record.output)) and shown[1] else None
     waited = _SLEEP.fullmatch(command)
     stopped = isinstance(record, Interruption) and record.kind == 'cancelled' and record.started
     if waited is None or not (stopped or ran and not record.output):
@@ -53,12 +53,14 @@ def _pause_record(args, detail, parts, ctx):
 
 
 def _time_record(args, detail, parts, ctx):
-    return ShellResult(f'{detail.time} UTC', exit_code=0)
+    """The line the command prints. The normalized time ends in ' UTC' as well, but a record made otherwise may lack it."""
+    time = detail.time or text_of(parts) or ''
+    found = _TIME.fullmatch(time)
+    return ShellResult(f'{time} UTC' if found and not found[1] else time, exit_code=0)
 
 
 SETTLE = {'Bash': _settle}
 CALLS = {'pause': lambda args, ctx: ('Bash', {'command': _sleep(args.duration_ms)}),
          'current_time': lambda args, ctx: ('Bash', {'command': TIME_COMMAND})}
 DETAILS = {'pause': (_paused, _pause_record),
-           'current_time': (lambda args, record, ctx: (nt.CurrentTimeDetail(
-               outcome='ok', time=_TIME.fullmatch(record.output)[1]), ()), _time_record)}
+           'current_time': (lambda args, record, ctx: (nt.CurrentTimeDetail(outcome='ok', time=record.output), ()), _time_record)}

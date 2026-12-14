@@ -115,7 +115,7 @@ class ReadingTest(unittest.TestCase):
                                  (EMPTY, {'outcome': 'completed', 'duration_ms': 20000})):
             self.assertEqual(facts(read('Bash', {'command': 'sleep 20'}, native)[1].detail), expected)
         self.assertEqual(facts(read('Bash', {'command': clock.TIME_COMMAND}, clock_shown)[1].detail),
-                         {'outcome': 'ok', 'time': '2026-12-12 08:30:00'})
+                         {'outcome': 'ok', 'time': '2026-12-12 08:30:00 UTC'})
 
     def test_a_stopped_task_is_an_agent_or_a_command(self):
         """One tool of Claude's stops both. Other harnesses have one tool for each, and the wrong one names nothing they know."""
@@ -364,8 +364,12 @@ class WritingTest(unittest.TestCase):
         self.assertEqual(self.one(nt.PauseArgs(duration_ms=2500), nt.PauseDetail(outcome='completed'))[0].input, {'command': 'sleep 2.5'})
         step, _ = self.one(nt.PauseArgs(duration_ms=2000), nt.PauseDetail(outcome='interrupted', duration_ms=700))
         self.assertIn('this call was stopped while running', step.result.content)
-        step, _ = self.one(nt.CurrentTimeArgs(), nt.CurrentTimeDetail(outcome='ok', time='2026-12-12 08:30:00'))
-        self.assertEqual((step.input['command'], step.result.content), (clock.TIME_COMMAND, '2026-12-12 08:30:00 UTC'))
+        shown = '2026-12-12 08:30:00 UTC'
+        for time, content in ((shown, ()), (shown.removesuffix(' UTC'), ()), (None, text(shown))):
+            with self.subTest(time):  # as Codex gives it, without the zone, and only as a text
+                step, _ = self.one(nt.CurrentTimeArgs(), nt.CurrentTimeDetail(outcome='ok', time=time), content=content)
+                self.assertEqual((step.input['command'], step.result.content), (clock.TIME_COMMAND, shown))
+                self.assertEqual(read('Bash', step.input, step.result)[1].detail, nt.CurrentTimeDetail(outcome='ok', time=shown))
         ctx = Context(harness='codex', at=1000, tasks={'7': Task('c0', 'shell', 'make', 500)})
         step, _ = self.one(nt.TaskControlArgs(action='kill', task_id='7'), nt.TaskControlDetail(outcome='ok'), ctx=ctx)
         self.assertEqual((step.name, json.loads(step.result.content)['message']), ('TaskStop', 'Successfully stopped task: 7 (make)'))
