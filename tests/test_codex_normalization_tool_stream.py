@@ -229,6 +229,17 @@ class ToolStreamTest(unittest.TestCase):
             else:
                 self.assertIn('rejected', output['output'])
 
+    def test_direct_script_poll_is_a_foreign_pair(self):
+        """A direct model cannot use wait to resume a Code Mode cell."""
+        self.ctx.target = replace(self.ctx.target, tool_mode='direct')
+        for action in ('poll', 'kill'):
+            call = n.ToolCall(call_id='c', arguments=n.TaskControlArgs(action=action, task_id='cell', script=True))
+            result = n.ToolResult(call_id='c', detail=n.TaskControlDetail(outcome='ok', state='RUNNING'))
+            plan = tool_writer.project([n.Entry(body=b) for b in (call, result)], self.ctx, [shell])
+            self.assertEqual(plan[0][0][1]['name'], 'task_control')
+            self.assertEqual(json.loads(plan[0][0][1]['arguments']), n.to_data(call.arguments))
+            self.assertEqual(json.loads(plan[1][0][1]['output']), n.to_data(result.detail))
+
     def test_direct_mode_projects_script_actions(self):
         """Direct-only destinations must see the recorded command and its output without executing any JS."""
         self.ctx.target = replace(self.ctx.target, tool_mode='direct')

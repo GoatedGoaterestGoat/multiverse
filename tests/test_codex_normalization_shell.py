@@ -303,6 +303,25 @@ class ShellNormalizationTest(unittest.TestCase):
         list_call = n.ToolCall(call_id='l1', arguments=n.TaskControlArgs(action='list'))
         self.assertIsNone(shell.write(list_call, None, ctx=ctx))
 
+    def test_running_polls_and_bare_acknowledgements(self):
+        """An imported poll must keep its running status even with no duration or output."""
+        def write(action='poll', script=False, state=None):
+            call = n.ToolCall(call_id='c', arguments=n.TaskControlArgs(
+                action=action, task_id='712', script=script))
+            result = n.ToolResult(call_id='c', detail=n.TaskControlDetail(outcome='ok', state=state))
+            return shell.write(call, result, ctx=self._ctx())[0]
+
+        poll = write(state='RUNNING')
+        self.assertIn('Process running with session ID 712', poll.output)
+        self.assertEqual(poll.nested['session_id'], 712)
+        wait = write(script=True, state='RUNNING')
+        self.assertEqual(wait.output, cells.cell_output(
+            'c', wait=True, outcome='running', cell_id='712')['output'])
+        for action in ('kill', 'send_input', 'poll'):
+            ack = write(action)
+            self.assertEqual(json.loads(ack.output), {'outcome': 'ok'})
+            self.assertEqual(ack.nested, {'output': ack.output})
+
     def test_wait_script_task_control_round_trip(self):
         """Code Mode wait uses cells.cell_output(..., wait=True)['output'] and preserves media blocks."""
         img_part = n.ImagePart(mime_type='image/png', data=b'\x89PNG', detail='high')

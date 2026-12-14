@@ -915,7 +915,7 @@ def _write_task_control(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -
         return None
 
     if args.script:
-        if args.action not in ('poll', 'kill'):
+        if (ctx.target and ctx.target.tool_mode == 'direct') or args.action not in ('poll', 'kill'):
             return None
         native_call = cells.wait_call(
             call.call_id, args.task_id, yield_time_ms=args.wait_ms,
@@ -940,7 +940,7 @@ def _write_task_control(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -
             cell_outcome = 'failed'
         elif detail.outcome == 'not_running':
             cell_outcome = 'terminated'
-        elif detail.state == 'running':
+        elif (detail.state or '').lower() == 'running':
             cell_outcome = 'running'
         else:
             cell_outcome = 'completed'
@@ -980,8 +980,14 @@ def _write_task_control(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -
     out_meta = _native_json(result.native, 'codex.shell_output') or {}
     wall_raw = out_meta.get('wall_time_seconds')
     wall_seconds = Decimal(wall_raw) if isinstance(wall_raw, str) else None
-    running = detail.state == 'running'
+    running = (detail.state or '').lower() == 'running'
     session_id = (out_meta.get('session_id') or args.task_id) if running else None
+    if session_id is None and detail.exit_code is None and wall_seconds is None:
+        # A foreign acknowledgement may carry only an outcome or task
+        # state. Keep it readable without inventing an exit code or runtime.
+        if detail.state or not text:
+            status = json.dumps(n.to_data(detail), ensure_ascii=False, separators=(',', ':'))
+            text = text + '\n' + status if text else status
     exec_out = ExecOutput(
         text, wall_seconds, exit_code=detail.exit_code, session_id=session_id,
         chunk_id=out_meta.get('chunk_id'), original_token_count=out_meta.get('original_token_count'),
