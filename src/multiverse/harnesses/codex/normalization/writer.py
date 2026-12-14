@@ -147,6 +147,8 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
         raise ValueError('Codex normalization needs a fresh session ID')
     base = Context(cwd=str(cwd), model=destination.model, provider=destination.provider,
                    account=account, thread_id=history.native_id, target=destination)
+    if transcript.title:
+        base.lost.append('Codex stores the conversation title outside the rollout')
     if account:
         history.rows[0]['payload']['creator_account_id'] = account
     totals = {}

@@ -49,6 +49,14 @@ def native(payload, outer='response_item'):
 
 
 class CodexHistoryTest(unittest.TestCase):
+    def test_title_is_outside_the_rollout(self):
+        """Silently adding a title to the header would look successful but leave the session unnamed."""
+        rows, lost = build(n.NormalizedTranscript(title='Private thread name'))
+        self.assertNotIn('Private thread name', json.dumps([rows, lost]))
+        self.assertEqual(len(lost), 1)
+        self.assertIn('title', lost[0])
+        self.assertFalse(build(n.NormalizedTranscript())[1])
+
     def test_mcp_names_span_turns_and_checkpoints(self):
         """Two servers can sanitize to one namespace even when one appears only inside a checkpoint."""
         def pair(server):
