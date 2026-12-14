@@ -2365,6 +2365,156 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     ('Damaged rollout header', 'error', False),
                 )
 
+    def test_cross_session_rewind_inherits_surviving_compactions_and_turnless_causing_rows(self):
+        """Cross-session rewind inheritance must copy surviving ancestor compactions and alias surviving turn_id=None causing rows."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _CrossRewindAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.context_from: dict[str, int] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))),
+                    context_from=self.context_from.get(session.native_id, 0),
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        ag, nid_a = self._make_agent()
+        nid_b = str(uuid4())
+        props = read_json(ag / 'properties.json')
+        ad = _CrossRewindAdapter(self.work / 'native-home')
+        ad.views[nid_a] = (
+            RowFact(position='0', ref='t1', kind='user', label='prompt'),
+            RowFact(position='1', ref='r_end', kind='system', label='meta'),
+            RowFact(position='2', ref='c1', kind='system', label='compaction'),
+            RowFact(position='3', ref='t2', kind='user', label='prompt'),
+        )
+        ad.context_from[nid_a] = 2
+        ad.queue(nid_a, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='t1', kind='prompt', source='person', started_at='2026-12-14T00:00:00Z'),
+                NormalizedTurnMeta(id='t1', ended_at='2026-12-14T00:00:05Z', end_state='finished', caused_by_row='r_end'),
+                NormalizedTurnMeta(id='t2', kind='prompt', source='person', started_at='2026-12-14T00:01:00Z'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='t1', turn_id='t1', entries=(_prompt_entry('one', ref='t1'),)),
+                NormalizedRowRecord(native_row='r_end', turn_id=None, entries=()),
+                NormalizedRowRecord(native_row='c1', turn_id='t1', entries=(
+                    nt.Entry(body=nt.Compaction(trigger='harness', summary='mid'), role='harness', ref='c1'),
+                )),
+                NormalizedRowRecord(native_row='t2', turn_id='t2', entries=(_prompt_entry('two', ref='t2'),)),
+            ),
+            state={'a': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            # Brand-new session B starts with cross-session cut_after_row='c1'.
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_b})
+            ad.views[nid_b] = (
+                RowFact(position='0', ref='t1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r_end', kind='system', label='meta'),
+                RowFact(position='2', ref='c1', kind='system', label='compaction'),
+                RowFact(position='3', ref='b_new', kind='user', label='prompt'),
+            )
+            ad.context_from[nid_b] = 2
+            ad.queue(nid_b, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(source_native_id=nid_a, cut_after_row='c1'),),
+                turns=(NormalizedTurnMeta(id='b_new', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='b_new', turn_id='b_new', entries=(_prompt_entry('branch', ref='b_new'),)),),
+                state={'b': 1},
+            ))
+            b_view = normalization.read_normalized(self.root, ag)
+            self.assertEqual([(t.id, t.ended_at, t.end_state) for t in b_view.transcript.turns],
+                             [('t1', '2026-12-14T00:00:05Z', 'finished'), ('b_new', None, None)])
+            ad.absent.add(nid_b)
+            b_store = normalization.read_normalized(self.root, ag)
+            self.assertEqual([(t.id, t.ended_at, t.end_state) for t in b_store.transcript.turns],
+                             [('t1', '2026-12-14T00:00:05Z', 'finished'), ('b_new', None, None)])
+            self.assertEqual([(e.ref, e.in_context) for e in b_store.transcript.turns[0].entries],
+                             [('t1', False), ('c1', True)])
+
+        # Written parent: cross-session cut must also preserve a turnless causing row that answered a written ToolCall (k='w' src_seq).
+        ag_w, nid_src = self._make_agent()
+        nid_w = str(uuid4())
+        nid_f = str(uuid4())
+        props_w = read_json(ag_w / 'properties.json')
+        ad_w = _CrossRewindAdapter(self.work / 'native-home')
+        call_e = nt.Entry(body=nt.ToolCall(call_id='wc1', arguments=nt.ShellArgs(command='id'), unanswered=True), role='assistant', ref='src_tc')
+        res_e = nt.Entry(body=nt.ToolResult(call_id='wc1', tool='shell', content=(nt.TextPart(text='uid'),), detail=nt.ShellDetail(state='completed', exit_code=0)), role='harness', ref='w_res')
+        ad_w.views[nid_src] = (
+            RowFact(position='0', ref='src_p', kind='user', label='prompt'),
+            RowFact(position='1', ref='src_tc', kind='assistant', label='tool_call'),
+        )
+        ad_w.queue(nid_src, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='src_p', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='src_p', turn_id='src_p', entries=(_prompt_entry('go', ref='src_p'),)),
+                NormalizedRowRecord(native_row='src_tc', turn_id='src_p', entries=(call_e,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_w):
+            normalization.read_normalized(self.root, ag_w)
+            normalized_store.record_written_session(
+                ag_w, source_harness='claude', source_native_id=nid_src, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(NormalizedFile(path=f'sessions/{nid_w}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='w_tc',
+                        rows=(
+                            WrittenRowLink(native_row='w_p', turn_index=0, entry_index=0, turn_ref='w_p', turn_kind='prompt'),
+                            WrittenRowLink(native_row='w_tc', turn_index=0, entry_index=1, turn_ref='w_p', turn_kind='prompt'),
+                        ),
+                        state={'w': 1},
+                    ),
+                ),
+            )
+            write_json(ag_w / 'properties.json', {**props_w, 'native_session_id': nid_w})
+            ad_w.views[nid_w] = (
+                RowFact(position='0', ref='w_p', kind='user', label='prompt'),
+                RowFact(position='1', ref='w_tc', kind='assistant', label='tool_call'),
+                RowFact(position='2', ref='w_meta', kind='system', label='meta'),
+                RowFact(position='3', ref='w_res', kind='tool', label='tool_result'),
+            )
+            ad_w.queue(nid_w, NormalizeIncrementalResult(
+                rows=(
+                    NormalizedRowRecord(native_row='w_meta', turn_id=None, entries=()),
+                    NormalizedRowRecord(native_row='w_res', turn_id='w_p', entries=(res_e,)),
+                ),
+                updates=(NormalizedEntryUpdate(native_row='w_tc', part_index=0, unanswered=False, caused_by_row='w_meta'),),
+                state={'w': 2},
+            ))
+            w_page = normalization.read_normalized(self.root, ag_w)
+            self.assertFalse(next(e for t in w_page.transcript.turns for e in t.entries if e.kind == 'tool_call').body.unanswered)
+            write_json(ag_w / 'properties.json', {**props_w, 'native_session_id': nid_f})
+            ad_w.absent.add(nid_f)
+            ad_w.queue(nid_f, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(source_native_id=nid_w, cut_after_row='w_res'),),
+                turns=(NormalizedTurnMeta(id='f_p', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='f_p', turn_id='f_p', entries=(_prompt_entry('fork', ref='f_p'),)),),
+                state={'f': 1},
+            ))
+            f_page = normalization.read_normalized(self.root, ag_w)
+            self.assertFalse(next(e for t in f_page.transcript.turns for e in t.entries if e.kind == 'tool_call').body.unanswered)
+
     def test_large_state_rewinds_compactions_copy_rewinds_meta_tail_recovery_and_zero_entry_end_paging(self):
         """position.json stays bounded with 5 MB state / 3000-row rewinds / 3000-row compactions and refuses oversized writes; copies inherit rewinds and turn metadata without leaking post-fork updates; multi-turn batch metadata survives later rewind; index tail crash recovery restores missing entries; rewound cursor raises Changed('diverged') store-only; and trailing zero-entry row turns terminate paging."""
         from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView

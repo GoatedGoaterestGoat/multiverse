@@ -1832,6 +1832,8 @@ def _apply_batch(
                     )
                     src_rewinds = _session_rewinds(position, src_nid, conv_fd=conv_fd, idx=idx, reader=reader)
                     _record_copied_ancestry(src_nid, src_nid, cut_rseq)
+                    aliased_rows: set[str] = set()
+                    candidate_causes: set[str] = {rewind.cut_after_row}
                     for ord_idx in range(src_sess.get('turn_count', 0)):
                         to_recs = lookup.get(normalized_index.turn_ord_key(src_nid, ord_idx))
                         if not to_recs:
@@ -1839,6 +1841,7 @@ def _apply_batch(
                         src_tid = to_recs[-1]['t']
                         tr_recs = lookup.get(normalized_index.turn_rows_key(src_nid, src_tid))
                         seen_r: set[str] = set()
+                        turn_survived = False
                         for tr in tr_recs:
                             rname, rs = tr['row'], tr.get('rs', 0)
                             wo = tr.get('wo')
@@ -1852,7 +1855,20 @@ def _apply_batch(
                             seen_r.add(rname)
                             if _is_row_abandoned(rname, rs, None, False, src_rewinds, written_ord=wo):
                                 continue
+                            turn_survived = True
+                            aliased_rows.add(rname)
                             c_nid, c_row = lookup.resolve_concrete(src_nid, rname)
+                            for er in lookup.get(normalized_index.row_key(c_nid, c_row)):
+                                if er.get('k') == 'e':
+                                    if isinstance(er.get('cb'), str) and er['cb']:
+                                        candidate_causes.add(er['cb'])
+                                    for u in lookup.get(normalized_index.seq_key(er['seq'])):
+                                        if u.get('k') in ('u', 'pu') and isinstance(u.get('cb'), str) and u['cb']:
+                                            candidate_causes.add(u['cb'])
+                                elif er.get('k') == 'w' and er.get('src_seq') is not None:
+                                    for u in lookup.get(normalized_index.seq_key(er['src_seq'])):
+                                        if u.get('k') in ('u', 'pu') and isinstance(u.get('cb'), str) and u['cb']:
+                                            candidate_causes.add(u['cb'])
                             _ensure_session_turn_ord(
                                 lookup, position, sess_pos, native_id, src_tid, log_items, known_turns_in_batch)
                             alias_rec = {
@@ -1881,6 +1897,64 @@ def _apply_batch(
                             if sess_pos['first_row'] is None:
                                 sess_pos['first_row'] = rname
                             sess_pos['row_count'] += 1
+                        if turn_survived:
+                            for tm in lookup.get(normalized_index.turn_meta_key(src_nid, src_tid)):
+                                if isinstance(tm.get('cb'), str) and tm['cb']:
+                                    candidate_causes.add(tm['cb'])
+                    # Inherit surviving turn_id=None causing rows (e.g. Codex task_complete / token_usage_record)
+                    # so materialized turn/entry details caused by them remain known on the rewound session.
+                    for cb in sorted(candidate_causes):
+                        if cb in aliased_rows:
+                            continue
+                        cb_info = lookup.row_info(src_nid, cb)
+                        if cb_info is None or cb_info.get('turn_id') is not None:
+                            continue
+                        cb_rs = cb_info['row_seq']
+                        cb_wo = cb_info.get('written_ord')
+                        if cut_w_ord is not None and cb_wo is not None:
+                            if cb_wo > cut_w_ord:
+                                continue
+                        elif cb_rs > cut_rseq:
+                            continue
+                        if _is_row_abandoned(cb, cb_rs, None, False, src_rewinds, written_ord=cb_wo):
+                            continue
+                        c_nid, c_row = lookup.resolve_concrete(src_nid, cb)
+                        aliased_rows.add(cb)
+                        log_items.append({
+                            'op': 'alias',
+                            'native_id': native_id,
+                            'alias_row': cb,
+                            'target_native_id': c_nid,
+                            'target_row': c_row,
+                            'kind': 'match',
+                            'row_seq': cb_rs,
+                            'turn_id': None,
+                            **({'written_ord': cb_wo} if cb_wo is not None else {}),
+                        })
+                        lookup.add_pending(normalized_index.row_key(native_id, cb), {
+                            'k': 'a', 'to_nid': c_nid, 'to_row': c_row, 'kind': 'match',
+                            'rs': cb_rs, 't': None,
+                        })
+                        _record_copied_ancestry(src_nid, c_nid, cb_rs)
+                        _track_copied_turn(src_nid, None, cb, cb_rs)
+                        if sess_pos['first_row'] is None:
+                            sess_pos['first_row'] = cb
+                        sess_pos['row_count'] += 1
+                    # Inherit surviving compactions so in_context stays accurate after a cross-session cut.
+                    for comp in src_sess.get('compactions') or ():
+                        comp_rseq = comp.get('row_seq', 0)
+                        comp_row = comp.get('native_row', '')
+                        comp_seq = comp.get('seq')
+                        comp_wo = comp.get('written_ord')
+                        if cut_w_ord is not None and comp_wo is not None:
+                            if comp_wo > cut_w_ord:
+                                continue
+                        elif comp_rseq > cut_rseq:
+                            continue
+                        if _is_row_abandoned(comp_row, comp_rseq, comp_seq, False, src_rewinds, written_ord=comp_wo):
+                            continue
+                        if not any(c.get('seq') == comp_seq for c in sess_pos['compactions']):
+                            sess_pos['compactions'].append(dict(comp))
             _apply_rewind(position, lookup, native_id, rewind, log_items, pending_row_rewinds)
 
         # 2. Envelope metadata (cwd, title, system, gap, summary, lost).
