@@ -446,11 +446,12 @@ def _stop_call(args, ctx):
 
 
 _STOPS = {'stopped': 'stopped', 'stopped elsewhere': 'stopped', 'stopped asking': 'stopped', 'unconfirmed': 'unconfirmed',
-          'noted': 'none_active'}
+          'noted': 'none_active', 'not running': 'none_active'}
 
 
 def _stop_out(args, record, ctx):
-    return nt.StopAgentDetail(outcome=_STOPS[record.outcome], description=record.command), ()
+    ended = record.fields['status'] if record.outcome == 'not running' else None
+    return nt.StopAgentDetail(outcome=_STOPS[record.outcome], previous_status=ended, description=record.command), ()
 
 
 def _stop_back(args, detail, parts, ctx):
@@ -460,6 +461,8 @@ def _stop_back(args, detail, parts, ctx):
     title = detail.description or (known and known.title) or task
     names = detail.stopped_names or ()
     if detail.previous_status is not None:
+        if ctx.harness == 'claude':
+            return StopResult('not running', task, fields={'status': detail.previous_status})
         ctx.lost('stop_agent', 'previous_status')
     if detail.outcome == 'none_active' or (detail.outcome == 'partial' and not {task, title} & set(names)) or (
             detail.outcome == 'unconfirmed' and ctx.harness != 'claude'):  # Claude's sentence for that gives its own reason

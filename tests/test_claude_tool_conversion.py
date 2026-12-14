@@ -152,6 +152,16 @@ class ToolConversionTest(unittest.TestCase):
             self.assertEqual(sorted(line.split(': ')[1] for line in lost),
                              ['reason is left out', 'the output before the interruption is left out'])
 
+    def test_a_stop_that_found_its_agent_ended_is_told_as_that(self):
+        """It is an error in Claude. Read as one, nobody would know that no agent was running."""
+        said = 'Task a1b2c3d4e5f60718a is not running (status: completed)'
+        for native in (Native(f'<tool_use_error>{said}</tool_use_error>', True, f'Error: {said}'),
+                       Native(f'<tool_use_error>{said}</tool_use_error>', True, MISSING)):
+            call, result, _ = self.assert_kept('TaskStop', {'task_id': 'a1b2c3d4e5f60718a'}, native)
+            self.assertEqual(call.arguments, nt.StopAgentArgs(targets=('a1b2c3d4e5f60718a',)))
+            self.assertEqual((result.detail, result.content),
+                             (nt.StopAgentDetail(outcome='none_active', previous_status='completed'), ()))
+
     def test_an_encrypted_item_of_an_mcp_result_says_that_it_is_lost(self):
         """Without the sentence the model is told that the tool gave nothing, or only a part without a sign that more was there."""
         sealed = nt.OpaquePayload(format='codex-mcp-content-v1', data=b'{"encrypted_content": "x"}', harness='codex')

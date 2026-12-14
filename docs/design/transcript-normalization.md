@@ -370,7 +370,6 @@ Into Claude:
 
 From Claude:
 
-- A stop of an agent that already finished reads as raw text, not as `not_running`.
 
 Into Codex:
 
