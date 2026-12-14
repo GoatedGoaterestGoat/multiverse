@@ -284,6 +284,33 @@ class ToolStreamTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cells.one_call(plan[0][0][1], body)
 
+    def test_foreign_calls_preserve_namespace_and_avoid_codex_dispatch(self):
+        """A foreign tool named like a built-in must stay foreign even on a later Codex import."""
+        self.ctx.target = replace(self.ctx.target, multi_agent_version='v1')
+        for args, expected, namespace, value in (
+            (n.OtherToolArgs(name='spawn_agent', namespace='acme', arguments='raw'),
+             'foreign_spawn_agent', 'acme', {'input': 'raw'}),
+            (n.OtherToolArgs(name='acme'), 'acme', None, {}),
+            (n.OtherToolArgs(name='lookup', namespace='acme', arguments={'query': 0}),
+             'lookup', 'acme', {'query': 0}),
+            (n.OtherToolArgs(name='mcp__demo__lookup', arguments=[1, 2]),
+             'foreign_mcp__demo__lookup', None, {'input': [1, 2]}),
+            (n.OtherToolArgs(name='lookup', namespace='mcp__demo'),
+             'foreign_lookup', 'foreign_mcp__demo', {}),
+            (n.StopAgentArgs(all=True), 'foreign_stop_agent', None, {'targets': [], 'all': True}),
+            (n.WaitAgentArgs(), 'foreign_wait_agent', None, {}),
+            (n.ListAgentsArgs(), 'foreign_list_agents', None, {}),
+        ):
+            with self.subTest(name=expected, namespace=namespace):
+                handlers = [mcp, agent_tools]
+                plan = tool_writer.project([n.Entry(body=n.ToolCall(call_id='x', arguments=args))],
+                                           self.ctx, handlers)
+                payload = plan[0][0][1]
+                self.assertEqual((payload['name'], payload.get('namespace')), (expected, namespace))
+                self.assertEqual(json.loads(payload['arguments']), value)
+                decoded = tool_reader.project([response(payload)], [self.ctx], handlers)
+                self.assertEqual(decoded[0][0].tool, 'other_tool')
+
     def test_foreign_encrypted_top_level(self):
         """Unrecognized tools can carry encrypted content independently of argument markers."""
         ctx = replace(self.ctx, account='A', provider='openai')

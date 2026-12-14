@@ -1,5 +1,6 @@
 """Prepare native model and display rows at their original call and result positions."""
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import fields, is_dataclass, replace
 import json
 import re
@@ -55,10 +56,42 @@ def _public_fields(record, tool, ctx):
     return data
 
 
+# History can be read later under a different model or feature set. Reserve
+# legacy spellings too, including agent tools whose namespace is configurable.
+_CODEX_NAMES = frozenset({
+    'exec', 'wait', 'new_context', 'get_context_remaining', 'shell', 'shell_command', 'local_shell', 'exec_command',
+    'wait_for_environment', 'request_plugin_install', 'list_available_plugins_to_install',
+    'write_stdin', 'apply_patch', 'view_image', 'update_plan', 'tool_search',
+    'request_user_input', 'request_user_input_async', 'send_message_to_user_async',
+    'request_permissions', 'create_goal', 'get_goal', 'update_goal', 'environment_info',
+    'spawn_agent', 'send_input', 'send_message', 'followup_task', 'list_agents', 'close_agent',
+    'stop_agent', 'interrupt_agent', 'wait_agent', 'resume_agent', 'list_agent_models',
+    'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+})
+_CODEX_NAMESPACES = frozenset({
+    'clock', 'web', 'image_gen', 'memories', 'notes', 'history', 'skills', 'codex_tui',
+    'codex_settings', 'goals', 'permissions', 'message_user', 'multi_agent_v1', 'collaboration',
+})
+
+
+def _foreign_identity(name, namespace, ctx):
+    # A server namespace alone is enough for the reader to classify an MCP
+    # call. Prefix that namespace as well, retaining the original spelling.
+    if namespace and (namespace.startswith(('mcp__', 'codex_apps__'))
+                      or (ctx.target and namespace in ctx.target.non_prefixed_servers)
+                      or (namespace, name) in ctx.mcp_names.values()):
+        return 'foreign_' + name, 'foreign_' + namespace
+    if (name in _CODEX_NAMES or name.startswith('mcp__') or namespace in _CODEX_NAMESPACES
+            or name.rpartition('.')[0] in _CODEX_NAMESPACES):
+        name = 'foreign_' + name
+    return name, namespace
+
+
 def _foreign(call, result, ctx):
     """Never install a foreign tool or copy opaque native fields into its public JSON."""
     name = call.tool
     args = call.arguments
+    namespace = None
     if isinstance(args, n.OtherToolArgs):
         original = _saved(args.native, 'codex-tool-call')
         if original and original.get('type') in OUTPUT_TYPES:
@@ -81,11 +114,9 @@ def _foreign(call, result, ctx):
                             isinstance(p, dict) and p.get('type') == 'input_text' for p in candidate)):
                         return Native(call=original, output=candidate)
             return Native(call=original, output=_body(result, ctx))
-        name = args.name
-        if name in {'exec', 'wait', 'exec_command', 'write_stdin', 'apply_patch', 'view_image',
-                    'update_plan', 'request_user_input_async', 'send_message_to_user_async', 'tool_search'}:
-            name = 'foreign_' + name
-        value = args.arguments
+        name, namespace = args.name, args.namespace
+        raw = args.arguments
+        value = {} if raw is None else dict(raw) if isinstance(raw, Mapping) else {'input': raw}
     else:
         value = _public_fields(args, name, ctx)
     body = _body(result, ctx)
@@ -95,7 +126,8 @@ def _foreign(call, result, ctx):
             body.append({'type': 'input_text', 'text': detail})
         else:
             body = body + '\n' + detail if body else detail
-    return Native(call=tool_call(name, value, call.call_id), output=body)
+    name, namespace = _foreign_identity(name, namespace, ctx)
+    return Native(call=tool_call(name, value, call.call_id, namespace=namespace), output=body)
 
 
 def _script(call, result, ctx):
