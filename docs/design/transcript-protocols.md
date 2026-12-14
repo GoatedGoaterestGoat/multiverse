@@ -216,6 +216,7 @@ neither change nor unpack native files.
 - Staged writes and edits stay [foreign pairs](normalized-tools.md#conventions). Their results explain what awaits review without reporting a completed file change.
 - An append preserves the existing content, so `overwrite=False` counts as a loss only on a plain write.
 - The [stored transcript](transcript-normalization.md#the-stored-transcript) tracks each paginated row by physical rollout ID and ordinal, including rows with no entries. In legacy files it uses the item ID or a line digest with an occurrence count. The writer links each emitted row to its source and takes its new turn ID and kind from the same opening row as the Codex view. Rows before the first prompt belong to `preamble`. Later reads start after the generated prefix.
+- When writing back to Codex, the writer rejoins adjacent context and note parts from the same native message. Each part keeps its annotation and its own link to the shared row.
 - When a worktree exit explains why the worktree was kept, the writer preserves that explanation and emits no removal command.
 - Instructions before the first prompt or command belong to the Codex preamble even if the native task has already started. The preamble keeps its harness provenance and starts at its first row’s timestamp, if present. Task timing, model, effort and usage stay with the task.
 - On a direct Codex target, a script poll or cancellation stays a foreign pair. A running task keeps its session or cell ID. An acknowledgement without output, exit code or timing keeps its recorded status.

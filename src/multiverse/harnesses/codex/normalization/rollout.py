@@ -63,6 +63,7 @@ class Rollout:
         header['payload']['multi_agent_version'] = target.multi_agent_version
         self.rows = [header]
         self.links = [WrittenRowLink(native_row=f'{self.native_id}:0')]
+        self.joined_entries = {}
         self.turn_id = None
         self.started_ms = None
         self._source_turn_index = None

@@ -1286,7 +1286,7 @@ def _write_harness_note(entry, *, ctx):
 
     if _is_codex_payload(entry.native, MESSAGE_NATIVE_FORMAT):
         decoded = _decode_json(entry.native)
-        if decoded is not None and decoded.get('role') in ('developer', 'user', 'assistant'):
+        if decoded is not None and decoded.get('role') in ('developer', 'system', 'user', 'assistant'):
             role = decoded['role']
             if isinstance(decoded.get('raw_text'), str):
                 content = [{'type': 'input_text', 'text': decoded['raw_text']}]
@@ -1465,6 +1465,13 @@ def _write_scheduled_prompt(entry, *, ctx):
     if item is not None:
         rows.append(_display_row(item))
     return tuple(rows)
+
+
+def injected_message_part(entry):
+    """Only Codex message fragments have native annotations to reassemble."""
+    if isinstance(entry.body, n.SessionContext):
+        return _is_codex_payload(entry.body.opaque, MESSAGE_CONTEXT_FORMAT)
+    return isinstance(entry.body, n.HarnessNote) and _is_codex_payload(entry.native, MESSAGE_NATIVE_FORMAT)
 
 
 def write(entry, *, ctx) -> tuple[dict, ...]:

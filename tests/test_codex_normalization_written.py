@@ -3,8 +3,10 @@ import json
 from unittest import mock
 
 from multiverse import normalized_transcript as n
-from multiverse.harnesses.codex.normalization import provider
+from multiverse.harnesses.codex import normalization
+from multiverse.harnesses.codex.normalization import messages, provider
 from multiverse.harnesses.types import NormalizeWriteRequest, WrittenRowLink
+from test_codex_normalization_history import selected
 from test_multiverse import BaseTest
 
 
@@ -13,6 +15,58 @@ def _entry(body, *, role='user', at='2026-12-13T08:00:00.000Z', abandoned=False)
 
 
 class CodexWrittenBoundaryTests(BaseTest):
+    @staticmethod
+    def _injected(role='developer'):
+        return {'type': 'response_item', 'payload': messages.message(
+            role, [{'type': 'input_text', 'text': text} for text in ('policy', 'hook', 'more policy')],
+            annotations=[('permissions.instructions', {'type': 'harness', 'hook': False}),
+                         ('hooks.additional_context', {'type': 'harness', 'hook': True}),
+                         ('permissions.instructions', {'type': 'harness', 'hook': False})])}
+
+    def _convert(self, *original):
+        transcript = normalization.read(selected(*original))
+        result = provider.from_normalized(NormalizeWriteRequest(
+            transcript=transcript, cwd=str(self.work), model='gpt-6-luna', settings={}))
+        self.assertFalse(result.lost)
+        rows = [json.loads(line) for line in result.files[0].content.splitlines()]
+        return transcript, result.written, [r for r in rows if r['type'] in ('response_item', 'compacted')]
+
+    def test_rejoin_injected_parts(self):
+        """The normalized note must remain distinct without splitting the native message on resume."""
+        for role in ('developer', 'system', 'user'):
+            with self.subTest(role=role):
+                original = self._injected(role)
+                first, _, (row,) = self._convert(original)
+                self.assertEqual(row['payload']['role'], role)
+                self.assertEqual(list(messages.annotated_parts(row['payload'])),
+                                 list(messages.annotated_parts(original['payload'])))
+                for transcript in (first, normalization.read(selected(row))):
+                    self.assertEqual([e.kind for e in transcript.turns[0].entries],
+                                     ['session_context', 'harness_note', 'session_context'])
+
+    def test_adjacent_native_messages_keep_their_own_boundaries(self):
+        """Two adjacent roles with identical content must still produce two distinct messages."""
+        _, _, rows = self._convert(self._injected(), self._injected())
+        self.assertEqual([len(r['payload']['content']) for r in rows], [3, 3])
+
+    def test_rejoin_injected_parts_inside_checkpoint(self):
+        """Checkpoint inputs have no row cursor to distinguish neighboring messages."""
+        item = self._injected()['payload']
+        checkpoint = {'type': 'compacted', 'payload': {'replacement_history': [item, item]}}
+        original, _, (row,) = self._convert(checkpoint)
+        self.assertEqual(len(original.turns[0].entries[0].body.kept), 6)
+        self.assertEqual([list(messages.annotated_parts(p)) for p in row['payload']['replacement_history']],
+                         [list(messages.annotated_parts(item))] * 2)
+
+    def test_each_rejoined_part_links_to_the_same_written_row(self):
+        """The store needs all source indexes even though the watermark advances once."""
+        _, boundary, (row,) = self._convert(self._injected())
+        links = [link for link in boundary.rows if link.entry_index is not None]
+        self.assertEqual([link.entry_index for link in links], [0, 1, 2])
+        self.assertEqual(len({link.native_row for link in links}), 1)
+        self.assertTrue(links[0].native_row.endswith(f":{row['ordinal']}"))
+        self.assertEqual(boundary.state['through'], boundary.through)
+
     def test_empty_transcript(self):
         """An empty transcript still writes one physical session header and a verifiable watermark."""
         request = NormalizeWriteRequest(

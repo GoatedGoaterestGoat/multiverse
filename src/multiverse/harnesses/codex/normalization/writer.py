@@ -5,7 +5,7 @@ from pathlib import Path
 
 from multiverse import normalized_transcript as n
 
-from . import fragments, tool_writer
+from . import fragments, messages, tool_writer
 from .context import Context
 from .rollout import Rollout
 from ..transcripts import mapping, string
@@ -43,7 +43,36 @@ def _checkpoint(entry, ctx, conversation, handlers):
         'replacement_history': replacement, 'replacement_history_metadata': metadata}}
 
 
-def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers=None, checkpoints=None):
+def _entries(entries, ctx, conversation, plan, **options):
+    """Reassemble adjacent parts of one native message, retaining all their source positions."""
+    pending = None
+    for row, at, index in _rows(entries, ctx, conversation, plan, **options):
+        entry = entries[index] if index is not None else None
+        payload = row['payload']
+        part = (entry is not None and entry.group_id and entry.part_index is not None
+                and row['type'] == 'response_item' and payload.get('type') == 'message'
+                and payload.get('role') in ('developer', 'system', 'user')
+                and conversation.injected_message_part(entry))
+        if pending:
+            first, _, indexes = pending
+            prev = entries[indexes[-1]]
+            if (part and index == indexes[-1] + 1 and entry.group_id == prev.group_id
+                    and entry.part_index == prev.part_index + 1 and entry.ref == prev.ref
+                    and first['payload']['role'] == payload['role'] and first.get('metadata') == row.get('metadata')
+                    and messages.extend_message(first['payload'], payload)):
+                indexes.append(index)
+                continue
+            yield pending
+            pending = None
+        if part:
+            pending = row, at, [index]
+        else:
+            yield row, at, index
+    if pending:
+        yield pending
+
+
+def _rows(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers=None, checkpoints=None):
     for i, entry in enumerate(entries):
         if markers:
             for item in markers.get(i, ()):
@@ -80,8 +109,11 @@ def _output(history, row, at, *, turn_index, entry_index, turn_id):
     elif row['type'] == 'event_msg' and payload.get('type') == 'item_completed':
         history.display(payload['item'], at=at, turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
     else:
-        history.append(row['type'], payload, metadata=row.get('metadata'), at=at,
-                       turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
+        indexes = entry_index if isinstance(entry_index, list) else [entry_index]
+        ordinal = history.append(row['type'], payload, metadata=row.get('metadata'), at=at,
+                                 turn_index=turn_index, entry_index=indexes[0], turn_id=turn_id)
+        if len(indexes) > 1:
+            history.joined_entries[ordinal] = indexes
 
 
 def _usage(value):
