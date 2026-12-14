@@ -867,6 +867,114 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
                 stop_over.set()
                 t_over.join(timeout=2.0)
 
+    def test_turn_end_resets_busy_and_error_backoff(self):
+        """A changed sync_key (finished turn or new session) clears busy and error backoff instead of waiting up to 5 minutes."""
+        for fail_code, fail_detail in (('b', ''), ('e', 'Unavailable')):
+            ag = _make_agent(self.root, f'reset-{fail_code}', str(uuid4()), self.work / f's-reset-{fail_code}')
+            write_json(ag / 'runtime.json', {
+                'launch_id': 'launch-1', 'state': 'running', 'status': 'idle',
+                'status_changed_at': '2026-12-13T10:00:00Z',
+            })
+            seen = [0]
+            backed_off = threading.Event()
+            woke_after_turn = threading.Event()
+
+            def reset_slice(root, process, scope, directory, stopping, *, slice_seconds=None):
+                if directory == ag:
+                    seen[0] += 1
+                    if seen[0] == 1:
+                        backed_off.set()
+                        return None, fail_code, fail_detail
+                    woke_after_turn.set()
+                    return None, 'd', ''
+                return None, 'd', ''
+
+            stop_ev = threading.Event()
+            with patch.object(normalized_sync, 'POLL_SECONDS', 0.01), \
+                 patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
+                 patch.object(normalized_sync, 'BUSY_RETRY_SECONDS', 30.0), \
+                 patch.object(normalized_sync, 'BUSY_BACKOFF_AFTER', 0), \
+                 patch.object(normalized_sync, 'BUSY_RETRY_MAX', 60.0), \
+                 patch.object(normalized_sync, 'ERROR_BACKOFF_MIN', 60.0), \
+                 patch.object(normalized_sync, '_run_slice_on_worker', side_effect=reset_slice):
+                t = threading.Thread(
+                    target=normalized_sync.run_loop, args=(self.root, stop_ev, lambda *_: None), daemon=True)
+                t.start()
+                try:
+                    self.assertTrue(backed_off.wait(2.0), f'{fail_code}: never reached backoff')
+                    time.sleep(0.04)
+                    self.assertEqual(seen[0], 1, f'{fail_code}: retried during 60 s backoff on same sync_key')
+                    # Turn ends (new status_changed_at): must wake immediately, not wait out the 60 s backoff.
+                    write_json(ag / 'runtime.json', {
+                        'launch_id': 'launch-1', 'state': 'running', 'status': 'idle',
+                        'status_changed_at': '2026-12-13T10:05:00Z',
+                    })
+                    self.assertTrue(woke_after_turn.wait(1.0), f'{fail_code}: finished turn waited on old backoff')
+                finally:
+                    stop_ev.set()
+                    t.join(timeout=2.0)
+
+        # Repeated failures across several status_changed_at values retry once per turn but log only once until a success clears it.
+        ag_log = _make_agent(self.root, 'log-once', str(uuid4()), self.work / 's-log-once')
+        write_json(ag_log / 'runtime.json', {
+            'launch_id': 'launch-1', 'state': 'running', 'status': 'idle',
+            'status_changed_at': '2026-12-13T11:00:00Z',
+        })
+        log_lines: list[str] = []
+        tries = [0]
+        reply_mode = ['e']
+        hit = threading.Event()
+
+        def log_once_slice(root, process, scope, directory, stopping, *, slice_seconds=None):
+            if directory == ag_log:
+                tries[0] += 1
+                hit.set()
+                if reply_mode[0] == 'e':
+                    return None, 'e', 'Unavailable'
+                return None, 'd', ''
+            return None, 'd', ''
+
+        stop_log = threading.Event()
+        with patch.object(normalized_sync, 'POLL_SECONDS', 0.01), \
+             patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
+             patch.object(normalized_sync, 'ERROR_BACKOFF_MIN', 60.0), \
+             patch.object(normalized_sync, '_run_slice_on_worker', side_effect=log_once_slice):
+            t_log = threading.Thread(
+                target=normalized_sync.run_loop, args=(self.root, stop_log, lambda _r, m: log_lines.append(m)), daemon=True)
+            t_log.start()
+            try:
+                self.assertTrue(hit.wait(2.0))
+                for k in range(1, 4):
+                    hit.clear()
+                    write_json(ag_log / 'runtime.json', {
+                        'launch_id': 'launch-1', 'state': 'running', 'status': 'idle',
+                        'status_changed_at': f'2026-12-13T11:0{k}:00Z',
+                    })
+                    self.assertTrue(hit.wait(1.0), f'turn {k} did not retry')
+                self.assertEqual(tries[0], 4)
+                self.assertEqual(len(log_lines), 1)
+                # A success clears logged_kinds, so a later recurrence of the same error logs once again.
+                reply_mode[0] = 'd'
+                hit.clear()
+                write_json(ag_log / 'runtime.json', {
+                    'launch_id': 'launch-1', 'state': 'running', 'status': 'idle',
+                    'status_changed_at': '2026-12-13T11:05:00Z',
+                })
+                self.assertTrue(hit.wait(1.0))
+                time.sleep(0.03)
+                reply_mode[0] = 'e'
+                hit.clear()
+                write_json(ag_log / 'runtime.json', {
+                    'launch_id': 'launch-1', 'state': 'running', 'status': 'idle',
+                    'status_changed_at': '2026-12-13T11:06:00Z',
+                })
+                self.assertTrue(hit.wait(1.0))
+                time.sleep(0.03)
+                self.assertEqual(len(log_lines), 2)
+            finally:
+                stop_log.set()
+                t_log.join(timeout=2.0)
+
 
 if __name__ == '__main__':
     unittest.main()

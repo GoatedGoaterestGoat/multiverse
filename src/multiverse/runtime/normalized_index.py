@@ -20,7 +20,7 @@ from . import transcripts
 
 INDEX_NAME = 'index.dat'
 _MAGIC = b'MV2NIDX1'
-_VERSION = 4
+_VERSION = 8
 _HEADER_FMT = '<8sI16sQQQII8x'
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)  # 64 bytes
 _BUCKET_FMT = '<Q'
@@ -158,6 +158,20 @@ def alias_target_key(native_id: str, target_row: str) -> str:
     return f'at\x00{native_id}\x00{target_row}'
 
 
+def native_read_key(native_id: str) -> str:
+    return f'nr\x00{native_id}'
+
+
+def rotate_alias_key(native_id: str) -> str:
+    return f'ra\x00{native_id}'
+
+
+def is_native_read_record(rec: dict[str, Any]) -> bool:
+    """Return True when a committed log record proves this session's own native file was read."""
+    op = rec.get('op')
+    return op == 'row' or (op in ('alias', 'meta') and rec.get('native_read') is True)
+
+
 def index_entries_for_log_record(
     rec: dict[str, Any],
     offset: int,
@@ -290,6 +304,7 @@ def index_entries_for_log_record(
                     'rs': rec.get('row_seq', 0),
                     'to_nid': target_nid,
                     'o': offset,
+                    **({'wo': rec['written_ord']} if rec.get('written_ord') is not None else {}),
                 }))
     elif op == 'written_link':
         nid = rec.get('native_id') or ''
@@ -310,6 +325,9 @@ def index_entries_for_log_record(
                 wval['wo'] = rec['written_ord']
             if rec.get('cum_row_seq') is not None:
                 wval['crs'] = rec['cum_row_seq']
+            alt_src_rows = [r for r in (rec.get('alt_src_rows') or ()) if isinstance(r, str) and r]
+            if alt_src_rows:
+                wval['alt_src_rows'] = alt_src_rows
             out.append((row_key(nid, nrow), wval))
             tid = rec.get('turn_id')
             if tid:
@@ -322,9 +340,15 @@ def index_entries_for_log_record(
                     trval['wo'] = rec['written_ord']
                 out.append((turn_rows_key(nid, tid), trval))
             src_row = rec.get('src_row')
-            if (isinstance(src_row, str) and src_row and rec.get('written_ord') is not None
+            if (rec.get('written_ord') is not None
                     and rec.get('kept_index') is None and rec.get('src_seq') is not None):
-                out.append((written_src_key(nid, src_row), {'k': 'ws', 'wo': rec['written_ord']}))
+                seen_src_names: set[str] = set()
+                for sname in (src_row, *alt_src_rows):
+                    if isinstance(sname, str) and sname and sname not in seen_src_names:
+                        seen_src_names.add(sname)
+                        out.append((written_src_key(nid, sname), {
+                            'k': 'ws', 'wo': rec['written_ord'], 'rs': rec.get('src_row_seq'), 'row': nrow,
+                        }))
     return out
 
 
@@ -532,8 +556,21 @@ def rebuild_index(
     log_gen = _uuid_bytes(log_gen_str)
     # Collect pairs streaming from log.jsonl; choose bucket tier from actual record count.
     pairs: list[tuple[str, dict[str, Any]]] = []
+    seen_native_read: set[str] = set()
+    seen_rotate_alias: set[str] = set()
     for rec, off, length in _stream_log_slice(conv_fd, 0, committed_offset, reader=reader):
         pairs.extend(index_entries_for_log_record(rec, off, length))
+        op = rec.get('op')
+        if is_native_read_record(rec):
+            nid = rec.get('native_id')
+            if isinstance(nid, str) and nid and nid not in seen_native_read:
+                seen_native_read.add(nid)
+                pairs.append((native_read_key(nid), {'k': 'nr'}))
+        if op == 'alias' and rec.get('kind') == 'rotate':
+            nid = rec.get('native_id')
+            if isinstance(nid, str) and nid and nid not in seen_rotate_alias:
+                seen_rotate_alias.add(nid)
+                pairs.append((rotate_alias_key(nid), {'k': 'ra'}))
     if reader is not None:
         reader.check()
     num_buckets = _choose_buckets(len(pairs), min_buckets=min_buckets)
@@ -640,8 +677,23 @@ def open_index(
                 owned_fd, fd = fd, -1
                 idx = HashIndex(owned_fd, header, reader=reader)
                 tail_pairs: list[tuple[str, dict[str, Any]]] = []
+                seen_native_read: set[str] = set()
+                seen_rotate_alias: set[str] = set()
                 for rec, off, length in _stream_log_slice(conv_fd, header['log_offset'], committed_offset, reader=reader):
                     tail_pairs.extend(index_entries_for_log_record(rec, off, length))
+                    op = rec.get('op')
+                    if is_native_read_record(rec):
+                        nid = rec.get('native_id')
+                        if isinstance(nid, str) and nid and nid not in seen_native_read:
+                            seen_native_read.add(nid)
+                            if not idx.get_all(native_read_key(nid)):
+                                tail_pairs.append((native_read_key(nid), {'k': 'nr'}))
+                    if op == 'alias' and rec.get('kind') == 'rotate':
+                        nid = rec.get('native_id')
+                        if isinstance(nid, str) and nid and nid not in seen_rotate_alias:
+                            seen_rotate_alias.add(nid)
+                            if not idx.get_all(rotate_alias_key(nid)):
+                                tail_pairs.append((rotate_alias_key(nid), {'k': 'ra'}))
                 if idx.needs_grow(len(tail_pairs)):
                     next_tier = next((t for t in _BUCKET_TIERS if t > idx.num_buckets), _BUCKET_TIERS[-1])
                     idx.close()
@@ -687,14 +739,38 @@ def read_log_record_at(
     return rec
 
 
-def list_all_native_rows(conv_fd: int, committed_offset: int, *, reader=None) -> dict[str, str]:
-    """Stream log.jsonl once to return {native_row: owner_native_id} for brand-new session fork matching."""
-    owners: dict[str, str] = {}
+def list_all_native_row_targets(
+    conv_fd: int,
+    committed_offset: int,
+    *,
+    reader=None,
+) -> dict[str, dict[str, str]]:
+    """Stream log.jsonl once to return `{row_id: {session_nid: concrete_owner_nid}}` for fork copy matching.
+
+    Concrete records (`row`, `entry`, `written_link`) map `nid -> nid`; committed native-read aliases
+    (`op='alias'` with `native_read=True`) map `nid -> concrete_owner_nid` of their target.
+    """
+    targets: dict[str, dict[str, str]] = {}
     for rec, _, _ in _stream_log_slice(conv_fd, 0, committed_offset, reader=reader):
         op = rec.get('op')
-        if op in ('row', 'entry'):
+        if op in ('row', 'entry', 'written_link'):
             nid = rec.get('native_id')
             nrow = rec.get('native_row')
             if isinstance(nid, str) and nid and isinstance(nrow, str) and nrow:
-                owners.setdefault(nrow, nid)
-    return owners
+                targets.setdefault(nrow, {})[nid] = nid
+        elif op == 'alias' and rec.get('native_read') is True:
+            nid = rec.get('native_id')
+            nrow = rec.get('alias_row')
+            to_nid = rec.get('target_native_id')
+            to_row = rec.get('target_row') or nrow
+            if (isinstance(nid, str) and nid and isinstance(nrow, str) and nrow
+                    and isinstance(to_nid, str) and to_nid):
+                concrete = targets.get(to_row, {}).get(to_nid, to_nid)
+                targets.setdefault(nrow, {}).setdefault(nid, concrete)
+    return targets
+
+
+def list_all_native_rows(conv_fd: int, committed_offset: int, *, reader=None) -> dict[str, list[str]]:
+    """Stream log.jsonl once to return {native_row: [owner_native_id, ...]} for brand-new session fork matching."""
+    targets = list_all_native_row_targets(conv_fd, committed_offset, reader=reader)
+    return {row: list(sess_map) for row, sess_map in targets.items()}

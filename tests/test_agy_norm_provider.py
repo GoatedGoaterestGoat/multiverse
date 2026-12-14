@@ -90,6 +90,25 @@ class AgyProviderTests(PluginTestCase):
         self.assertEqual([turn.id for turn in back.transcript.turns], ['step-0'])
         self.assertFalse((self.home / 'brain').exists())
 
+    def test_agy_view_sets_refs_reused_and_suppresses_rewind_resume(self):
+        """Antigravity's view sets refs_reused=True so a rewind reusing step numbers never resumes at the wrong row."""
+        self._seed_turns(logged=False)
+        first = transcripts.turns(self.root, self.worker)
+        self.assertEqual([t.id for t in first.turns], ['step-0', 'step-3', 'step-6'])
+        rewound = [
+            prompt(0, 'question 0'),
+            planner(1, response='answer 0'),
+            prompt(2, 'rewound one'),
+            planner(3, response='rewound reply one'),
+            prompt(4, 'rewound two'),
+            planner(5, response='rewound reply two'),
+        ]
+        self.conversation.write_bytes(db.write_database(META, rewound))
+        with self.assertRaises(transcripts.Changed) as err:
+            transcripts.turns(self.root, self.worker, after=first.next)
+        self.assertEqual(err.exception.reason, 'rewritten')
+        self.assertIsNone(err.exception.resume)
+
     def test_explicit_tip_at_the_jsonl_tail_excludes_later_db_steps(self):
         """The latest logged ref is still a hard boundary when the caller explicitly pins it."""
         self._seed_turns()

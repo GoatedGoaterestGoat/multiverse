@@ -250,6 +250,7 @@ mv2 keeps a normalized transcript for every agent. A plugin with permission to r
 - **A written session is never read back.** When an agent's conversation is written into another harness, the stored transcript already holds those turns as they were first read. mv2 records where the written part of the new native session ends, and normalizes only what that harness writes after it.
 - **Losses do not add up.** A turn is converted for another harness's model without changing the stored copy.
 - **Its turns may come from several harnesses,** each marked with its own.
+- **A turn's ID belongs to the session it is read in.** In a session mv2 wrote, it is the ID that session's own transcript gives the turn, whether the file is whole, cleaned up or gone. The turn it was written from keeps its own ID in its own session, and an entry's `ref` still names the original row.
 
 ### Where it lives
 

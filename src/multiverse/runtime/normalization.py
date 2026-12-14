@@ -224,6 +224,74 @@ def _launch_proven_dead(rt: Mapping[str, Any]) -> bool:
     )
 
 
+_MAX_CLEANUP_BYTES = 65536
+_TERMINAL_RUNTIME_STATES = ('stopped', 'failed', 'dormant')
+
+
+def _cleanup_record_complete(directory: Path, launch_id: str) -> bool:
+    """True only when `launches/<launch_id>/cleanup.json` is a validated complete teardown record for `launch_id`."""
+    if not launch_id or launch_id in ('.', '..') or '/' in launch_id or '\\' in launch_id:
+        return False
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    agent_fd = launches_fd = launch_fd = -1
+    try:
+        agent_fd = os.open(os.fspath(directory), dir_flags)
+        launches_fd = os.open('launches', dir_flags, dir_fd=agent_fd)
+        launch_fd = os.open(launch_id, dir_flags, dir_fd=launches_fd)
+        from ..store import open_regular, retry_missing
+
+        def _read_cleanup() -> bytes:
+            with open_regular('cleanup.json', follow=False, dir_fd=launch_fd) as handle:
+                raw = handle.read(_MAX_CLEANUP_BYTES + 1)
+            if len(raw) > _MAX_CLEANUP_BYTES:
+                raise ValueError('cleanup record exceeds size bound')
+            return raw
+
+        raw = retry_missing(_read_cleanup)
+        cleanup = json.loads(raw.decode('utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    finally:
+        for fd in (launch_fd, launches_fd, agent_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return (
+        isinstance(cleanup, Mapping)
+        and cleanup.get('schema') == 1
+        and cleanup.get('launch_id') == launch_id
+        and cleanup.get('state') == 'complete'
+        and isinstance(cleanup.get('errors'), list)
+        and not cleanup['errors']
+        and isinstance(cleanup.get('completed_at'), str)
+        and bool(cleanup['completed_at'])
+        and type(cleanup.get('pid')) is int
+        and cleanup['pid'] > 0
+    )
+
+
+def _is_launch_proven_stopped(directory: Path, snapshot) -> bool:
+    """Return True only when `snapshot`'s exact launch is positively proven stopped (never unknown or changed)."""
+    snapshot.reader.check()
+    try:
+        from ..universe import records
+        rt = records.runtime(Path(directory) / 'runtime.json')
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rt, Mapping):
+        return False
+    expected_launch = getattr(snapshot.session, 'launch_id', None)
+    if not isinstance(expected_launch, str) or not expected_launch or rt.get('launch_id') != expected_launch:
+        return False
+    proven = _launch_proven_dead(rt)
+    if not proven and rt.get('state') in _TERMINAL_RUNTIME_STATES:
+        proven = _cleanup_record_complete(directory, expected_launch)
+    snapshot.reader.check()
+    return proven
+
+
 def _is_current_in_turn(directory: Path, generation: str | None, snapshot) -> bool:
     """Whether `directory` is currently in a live turn on the conversation being read.
 
@@ -295,7 +363,29 @@ def read_normalized(
             tip=tip, generation=generation, include_media=include_media, snapshot=snapshot,
         )
 
-    loaded = transcripts._load(root, directory, generation=generation, tip=tip, snapshot=snapshot, for_normalization=True)
+    return _read_direct(
+        root, directory, after=after, before=before, limit=limit, max_bytes=max_bytes,
+        tip=tip, generation=generation, include_media=include_media, snapshot=snapshot,
+    )
+
+
+def _read_direct(
+    root,
+    directory,
+    *,
+    after=None,
+    before=None,
+    limit: int = 50,
+    max_bytes: int = transcripts.DEFAULT_BYTES,
+    tip=None,
+    generation=None,
+    include_media: bool = True,
+    snapshot=None,
+    loaded=None,
+) -> NormalizedTranscriptPage:
+    """Direct (non-stored) normalized read via adapter.to_normalized()."""
+    if loaded is None:
+        loaded = transcripts._load(root, directory, generation=generation, tip=tip, snapshot=snapshot, for_normalization=True)
     adapter = loaded.snapshot.adapter
     effects.require('to_normalized', getattr(adapter, 'name', 'harness'))
     if native.adapter_hook(adapter, 'to_normalized') is None:
@@ -365,8 +455,9 @@ def read_normalized(
         raise
     except TranscriptUnavailable as error:
         if error.retry and error.state == 'unavailable':
-            raise transcripts.Retry(error.reason) from None
-        raise transcripts.Unavailable(error.reason, retry=error.retry, state=error.state) from None
+            raise transcripts.Retry(error.reason, native_absent=error.native_absent) from None
+        raise transcripts.Unavailable(error.reason, retry=error.retry, state=error.state,
+                                      native_absent=error.native_absent) from None
     except Exception:
         raise transcripts.Unavailable('The harness could not normalize its transcript', state='error') from None
     loaded.snapshot.reader.check()

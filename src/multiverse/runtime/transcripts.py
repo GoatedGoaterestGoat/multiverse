@@ -44,14 +44,14 @@ class Changed(ValueError):
 
 
 class Unavailable(ValueError):
-    def __init__(self, reason, *, retry=False, state='unavailable', in_turn=False):
-        self.retry, self.state, self.in_turn = retry, state, bool(in_turn)
+    def __init__(self, reason, *, retry=False, state='unavailable', in_turn=False, native_absent=None):
+        self.retry, self.state, self.in_turn, self.native_absent = retry, state, bool(in_turn), native_absent
         super().__init__(reason)
 
 
 class Retry(Unavailable):
-    def __init__(self, reason='Transcript identity is changing; retry shortly', *, in_turn=False):
-        super().__init__(reason, retry=True, in_turn=in_turn)
+    def __init__(self, reason='Transcript identity is changing; retry shortly', *, in_turn=False, native_absent=None):
+        super().__init__(reason, retry=True, in_turn=in_turn, native_absent=native_absent)
 
 
 class _OwnershipBusy(Retry):
@@ -383,8 +383,9 @@ def _provider(snapshot, method, session, *args, **kwargs):
         raise
     except TranscriptUnavailable as error:
         if error.retry and error.state == 'unavailable':
-            raise Retry(error.reason) from None
-        raise Unavailable(error.reason, retry=error.retry, state=error.state) from None
+            raise Retry(error.reason, native_absent=error.native_absent) from None
+        raise Unavailable(error.reason, retry=error.retry, state=error.state,
+                          native_absent=error.native_absent) from None
     except Exception:
         # A provider error can contain native data. It never becomes API text.
         raise Unavailable('The harness could not read its transcript', state='error') from None
@@ -429,11 +430,12 @@ def _validate_view(view):
     if not isinstance(view, TranscriptView):
         raise Unavailable('The harness returned invalid transcript metadata', state='error')
     source = view.source
-    if type(source.refs_reused) is not bool:
+    if type(source.refs_reused) is not bool or (source.native_absent is not None and type(source.native_absent) is not bool):
         raise Unavailable('The harness returned invalid transcript metadata', state='error')
     if source.state != 'supported':
         error = _PendingTranscript if source.retry is True else Unavailable
-        raise error(source.reason or 'The native transcript is unavailable', state=source.state)
+        raise error(source.reason or 'The native transcript is unavailable', state=source.state,
+                    native_absent=source.native_absent)
     positions = set()
     for row in view.rows:
         if (not isinstance(row, RowFact) or not isinstance(row.position, str) or not row.position

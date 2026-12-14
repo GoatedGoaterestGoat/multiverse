@@ -763,6 +763,7 @@ class TranscriptSource:
     stable_rows: bool = True
     retry: bool = False  # a transient absence, such as a native transcript that has not been written yet
     refs_reused: bool = False  # after a rewind, a new row can take an earlier row's ref
+    native_absent: bool | None = None  # True: native file confirmed absent; False: present but refused (forbids store fallback)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -813,12 +814,21 @@ class TranscriptRowsChanged(ValueError):
 
 class TranscriptUnavailable(ValueError):
     """The harness cannot read or normalize this conversation's transcript; never carry raw content."""
-    def __init__(self, reason: str, *, state: Literal['unavailable', 'error'] = 'unavailable', retry: bool = False):
+    def __init__(
+        self,
+        reason: str,
+        *,
+        state: Literal['unavailable', 'error'] = 'unavailable',
+        retry: bool = False,
+        native_absent: bool | None = None,
+    ):
         if not isinstance(reason, str):
             raise ValueError('TranscriptUnavailable reason must be a string')
         if state not in ('unavailable', 'error'):
             raise ValueError(f'Invalid TranscriptUnavailable state: {state!r}')
-        self.reason, self.state, self.retry = reason, state, bool(retry)
+        if native_absent is not None and type(native_absent) is not bool:
+            raise ValueError('TranscriptUnavailable native_absent must be bool or None')
+        self.reason, self.state, self.retry, self.native_absent = reason, state, bool(retry), native_absent
         super().__init__(reason)
 
 
@@ -948,6 +958,8 @@ class WrittenRowLink:
     kept_index: int | None = None         # 0-based index in Compaction.kept when inside a compaction
     turn_id: str | None = None
     entry_id: str | None = None
+    turn_ref: str | None = None           # the ID, in the new session, of the turn this row is in ('preamble' before first turn; None for session metadata)
+    turn_kind: str | None = None          # the kind, in the new session, of the turn this row is in ('prompt', 'command', or 'preamble')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -956,6 +968,7 @@ class NormalizedWriteBoundary:
     through: str | None = None            # last native row ID written (None when empty)
     rows: tuple[WrittenRowLink, ...] = () # written native rows in storage order, mapped to source entries
     state: Mapping[str, Any] | None = None  # optional plain JSON-safe initial state for normalize_incremental
+    preamble_started_at: str | None = None  # timestamp for a metadata-only written preamble (turn_ref='preamble') when present
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1100,6 +1113,7 @@ class NormalizeIncrementalResult:
     state: Mapping[str, Any] | None = None  # plain JSON-safe adapter resume state
     has_more: bool = False
     unresolved: bool = False              # True when unrecorded cleanup left no unique watermark match (no rewind!)
+    written_matched: bool = False         # True when the adapter verified request.written_through in an existing native file
 
 
 class NormalizerProvider(Protocol):

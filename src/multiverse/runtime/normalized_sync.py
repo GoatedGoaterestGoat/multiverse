@@ -174,8 +174,9 @@ def run_loop(root: Path, stopping, log) -> None:
     done_keys: dict[Path, Any] = {}  # dir -> last completed sync_key
     recheck_at: dict[Path, tuple[float, Any]] = {}  # dir -> (due_mono, sync_key) for one post-turn settle pass
     rechecked_keys: dict[Path, Any] = {}  # dir -> sync_key that already scheduled its one settle recheck
-    backoff: dict[Path, tuple[float, float, str | None]] = {}  # dir -> (next_try, delay, logged_kind)
+    backoff: dict[Path, tuple[float, float, str | None, Any]] = {}  # dir -> (next_try, delay, logged_kind, sync_key)
     busy_streak: dict[Path, int] = {}  # dir -> consecutive 'b' replies
+    logged_kinds: dict[Path, str] = {}  # dir -> failure already logged; a new turn retries but doesn't log it again
     slice_budgets: dict[Path, float] = {}  # dir -> working slice budget (retained once escalated)
     unsupported_harnesses: set[tuple[Path, str]] = set()  # (scope, harness_name) with no normalize_incremental
     scan_errors: dict[str, str] = {}  # target -> last logged scan error class
@@ -291,14 +292,20 @@ def run_loop(root: Path, stopping, log) -> None:
                                 continue
                             recheck_at.pop(directory, None)
                         wait_info = backoff.get(directory)
-                        if wait_info is not None and now_mono < wait_info[0]:
-                            continue
+                        if wait_info is not None:
+                            if wait_info[3] != sync_key:
+                                # A finished turn or conversation switch clears busy/error backoff immediately.
+                                backoff.pop(directory, None)
+                                busy_streak.pop(directory, None)
+                            elif now_mono < wait_info[0]:
+                                continue
                         queue.append((scope, directory, sync_key, harness_name, event_wall))
                         queued.add(directory)
 
                 # Prune vanished agents only after a clean full-tree scan.
                 if tree_ok:
-                    for cache in (stat_cache, done_keys, recheck_at, rechecked_keys, backoff, busy_streak, slice_budgets):
+                    for cache in (stat_cache, done_keys, recheck_at, rechecked_keys, backoff, busy_streak, logged_kinds,
+                                  slice_budgets):
                         for stale in set(cache) - seen_dirs:
                             cache.pop(stale, None)
 
@@ -335,12 +342,14 @@ def run_loop(root: Path, stopping, log) -> None:
                 done_keys[directory] = sync_key
                 backoff.pop(directory, None)
                 busy_streak.pop(directory, None)
+                logged_kinds.pop(directory, None)
                 recheck_at.pop(directory, None)
                 rechecked_keys.pop(directory, None)
             elif code == 'd':
                 _keep_working_budget(directory, budget, slice_started_mono)
                 backoff.pop(directory, None)
                 busy_streak.pop(directory, None)
+                logged_kinds.pop(directory, None)
                 age = (slice_started_wall - event_wall) if event_wall is not None else SETTLE_SECONDS
                 if age >= SETTLE_SECONDS or rechecked_keys.get(directory) == sync_key:
                     done_keys[directory] = sync_key
@@ -356,38 +365,45 @@ def run_loop(root: Path, stopping, log) -> None:
                 _keep_working_budget(directory, budget, slice_started_mono)
                 backoff.pop(directory, None)
                 busy_streak.pop(directory, None)
+                logged_kinds.pop(directory, None)
                 recheck_at.pop(directory, None)
                 if directory not in queued:
                     queue.append((scope, directory, sync_key, harness_name, event_wall))
                     queued.add(directory)
             elif code == 'b':
                 # Short lock contention retries quickly; repeated 'b' replies back off exponentially up to BUSY_RETRY_MAX.
-                streak = busy_streak.get(directory, 0) + 1
+                prev = backoff.get(directory)
+                same_key = prev is not None and prev[3] == sync_key
+                streak = (busy_streak.get(directory, 0) if same_key else 0) + 1
                 busy_streak[directory] = streak
                 if streak <= BUSY_BACKOFF_AFTER:
                     busy_wait = BUSY_RETRY_SECONDS
                 else:
                     shift = min(streak - BUSY_BACKOFF_AFTER, 10)
                     busy_wait = min(BUSY_RETRY_SECONDS * (2.0 ** shift), BUSY_RETRY_MAX)
-                prev = backoff.get(directory)
-                backoff[directory] = (time.monotonic() + busy_wait,
-                                      prev[1] if prev else ERROR_BACKOFF_MIN,
-                                      prev[2] if prev else None)
+                backoff[directory] = (
+                    time.monotonic() + busy_wait,
+                    prev[1] if same_key else ERROR_BACKOFF_MIN,
+                    prev[2] if same_key else None,
+                    sync_key,
+                )
             else:
                 busy_streak.pop(directory, None)
                 kind = detail or 'Error'
                 if kind == 'TimeoutError':
                     slice_budgets[directory] = min(max(budget * 2.0, SLICE_SECONDS * 2.0), SLICE_TIMEOUT_MAX)
                 prev = backoff.get(directory)
-                if prev is not None and prev[2] == kind:
+                if prev is not None and prev[2] == kind and prev[3] == sync_key:
                     delay = min(prev[1] * 2.0, ERROR_BACKOFF_MAX)
                 else:
                     delay = ERROR_BACKOFF_MIN
+                if logged_kinds.get(directory) != kind:
+                    logged_kinds[directory] = kind
                     try:
                         log(root, f'normalized sync for {directory.name} failed ({kind})')
                     except Exception:
                         pass
-                backoff[directory] = (time.monotonic() + delay, delay, kind)
+                backoff[directory] = (time.monotonic() + delay, delay, kind, sync_key)
     finally:
         _end_worker(worker)
 
