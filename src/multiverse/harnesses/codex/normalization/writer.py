@@ -41,7 +41,7 @@ def _checkpoint(entry, ctx, conversation, handlers):
         'replacement_history': replacement, 'replacement_history_metadata': metadata}}
 
 
-def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers=None):
+def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers=None, checkpoints=None):
     for i, entry in enumerate(entries):
         if markers:
             for item in markers.get(i, ()):
@@ -58,7 +58,8 @@ def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers
         elif isinstance(entry.body, n.Compaction):
             if markers is not None:
                 raise ValueError('Nested compaction inside a Codex replacement history')
-            yield _checkpoint(entry, ctx, conversation, handlers), entry.at, i
+            cp_ctx = replace(ctx, shell_task_ids=checkpoints[offset + i]) if checkpoints and offset + i in checkpoints else ctx
+            yield _checkpoint(entry, cp_ctx, conversation, handlers), entry.at, i
         else:
             if isinstance(entry.body, n.Prompt) and entry.body.reply_to in ctx.question_ids:
                 reply = replace(entry.body, reply_to=ctx.question_ids[entry.body.reply_to])
@@ -153,7 +154,8 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
     entries = [entry for turn in transcript.turns for entry in turn.entries]
     sources = [turn.source_harness for turn in transcript.turns for _ in turn.entries]
     base.mcp_names = tool_writer.mcp_names(entries, destination)
-    plan = tool_writer.project(entries, base, handlers, sources=sources)
+    checkpoints = {}
+    plan = tool_writer.project(entries, base, handlers, sources=sources, checkpoints=checkpoints)
     offset = 0
     for turn_index, turn in enumerate(transcript.turns):
         start = offset
@@ -161,7 +163,8 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
         same = turn.source_harness == 'codex'
         ctx = (replace(base, source_harness=turn.source_harness) if turn.kind == 'preamble'
                else replace(base, turn_id=base.new_id(), source_harness=turn.source_harness))
-        rendered = list(_entries(turn.entries, ctx, conversation, plan, offset=start, handlers=handlers))
+        rendered = list(_entries(turn.entries, ctx, conversation, plan, offset=start, handlers=handlers,
+                                 checkpoints=checkpoints))
         if not rendered:
             continue
         if turn.kind == 'preamble':

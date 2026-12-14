@@ -285,10 +285,13 @@ class ShellNormalizationTest(unittest.TestCase):
         self.assertEqual(reread.result.detail, poll_res.detail)
         self.assertEqual(reread.result.content, poll_res.content)
 
-        # Numeric session ID send_input + kill with not_running.
+        # Numeric session ID send_input + kill with not_running requires affirmative shell evidence.
         kill_call = n.ToolCall(call_id='k1', arguments=n.TaskControlArgs(action='kill', task_id='731'))
         kill_res = n.ToolResult(call_id='k1', detail=n.TaskControlDetail(outcome='not_running'))
-        written_kill = shell.write(kill_call, kill_res, ctx=ctx)[0]
+        self.assertIsNone(shell.write(kill_call, kill_res, ctx=ctx))
+        shell_ctx = Context(cwd='/work', model='gpt-6.1-terra', provider='openai', account='acct-1',
+                            shell_task_ids=frozenset({'731'}))
+        written_kill = shell.write(kill_call, kill_res, ctx=shell_ctx)[0]
         self.assertEqual(json.loads(written_kill.call['arguments']), {'session_id': 731, 'chars': '\x03'})
         self.assertEqual(written_kill.output, 'write_stdin failed: Unknown process id 731')
         reread_kill = shell.read(
@@ -298,6 +301,9 @@ class ShellNormalizationTest(unittest.TestCase):
         )
         self.assertEqual(reread_kill.call.arguments, kill_call.arguments)
         self.assertEqual(reread_kill.result.detail.outcome, 'not_running')
+        # Codex-read write_stdin kill retains shell provenance even without an earlier exec_command in context.
+        round_tripped_kill = shell.write(reread_kill.call, reread_kill.result, ctx=self._ctx())[0]
+        self.assertEqual(json.loads(round_tripped_kill.call['arguments']), {'session_id': 731, 'chars': '\x03'})
 
         # List action is foreign on Codex.
         list_call = n.ToolCall(call_id='l1', arguments=n.TaskControlArgs(action='list'))
@@ -309,7 +315,9 @@ class ShellNormalizationTest(unittest.TestCase):
             call = n.ToolCall(call_id='c', arguments=n.TaskControlArgs(
                 action=action, task_id='712', script=script))
             result = n.ToolResult(call_id='c', detail=n.TaskControlDetail(outcome='ok', state=state))
-            return shell.write(call, result, ctx=self._ctx())[0]
+            ctx = Context(cwd='/work', model='gpt-6.1-terra', provider='openai', account='acct-1',
+                          shell_task_ids=frozenset({'712'}) if action == 'kill' and not script else frozenset())
+            return shell.write(call, result, ctx=ctx)[0]
 
         poll = write(state='RUNNING')
         self.assertIn('Process running with session ID 712', poll.output)

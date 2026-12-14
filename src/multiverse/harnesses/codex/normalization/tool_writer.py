@@ -267,17 +267,68 @@ def _completion_notice(launch, result):
     return n.Entry(body=notice, role='harness')
 
 
-def _pair_ctx(ctx, sources, call_index, result_index):
+def _pair_ctx(ctx, sources, call_index, result_index, shell_ids):
     if sources is None:
-        return ctx
+        return replace(ctx, shell_task_ids=shell_ids)
     call_source = sources[call_index]
     pair_source = call_source if result_index == call_index or call_source == sources[result_index] else None
-    return replace(ctx, source_harness=pair_source)
+    return replace(ctx, source_harness=pair_source, shell_task_ids=shell_ids)
 
 
-def project(entries, ctx, handlers, *, sources=None):
+def _advance_shells(body, shell_ids, *, call=None):
+    """Advance affirmatively-known shell task IDs from one non-abandoned entry body."""
+    if isinstance(body, n.TaskNotice):
+        if body.task_id and body.task_kind:
+            (shell_ids.add if body.task_kind == 'shell' else shell_ids.discard)(body.task_id)
+    elif isinstance(body, n.Compaction):
+        seen = {}
+        for kept in body.kept:
+            if kept.abandoned:
+                continue
+            if isinstance(kept.body, n.ToolCall):
+                seen[kept.body.tool, kept.body.call_id] = kept.body
+            owner = seen.get((kept.body.tool, kept.body.call_id)) if isinstance(kept.body, n.ToolResult) else None
+            _advance_shells(kept.body, shell_ids, call=owner)
+    elif isinstance(body, n.ToolCall):
+        args = body.arguments
+        if isinstance(args, n.TaskControlArgs) and args.task_id:
+            if args.script:
+                shell_ids.discard(args.task_id)
+            elif _saved(body.native, 'codex.write_stdin') is not None:
+                shell_ids.add(args.task_id)
+        elif isinstance(args, (n.McpTaskControlArgs, n.CancelScheduleArgs)):
+            shell_ids.discard(getattr(args, 'task_id', None) or getattr(args, 'schedule_id', None))
+        elif isinstance(args, n.StopAgentArgs):
+            shell_ids.difference_update(args.targets)
+    elif isinstance(body, n.ToolResult):
+        detail = body.detail
+        if isinstance(detail, n.ShellDetail):
+            if detail.task_id:
+                shell_ids.add(detail.task_id)
+        elif isinstance(detail, n.TaskControlDetail):
+            saved = _saved(body.native, 'codex.shell_output')
+            if isinstance(saved, dict):
+                tid = (call.arguments.task_id if call and isinstance(call.arguments, n.TaskControlArgs)
+                       else None) or saved.get('session_id')
+                if isinstance(tid, str) and tid:
+                    shell_ids.add(tid)
+        elif isinstance(detail, n.RunScriptDetail):
+            shell_ids.discard(detail.cell_id)
+            for action in detail.actions:
+                _advance_shells(action.call, shell_ids)
+                if action.result is not None:
+                    _advance_shells(action.result, shell_ids, call=action.call)
+        elif isinstance(detail, n.SpawnAgentDetail):
+            shell_ids.difference_update(a.agent_id for a in detail.agents if a.agent_id)
+        elif isinstance(detail, (n.MonitorDetail, n.RunWorkflowDetail, n.McpCallDetail,
+                                 n.SchedulePromptDetail, n.TaskBoardDetail)):
+            for attr in ('task_id', 'run_id', 'server_task_id', 'schedule_id'):
+                shell_ids.discard(getattr(detail, attr, None))
+
+
+def project(entries, ctx, handlers, *, sources=None, checkpoints=None):
     """Pair parallel calls without collecting all their results at the call site."""
-    pending, positions, rows = {}, defaultdict(list), defaultdict(list)
+    pending, positions, owners, rows = {}, defaultdict(list), {}, defaultdict(list)
     for i, entry in enumerate(entries):
         if entry.abandoned:
             continue
@@ -290,15 +341,31 @@ def project(entries, ctx, handlers, *, sources=None):
             if owner is None:
                 raise ValueError('Codex cannot resume an orphan normalized tool result')
             positions[owner].append(i)
-    for i, targets in positions.items():
-        original = entries[i].body
+            owners[i] = owner
+
+    shell_ids = set(ctx.shell_task_ids)
+    for i, entry in enumerate(entries):
+        if entry.abandoned:
+            continue
+        body = entry.body
+        if isinstance(body, n.Compaction):
+            if checkpoints is not None:
+                checkpoints[i] = frozenset(shell_ids)
+            _advance_shells(body, shell_ids)
+            continue
+        if i not in positions:
+            _advance_shells(body, shell_ids, call=entries[owners[i]].body if i in owners else None)
+            continue
+        targets = positions[i]
+        original = body
         if original.tool == 'run_script' and ctx.target.tool_mode == 'direct' and targets:
             final = entries[targets[-1]].body
             if (isinstance(final.detail, n.RunScriptDetail) and final.detail.actions
                     and final.detail.outcome != 'running' and not final.interruption):
                 # Direct models see the recorded actions and their real outputs.
                 # Never parse or run the script to manufacture missing actions.
-                action_ctx = _pair_ctx(ctx, sources, i, targets[-1])
+                inner = set(shell_ids)
+                action_ctx = _pair_ctx(ctx, sources, i, targets[-1], inner)
                 for action in final.detail.actions:
                     pair = [n.Entry(body=action.call)]
                     if action.result:
@@ -306,6 +373,9 @@ def project(entries, ctx, handlers, *, sources=None):
                     direct = project(pair, action_ctx, handlers)
                     rows[i].extend(direct.get(0, ()))
                     rows[targets[-1]].extend(direct.get(1, ()))
+                    _advance_shells(action.call, inner)
+                    if action.result is not None:
+                        _advance_shells(action.result, inner, call=action.call)
                 ctx.lost.append('Recorded actions replaced the script source and printed output in direct mode')
                 continue
             if len(targets) > 1:
@@ -322,7 +392,7 @@ def project(entries, ctx, handlers, *, sources=None):
                     continue
                 ctx.question_ids[old] = async_questions.question_id(call.call_id, index)
         for seq, position in enumerate(targets or [i]):
-            pair_ctx = _pair_ctx(ctx, sources, i, position)
+            pair_ctx = _pair_ctx(ctx, sources, i, position, shell_ids)
             result = entries[position].body if position != i else None
             if result:
                 result = replace(result, call_id=call.call_id)
@@ -341,4 +411,5 @@ def project(entries, ctx, handlers, *, sources=None):
                 if (result and not result.interruption and isinstance(result.detail, n.SpawnAgentDetail)
                         and result.detail.outcome == 'completed'):
                     rows[position].append(('notice', _completion_notice(native, result)))
+        _advance_shells(original, shell_ids)
     return dict(rows)

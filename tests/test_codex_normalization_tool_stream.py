@@ -405,3 +405,128 @@ class ToolStreamTest(unittest.TestCase):
         indexed = tool_reader.project(rows, [self.ctx]*4, ())
         self.assertEqual(sorted(indexed), [2, 3])
         self.assertEqual(len(self.ctx.lost), 1)
+
+    def test_task_control_kill_requires_prior_shell_identity_without_lookahead(self):
+        """Non-script kill emits write_stdin Ctrl-C only for tasks affirmatively proven as shells before that position."""
+        def shell_pair(cid, tid, *, abandoned=False):
+            return (
+                n.Entry(body=n.ToolCall(call_id=cid, arguments=n.ShellArgs(command='sleep 60')), abandoned=abandoned),
+                n.Entry(body=n.ToolResult(call_id=cid, detail=n.ShellDetail(state='running', task_id=tid)),
+                        abandoned=abandoned),
+            )
+
+        def kill_pair(cid, tid):
+            return (
+                n.Entry(body=n.ToolCall(call_id=cid, arguments=n.TaskControlArgs(action='kill', task_id=tid))),
+                n.Entry(body=n.ToolResult(call_id=cid, detail=n.TaskControlDetail(outcome='ok', state='killed'))),
+            )
+
+        def call_name(row_list):
+            for kind, payload in row_list:
+                if kind == 'response_item':
+                    return payload['name']
+            return None
+
+        direct = replace(self.ctx, target=replace(self.ctx.target, tool_mode='direct'))
+
+        # Unknown task, non-shell tasks (monitor, workflow, mcp, agent, TaskNotice(monitor)), abandoned shell,
+        # and future shell (parallel or later) must all stay foreign pairs.
+        non_shell_entries = [
+            *kill_pair('k-unknown', 'u1'),
+            n.Entry(body=n.ToolCall(call_id='m1', arguments=n.MonitorArgs(command='watch'))),
+            n.Entry(body=n.ToolResult(call_id='m1', detail=n.MonitorDetail(outcome='started', task_id='mon-1'))),
+            *kill_pair('k-mon', 'mon-1'),
+            n.Entry(body=n.ToolCall(call_id='w1', arguments=n.RunWorkflowArgs(description='wf'))),
+            n.Entry(body=n.ToolResult(call_id='w1', detail=n.RunWorkflowDetail(outcome='started', task_id='wf-1'))),
+            *kill_pair('k-wf', 'wf-1'),
+            n.Entry(body=n.TaskNotice(task_id='not-1', task_kind='agent', status='running')),
+            *kill_pair('k-agent-notice', 'not-1'),
+            *shell_pair('ab1', 'ab-1', abandoned=True),
+            *kill_pair('k-abandoned', 'ab-1'),
+            # Parallel call: kill issued before shell result arrives (no future lookahead).
+            n.Entry(body=n.ToolCall(call_id='sh-lat', arguments=n.ShellArgs(command='sleep 60'))),
+            n.Entry(body=n.ToolCall(call_id='k-lat', arguments=n.TaskControlArgs(action='kill', task_id='lat-1'))),
+            n.Entry(body=n.ToolResult(call_id='sh-lat', detail=n.ShellDetail(state='running', task_id='lat-1'))),
+            n.Entry(body=n.ToolResult(call_id='k-lat', detail=n.TaskControlDetail(outcome='ok', state='killed'))),
+            # Task ID reuse: shell first, then non-shell monitor reuses the same ID before kill.
+            *shell_pair('sh-re', 'reuse-1'),
+            n.Entry(body=n.ToolCall(call_id='m-re', arguments=n.MonitorArgs(command='watch'))),
+            n.Entry(body=n.ToolResult(call_id='m-re', detail=n.MonitorDetail(outcome='started', task_id='reuse-1'))),
+            *kill_pair('k-reuse', 'reuse-1'),
+        ]
+        plan = tool_writer.project(non_shell_entries, direct, [shell])
+        for idx, entry in enumerate(non_shell_entries):
+            if isinstance(entry.body, n.ToolCall) and entry.body.tool == 'task_control':
+                self.assertEqual(call_name(plan[idx]), 'task_control', msg=f'expected foreign pair for {entry.body.call_id}')
+
+        # Positive cases: prior shell, TaskNotice(shell), nested RunScriptDetail.actions, and Compaction.kept.
+        nested_shell = n.ScriptAction(
+            call=n.ToolCall(call_id='ns1', arguments=n.ShellArgs(command='sleep 60')),
+            result=n.ToolResult(call_id='ns1', detail=n.ShellDetail(state='running', task_id='nested-1')),
+        )
+        pos_entries = [
+            *shell_pair('sh1', 'sh-1'),
+            *kill_pair('k-sh1', 'sh-1'),
+            n.Entry(body=n.TaskNotice(task_id='notice-sh', task_kind='shell', status='running')),
+            *kill_pair('k-notice-sh', 'notice-sh'),
+            n.Entry(body=n.ToolCall(call_id='rs1', arguments=n.RunScriptArgs(source='await tools.exec_command({})'))),
+            n.Entry(body=n.ToolResult(call_id='rs1', detail=n.RunScriptDetail(
+                outcome='completed', actions=(nested_shell,),
+            ))),
+            *kill_pair('k-nested', 'nested-1'),
+            n.Entry(body=n.Compaction(summary='cp', kept=shell_pair('cp-sh', 'kept-1'))),
+            *kill_pair('k-kept', 'kept-1'),
+        ]
+        pos_plan = tool_writer.project(pos_entries, direct, [shell])
+        for idx, entry in enumerate(pos_entries):
+            if isinstance(entry.body, n.ToolCall) and entry.body.tool == 'task_control':
+                self.assertEqual(call_name(pos_plan[idx]), 'write_stdin', msg=f'expected write_stdin for {entry.body.call_id}')
+                payload = next(p for k, p in pos_plan[idx] if k == 'response_item')
+                self.assertEqual(json.loads(payload['arguments'])['chars'], '\x03')
+
+        # Direct-mode run_script expansion advances shell identity sequentially across actions without lookahead.
+        ordered_script = n.ToolResult(
+            call_id='rs-dir',
+            detail=n.RunScriptDetail(outcome='completed', actions=(
+                n.ScriptAction(
+                    call=n.ToolCall(call_id='k-early', arguments=n.TaskControlArgs(action='kill', task_id='in-1')),
+                    result=n.ToolResult(call_id='k-early', detail=n.TaskControlDetail(outcome='ok')),
+                ),
+                n.ScriptAction(
+                    call=n.ToolCall(call_id='s-in', arguments=n.ShellArgs(command='sleep 60')),
+                    result=n.ToolResult(call_id='s-in', detail=n.ShellDetail(state='running', task_id='in-1')),
+                ),
+                n.ScriptAction(
+                    call=n.ToolCall(call_id='k-after', arguments=n.TaskControlArgs(action='kill', task_id='in-1')),
+                    result=n.ToolResult(call_id='k-after', detail=n.TaskControlDetail(outcome='ok')),
+                ),
+            )),
+        )
+        dir_plan = tool_writer.project(
+            [n.Entry(body=n.ToolCall(call_id='rs-dir', arguments=n.RunScriptArgs(source=''))),
+             n.Entry(body=ordered_script)],
+            replace(direct, lost=[]), [shell],
+        )
+        direct_calls = [p['name'] for k, p in dir_plan[0] if k == 'response_item']
+        self.assertEqual(direct_calls, ['task_control', 'exec_command', 'write_stdin'])
+
+        # Full writer.build across turns and inside Compaction.kept (sees pre-compaction shell, never future turn).
+        from multiverse.harnesses.codex.normalization import conversation, writer
+        t1 = n.Turn(entries=shell_pair('t1-sh', 'pre-cp'))
+        t2 = n.Turn(entries=(
+            n.Entry(body=n.Compaction(
+                summary='mid',
+                kept=(*kill_pair('cp-k-pre', 'pre-cp'), *kill_pair('cp-k-fut', 'post-cp')),
+            )),
+        ))
+        t3 = n.Turn(entries=(*shell_pair('t3-sh', 'post-cp'), *kill_pair('t3-k-pre', 'pre-cp')))
+        history, _ = writer.build(
+            n.NormalizedTranscript(turns=(t1, t2, t3)), cwd='/work', destination=direct.target,
+            conversation=conversation, handlers=(shell,),
+        )
+        compacted = next(r['payload'] for r in history.rows if r['type'] == 'compacted')
+        kept_calls = [item['name'] for item in compacted['replacement_history'] if item.get('type') == 'function_call']
+        self.assertEqual(kept_calls, ['write_stdin', 'task_control'])
+        t3_calls = [r['payload']['name'] for r in history.rows
+                    if r['type'] == 'response_item' and r['payload'].get('type') == 'function_call']
+        self.assertEqual(t3_calls[-2:], ['exec_command', 'write_stdin'])

@@ -1,4 +1,5 @@
 """Shared Codex conversion state. No live session or provider access."""
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ class Context:
     question_ids: dict[str, str] = field(default_factory=dict)
     mcp_names: dict[mcp.Tool, tuple[str, str]] = field(default_factory=dict)
     non_prefixed_servers: tuple[str, ...] = ()
+    shell_task_ids: Collection[str] = frozenset()
 
     def opaque(self, format, value):
         return n.OpaquePayload.from_json(value, format=format, harness='codex', model=self.model,

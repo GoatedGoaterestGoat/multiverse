@@ -362,6 +362,7 @@ def _read_command_item(item, *, ctx) -> n.ScriptAction | None:
         tool_call = n.ToolCall(
             call_id=call_id,
             arguments=n.TaskControlArgs(action=action, task_id=str(process_id), input=text_in),
+            native=ctx.opaque('codex.write_stdin', {}),
         )
         agg = item.get('aggregated_output')
         content = (n.TextPart(text=agg),) if isinstance(agg, str) and agg else ()
@@ -658,6 +659,7 @@ def _read_write_stdin(call, output, *, ctx) -> n.ScriptAction | None:
             wait_ms=args['yield_time_ms'] if _is_int(args.get('yield_time_ms')) else None,
             max_output_tokens=args['max_output_tokens'] if _is_int(args.get('max_output_tokens')) else None,
         ),
+        native=ctx.opaque('codex.write_stdin', {}),
     )
     if output is None:
         return n.ScriptAction(call=tool_call, result=None)
@@ -953,6 +955,12 @@ def _write_task_control(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -
         return (Native(call=native_call, output=out_body, wall_time_ms=wall_time_ms),)
 
     if args.action not in ('poll', 'send_input', 'kill'):
+        return None
+    if args.action == 'kill' and not (
+        args.task_id in ctx.shell_task_ids
+        or _native_json(call.native, 'codex.write_stdin') is not None
+        or (result is not None and _native_json(result.native, 'codex.shell_output') is not None)
+    ):
         return None
     session_wire = _session_id_wire(args.task_id)
     arguments = {'session_id': session_wire}
