@@ -36,7 +36,8 @@ class ScheduleTableTest(unittest.TestCase):
         """Claude's result doesn't say so, and another harness would keep both timers running."""
         self.add('w1', harness='claude', delay=60)
         self.assertEqual(self.add('w2', harness='claude', delay=60, at=NOW + 5 * MINUTE).replaces, 'w1')
-        self.assertEqual(self.table.fired(None, NOW).schedule_id, 'w2')
+        self.assertIsNone(self.table.fired(None, NOW))  # a job that isn't named
+        self.assertEqual(self.table.fired(None, NOW, wakeup=True).schedule_id, 'w2')
         self.assertIsNone(self.add('w3', harness='claude', delay=60).replaces)
 
     def test_a_cancel_takes_the_form_of_its_schedule(self):

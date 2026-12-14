@@ -810,7 +810,8 @@ class Reader:
         timer = 'loop' in (fire.get('taskKind'), fire.get('cronKind')) or row.get('wakeupSource') == 'loop_wakeup'
         schedule = row.get('scheduledTaskId')
         # A wake-up's firing has an ID that its call never got, so the table says which one was pending.
-        made = self._schedules.fired(None if timer else schedule, self.ctx.at)
+        # What a compaction stored again is no second firing: the table at hand is then an empty one.
+        made = self.ctx.schedules.fired(None if timer else schedule, self.ctx.at, wakeup=timer)
         if timer:
             schedule = made.schedule_id if made is not None else None
         self._add(nt.ScheduledPrompt(

@@ -20,7 +20,7 @@ from .reader import NOTES, _milliseconds
 from .results import MISSING
 from .rows import MV2, TYPED, Session, Unusable
 from .tools import task_control
-from .tools.schedule_table import ScheduleTable
+from .tools.schedule_table import WAKEUP, ScheduleTable
 
 # The attachments that say something to the model. Claude makes the others itself, for the session it runs.
 SAID = frozenset(('queued_command', *NOTES)) - {'goal_status'}  # a goal would start in the new session
@@ -418,16 +418,18 @@ class _Writer:
             self.session.note(entries.render_shell_output(said), at=entry.at, marks=more[0])
 
     def _scheduled_prompt(self, entry, body, native, place):
-        timer = body.kind != 'cron'
+        timer, schedule = body.kind != 'cron', body.schedule_id
+        # What a compaction kept has fired before, and is no second firing.
+        made = self.schedules.get(schedule) if self.scope.within else self.schedules.fired(schedule, self.ctx.at, wakeup=timer)
         fire, marks = native.get('fire'), self._marks(native)
         if not self.own:
+            if made is not None:  # as Claude has it: another harness's timer can be a job here, and a job has an ID of Claude's
+                timer, schedule = made.form == WAKEUP, made.job_id or schedule
             when = _local(body.fired_at or entry.at)
-            kind = 'loop' if timer else 'cron'
             fire = {'content': entries.FIRED['timer' if timer else 'cron'].render(when=when), 'isMeta': False,
-                    'taskKind': kind, 'cronKind': kind, 'prompt': body.prompt, 'taskId': body.schedule_id}
-            marks = {**FIRED, 'scheduledTaskId': body.schedule_id}
+                    'prompt': body.prompt, 'taskId': schedule, **({'taskKind': 'loop', 'cronKind': 'loop'} if timer else {})}
+            marks = {**FIRED, 'scheduledTaskId': schedule}
             fire, marks = ({key: value for key, value in each.items() if value is not None} for each in (fire, marks))
-        self.schedules.fired(body.schedule_id, self.ctx.at)
         if fire:
             self.session.system('scheduled_task_fire', at=body.fired_at or entry.at, marks=fire)
         self.session.prompt(body.prompt, at=entry.at, marks=marks)
