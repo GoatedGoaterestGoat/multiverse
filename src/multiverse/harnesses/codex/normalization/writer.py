@@ -187,12 +187,19 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
             _output(history, row, at, turn_index=turn_index, entry_index=entry_index, turn_id=turn.id)
         if same:
             _record_usage(history, turn, ctx, totals, turn_index=turn_index)
+        reason = turn.end_reason
         if turn.end_state == 'interrupted':
-            developer = destination.multi_agent_version in ('v2', 'v3') or turn.end_reason == 'budget_limited'
-            history.append('response_item', fragments.turn_aborted(developer=developer), at=turn.ended_at,
-                           turn_index=turn_index, turn_id=turn.id)
+            if reason == 'newer_turn':
+                reason = 'replaced'
+            elif reason in (None, 'user', 'interrupted', 'budget_limited'):
+                developer = destination.multi_agent_version in ('v2', 'v3') or reason == 'budget_limited'
+                history.append('response_item', fragments.turn_aborted(developer=developer), at=turn.ended_at,
+                               turn_index=turn_index, turn_id=turn.id)
+            elif reason not in ('replaced', 'review_ended'):
+                # A shutdown or other foreign stop does not prove a deliberate user interrupt.
+                ctx.lost.append('Codex could not preserve the turn interruption reason')
         if turn.end_state:
-            history.finish(turn.end_state, reason=turn.end_reason, last_message=last, at=turn.ended_at)
+            history.finish(turn.end_state, reason=reason, last_message=last, at=turn.ended_at)
         else:
             history.leave_open()
     return history, tuple(base.lost)

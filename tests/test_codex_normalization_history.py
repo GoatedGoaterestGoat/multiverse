@@ -331,6 +331,20 @@ class CodexHistoryTest(unittest.TestCase):
             if not lost:
                 self.assertEqual(remaining[0]['type'], 'compaction')
 
+    def test_interrupted_turn_reasons(self):
+        """A superseded turn must remain distinguishable from a generic interruption on resume."""
+        prompt = n.Entry(body=n.Prompt(parts=(n.TextPart(text='go'),)))
+        for reason, expected in [('newer_turn', 'replaced'), ('shutdown', 'interrupted'), ('user', 'interrupted'),
+                                 ('interrupted', 'interrupted'), ('review_ended', 'review_ended'),
+                                 ('budget_limited', 'budget_limited'), (None, 'interrupted')]:
+            with self.subTest(reason=reason):
+                turn = n.Turn(entries=(prompt,), end_state='interrupted', end_reason=reason)
+                rows, lost = build(n.NormalizedTranscript(turns=(turn,)))
+                self.assertEqual(rows[-1]['payload']['reason'], expected)
+                self.assertEqual(bool(lost), reason == 'shutdown')
+                marked = reason in (None, 'user', 'interrupted', 'budget_limited')
+                self.assertEqual('<turn_aborted>' in json.dumps(rows), marked)
+
     def test_foreign_turn_and_incomplete_history(self):
         """An imported or interrupted turn must not transfer foreign model settings or fabricate an end."""
         prompt = n.Entry(body=n.Prompt(parts=(n.TextPart(text='go'),)), role='user')
@@ -343,7 +357,7 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual([r['payload']['type'] for r in output if r['type'] == 'event_msg'],
                          ['task_started', 'item_completed', 'task_started', 'item_completed', 'turn_aborted'])
         self.assertEqual(output[-1]['payload']['reason'], 'replaced')
-        self.assertIn('<turn_aborted>', json.dumps(output[-2]))
+        self.assertNotIn('<turn_aborted>', json.dumps(output[-2]))
 
     def test_legacy_checkpoint_user_prompts_and_injection_wrappers(self):
         """Legacy user prompts in replacement_history must stay Prompts without misclassifying wrappers, roles or summaries."""
