@@ -299,7 +299,9 @@ result of a copied call stays with the copy.
   the summary replaced, and the summary. Only a rewind takes rows off the
   history. A compaction never does: what it replaced stays, out of context.
   - The replaced rows start after the last kept row (`logicalParentUuid`), on
-    the history as it stood before the boundary. They end where that history
+    the history as it stood before the boundary. A tool's result counts right
+    after its call there, as in Claude's session: a message typed while the tool
+    ran can be stored before it. They end where that history
     ended, or right before a person's message (a mid-turn one too): a rewind
     with nothing sent after it isn't stored, so the last rows can be rewound
     ones. The boundary's `messagesSummarized` counts the messages that were

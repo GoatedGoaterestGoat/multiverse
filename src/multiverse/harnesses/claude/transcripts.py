@@ -1276,6 +1276,22 @@ def _summaries(by_ref, order):
     return found
 
 
+def _in_session_order(entries, rows):
+    """The rows with a ref, each result right after its call. A message typed while a tool ran can be stored before the tool's
+    result, which Claude's running session has first."""
+    found, called = [], set()
+    for index in rows:
+        item, place = entries[index], len(found)
+        if not item.ref:
+            continue
+        if called.intersection(item.answers):
+            while not set(item.answers).intersection(entries[found[place - 1]].calls):
+                place -= 1
+        found.insert(place, index)
+        called.update(item.calls)
+    return found
+
+
 def walk(entries, tip=None, labelled=None, check=None, summarized=None):
     """The history: from `tip` when stored, else the newest leaf of the parent graph (the last stored: a batch of
     rows, such as a compaction's install, can carry older timestamps than a row before it), back through parent links and across a boundary by its logical parent, plus every block of each response it
@@ -1336,7 +1352,7 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
         if boundary.ref not in summarized:
             before = walk(entries[:order[boundary.ref]], None, labelled, check, summarized)
             live, kept = in_context(entries, before), set(boundary.preserved)
-            rows = [index for index in before.rows if entries[index].ref]
+            rows = _in_session_order(entries, before.rows)
             rows = rows[max((place for place, index in enumerate(rows, 1) if entries[index].ref in kept), default=0):]
             said = [place for place, index in enumerate(rows) if labelled[index][0] in ('prompt', 'mid_turn', 'command')]
             start = next((place for place in said if boundary.logical in anchors and entries[rows[place]].parent == boundary.logical), 0)
@@ -1344,7 +1360,8 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
             counts = {span: sum(index in live for index in rows[slice(*span)]) for span in spans}
             wanted = counts[0, len(rows)] if boundary.summarized is None else boundary.summarized
             start, end = min(spans, key=lambda span: (abs(counts[span] - wanted), -span[0], -span[1]))
-            summarized[boundary.ref] = [entries[index].ref for index in rows[start:end]]
+            taken = set(rows[start:end])
+            summarized[boundary.ref] = [entries[index].ref for index in before.rows if index in taken]
         return summarized[boundary.ref]
 
     # A tip a later compaction kept (its kept reply, right after an idle or automatic compaction), or a rewind to a
