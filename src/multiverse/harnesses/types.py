@@ -806,6 +806,8 @@ class TranscriptView:
     # Optional native row IDs (matching NormalizedRowRecord.native_row), one per row in `rows`.
     # When non-empty, len(row_ids) == len(rows), non-None IDs are unique, and None marks rows that never emit entries.
     row_ids: tuple[str | None, ...] = ()
+    # Stored row indexes on the history whose content a later summary replaced.
+    replaced: tuple[int, ...] = ()
 
 
 class TranscriptRowsChanged(ValueError):

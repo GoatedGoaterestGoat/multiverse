@@ -400,6 +400,37 @@ class TranscriptCoreTest(BaseTest):
             t._analyze(replace(original_view, history_version=version))
         self.assertLessEqual(len(t._VIEW_CACHE), t.VIEW_CACHE_SIZE)
 
+    def test_replaced_rows_stay_in_history_outside_the_models_context(self):
+        """A summary can leave holes in context and normalized order can move a replaced row before the boundary."""
+        self.set_rows(['prompt', 'response', 'prompt', 'response', 'compaction', 'response', 'response'],
+                      history=(0, 4, 2, 1, 3, 5), context_from=1)
+        view = self.provider.views[self.native_id]
+        self.provider.views[self.native_id] = replace(view, replaced=(4, 1, 3))
+
+        rows = t.rows(self.root, self.directory, history=True, bodies=False).rows
+        self.assertEqual([(r.ref, r.in_context) for r in rows],
+                         [('r0', False), ('r4', False), ('r2', True), ('r1', False), ('r3', False), ('r5', True)])
+        info = t.info(self.root, self.directory)
+        self.assertEqual((info.context_rows, info.context_turns), (2, 1))
+        turns = t.turns(self.root, self.directory).turns
+        self.assertEqual([(turn.id, turn.in_context) for turn in turns], [('r0', False), ('r2', True)])
+        page = t.rows(self.root, self.directory, history=True, bodies=False, after=info.context_start)
+        self.assertEqual(page.rows[0].ref, 'r2')
+
+        normalized = t._load(self.root, self.directory, for_normalization=True)
+        self.assertEqual(normalized.view.context_from, 4)
+        self.assertEqual(normalized.analysis.context, {5})
+
+        self.provider.views[self.native_id] = replace(view, replaced=view.history)
+        empty = t.info(self.root, self.directory)
+        self.assertEqual((empty.context_rows, empty.context_turns), (0, 0))
+        self.assertEqual(t.rows(self.root, self.directory, history=True, after=empty.context_start, bodies=False).rows, ())
+
+        for invalid in ((6,), (1, 1), (True,), ('1',)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(t.Unavailable, 'invalid transcript history'):
+                self.provider.views[self.native_id] = replace(view, replaced=invalid)
+                t.rows(self.root, self.directory, history=True, bodies=False)
+
     def test_history_reorders_rows_and_distinguishes_rewrite_from_branch_divergence(self):
         """Compaction history order and a rewound branch must never be confused with raw-file positions."""
         self.set_rows(['prompt', 'response', 'compaction', 'prompt'], history=[2, 0, 3], context_from=1)

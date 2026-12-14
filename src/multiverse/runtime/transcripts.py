@@ -469,6 +469,12 @@ def _validate_view(view):
             or len(set(view.history)) != len(view.history) or type(view.context_from) is not int
             or not 0 <= view.context_from <= len(view.history)):
         raise Unavailable('The harness returned invalid transcript history', state='error')
+    if not isinstance(view.replaced, tuple) or view.replaced and (
+        any(type(i) is not int for i in view.replaced)
+        or len(set(view.replaced)) != len(view.replaced)
+        or not set(view.replaced).issubset(view.history)
+    ):
+        raise Unavailable('The harness returned invalid transcript history', state='error')
 
 
 def _selected_session(snapshot, generation):
@@ -565,7 +571,8 @@ def _analyze(view):
     positions = {r.position: i for i, r in enumerate(view.rows)}
     positions.update(view.position_aliases)
     analysis = _Analysis(view=view, stored_order=tuple(range(len(view.rows))),
-                         history_set=frozenset(view.history), context=frozenset(view.history[view.context_from:]),
+                         history_set=frozenset(view.history),
+                         context=frozenset(view.history[view.context_from:]).difference(view.replaced),
                          maps={'positions': positions, 'refs': refs,
                                'nearest': tuple(nearest),
                                'history_places': {index: place for place, index in enumerate(view.history)},
@@ -715,7 +722,7 @@ def _row_page(loaded, order, *, after=None, before=None, limit=200, max_bytes=DE
         # history; the first newer stored row is the continuation in history.
         boundary = next((place for place, row in enumerate(order) if row > index), len(order))
     elif history and saved and saved.get('b') == 'context' and location is not None and index not in location:
-        boundary = min(loaded.view.context_from, len(order))
+        boundary = next((place for place, i in enumerate(order) if i in loaded.analysis.context), len(order))
     elif location is None or index in location:
         boundary = (index if location is None else location[index]) + (side == 'after')
     else:
@@ -1215,7 +1222,14 @@ def info(root, directory, *, generation=None, tip=None):
             return TranscriptInfo(state=error.state, reason=str(error), native_id=snapshot.session.native_id,
                                   earlier=tuple(earlier), retry=error.retry is True)
         view = loaded.view
-        context_start = (view.history[view.context_from] if view.context_from < len(view.history) else None)
+        context = loaded.analysis.context
+        first_context = next((i for i in view.history[view.context_from:] if i in context), None)
+        if not view.history or first_context == view.history[0]:
+            context_start = _cursor(loaded)
+        elif first_context is None:
+            context_start = _cursor(loaded, view.history[-1], history=True, boundary='context')
+        else:
+            context_start = _cursor(loaded, first_context, history=True, side='before', boundary='context')
         grouped = _groups(loaded)
         snapshot.reader.check()
         return TranscriptInfo(state='supported', format=view.source.format, version=view.source.version,
@@ -1223,10 +1237,9 @@ def info(root, directory, *, generation=None, tip=None):
                               start=_cursor(loaded), end=_cursor(loaded, len(view.rows) - 1 if view.rows else None, boundary='end'),
                               rows=len(view.rows), bytes=view.source.size, updated_at=view.source.updated_at,
                               tip=view.tip, gap=view.gap, summary=view.summary, turns=len(grouped),
-                              context_rows=len(view.history) - view.context_from,
+                              context_rows=len(context),
                               context_turns=sum(item.in_context for item, _ in grouped),
-                              context_start=(_cursor(loaded) if not view.context_from else
-                                             _cursor(loaded, context_start, history=True, side='before', boundary='context')),
+                              context_start=context_start,
                               history_version=view.history_version, stable_rows=view.source.stable_rows,
                               earlier=tuple(earlier))
     except Unavailable as error:
