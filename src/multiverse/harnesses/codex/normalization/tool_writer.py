@@ -300,7 +300,7 @@ def _advance_shells(body, shell_ids, *, call=None):
             shell_ids.discard(getattr(args, 'task_id', None) or getattr(args, 'schedule_id', None))
         elif isinstance(args, n.StopAgentArgs):
             shell_ids.difference_update(args.targets)
-    elif isinstance(body, n.ToolResult):
+    elif isinstance(body, n.ToolResult) and call is not None:
         detail = body.detail
         if isinstance(detail, n.ShellDetail):
             if detail.task_id:
@@ -308,7 +308,7 @@ def _advance_shells(body, shell_ids, *, call=None):
         elif isinstance(detail, n.TaskControlDetail):
             saved = _saved(body.native, 'codex.shell_output')
             if isinstance(saved, dict):
-                tid = (call.arguments.task_id if call and isinstance(call.arguments, n.TaskControlArgs)
+                tid = (call.arguments.task_id if isinstance(call.arguments, n.TaskControlArgs)
                        else None) or saved.get('session_id')
                 if isinstance(tid, str) and tid:
                     shell_ids.add(tid)
@@ -339,7 +339,8 @@ def project(entries, ctx, handlers, *, sources=None, checkpoints=None):
         elif isinstance(body, n.ToolResult):
             owner = pending.get((body.tool, body.call_id))
             if owner is None:
-                raise ValueError('Codex cannot resume an orphan normalized tool result')
+                ctx.lost.append('Omitted the result of a call that is not in the transcript')
+                continue
             positions[owner].append(i)
             owners[i] = owner
 

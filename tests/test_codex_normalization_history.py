@@ -189,6 +189,23 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual(start['call_id'], end['call_id'])
         self.assertIn('hello', json.dumps(end['output']))
 
+    def test_missing_tool_call_does_not_break_remaining_pairs(self):
+        """A cleared call must not strand later replies or make a reused ID look like a shell."""
+        orphan = n.Entry(body=n.ToolResult(call_id='old', detail=n.ShellDetail(state='running', task_id='5'),
+                                           content=(n.TextPart(text='orphan output'),)))
+        stop = n.Entry(body=n.ToolCall(call_id='stop', arguments=n.TaskControlArgs(action='kill', task_id='5')))
+        reply = n.Entry(body=n.ToolResult(call_id='stop', detail=n.TaskControlDetail(outcome='not_running')))
+        for first in (orphan, n.Entry(body=n.Compaction(kept=(orphan,), summary='summary'))):
+            with self.subTest(kind=first.kind):
+                turn = n.Turn(entries=(first, stop, reply))
+                rows, lost = build(n.NormalizedTranscript(turns=(turn,)))
+                self.assertEqual(lost, ('Omitted the result of a call that is not in the transcript',))
+                self.assertNotIn('orphan output', json.dumps(rows))
+                call, result = [r['payload'] for r in rows if r['type'] == 'response_item']
+                self.assertEqual(call['name'], 'task_control')
+                self.assertEqual(call['call_id'], result['call_id'])
+                self.assertIn('not_running', result['output'])
+
     def test_version_and_empty_turn(self):
         """A newer catalog cannot be guessed, and dead context alone cannot manufacture an empty turn."""
         turn = n.Turn(entries=(n.Entry(body=n.SessionContext(kind='foreign')),), end_state='finished')
