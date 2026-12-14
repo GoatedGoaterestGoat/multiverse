@@ -58,6 +58,17 @@ class Codex:
                 NormalizedTurnMeta(id=turn.id, **{name: getattr(turn, name) for name in facts}) for turn in self.turns))
 
 
+class Versioned(Stored):
+    """Rows that name the version of Claude that stored them."""
+    def __init__(self, version):
+        super().__init__()
+        self.version = version
+
+    def add(self, kind, parent=None, **fields):
+        named = (row['uuid'] for row in reversed(self.rows) if 'uuid' in row)
+        return super().add(kind, parent or next(named, None), version=self.version, **fields)
+
+
 def branched():
     """A conversation with what later rows say of earlier ones, across turns and on branches, and the ends of the branches."""
     s, ends = Stored(), []
@@ -417,6 +428,19 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             source.add('system', subtype='scheduled_task_fire', taskKind='loop', cronKind='loop', prompt='Look')
             source.hidden('Look', isMeta=True, scheduledTaskId='timer-1', wakeupSource='schedule_wakeup')
 
+        def stopped_later(source):
+            source.prompt('Build', **HUMAN)
+            wake(source, 'm1', 'w')
+            boundary = compacted(source)
+            yield
+            yield boundary
+            source.rows.append({'type': 'cost-state', 'sessionId': 'old', 'totalCostUSD': 1})
+            yield
+            source.prompt('And test', **HUMAN)
+            source.rows[-1]['parentUuid'] = source.rows[-3]['uuid']
+            yield
+            wake(source, 'm2', 'w2')  # not in place of the first, which ended with the Claude that asked for it
+
         def on_branches(source):
             source.prompt('Build', **HUMAN)
             source.say('m1', text('One'))
@@ -436,13 +460,13 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
 
         for story, turns, fired in (
                 (twice, ['prompt', 'command', 'prompt'], ['w']), (before_any_prompt, ['command', 'preamble', 'prompt'], []),
-                (a_turn_later, ['prompt'] * 4, ['w2']), (on_branches, ['prompt'] * 3, [])):
+                (a_turn_later, ['prompt'] * 4, ['w2']), (stopped_later, ['prompt'] * 3, []), (on_branches, ['prompt'] * 3, [])):
             for batch in (None, 1):
                 with self.subTest(story=story.__name__, batch=batch):
                     self.renew()
                     source, begins = Stored(), 0
                     for boundary in story(source):
-                        begins = next((n for n, row in enumerate(source.rows) if row['uuid'] == boundary), begins)
+                        begins = next((n for n, row in enumerate(source.rows) if boundary and row.get('uuid') == boundary), begins)
                         self.stored(source, begins)
                         t._transcripts.clear()
                         self.sync(max_rows=batch)
@@ -508,6 +532,50 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                                              if entry.kind in ('prompt', 'agent_message')]) for turn in turns], [
                 ('person', [('prompt', 'person'), ('prompt', 'mv2')]), ('mv2', [('prompt', 'mv2')]),
                 *[('agent', [('agent_message', None)])] * 2])
+
+    def test_a_wakeup_does_not_live_through_a_restart(self):
+        """The next wake-up would be told as replacing one that was long gone. Claude's last row before a restart has no name, and
+        a sync mostly ends with it, so it is easily missed later."""
+        def stopped(source):
+            source.rows.append({'type': 'cost-state', 'sessionId': 'old', 'totalCostUSD': 1})
+
+        def updated(source):
+            source.version = '2.1.346'
+
+        def unfinished(source):
+            source.prompt(entries.render_notice(entries.TaskNotice('b1', 'unfinished_at_restart', 'shell', 'make')),
+                          origin={'kind': 'task-notification'})
+
+        def launched(source):
+            path = self.agent / 'launches' / 'second' / 'request.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({'started_at': at(len(source.rows))}))
+
+        def older(source):  # one row of an older Claude, and then the newer one goes on
+            source.version = '2.1.9'
+            source.say('old', text('Late'))
+            source.version = '2.1.340'
+
+        for restart, replaced in ((None, 'w'), (older, 'w'), (stopped, None), (updated, None), (unfinished, None), (launched, None)):
+            for batch in (None, 1):
+                with self.subTest(restart=restart and restart.__name__, batch=batch):
+                    self.renew()
+                    source = Versioned('2.1.340')
+                    source.prompt('Go', **HUMAN)
+                    wake(source, 'm1', 'w')
+                    steps = [restart, lambda s: s.prompt('On', **HUMAN), lambda s: wake(s, 'm2', 'w2'), lambda s: s.say('m3', text('Done'))]
+                    for step in filter(None, steps):
+                        self.stored(source)
+                        t._transcripts.clear()
+                        self.sync(max_rows=batch)
+                        step(source)
+                    self.stored(source)
+                    self.sync(max_rows=batch)
+                    found = self.read().turns
+                    self.assertEqual([entry.body.arguments.replaces for turn in found for entry in turn.entries
+                                      if entry.kind == 'tool_call'], [None, replaced])
+                    times = normalization._launch_times(self.agent)
+                    self.assertEqual(plain(found), plain(reader.read(source.lines(), launches=times).turns))
 
     def test_a_copy_of_a_conversation_shares_what_is_stored(self):
         """Claude copies the rows since the last compaction under their names when it forks. Normalized again, they would be

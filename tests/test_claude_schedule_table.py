@@ -58,8 +58,11 @@ class ScheduleTableTest(unittest.TestCase):
             self.add(f'{harness} job', harness=harness, cron='0 * * * *')
         self.table.restart('claude', NOW)
         self.assertEqual([each.schedule_id for each in self.table.pending(NOW)], ['claude job', 'agy timer', 'agy job'])
-        self.table.restart('agy', NOW)
+        self.table.restart('agy')
         self.assertEqual([each.schedule_id for each in self.table.pending(NOW)], ['claude job'])
+        self.add('later', harness='claude', delay=300)
+        self.table.restart('claude', NOW - 1000)  # a start that is read of only now, from before this one was made
+        self.assertEqual([each.schedule_id for each in self.table.pending(NOW)], ['claude job', 'later'])
 
     def test_a_job_that_ended_is_named_so_that_claude_does_not_start_it_again(self):
         """On resume Claude arms every job it finds in the transcript. One that ended elsewhere would prompt the new session

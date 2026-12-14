@@ -67,31 +67,33 @@ BLOCKS = {'text': ('text',), 'thinking': ('thinking', 'signature'), 'redacted_th
 SHAPES = {'message': dict, 'attachment': dict, 'cwd': str, 'sessionId': str}
 _SAID = ('user', 'assistant', 'attachment', 'system/compact_boundary')  # rows that end what came before them
 MISFIT = registry.MISFIT
+STOPPED = 'cost-state'  # the last row of a Claude that exits. It has no name and no time
+_NUMBERS = re.compile(r'\d+')
 LATE = 1000  # more than the entries that a row can have of its own
 LOCAL_SENT = (2, 1, 285)  # the first Claude known to send the model its `local_command` rows
 
 
-def read(lines, *, tip=None, subagent=False, check=None):
+def read(lines, *, tip=None, subagent=False, launches=(), check=None):
     """The transcript in `lines`, the file's lines as bytes: its history up to `tip`, else up to its newest row."""
     items, at, chain = [], 0, ''
     for line in lines:
         items.append(_main(transcripts.entry(at, line, chain), subagent))
         at, chain = at + items[-1].size, items[-1].chain
     history = transcripts.walk(items, tip, check=check)
-    reader = walk(items, history.rows, lambda index: lines[index], check=check)
+    reader = walk(items, history.rows, lambda index: lines[index], launches=launches, check=check)
     return replace(reader.transcript(), tip=history.tip, gap=history.gap, summary=history.summary)
 
 
-def walk(items, history, line, *, wanted=None, cursors=None, delivered=(), check=None):
+def walk(items, history, line, *, wanted=None, cursors=None, delivered=(), launches=(), check=None):
     """The Reader of a transcript whose rows are indexed: `items` are its entries, `history` the indexes of those on its
     history, and `line(index)` is one of its lines.
 
     `wanted`: the row each turn began with (None: the preamble), when only some are asked for. No other line is then loaded
     than the ones those turns need: a result that came late, what a compaction kept, and what was said of another turn
-    between their rows. `cursors` names the place of a row, by its index. `delivered`: as for `Reader`."""
+    between their rows. `cursors` names the place of a row, by its index. `delivered` and `launches`: as for `Reader`."""
     on = set(history)
     chosen = on if wanted is None else _needed(items, on, set(wanted))
-    reader, cursors = Reader(delivered=delivered), cursors or {}
+    reader, cursors = Reader(delivered=delivered, launches=launches), cursors or {}
     for index, item in enumerate(items):
         if check is not None:
             check()
@@ -216,12 +218,14 @@ class _Call:
 class Reader:
     """The conversation as far as its rows have come."""
 
-    def __init__(self, *, ctx=None, subagent=False, apart=None, delivered=()):
+    def __init__(self, *, ctx=None, subagent=False, apart=None, delivered=(), launches=()):
         """`apart(call, result)`: whether a turn began between these two rows, also on a branch that isn't read. `delivered`:
-        the IDs of the messages that mv2 delivered."""
+        the IDs of the messages that mv2 delivered. `launches`: the times at which mv2 started the session."""
         self.ctx, self.subagent, self._apart = ctx or Context(), subagent, apart or (lambda call, result: False)
         self._delivered = delivered
         self._schedules = self.ctx.schedules
+        self._launches = deque(sorted(filter(None, map(_milliseconds, launches))))  # those after the row at hand
+        self._version, self._newest = None, ()  # the version that stored the last row, and the newest one so far
         self.title, self.cwd, self.session, self.system = None, None, None, None
         self._turns, self._from = [], 0  # `_from`: the row of the latest compaction
         self._changed = {}  # the places that the row at hand changed: what stood there before
@@ -253,6 +257,7 @@ class Reader:
             self._open = None
         if label in ('prompt', 'command') and anchor == order:
             self._begin(anchor, label, labels.source, item, row)
+        self._started_again(item)
         self.cwd = self.cwd or row.get('cwd')
         self.session = self.session or row.get('sessionId')
         self.ctx.cwd, self.ctx.folder, self.ctx.at = self.cwd or '', row.get('cwd'), _milliseconds(item.at)
@@ -292,6 +297,7 @@ class Reader:
             transcripts.label_row(item, self._labels)
             return
         labels, _, order = self._labelled(item)
+        self._started_again(item)
         if labels.label == 'prompt':
             self._prompt_over()
         if item.kind == 'system/compact_boundary':
@@ -669,6 +675,8 @@ class Reader:
         if kind == 'task-notification' or text.startswith(('<task-notification>', '[SYSTEM NOTIFICATION')):
             body, values = bodies.read_notice(text, started) or (None, None)
             topic, event = 'task', None
+            if body is not None and body.status == 'unfinished_at_restart':
+                self.ctx.schedules.restart('claude')
         elif kind in ('peer', 'coordinator') and not mine or text.startswith(ANOTHER):
             body, values = bodies.read_message(text, origin, started)
         elif text.startswith(FORKED) and kind is None:
@@ -781,6 +789,20 @@ class Reader:
             self._at = now
 
     # Schedules.
+
+    def _started_again(self, item):
+        """End the wake-ups that a restart before this row ended. Claude stores STOPPED as it exits, and each row names its
+        version. A single row of an older one can stand between the others, which is no restart. mv2 knows its own launches."""
+        if item.kind == STOPPED:
+            self._schedules.restart('claude')
+        if item.version not in (None, self._version):
+            self._version, version = item.version, tuple(map(int, _NUMBERS.findall(item.version)))
+            if self._newest and version > self._newest:
+                self._schedules.restart('claude')
+            self._newest = max(self._newest, version)
+        at = _milliseconds(item.at) if self._launches else None
+        while at is not None and self._launches and self._launches[0] <= at:
+            self._schedules.restart('claude', self._launches.popleft())
 
     def _fired(self, item, row, text):
         fire, self._fire = self._fire, None

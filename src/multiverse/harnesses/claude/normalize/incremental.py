@@ -25,7 +25,7 @@ from ...transcript_groups import turn_anchors
 from ...types import (NormalizedEntryUpdate, NormalizedRewind, NormalizedRowRecord, NormalizedTurnMeta,
                       NormalizeIncrementalResult)
 from .. import transcripts
-from .reader import FORMAT, Reader, _row, labelled
+from .reader import FORMAT, STOPPED, Reader, _row, labelled
 
 LATEST = 32  # how many rows the state names, to find the place again in a file that Claude rewrote
 OPEN = 4  # at how many compactions it says which turns were open: a rewind can go back to before the latest
@@ -55,7 +55,7 @@ def normalize(request, index, line, check=None):
     run, history = _run(rows, current, first, request.max_rows, check)
     named = [i for i in run if items[i].ref]
     made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=request.known_rows,
-                delivered=request.delivered_ids)
+                delivered=request.delivered_ids, launches=request.launch_times)
     made.read(state, line, transcripts.ticker(check) or (lambda: None))
     stop = run[-1] + 1 if run else first
     more = stop < len(items) or any(i >= first for i in rows.left[:bisect_left(rows.left, stop)])
@@ -123,7 +123,7 @@ class _Rows:
     def __init__(self, epoch):
         self.epoch, self.items, self.labels, self._state = epoch, [], [], transcripts.LabelState()
         self.refs, self.calls = {}, {}  # a row by its name, and the rows that make a call by its ID
-        self.named = {name: [] for name in (*TITLES, SNAPSHOT, FIRED)}  # the rows of these kinds
+        self.named = {name: [] for name in (*TITLES, SNAPSHOT, FIRED, STOPPED)}  # the rows of these kinds
         self._starts = []  # the rows that begin a turn, on any branch
         self.left = []  # the rows that aren't on the current history
         self._keeps = False  # whether one of Claude's own compactions kept rows
@@ -281,11 +281,14 @@ def _needed(rows, history, run, tracked):
     for i in run:
         for each in (*calls_of(i), history.began(i)):
             turn_of(each)
+    begun = first if history.cut is None else history.cut
     for ref in tracked:  # what it started is in a table that any later row can look into
         if (i := rows.refs.get(ref, first)) < first and i in history.on:
             needed.add(i)
+            begun = min(begun, i)
             if not items[i].answers:  # the prompt of a schedule, somewhere after the row that says it fired
                 needed.update(next(([each] for each in reversed(rows.named[FIRED]) if each < i and each in history.on), ()))
+    needed.update(i for i in rows.named[STOPPED] if begun < i < first and i in history.on)  # it ends some of that
     for i in (*needed, *run):
         needed.update(each for ref in items[i].preserved if (each := rows.refs.get(ref, first)) < first and each in history.on)
     for i in tuple(needed):
@@ -298,8 +301,8 @@ def _needed(rows, history, run, tracked):
 # What the rows of a run say.
 
 class _Run:
-    def __init__(self, rows, history, run, *, written, copied, delivered):
-        self.rows, self.history, self.run, self.delivered = rows, history, run, delivered
+    def __init__(self, rows, history, run, *, written, copied, delivered, launches):
+        self.rows, self.history, self.run, self.delivered, self.launches = rows, history, run, delivered, launches
         self.written, self.copied = written, copied  # the last row that mv2 wrote, and the names of rows the store has already
         self.updates, self.turns, self.tracked, self.lost, self.cwd = [], [], [], (), None
         self._entries = {}  # a row of the run: its entries
@@ -310,7 +313,7 @@ class _Run:
     def read(self, state, line, tick):
         if not self.run:
             return
-        rows, reader = self.rows, Reader(apart=self.rows.apart, delivered=self.delivered)
+        rows, reader = self.rows, Reader(apart=self.rows.apart, delivered=self.delivered, launches=self.launches)
         reader.cwd = state.get('cwd')
         if self.history.cut is not None:  # any later row can look into this table, also in a turn that began after the cut
             reader.ctx.schedules.take_up(rows.cut[2].get('schedules', ()))  # a state from before they were kept has none

@@ -119,10 +119,10 @@ class ScheduleTable:
             each.ended = True
         return each
 
-    def restart(self, harness, at):
-        """The session was restarted. Only Claude's jobs live through that."""
-        for each in self.pending(at):
-            if each.harness == harness and not (harness == 'claude' and each.form == CRON):
+    def restart(self, harness, at=None):
+        """The session was restarted, at `at` where that is known. Of what it had before, only Claude's jobs live through that."""
+        for each in self._all.values():
+            if each.harness == harness and not (harness == 'claude' and each.form == CRON) and (at is None or each.made_at <= at):
                 each.ended = True
 
     def cancel(self, schedule_id=None):

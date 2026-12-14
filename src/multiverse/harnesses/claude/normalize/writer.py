@@ -284,6 +284,8 @@ class _Writer:
         return bool(self.turn.entries) and self.turn.entries[0] is entry
 
     def _task_notice(self, entry, body, native, place):
+        if body.status == 'unfinished_at_restart':
+            self.ctx.schedules.restart(self.ctx.harness)
         body = replace(body, started_by=self.scope.ids.get(body.started_by, body.started_by))
         text = bodies.write_notice(body, native.get('values') or {}, self.ctx)
         self._given(entry, text, native, started=body.started_turn, marks=NOTICE, mode='task-notification')
@@ -297,6 +299,8 @@ class _Writer:
                     marks={'isMeta': True, 'origin': origin, 'promptSource': 'system', 'turnOrigin': origin['kind']})
 
     def _harness_note(self, entry, body, native, place):
+        if body.topic == 'restart':  # it ended the other harness's timers, and Claude would start them again
+            self.ctx.schedules.restart(self.ctx.harness)
         if self.own and native.get('attachment', {}).get('type') not in (None, 'queued_command'):
             texts = [part.text for part in body.content if isinstance(part, nt.TextPart)]
             self._restore(entry, native, texts, body.content)

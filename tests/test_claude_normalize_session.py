@@ -245,6 +245,25 @@ class ClaudeSessionTest(unittest.TestCase):
         again = reader.read(rows.encode(writer.write(read, cwd='/new')[0]).splitlines(keepends=True))
         self.assertEqual((kinds(read), len(read.turns)), (kinds(again), 3))
 
+    def test_a_timer_that_a_restart_ended_does_not_start_again(self):
+        """Claude starts a transcript's jobs again when it resumes. So a timer that Antigravity lost in a restart would fire in the
+        written session, long after, with nobody expecting it."""
+        def said(minute, body):
+            return nt.Entry(body=body, at=at(minute))
+
+        def timer(minute, name):
+            return (said(minute, nt.ToolCall(call_id=name, arguments=nt.SchedulePromptArgs(prompt='Look', delay_seconds=7200))),
+                    said(minute, nt.ToolResult(call_id=name, detail=nt.SchedulePromptDetail(outcome='scheduled', schedule_id=name))))
+        stopped = said(3, nt.HarnessNote(topic='restart', content=(nt.TextPart(text='All stopped'),)))
+        unfinished = said(3, nt.TaskNotice(task_id='t', task_kind='shell', status='unfinished_at_restart'))
+        for notes, ended in (((), 0), ((stopped,), 2), ((unfinished,), 2)):
+            with self.subTest(notes=[each.kind for each in notes]):
+                turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(
+                    said(0, nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True)),
+                    *timer(1, 'one'), *timer(2, 'two'), *notes))
+                built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+                self.assertEqual(sum(len(row['attachment'].get('ended', ())) for row in built if row['type'] == 'attachment'), ended)
+
     def test_a_reply_goes_back_with_what_only_claude_reads(self):
         """Claude sends a redacted block back as it is, and takes a null `perTurnEffort` as no effort at all. An entry
         that a rewind left behind was never sent again."""

@@ -26,7 +26,8 @@ def read(request, items, view, line, check=None):
     """The turns of `request`. `items` are the index entries of the view's rows, and `line(index)` one of their lines."""
     cursors = {index: cursor for each in request.turns for index, cursor in zip(each.row_indexes, each.cursors)}
     began = [None if each.kind == 'preamble' else each.row_indexes[0] for each in request.turns if each.row_indexes]
-    made = walk(items, view.history, line, wanted=began, cursors=cursors, delivered=request.delivered_ids, check=check)
+    made = walk(items, view.history, line, wanted=began, cursors=cursors, delivered=request.delivered_ids,
+                launches=request.launch_times, check=check)
     # The reader names a turn by its first row, and core does too unless that row has no ID of its own.
     names = ['preamble' if each.kind == 'preamble' else next(iter(each.refs), None) for each in request.turns]
     found, turns, size, cut = list(zip(request.turns, made.named(names))), [], 0, False
