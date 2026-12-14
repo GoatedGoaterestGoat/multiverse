@@ -13,7 +13,7 @@ from multiverse.terminal import recovery
 from multiverse.store import lock, read, uid, write
 from multiverse.tools import deliver, send
 from multiverse.universe import mailbox
-from test_multiverse import TerminalBase, until
+from test_multiverse import TerminalBase, until, until_runner_exits
 
 
 def placement_environment():
@@ -516,6 +516,7 @@ class ResumePlaceholderTest(TerminalBase):
                     lifecycle.kill(self.root, first['id'])
                 facts = read(directory / 'runtime.json')
                 self.assertIsNone(facts['tmux']['server'])
+                until_runner_exits(facts)  # alive, its parent would prove the server too
                 identity = facts['tmux']['server_identity']
                 pid = identity['pid']
                 # This independent positive proof is only for fixture cleanup.

@@ -24,6 +24,7 @@ from multiverse.universe import templates
 from multiverse.tools import send
 from multiverse.universe.mailbox import append_message, inbox
 from multiverse.store import read, write
+from multiverse.terminal import recovery
 from multiverse.terminal.tmux import Tmux, UnboundTarget
 from live import live
 
@@ -59,6 +60,12 @@ def until(predicate, seconds=15):
             return result
         time.sleep(0.1)
     raise AssertionError("Timed out waiting for condition")
+
+
+def until_runner_exits(facts):
+    """A stop returns once its runner has recorded its cleanup, which can be before that process exits."""
+    runner = {"pid": facts["runner_pid"], "started": facts["runner_started"]}
+    until(lambda: recovery._state(runner) == "gone")
 
 
 class BaseTest(unittest.TestCase):
