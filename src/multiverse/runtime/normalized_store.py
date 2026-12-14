@@ -906,6 +906,8 @@ def _narrow_conv_row_owners(
         proved_set = set()
     out: dict[str, list[tuple[str, str]]] = {}
     for r, sess_map in conv_targets.items():
+        if exclude_nid is not None and sess_map.get(exclude_nid) == exclude_nid:
+            continue  # it has the row itself
         other = {s: t for s, t in sess_map.items() if s != exclude_nid}
         if not other:
             continue
@@ -2059,6 +2061,12 @@ def _apply_batch(
             part_idx = 0 if upd.part_index is None else upd.part_index
             row_info = lookup.row_info(upd_nid, upd.native_row)
             existing_seq = row_info['by_part'].get(part_idx) if row_info is not None else None
+            if existing_seq is not None and upd.entry is not None:
+                # A later row of another fork can have added the entry to a shared row: this session doesn't have that one.
+                holder = lookup.resolve_concrete(upd_nid, upd.native_row)
+                cause = next((r.get('cb') for r in lookup.get(normalized_index.row_key(*holder)) if r.get('seq') == existing_seq), None)
+                if cause is not None and lookup.row_info(upd_nid, cause) is None:
+                    existing_seq = None
             caused_rseq = _caused_by_rseq(upd_nid, upd.caused_by_row)
 
             if upd.entry is None:
@@ -4928,7 +4936,7 @@ def _assemble_view_page(
                     entry_cursors: list[str | None] = []
                     entry_in_ctx: list[bool] = []
                     seen_seqs: set[int] = set()
-                    meta_tid = None  # the stored turn of the first row with entries; a later row can be stored under another turn
+                    meta_tid = other_tid = None  # the stored turn of the first row with entries; a later row can be stored under another turn
                     if log_fd >= 0:
                         for i in row_indexes:
                             rid = _view_row_id(loaded.view, i)
@@ -4942,7 +4950,9 @@ def _assemble_view_page(
                                 include_abandoned=True, seen_seqs=seen_seqs,
                             )
                             if loaded_rows and stored_tid and meta_tid is None and turn_item.kind != 'preamble':
-                                meta_tid = stored_tid
+                                # A fork can begin a turn at a row that joined an earlier turn where it was stored: its own ID first.
+                                meta_tid = stored_tid if loaded_rows[0].written_ord is not None else turn_item.id
+                                other_tid = turn_item.id if loaded_rows[0].written_ord is not None else stored_tid
                             for le in loaded_rows:
                                 le.abandoned = False  # row is on loaded.view.history
                                 turn_entries.append(le)
@@ -4955,9 +4965,9 @@ def _assemble_view_page(
                             is_cause_active=is_cause_active, rewinds=rewinds,
                             active_entry_rseqs=entry_rseqs,
                         )
-                        if not meta and meta_tid != turn_item.id:
+                        if not meta and other_tid not in (None, meta_tid):
                             meta = _load_turn_meta(
-                                idx, log_fd, native_id, turn_item.id,
+                                idx, log_fd, native_id, other_tid,
                                 is_cause_active=is_cause_active, rewinds=rewinds,
                                 active_entry_rseqs=entry_rseqs,
                             )

@@ -7370,6 +7370,39 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                                     read_json(ag / 'properties.json'), read_json(ag / 'runtime.json'), ag)
                                 _, _, _ = normalized_store.sync_session_slice(self.root, ag, ad, child_sess, max_batches=max_b)
                                 if not is_last_group:
+                                    # Optionally fork a sibling from parent BETWEEN the steps of child's first storing.
+                                    if g_idx == 0 and rng.random() < 0.35:
+                                        sib_nid = str(uuid4())
+                                        seq_box[0] += 1
+                                        sib_own = f'sib_{hop}_{seq_box[0]}'
+                                        write_json(ag / 'properties.json', {**base_props, 'native_session_id': parent_nid})
+                                        sib_parent_snap = _snap_by_ref(normalization.read_normalized(self.root, ag))
+                                        sib_items = [*parent_items, (sib_own, sib_own)]
+                                        _set_view(ad, sib_nid, sib_items, parent_o1_extras, parent_turn_extras, parent_comp_rows)
+                                        write_json(ag / 'properties.json', {**base_props, 'native_session_id': sib_nid})
+                                        ad.queue(sib_nid, NormalizeIncrementalResult(
+                                            matched_rows=_expand_slice(parent_items),
+                                            turns=(
+                                                *_fork_turns_for_slice(parent_items, False),
+                                                NormalizedTurnMeta(id=sib_own, kind='prompt', source='person', model=f'sib-{hop}'),
+                                            ),
+                                            rows=(NormalizedRowRecord(native_row=sib_own, turn_id=sib_own, entries=(_prompt_entry(sib_own, ref=sib_own),)),),
+                                            state={'sib': 1},
+                                        ))
+                                        sib_view = normalization.read_normalized(self.root, ag)
+                                        self.assertEqual(
+                                            {ref: _snap_by_ref(sib_view)[ref] for _, ref in parent_items},
+                                            {ref: sib_parent_snap[ref] for _, ref in parent_items},
+                                            msg=(seed, hop, 'mid-first-store-sib-view'),
+                                        )
+                                        ad.absent.add(sib_nid)
+                                        sib_store = normalization.read_normalized(self.root, ag)
+                                        self.assertEqual(
+                                            [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_store.transcript.turns],
+                                            [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_view.transcript.turns],
+                                            msg=(seed, hop, 'mid-first-store-sib-store'),
+                                        )
+                                        ad.absent.discard(sib_nid)
                                     rem_groups = groups[g_idx + 1:]
                                     remaining_rows: set[str] = set()
                                     for rem_g, _ in rem_groups:
@@ -9466,6 +9499,208 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             ad2.views[nid_w2] = w2_full[2:]
             ad2.context_from[nid_w2] = 0
             self.assertEqual(_ctx_sig(normalization.read_normalized(self.root, ag2)), expected_w2)
+
+    def test_fork_slice_own_row_known_rows_turn_meta_id_first_and_fork_late_entry(self):
+        """A fork's own stored row is never offered back as copied in known_rows, a non-written view turn looks up its own turn ID before stored_tid, and a late entry on a shared row from another fork with an unseen cause does not hide this fork's own late entry."""
+        from multiverse.harnesses.types import RowFact, SessionHandle, TranscriptSource, TranscriptView
+
+        class _ForkSliceAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        # Cause 1: Fork F's first storing takes two slices; slice 1 stores r_call as F's own row while A is only
+        # stored up to p1. Then A stores r_call and r_res. On slice 2, known_rows offered to F must NOT include
+        # r_call (which F holds itself), must include r_res, and matching r_res answers F's own r_call.
+        ag1, nid_a1 = self._make_agent()
+        nid_f1 = str(uuid4())
+        props1 = json.loads((ag1 / 'properties.json').read_text(encoding='utf-8'))
+        ad1 = _ForkSliceAdapter(self.work / 'native-home')
+        call_e = nt.Entry(body=nt.ToolCall(call_id='c1', arguments=nt.ShellArgs(command='ls'), unanswered=True), role='assistant', ref='r_call')
+        res_e = nt.Entry(body=nt.ToolResult(call_id='c1', tool='shell', content=(nt.TextPart(text='ok'),), detail=nt.ShellDetail(state='completed', exit_code=0)), role='harness', ref='r_res')
+        ad1.views[nid_a1] = (RowFact(position='0', ref='p1', kind='user', label='prompt'),)
+        ad1.queue(nid_a1, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person', source_harness='claude'),),
+            rows=(NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('go', ref='p1'),)),),
+            state={'a': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad1):
+            normalization.read_normalized(self.root, ag1)
+
+            # Fork F slice 1: matches p1 and stores r_call concretely (has_more=True).
+            write_json(ag1 / 'properties.json', {**props1, 'native_session_id': nid_f1})
+            ad1.views[nid_f1] = (
+                RowFact(position='0', ref='p1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r_call', kind='assistant', label='tool_call'),
+                RowFact(position='2', ref='r_res', kind='tool', label='tool_result'),
+            )
+            ad1.queue(nid_f1, NormalizeIncrementalResult(
+                matched_rows=('p1',),
+                rows=(NormalizedRowRecord(native_row='r_call', turn_id='p1', entries=(call_e,)),),
+                state={'f': 1},
+                has_more=True,
+            ))
+            f1_sess = SessionHandle.from_records(read_json(ag1 / 'properties.json'), read_json(ag1 / 'runtime.json'), ag1)
+            _, _, has_more = normalized_store.sync_session_slice(self.root, ag1, ad1, f1_sess, max_batches=1)
+            self.assertTrue(has_more)
+
+            # Original A now catches up and stores its own r_call and r_res.
+            write_json(ag1 / 'properties.json', {**props1, 'native_session_id': nid_a1})
+            ad1.views[nid_a1] = ad1.views[nid_f1]
+            ad1.queue(nid_a1, NormalizeIncrementalResult(
+                rows=(
+                    NormalizedRowRecord(native_row='r_call', turn_id='p1', entries=(call_e,)),
+                    NormalizedRowRecord(native_row='r_res', turn_id='p1', entries=(res_e,)),
+                ),
+                updates=(NormalizedEntryUpdate(native_row='r_call', unanswered=False, caused_by_row='r_res'),),
+                state={'a': 2},
+            ))
+            normalization.read_normalized(self.root, ag1)
+
+            # Fork F slice 2: r_call must NOT be offered in known_rows; r_res IS offered and answers F's r_call!
+            write_json(ag1 / 'properties.json', {**props1, 'native_session_id': nid_f1})
+            ad1.queue(nid_f1, NormalizeIncrementalResult(
+                matched_rows=('r_res',),
+                updates=(NormalizedEntryUpdate(native_row='r_call', unanswered=False, caused_by_row='r_res'),),
+                state={'f': 2},
+                has_more=False,
+            ))
+            f1_sess = SessionHandle.from_records(read_json(ag1 / 'properties.json'), read_json(ag1 / 'runtime.json'), ag1)
+            _, _, has_more = normalized_store.sync_session_slice(self.root, ag1, ad1, f1_sess, max_batches=1)
+            self.assertFalse(has_more)
+            slice2_req = ad1.seen_requests[-1]
+            self.assertNotIn('r_call', slice2_req.known_rows)
+            self.assertIn('r_res', slice2_req.known_rows)
+
+            f1_view = normalization.read_normalized(self.root, ag1)
+            f1_calls = [e for t in f1_view.transcript.turns for e in t.entries if e.kind == 'tool_call']
+            self.assertEqual([(e.ref, e.body.unanswered) for e in f1_calls], [('r_call', False)])
+            ad1.absent.add(nid_f1)
+            f1_store = normalization.read_normalized(self.root, ag1)
+            f1_store_calls = [e for t in f1_store.transcript.turns for e in t.entries if e.kind == 'tool_call']
+            self.assertEqual([(e.ref, e.body.unanswered) for e in f1_store_calls], [('r_call', False)])
+
+        # Cause 2: A message row m2 joined turn p1 in original A (stored under turn_id='p1'), but begins its own
+        # turn 'm2' in fork F (with F's own turn metadata). View-backed read of F must look up 'm2' before 'p1'.
+        ag2, nid_a2 = self._make_agent()
+        nid_f2 = str(uuid4())
+        props2 = json.loads((ag2 / 'properties.json').read_text(encoding='utf-8'))
+        ad2 = _ForkSliceAdapter(self.work / 'native-home')
+        ad2.views[nid_a2] = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt', at='2026-12-14T00:00:00Z'),
+            RowFact(position='1', ref='m2', kind='user', label='steer', at='2026-12-14T00:01:00Z'),
+        )
+        ad2.queue(nid_a2, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person', started_at='2026-12-14T00:00:00Z', model='orig-p1'),),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('first', ref='p1'),)),
+                NormalizedRowRecord(native_row='m2', turn_id='p1', entries=(_prompt_entry('joined', ref='m2'),)),
+            ),
+            state={'a': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            write_json(ag2 / 'properties.json', {**props2, 'native_session_id': nid_f2})
+            # In fork F, m2 opens its own prompt turn 'm2' with its own start time and model.
+            ad2.views[nid_f2] = (
+                RowFact(position='0', ref='p1', kind='user', label='prompt', at='2026-12-14T00:00:00Z'),
+                RowFact(position='1', ref='m2', kind='user', label='prompt', at='2026-12-14T00:01:00Z'),
+                RowFact(position='2', ref='f_own', kind='assistant', label='reply', at='2026-12-14T00:01:05Z'),
+            )
+            ad2.queue(nid_f2, NormalizeIncrementalResult(
+                matched_rows=('p1', 'm2'),
+                turns=(NormalizedTurnMeta(id='m2', kind='prompt', source='person', started_at='2026-12-14T00:01:00Z', model='fork-m2'),),
+                rows=(NormalizedRowRecord(native_row='f_own', turn_id='m2', entries=(_text_entry('reply', ref='f_own'),)),),
+                state={'f': 1},
+            ))
+            f2_view = normalization.read_normalized(self.root, ag2)
+            self.assertEqual(
+                [(t.id, t.started_at, t.model) for t in f2_view.transcript.turns],
+                [('p1', '2026-12-14T00:00:00Z', 'orig-p1'), ('m2', '2026-12-14T00:01:00Z', 'fork-m2')],
+            )
+
+        # Cause 3: Fork taken between a command's zero-entry caveat row and the command row.
+        # Original A adds a late entry onto caveat caused by cmd_a; fork B adds its own late entry onto caveat
+        # caused by cmd_b. Because B does not have cmd_a, B's late entry must be inserted as a new entry rather
+        # than updating A's hidden entry, so both A and B read their own command entry.
+        ag3, nid_a3 = self._make_agent()
+        nid_b3 = str(uuid4())
+        props3 = json.loads((ag3 / 'properties.json').read_text(encoding='utf-8'))
+        ad3 = _ForkSliceAdapter(self.work / 'native-home')
+        ad3.views[nid_a3] = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='caveat', kind='user', label='command'),
+        )
+        ad3.queue(nid_a3, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='p1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='caveat', kind='command', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('hi', ref='p1'),)),
+                NormalizedRowRecord(native_row='caveat', turn_id='caveat', entries=()),
+            ),
+            state={'a': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad3):
+            normalization.read_normalized(self.root, ag3)
+            # Fork B matches p1 and caveat before either session gets its command row.
+            write_json(ag3 / 'properties.json', {**props3, 'native_session_id': nid_b3})
+            ad3.views[nid_b3] = ad3.views[nid_a3]
+            ad3.queue(nid_b3, NormalizeIncrementalResult(matched_rows=('p1', 'caveat'), state={'b': 1}))
+            b3_sess = SessionHandle.from_records(read_json(ag3 / 'properties.json'), read_json(ag3 / 'runtime.json'), ag3)
+            normalized_store.sync_session(self.root, ag3, ad3, b3_sess, blocking=True)
+
+            # Original A gets cmd_a which late-inserts part 0 onto shared row 'caveat'.
+            write_json(ag3 / 'properties.json', {**props3, 'native_session_id': nid_a3})
+            ad3.views[nid_a3] = (*ad3.views[nid_a3], RowFact(position='2', ref='cmd_a', kind='user', label='command_output'))
+            cmd_entry_a = nt.Entry(body=nt.UserCommand(name='cost', output='from-A', model_saw=True), role='user', ref='cmd_a')
+            ad3.queue(nid_a3, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='cmd_a', turn_id='caveat', entries=()),),
+                updates=(NormalizedEntryUpdate(native_row='caveat', part_index=0, entry=cmd_entry_a, caused_by_row='cmd_a'),),
+                state={'a': 2},
+            ))
+            a3_view = normalization.read_normalized(self.root, ag3)
+            self.assertEqual([e.body.output for t in a3_view.transcript.turns for e in t.entries if e.kind == 'user_command'], ['from-A'])
+
+            # Fork B gets cmd_b which late-inserts its own part 0 onto shared row 'caveat'.
+            write_json(ag3 / 'properties.json', {**props3, 'native_session_id': nid_b3})
+            ad3.views[nid_b3] = (*ad3.views[nid_b3], RowFact(position='2', ref='cmd_b', kind='user', label='command_output'))
+            cmd_entry_b = nt.Entry(body=nt.UserCommand(name='cost', output='from-B', model_saw=True), role='user', ref='cmd_b')
+            ad3.queue(nid_b3, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='cmd_b', turn_id='caveat', entries=()),),
+                updates=(NormalizedEntryUpdate(native_row='caveat', part_index=0, entry=cmd_entry_b, caused_by_row='cmd_b'),),
+                state={'b': 2},
+            ))
+            b3_view = normalization.read_normalized(self.root, ag3)
+            self.assertEqual([e.body.output for t in b3_view.transcript.turns for e in t.entries if e.kind == 'user_command'], ['from-B'])
+            ad3.absent.add(nid_b3)
+            b3_store = normalization.read_normalized(self.root, ag3)
+            self.assertEqual([e.body.output for t in b3_store.transcript.turns for e in t.entries if e.kind == 'user_command'], ['from-B'])
+            # Original A still reads only from-A (view & store).
+            write_json(ag3 / 'properties.json', {**props3, 'native_session_id': nid_a3})
+            a3_again = normalization.read_normalized(self.root, ag3)
+            self.assertEqual([e.body.output for t in a3_again.transcript.turns for e in t.entries if e.kind == 'user_command'], ['from-A'])
 
 
 if __name__ == '__main__':

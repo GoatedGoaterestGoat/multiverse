@@ -339,7 +339,7 @@ class _Run:
                     self._facts[place[0]] = reader.facts(place[0])
                 elif place[1] is None:  # also of a copy: where it starts inside a turn, its turns are others
                     self._turn(reader, place[0], i)
-                elif ref not in self.copied:
+                elif ref not in self.copied or reader.slot(place).home[0] not in self.copied:  # a copy's own call has no answer yet
                     self._entry(reader, place, i)
             if rows.leads(i):
                 for turn in again:

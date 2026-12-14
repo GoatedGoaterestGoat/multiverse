@@ -461,6 +461,23 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         log = next(self.agent.glob('normalized/**/log.jsonl')).read_text().splitlines()
         self.assertEqual(sum(f'"caused_by_row":"{answered}"' in line for line in log), 1)  # the copy doesn't tell it again
 
+    def test_a_call_that_a_copy_stored_itself_is_answered_by_a_row_it_shares(self):
+        """A copy is stored in slices, and the original can be stored past one of them in between. Then the copy has a call of
+        its own whose result is the original's, and the call would stay unanswered for good."""
+        source = Stored()
+        source.prompt('Start', **HUMAN)
+        source.say('m1', text('Working'))
+        self.stored(source)
+        self.same(source)
+        source.result('a', 'A', source.say('m2', call('a', x=1)))
+        source.say('m3', text('Done'))
+        original, copy = [(native, self.path.with_name(f'{native}.jsonl')) for native in (self.native, str(uuid4()))]
+        for (self.native, self.path), slices in ((copy, 1), (original, None), (copy, None)):
+            self.stored(source)
+            self.sync(max_rows=3, max_batches=slices)
+            if slices is None:
+                self.same(source)
+
     def test_a_written_session_goes_on_in_the_conversation_it_is_from(self):
         """What Claude has no form for is lost for good when the written rows are read back: the other harness's sealed
         reasoning, and how it stored a call. New rows and a rewind into the written part have to find the entries."""
