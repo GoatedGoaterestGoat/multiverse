@@ -80,7 +80,7 @@ When history changed under a cursor, the read raises
 | --- | --- | --- |
 | `replaced` | The cursor's generation is no longer the agent's | The current generation's start |
 | `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none. None where the harness reuses refs |
-| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or before its turn when the rewind cut into that turn |
+| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or before its turn when the rewind cut into that turn and its row is still there |
 
 A turn-page cursor can also diverge when its row stays on the history but the
 turn it named is gone. Going forwards, resume before the first turn that
@@ -88,8 +88,10 @@ contains that row or a later one. Going backwards, resume just after the
 surviving row, so you read every turn that started by that point. If the row
 itself leaves the history, a forward turn read goes on before the first turn
 that holds the named turn's opening row or a later one. If the opening row went
-too, it goes on after what both histories share up to there. Without proof there
-is no resume cursor. The resume cursor names a turn, as a page's own cursors do,
+too, it goes on after what both histories share up to there. That can be inside
+an earlier turn which the rewind cut into, and that turn isn't given again, so
+read the last turn you kept once more. Without proof there is no resume cursor.
+The resume cursor names a turn, as a page's own cursors do,
 so a second rewind before you use it is handled the same way.
 
 A place to resume is proved or not given. With none, read again from the
