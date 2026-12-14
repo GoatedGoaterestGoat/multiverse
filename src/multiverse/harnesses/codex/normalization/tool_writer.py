@@ -89,8 +89,12 @@ def _foreign(call, result, ctx):
     else:
         value = _public_fields(args, name, ctx)
     body = _body(result, ctx)
-    if result and result.detail and body == '':
-        body = _json(_public_fields(result.detail, name, ctx))
+    if result and result.detail and not result.interruption:
+        detail = _json(_public_fields(result.detail, name, ctx))
+        if isinstance(body, list):
+            body.append({'type': 'input_text', 'text': detail})
+        else:
+            body = body + '\n' + detail if body else detail
     return Native(call=tool_call(name, value, call.call_id), output=body)
 
 

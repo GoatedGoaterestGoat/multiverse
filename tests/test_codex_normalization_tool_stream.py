@@ -53,6 +53,36 @@ class ToolStreamTest(unittest.TestCase):
         self.assertEqual(json.loads(rows[2][0][1]['output']), {'outcome': 'defined'})
         self.assertEqual(len(self.ctx.lost), 2)
 
+    def test_foreign_results_keep_summary_media_and_public_detail(self):
+        """A plan, a fetched page or an image must not displace its outcome or citations."""
+        self.ctx.target = replace(self.ctx.target, standalone_web=False)
+        self.ctx.model = self.ctx.target.model
+        for args, detail in (
+            (n.PlanModeArgs(action='exit'), n.PlanModeDetail(outcome='approved')),
+            (n.WebFetchArgs(url='https://test.example/'),
+             n.WebFetchDetail(outcome='ok', status_code=200, resolved_url='https://test.example/page')),
+            (n.WebSearchArgs(query='test'), n.WebSearchDetail(outcome='ok', sources=(
+                n.WebSource(url='https://test.example/source', title='Citation'),))),
+        ):
+            for with_media in (False, True):
+                with self.subTest(tool=args.tool_name, media=with_media):
+                    parts = (n.TextPart(text='summary'),)
+                    if with_media:
+                        parts += (n.ImagePart(file_id='img'),)
+                    call = n.ToolCall(call_id='x', arguments=args)
+                    result = n.ToolResult(call_id='x', content=parts, detail=detail)
+                    plan = tool_writer.project([n.Entry(body=b) for b in (call, result)], self.ctx, [network_tools])
+                    output = plan[1][0][1]['output']
+                    if with_media:
+                        self.assertEqual(output[0]['text'], 'summary')
+                        self.assertEqual(output[1]['file_id'], 'img')
+                        record = output[2]['text']
+                    else:
+                        summary, record = output.split('\n')
+                        self.assertEqual(summary, 'summary')
+                    self.assertEqual(json.loads(record), n.to_data(detail))
+        self.assertEqual(self.ctx.lost, [])
+
     def test_notes_history_mixed_result(self):
         """Unknown tools need exact native output on the same login and no ciphertext on another."""
         self.ctx.model = self.ctx.target.model
