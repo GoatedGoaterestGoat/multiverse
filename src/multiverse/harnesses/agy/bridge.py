@@ -627,13 +627,62 @@ def clear_ls_info(launch_dir) -> None:
         pass
 
 
+def is_subagent_callback(
+    conv_id: str | None,
+    payload: Mapping[str, object] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when a hook, statusLine or tool-shell callback belongs to a subagent rather than the root conversation."""
+    roots: list[str] = []
+    if isinstance(payload, Mapping):
+        for key in ('rootConversationId', 'root_conversation_id'):
+            raw = payload.get(key)
+            if raw is None:
+                continue
+            if not isinstance(raw, str):
+                return True
+            if raw.strip():
+                roots.append(raw.strip())
+    env_root: str | None = None
+    if isinstance(env, Mapping):
+        raw = env.get('ANTIGRAVITY_ROOT_CONVERSATION_ID')
+        if raw is not None:
+            if not isinstance(raw, str):
+                return True
+            if raw.strip():
+                env_root = raw.strip()
+                roots.append(env_root)
+    if not roots:
+        return False
+    env_conv_id: str | None = None
+    has_env_conv = False
+    if env_root is not None and isinstance(env, Mapping):
+        raw_env_conv = env.get('ANTIGRAVITY_CONVERSATION_ID')
+        if isinstance(raw_env_conv, str) and raw_env_conv.strip():
+            has_env_conv = True
+            try:
+                env_conv_id = normalize_session_id(raw_env_conv.strip())
+            except ValueError:
+                return True
+    for raw_root in roots:
+        try:
+            root_id = normalize_session_id(raw_root)
+        except ValueError:
+            return True
+        if conv_id is None or root_id != conv_id:
+            return True
+        if env_root is not None and raw_root == env_root and has_env_conv and root_id != env_conv_id:
+            return True
+    return False
+
+
 def prepare_shell_callback(agent_dir: Path, launch_id: str, current_native_id: str | None,
                            current_bridge: str | None, env: dict, *,
                            agent_name: str | None = None) -> tuple[str | None, str, dict[str, str]] | None:
     """Validate tool-shell env and prepare `(native_id, bridge_id, launch_files)` for core's shell_callback hook.
 
-    Returns None when credentials are absent/invalid, the conversation conflicts with the bound session, or this
-    launch's exact credentials and bridge state are already recorded.
+    Returns None when credentials are absent/invalid, the callback comes from a subagent, the conversation
+    conflicts with the bound session, or this launch's exact credentials and bridge state are already recorded.
     """
     raw_address = env.get('ANTIGRAVITY_LS_ADDRESS')
     raw_token = env.get('ANTIGRAVITY_CSRF_TOKEN')
@@ -652,6 +701,8 @@ def prepare_shell_callback(agent_dir: Path, launch_id: str, current_native_id: s
             conversation_id = normalize_session_id(raw_conv.strip())
         except ValueError:
             conversation_id = None
+    if is_subagent_callback(conversation_id, None, env):
+        return None
     if conversation_id is not None and current_native_id is not None and current_native_id != conversation_id:
         # Never rebind an already-bound conversation from an in-session tool shell.
         return None
@@ -3221,18 +3272,29 @@ def handle_statusline(payload: dict, env=None, *, agy_executable: str | None = N
         return ''
 
     raw_conv = payload.get('conversation_id') or payload.get('session_id')
+    conv_id = None
     if isinstance(raw_conv, str) and raw_conv.strip():
         try:
             conv_id = normalize_session_id(raw_conv.strip())
         except ValueError:
             conv_id = None
-        if conv_id is not None:
-            outcome = _observe_conversation(root, directory, launch_id, properties, conv_id, source)
-            if outcome != 'ok':
-                return _status_line_text(directory, properties, facts) if outcome == 'ignore' else ''
-            _ensure_bridge_ready(directory, launch_id, facts)
-            properties = retry_missing(lambda: read(directory / 'properties.json'))
-            facts = retry_missing(lambda: read(directory / 'runtime.json'))
+    effective_conv = conv_id
+    if effective_conv is None:
+        raw_env_conv = source.get('ANTIGRAVITY_CONVERSATION_ID')
+        if isinstance(raw_env_conv, str) and raw_env_conv.strip():
+            try:
+                effective_conv = normalize_session_id(raw_env_conv.strip())
+            except ValueError:
+                effective_conv = None
+    if is_subagent_callback(effective_conv, payload, source):
+        return _status_line_text(directory, properties, facts)
+    if conv_id is not None:
+        outcome = _observe_conversation(root, directory, launch_id, properties, conv_id, source)
+        if outcome != 'ok':
+            return _status_line_text(directory, properties, facts) if outcome == 'ignore' else ''
+        _ensure_bridge_ready(directory, launch_id, facts)
+        properties = retry_missing(lambda: read(directory / 'properties.json'))
+        facts = retry_missing(lambda: read(directory / 'runtime.json'))
 
     status = _map_status(payload)
     bound_conv = properties.get('native_session_id')
@@ -3324,6 +3386,8 @@ def handle_hook(
             conv_id = normalize_session_id(raw_conv.strip())
         except ValueError:
             conv_id = None
+    if is_subagent_callback(conv_id, payload, source):
+        return default_response
 
     if event in ('PreToolUse', 'PostToolUse'):
         if facts.get('binding_conflict'):
