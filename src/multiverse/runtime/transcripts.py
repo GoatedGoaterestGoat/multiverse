@@ -18,8 +18,8 @@ from typing import Any
 
 from .. import harnesses
 from ..harnesses.transcript_groups import turn_anchors
-from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptRowsChanged, TurnCursorProjection,
-                              StoredTurnRange, StoredTurnRow, TurnProjection,
+from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptRowsChanged, TranscriptUnavailable,
+                              TurnCursorProjection, StoredTurnRange, StoredTurnRow, TurnProjection,
                               normalize_session_id)
 from ..plugins.access import Denied
 from ..plugins.agent_files import AgentGone
@@ -381,6 +381,10 @@ def _provider(snapshot, method, session, *args, **kwargs):
         result = effects.call(snapshot.adapter, method, session, *args, reader=snapshot.reader, **kwargs)
     except (Denied, AgentGone, Unavailable, TranscriptRowsChanged):
         raise
+    except TranscriptUnavailable as error:
+        if error.retry and error.state == 'unavailable':
+            raise Retry(error.reason) from None
+        raise Unavailable(error.reason, retry=error.retry, state=error.state) from None
     except Exception:
         # A provider error can contain native data. It never becomes API text.
         raise Unavailable('The harness could not read its transcript', state='error') from None

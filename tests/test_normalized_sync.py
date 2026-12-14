@@ -746,6 +746,127 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             self.assertEqual(wired_calls[0][1], agent_dir)
             self.assertEqual([s.native_id for s in wired_calls[0][2]], [nid5])
 
+    def test_sync_once_treats_nonretryable_unavailable_as_done_and_backs_off_repeated_busy(self):
+        """Unavailable sources finish, unreadable Codex rollouts fail without retry, and repeated busy replies back off."""
+        import sqlite3
+        from multiverse import harnesses
+        from multiverse.runtime import normalization, transcripts
+
+        class _StubAdapter:
+            name = 'codex'
+
+            def normalize_incremental(self, request, *, reader=None):
+                raise AssertionError('patched')
+
+        agent_dir = _make_agent(self.root, 'forked', str(uuid4()), self.work / 's-fork')
+        adapter = _StubAdapter()
+        with patch.object(harnesses, 'load', return_value=adapter):
+            for err, expected in (
+                (transcripts.Unavailable('forked rollout', state='unavailable'), 'd'),
+                (transcripts.Unavailable('unsupported format', state='unsupported'), 'd'),
+                (transcripts.Unavailable('busy', state='unavailable', retry=True), 'b'),
+                (transcripts.Unavailable('corrupt', state='error'), 'e:Unavailable'),
+            ):
+                with patch.object(normalized_store, 'sync_session_slice', side_effect=err):
+                    self.assertEqual(normalized_sync._sync_agent_once(self.root, agent_dir), expected)
+
+        # Real Codex adapter on a rewound rollout whose ancestor is missing (view state='error', retry=False):
+        # _sync_agent_once must return 'e:Unavailable' and read_normalized must raise retry=False with Codex's reason.
+        write_json(self.root / 'harnesses' / 'codex' / 'harness.json', {'schema': 2, 'adapter': 'codex'})
+        codex_home = self.work / 'codex-bad-home'
+        codex_home.mkdir()
+        codex_nid = str(uuid4())
+        rollout_dir = codex_home / 'sessions' / '2026' / '12' / '13'
+        rollout_dir.mkdir(parents=True)
+        rollout_path = rollout_dir / f'rollout-2026-12-13T10-00-00-{codex_nid}.jsonl'
+        header = {
+            'timestamp': '2026-12-13T10:00:00Z',
+            'type': 'session_meta',
+            'payload': {
+                'id': codex_nid,
+                'cwd': str(self.work),
+                'timestamp': '2026-12-13T10:00:00Z',
+                'history_base': {'thread_id': str(uuid4()), 'end_ordinal_exclusive': 4, 'end_byte_offset': 100},
+            },
+        }
+        rollout_path.write_text(json.dumps(header) + '\n', encoding='utf-8')
+        conn = sqlite3.connect(codex_home / 'state_5.sqlite')
+        try:
+            conn.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER DEFAULT 0)')
+            conn.execute('INSERT INTO threads (id, rollout_path, archived) VALUES (?, ?, 0)', (codex_nid, str(rollout_path)))
+            conn.commit()
+        finally:
+            conn.close()
+        bad_dir = _make_agent(self.root, 'codex-bad', codex_nid, codex_home, harness='codex')
+        self.assertEqual(normalized_sync._sync_agent_once(self.root, bad_dir), 'e:Unavailable')
+        with self.assertRaises(transcripts.Unavailable) as bad_err:
+            normalization.read_normalized(self.root, bad_dir)
+        self.assertEqual((bad_err.exception.state, bad_err.exception.retry), ('error', False))
+        self.assertTrue(str(bad_err.exception))
+
+        # Repeated 'b' replies back off exponentially after BUSY_BACKOFF_AFTER tries in a row (capped at BUSY_RETRY_MAX).
+        busy_dir = _make_agent(self.root, 'busy-loop', str(uuid4()), self.work / 's-busy')
+        busy_times: list[float] = []
+        done_busy = threading.Event()
+
+        def busy_slice(root, process, scope, directory, stopping, *, slice_seconds=None):
+            if directory == busy_dir:
+                busy_times.append(time.monotonic())
+                if len(busy_times) >= 6:
+                    done_busy.set()
+                    return None, 'd', ''
+                return None, 'b', ''
+            return None, 'd', ''
+
+        stop_busy = threading.Event()
+        with patch.object(normalized_sync, 'POLL_SECONDS', 0.01), \
+             patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
+             patch.object(normalized_sync, 'BUSY_RETRY_SECONDS', 0.03), \
+             patch.object(normalized_sync, 'BUSY_BACKOFF_AFTER', 3), \
+             patch.object(normalized_sync, 'BUSY_RETRY_MAX', 0.12), \
+             patch.object(normalized_sync, '_run_slice_on_worker', side_effect=busy_slice):
+            t_busy = threading.Thread(
+                target=normalized_sync.run_loop, args=(self.root, stop_busy, lambda *a: None), daemon=True)
+            t_busy.start()
+            try:
+                self.assertTrue(done_busy.wait(3.0), f'busy backoff did not finish: {len(busy_times)} tries')
+            finally:
+                stop_busy.set()
+                t_busy.join(timeout=2.0)
+        gaps = [busy_times[i] - busy_times[i - 1] for i in range(1, len(busy_times))]
+        # First 3 retries wait ~0.03 s; 4th waits ~0.06 s; 5th waits ~0.12 s (significantly longer than the flat gaps).
+        self.assertGreater(gaps[4], gaps[0] * 2.0, f'repeated busy replies did not back off: {gaps}')
+
+        # Over 1,100 consecutive 'b' replies must never raise OverflowError and kill run_loop.
+        over_dir = _make_agent(self.root, 'busy-overflow', str(uuid4()), self.work / 's-over')
+        over_count = [0]
+        over_done = threading.Event()
+
+        def over_slice(root, process, scope, directory, stopping, *, slice_seconds=None):
+            if directory == over_dir:
+                over_count[0] += 1
+                if over_count[0] >= 1100:
+                    over_done.set()
+                    return None, 'd', ''
+                return None, 'b', ''
+            return None, 'd', ''
+
+        stop_over = threading.Event()
+        with patch.object(normalized_sync, 'POLL_SECONDS', 1e-6), \
+             patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
+             patch.object(normalized_sync, 'BUSY_RETRY_SECONDS', 1e-6), \
+             patch.object(normalized_sync, 'BUSY_RETRY_MAX', 1e-6), \
+             patch.object(normalized_sync, '_run_slice_on_worker', side_effect=over_slice):
+            t_over = threading.Thread(
+                target=normalized_sync.run_loop, args=(self.root, stop_over, lambda *a: None), daemon=True)
+            t_over.start()
+            try:
+                self.assertTrue(over_done.wait(5.0), f'run_loop stopped before 1100 busy replies: {over_count[0]}')
+                self.assertTrue(t_over.is_alive())
+            finally:
+                stop_over.set()
+                t_over.join(timeout=2.0)
+
 
 if __name__ == '__main__':
     unittest.main()

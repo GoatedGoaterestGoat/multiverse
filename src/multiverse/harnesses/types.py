@@ -810,6 +810,17 @@ class TranscriptRowsChanged(ValueError):
         super().__init__('Transcript rows changed after the metadata snapshot')
 
 
+class TranscriptUnavailable(ValueError):
+    """The harness cannot read or normalize this conversation's transcript; never carry raw content."""
+    def __init__(self, reason: str, *, state: Literal['unavailable', 'error'] = 'unavailable', retry: bool = False):
+        if not isinstance(reason, str):
+            raise ValueError('TranscriptUnavailable reason must be a string')
+        if state not in ('unavailable', 'error'):
+            raise ValueError(f'Invalid TranscriptUnavailable state: {state!r}')
+        self.reason, self.state, self.retry = reason, state, bool(retry)
+        super().__init__(reason)
+
+
 class TranscriptReader(Protocol):
     deadline: float
     def check(self) -> None: ...

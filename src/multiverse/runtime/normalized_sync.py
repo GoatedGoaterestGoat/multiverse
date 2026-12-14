@@ -35,9 +35,11 @@ SLICE_SECONDS = 2.0
 COLD_SLICE_SECONDS = 60.0
 SLICE_TIMEOUT_MAX = 60.0
 KILL_GRACE_SECONDS = 3.0
-SLICE_MAX_ROWS = 128
+SLICE_MAX_ROWS = 1024
 SETTLE_SECONDS = 6.0
 BUSY_RETRY_SECONDS = 5.0
+BUSY_BACKOFF_AFTER = 3
+BUSY_RETRY_MAX = 300.0
 ERROR_BACKOFF_MIN = 30.0
 ERROR_BACKOFF_MAX = 3600.0
 _SELECT_TICK = 0.025
@@ -173,6 +175,7 @@ def run_loop(root: Path, stopping, log) -> None:
     recheck_at: dict[Path, tuple[float, Any]] = {}  # dir -> (due_mono, sync_key) for one post-turn settle pass
     rechecked_keys: dict[Path, Any] = {}  # dir -> sync_key that already scheduled its one settle recheck
     backoff: dict[Path, tuple[float, float, str | None]] = {}  # dir -> (next_try, delay, logged_kind)
+    busy_streak: dict[Path, int] = {}  # dir -> consecutive 'b' replies
     slice_budgets: dict[Path, float] = {}  # dir -> working slice budget (retained once escalated)
     unsupported_harnesses: set[tuple[Path, str]] = set()  # (scope, harness_name) with no normalize_incremental
     scan_errors: dict[str, str] = {}  # target -> last logged scan error class
@@ -295,7 +298,7 @@ def run_loop(root: Path, stopping, log) -> None:
 
                 # Prune vanished agents only after a clean full-tree scan.
                 if tree_ok:
-                    for cache in (stat_cache, done_keys, recheck_at, rechecked_keys, backoff, slice_budgets):
+                    for cache in (stat_cache, done_keys, recheck_at, rechecked_keys, backoff, busy_streak, slice_budgets):
                         for stale in set(cache) - seen_dirs:
                             cache.pop(stale, None)
 
@@ -331,11 +334,13 @@ def run_loop(root: Path, stopping, log) -> None:
                 unsupported_harnesses.add((scope, harness_name))
                 done_keys[directory] = sync_key
                 backoff.pop(directory, None)
+                busy_streak.pop(directory, None)
                 recheck_at.pop(directory, None)
                 rechecked_keys.pop(directory, None)
             elif code == 'd':
                 _keep_working_budget(directory, budget, slice_started_mono)
                 backoff.pop(directory, None)
+                busy_streak.pop(directory, None)
                 age = (slice_started_wall - event_wall) if event_wall is not None else SETTLE_SECONDS
                 if age >= SETTLE_SECONDS or rechecked_keys.get(directory) == sync_key:
                     done_keys[directory] = sync_key
@@ -350,17 +355,26 @@ def run_loop(root: Path, stopping, log) -> None:
                 # Made progress with more batches left: keep working budget and rotate to back of queue.
                 _keep_working_budget(directory, budget, slice_started_mono)
                 backoff.pop(directory, None)
+                busy_streak.pop(directory, None)
                 recheck_at.pop(directory, None)
                 if directory not in queued:
                     queue.append((scope, directory, sync_key, harness_name, event_wall))
                     queued.add(directory)
             elif code == 'b':
-                # Store lock busy: retry shortly without counting as an error.
+                # Short lock contention retries quickly; repeated 'b' replies back off exponentially up to BUSY_RETRY_MAX.
+                streak = busy_streak.get(directory, 0) + 1
+                busy_streak[directory] = streak
+                if streak <= BUSY_BACKOFF_AFTER:
+                    busy_wait = BUSY_RETRY_SECONDS
+                else:
+                    shift = min(streak - BUSY_BACKOFF_AFTER, 10)
+                    busy_wait = min(BUSY_RETRY_SECONDS * (2.0 ** shift), BUSY_RETRY_MAX)
                 prev = backoff.get(directory)
-                backoff[directory] = (time.monotonic() + BUSY_RETRY_SECONDS,
+                backoff[directory] = (time.monotonic() + busy_wait,
                                       prev[1] if prev else ERROR_BACKOFF_MIN,
                                       prev[2] if prev else None)
             else:
+                busy_streak.pop(directory, None)
                 kind = detail or 'Error'
                 if kind == 'TimeoutError':
                     slice_budgets[directory] = min(max(budget * 2.0, SLICE_SECONDS * 2.0), SLICE_TIMEOUT_MAX)
@@ -420,6 +434,8 @@ def _sync_agent_once(scope: Path, directory: Path, *, slice_seconds: float | Non
     except transcripts.Unavailable as error:
         if error.retry:
             return 'b'
+        if error.state in ('unavailable', 'unsupported'):
+            return 'd'
         return f'e:{type(error).__name__}'
     except (AgentGone, FileNotFoundError):
         return 'd'

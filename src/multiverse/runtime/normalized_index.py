@@ -20,7 +20,7 @@ from . import transcripts
 
 INDEX_NAME = 'index.dat'
 _MAGIC = b'MV2NIDX1'
-_VERSION = 3
+_VERSION = 4
 _HEADER_FMT = '<8sI16sQQQII8x'
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)  # 64 bytes
 _BUCKET_FMT = '<Q'
@@ -154,6 +154,10 @@ def written_src_key(native_id: str, src_row: str) -> str:
     return f'ws\x00{native_id}\x00{src_row}'
 
 
+def alias_target_key(native_id: str, target_row: str) -> str:
+    return f'at\x00{native_id}\x00{target_row}'
+
+
 def index_entries_for_log_record(
     rec: dict[str, Any],
     offset: int,
@@ -276,6 +280,8 @@ def index_entries_for_log_record(
                 't': rec.get('turn_id'),
                 'o': offset,
             }))
+            if rec.get('kind') == 'rotate' and alias_row != target_row:
+                out.append((alias_target_key(nid, target_row), {'k': 'at', 'row': alias_row}))
             tid = rec.get('turn_id')
             if tid:
                 out.append((turn_rows_key(nid, tid), {

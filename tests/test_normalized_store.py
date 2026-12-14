@@ -1448,7 +1448,13 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             adapter.view_history = (0, 1, 2)
             adapter.view_tip = 'a1'
             p_meta = normalization.read_normalized(self.root, agent_dir)
-            self.assertEqual([t.id for t in p_meta.transcript.turns], ['p1'])
+            self.assertEqual([t.id for t in p_meta.transcript.turns], ['preamble', 'p1'])
+            self.assertEqual(
+                (p_meta.transcript.turns[0].kind, p_meta.transcript.turns[0].source,
+                 p_meta.transcript.turns[0].source_harness, p_meta.transcript.turns[0].entries,
+                 p_meta.transcript.turns[0].model, p_meta.transcript.turns[0].usage),
+                ('preamble', 'harness', 'claude', (), None, None),
+            )
 
     def test_fork_isolation_and_multi_entry_written_links(self):
         """A fork's new turns must never appear in the original session (live or by generation), and multiple WrittenRowLinks for one native_row must accumulate without overwriting."""
@@ -2177,8 +2183,58 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         adapter.set_view(nid_pre, ['ts0', 'p1', 'a1'], ['ts0', 'p1', 'a1'])
         with patch('multiverse.harnesses.load', return_value=adapter):
             p_pre = normalization.read_normalized(self.root, agent_pre)
-            self.assertEqual([t.id for t in p_pre.transcript.turns], ['p1'])
-            self.assertEqual(p_pre.transcript.turns[0].usage.input_tokens, 100)
+            self.assertEqual([t.id for t in p_pre.transcript.turns], ['preamble', 'p1'])
+            self.assertEqual(
+                (p_pre.transcript.turns[0].kind, p_pre.transcript.turns[0].source,
+                 p_pre.transcript.turns[0].source_harness, p_pre.transcript.turns[0].entries,
+                 p_pre.transcript.turns[0].model, p_pre.transcript.turns[0].usage),
+                ('preamble', 'harness', 'claude', (), None, None),
+            )
+            self.assertEqual(p_pre.transcript.turns[1].usage.input_tokens, 100)
+            # With limit=1, the first page returns the empty preamble (not an empty page with at_end=False).
+            p_pre1 = normalization.read_normalized(self.root, agent_pre, limit=1)
+            self.assertEqual([t.id for t in p_pre1.transcript.turns], ['preamble'])
+            self.assertFalse(p_pre1.at_end)
+            p_pre2 = normalization.read_normalized(self.root, agent_pre, after=p_pre1.next, limit=1)
+            self.assertEqual([t.id for t in p_pre2.transcript.turns], ['p1'])
+            self.assertTrue(p_pre2.at_end)
+
+        # 6. TranscriptRowsChanged during normalize_incremental surfaces as transcripts.Retry (not generic state='error'),
+        #    and harnesses.types.TranscriptUnavailable preserves reason, state, and retry without importing runtime.
+        from multiverse.harnesses.types import TranscriptRowsChanged, TranscriptUnavailable
+        ag_chg, nid_chg = self._make_agent()
+        ad_chg = FakeIncrementalAdapter(self.work / 'native-home')
+        with patch('multiverse.harnesses.load', return_value=ad_chg):
+            with patch.object(ad_chg, 'normalize_incremental', side_effect=TranscriptRowsChanged()):
+                with self.assertRaises(transcripts.Retry):
+                    normalization.read_normalized(self.root, ag_chg)
+            with patch.object(
+                ad_chg, 'normalize_incremental',
+                side_effect=TranscriptUnavailable('Codex forked rollout is unsupported', state='unavailable', retry=False),
+            ):
+                with self.assertRaises(transcripts.Unavailable) as unav_err:
+                    normalization.read_normalized(self.root, ag_chg)
+                self.assertEqual(
+                    (str(unav_err.exception), unav_err.exception.state, unav_err.exception.retry),
+                    ('Codex forked rollout is unsupported', 'unavailable', False),
+                )
+            with patch.object(
+                ad_chg, 'normalize_incremental',
+                side_effect=TranscriptUnavailable('Rollout still writing', state='unavailable', retry=True),
+            ):
+                with self.assertRaises(transcripts.Retry) as retry_err:
+                    normalization.read_normalized(self.root, ag_chg)
+                self.assertEqual(str(retry_err.exception), 'Rollout still writing')
+            with patch.object(
+                ad_chg, 'normalize_incremental',
+                side_effect=TranscriptUnavailable('Damaged rollout header', state='error', retry=False),
+            ):
+                with self.assertRaises(transcripts.Unavailable) as err_err:
+                    normalization.read_normalized(self.root, ag_chg)
+                self.assertEqual(
+                    (str(err_err.exception), err_err.exception.state, err_err.exception.retry),
+                    ('Damaged rollout header', 'error', False),
+                )
 
     def test_large_state_rewinds_compactions_copy_rewinds_meta_tail_recovery_and_zero_entry_end_paging(self):
         """position.json stays bounded with 5 MB state / 3000-row rewinds / 3000-row compactions and refuses oversized writes; copies inherit rewinds and turn metadata without leaking post-fork updates; multi-turn batch metadata survives later rewind; index tail crash recovery restores missing entries; rewound cursor raises Changed('diverged') store-only; and trailing zero-entry row turns terminate paging."""
@@ -2861,6 +2917,109 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     ('preamble', 'preamble', pre_at),
                     ('u1', 'prompt', '2026-12-13T00:00:05Z'),
                 ])
+
+    def test_rotated_row_aliases_hide_post_tip_causes_after_deeper_rewinds(self):
+        """After deeper rewinds rotate trajectory row IDs through aliases, reading with an old tip must not treat post-tip answers or turn end facts as active."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _RotatedTipAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.rows: tuple[RowFact, ...] = ()
+                self.row_ids: tuple[str, ...] = ()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                end = len(self.rows)
+                if tip is not None:
+                    for idx, rf in enumerate(self.rows):
+                        if rf.ref == tip:
+                            end = idx + 1
+                            break
+                hist = tuple(range(end))
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=self.rows, row_ids=self.row_ids, history=hist, context_from=0,
+                    tip=self.rows[hist[-1]].ref if hist else None, gap=None, summary=None, history_version=1,
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return True
+
+        ag, nid = self._make_agent()
+        ad = _RotatedTipAdapter(self.work / 'native-home')
+        ad.rows = (
+            RowFact(position='p0', ref='step-0', kind='user', label='prompt'),
+            RowFact(position='p1', ref='step-1', kind='assistant', label='tool_call'),
+            RowFact(position='p2', ref='step-2', kind='tool', label='tool_result'),
+            RowFact(position='p3', ref='step-3', kind='assistant', label='message'),
+        )
+        ad.row_ids = ('A:step-0', 'A:step-1', 'A:step-2', 'A:step-3')
+        call_e = nt.Entry(
+            body=nt.ToolCall(call_id='c1', arguments=nt.ShellArgs(command='echo hi'), unanswered=True),
+            role='assistant', ref='step-1',
+        )
+        res_e = nt.Entry(
+            body=nt.ToolResult(
+                call_id='c1', tool='shell',
+                detail=nt.ShellDetail(state='completed', exit_code=0),
+                content=(nt.TextPart(text='hi'),),
+            ),
+            role='harness', ref='step-2',
+        )
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='step-0', kind='prompt', source='person', started_at='2026-12-13T00:00:00Z'),
+                NormalizedTurnMeta(id='step-0', end_state='finished', ended_at='2026-12-13T00:00:03Z',
+                                   caused_by_row='A:step-3'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='A:step-0', turn_id='step-0', entries=(_prompt_entry('go', ref='step-0'),)),
+                NormalizedRowRecord(native_row='A:step-1', turn_id='step-0', entries=(call_e,)),
+                NormalizedRowRecord(native_row='A:step-2', turn_id='step-0', entries=(res_e,)),
+                NormalizedRowRecord(native_row='A:step-3', turn_id='step-0', entries=(_text_entry('done', ref='step-3'),)),
+            ),
+            updates=(NormalizedEntryUpdate(native_row='A:step-1', unanswered=False, caused_by_row='A:step-2'),),
+            state={'t': 'A'},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+
+            # Deeper rewinds fold parent references twice: A -> B -> C. View now reports C:step-0..3.
+            ad.row_ids = ('B:step-0', 'B:step-1', 'B:step-2', 'B:step-3')
+            ad.queue(nid, NormalizeIncrementalResult(
+                row_aliases=tuple((f'B:step-{i}', f'A:step-{i}') for i in range(4)),
+                state={'t': 'B'},
+            ))
+            normalization.read_normalized(self.root, ag)
+
+            ad.row_ids = ('C:step-0', 'C:step-1', 'C:step-2', 'C:step-3')
+            ad.queue(nid, NormalizeIncrementalResult(
+                row_aliases=tuple((f'C:step-{i}', f'B:step-{i}') for i in range(4)),
+                state={'t': 'C'},
+            ))
+            p_full = normalization.read_normalized(self.root, ag)
+            self.assertEqual(len(p_full.transcript.turns), 1)
+            self.assertEqual((p_full.transcript.turns[0].end_state, p_full.transcript.turns[0].ended_at),
+                             ('finished', '2026-12-13T00:00:03Z'))
+            self.assertFalse(p_full.transcript.turns[0].entries[1].body.unanswered)
+
+            # Tip at step-1: A:step-2 (aliased to C:step-2) and A:step-3 (C:step-3) are outside history.
+            p_tip1 = normalization.read_normalized(self.root, ag, tip='step-1')
+            self.assertEqual(len(p_tip1.transcript.turns), 1)
+            t1 = p_tip1.transcript.turns[0]
+            self.assertEqual([e.ref for e in t1.entries], ['step-0', 'step-1'])
+            self.assertTrue(t1.entries[1].body.unanswered)
+            self.assertEqual((t1.end_state, t1.ended_at), (None, None))
+
+            # Tip at step-2: A:step-2 is in history (call answered), A:step-3 is outside (turn still open).
+            p_tip2 = normalization.read_normalized(self.root, ag, tip='step-2')
+            t2 = p_tip2.transcript.turns[0]
+            self.assertEqual([e.ref for e in t2.entries], ['step-0', 'step-1', 'step-2'])
+            self.assertFalse(t2.entries[1].body.unanswered)
+            self.assertEqual((t2.end_state, t2.ended_at), (None, None))
 
 
 if __name__ == '__main__':

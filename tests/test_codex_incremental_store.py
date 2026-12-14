@@ -172,10 +172,13 @@ class CodexIncrementalStoreTest(BaseTest):
 
         with patch.object(codex_transcripts, 'bodies', side_effect=AssertionError('Re-read written prefix')):
             moved = normalization.read_normalized(self.root, agent_dir)
-        self.assertEqual([t.id for t in moved.transcript.turns], anchors)
-        self.assertEqual((moved.transcript.turns[0].source_harness, moved.transcript.turns[0].model,
-                          moved.transcript.turns[0].usage.total_tokens,
-                          moved.transcript.turns[0].entries[0].body.parts[1].data), ('claude', 'claude-opus-4-6', 99, pdf))
+        self.assertEqual([t.id for t in moved.transcript.turns], ['preamble', *anchors])
+        self.assertEqual((moved.transcript.turns[0].kind, moved.transcript.turns[0].source,
+                          moved.transcript.turns[0].source_harness, moved.transcript.turns[0].entries),
+                         ('preamble', 'harness', 'codex', ()))
+        self.assertEqual((moved.transcript.turns[1].source_harness, moved.transcript.turns[1].model,
+                          moved.transcript.turns[1].usage.total_tokens,
+                          moved.transcript.turns[1].entries[0].body.parts[1].data), ('claude', 'claude-opus-4-6', 99, pdf))
 
         open_tid = [r['payload']['turn_id'] for r in rows if r['payload'].get('type') == 'task_started'][-1]
         self._append(self.path, [
@@ -189,10 +192,10 @@ class CodexIncrementalStoreTest(BaseTest):
             message('codex-2', role='assistant', id='a2'), event('task_complete', turn_id='codex-t2'),
         ])
         appended = normalization.read_normalized(self.root, agent_dir)
-        self.assertEqual([t.id for t in appended.transcript.turns], [*anchors, 'u2'])
-        self.assertEqual([e.body.parts[0].text for e in appended.transcript.turns[1].entries], ['open-1', 'finished-open-1'])
-        self.assertEqual((appended.transcript.turns[1].end_state, appended.transcript.turns[1].usage.total_tokens,
-                          appended.transcript.turns[2].source_harness), ('finished', 9, 'codex'))
+        self.assertEqual([t.id for t in appended.transcript.turns], ['preamble', *anchors, 'u2'])
+        self.assertEqual([e.body.parts[0].text for e in appended.transcript.turns[2].entries], ['open-1', 'finished-open-1'])
+        self.assertEqual((appended.transcript.turns[2].end_state, appended.transcript.turns[2].usage.total_tokens,
+                          appended.transcript.turns[3].source_harness), ('finished', 9, 'codex'))
 
         cut_ord = next(i for i, r in enumerate(rows) if r['payload'].get('type') == 'task_complete') + 1
         rew_path, _ = self.segment([
@@ -204,9 +207,9 @@ class CodexIncrementalStoreTest(BaseTest):
                  'end_byte_offset': sum(len(line) for line in lines[:cut_ord])}, rollout=str(uuid4()))
         self._switch(db, written_id, rew_path)
         rewound = normalization.read_normalized(self.root, agent_dir)
-        self.assertEqual([t.id for t in rewound.transcript.turns], [anchors[0], 'ur'])
-        self.assertEqual((rewound.transcript.turns[0].entries[0].body.parts[1].data,
-                          rewound.transcript.turns[1].entries[0].body.parts[0].text), (pdf, 'rewound branch'))
+        self.assertEqual([t.id for t in rewound.transcript.turns], ['preamble', anchors[0], 'ur'])
+        self.assertEqual((rewound.transcript.turns[1].entries[0].body.parts[1].data,
+                          rewound.transcript.turns[2].entries[0].body.parts[0].text), (pdf, 'rewound branch'))
 
         reset_path, _ = self.segment([
             event('task_started', turn_id='fresh'),
@@ -214,8 +217,9 @@ class CodexIncrementalStoreTest(BaseTest):
             _echo('after reset', thread_id=written_id, turn_id='fresh', item_id='ef'),
         ], base={'thread_id': written_id, 'end_ordinal_exclusive': 1, 'end_byte_offset': len(lines[0])}, rollout=str(uuid4()))
         self._switch(db, written_id, reset_path)
-        self.assertEqual([(t.id, t.entries[0].body.parts[0].text) for t in normalization.read_normalized(self.root, agent_dir).transcript.turns],
-                         [('uf', 'after reset')])
+        reset_turns = normalization.read_normalized(self.root, agent_dir).transcript.turns
+        self.assertEqual([t.id for t in reset_turns], ['preamble', 'uf'])
+        self.assertEqual((reset_turns[0].entries, reset_turns[1].entries[0].body.parts[0].text), ((), 'after reset'))
 
     def test_delayed_turns_usage_mid_turn_rewind_and_idempotent_catch_up(self):
         """Delayed prompts, held-back scripts, late cross-turn usage, mid-turn rewinds and idempotent catch-up stay consistent with view-backed turn anchors."""
@@ -245,7 +249,9 @@ class CodexIncrementalStoreTest(BaseTest):
         ])
         deliveries = {'m1': {'attempts': [{'native_session_id': nid, 'mode': 'follow-up', 'native_message_id': 'wire-1'}]}}
         with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries):
-            t1, = normalization.read_normalized(self.root, agent_dir).transcript.turns
+            preamble0, t1 = normalization.read_normalized(self.root, agent_dir).transcript.turns
+        self.assertEqual((preamble0.id, preamble0.kind, preamble0.source, preamble0.source_harness, preamble0.entries),
+                         ('preamble', 'preamble', 'harness', 'codex', ()))
         self.assertEqual((t1.id, t1.source, t1.model, t1.effort, t1.started_at, t1.end_state),
                          ('u1', 'mv2', 'gpt-6.1-terra', 'low', '2026-12-13T10:00:01Z', None))
         self.assertEqual(([e.kind for e in t1.entries], t1.entries[1].body.unanswered), (['prompt', 'tool_call'], True))
@@ -271,9 +277,9 @@ class CodexIncrementalStoreTest(BaseTest):
         with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries):
             done = normalization.read_normalized(self.root, agent_dir)
             earlier = normalization.read_normalized(self.root, agent_dir, tip='a1')
-        earlier_turn, = earlier.transcript.turns
+        _, earlier_turn = earlier.transcript.turns
         self.assertEqual((earlier_turn.id, earlier_turn.usage.input_tokens), ('u1', 10))
-        t1_done, t2_done = done.transcript.turns
+        _, t1_done, t2_done = done.transcript.turns
         self.assertEqual((t1_done.id, t2_done.id), ('u1', 'u2'))
         self.assertEqual([getattr(e.body, 'tool', e.kind) for e in t1_done.entries],
                          ['prompt', 'run_script', 'other_tool', 'run_script', 'other_tool', 'text'])
@@ -293,7 +299,7 @@ class CodexIncrementalStoreTest(BaseTest):
                                             'end_byte_offset': cut_end_bytes}, rollout=str(uuid4()))
         self._switch(db, nid, r1_path)
         with patch.object(mailbox, 'delivery_observation_snapshot', return_value=deliveries):
-            _, t2_rew = normalization.read_normalized(self.root, agent_dir).transcript.turns
+            _, _, t2_rew = normalization.read_normalized(self.root, agent_dir).transcript.turns
         self.assertEqual((t2_rew.id, [e.kind for e in t2_rew.entries], t2_rew.entries[1].body.unanswered, t2_rew.end_state),
                          ('u2', ['prompt', 'tool_call'], True, None))
 

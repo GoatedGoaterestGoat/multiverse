@@ -24,6 +24,7 @@ from ..harnesses.types import (
     NormalizeWriteResult,
     TargetProvenance,
     TranscriptRowsChanged,
+    TranscriptUnavailable,
 )
 from ..normalized_transcript import (
     CATALOG_VERSION,
@@ -362,6 +363,10 @@ def read_normalized(
         raise transcripts._rewrite(fresh, nearest) from None
     except (Denied, AgentGone, transcripts.Unavailable):
         raise
+    except TranscriptUnavailable as error:
+        if error.retry and error.state == 'unavailable':
+            raise transcripts.Retry(error.reason) from None
+        raise transcripts.Unavailable(error.reason, retry=error.retry, state=error.state) from None
     except Exception:
         raise transcripts.Unavailable('The harness could not normalize its transcript', state='error') from None
     loaded.snapshot.reader.check()

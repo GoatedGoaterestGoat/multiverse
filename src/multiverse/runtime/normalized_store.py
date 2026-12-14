@@ -43,6 +43,8 @@ from ..harnesses.types import (
     NormalizedRowRecord,
     NormalizedTurnMeta,
     SessionHandle,
+    TranscriptRowsChanged,
+    TranscriptUnavailable,
     WrittenRowLink,
 )
 from ..plugins.access import Denied
@@ -1066,6 +1068,43 @@ def _written_ord_for_row(
         if r.get('k') == 'ws' and r.get('wo') is not None:
             return r['wo']
     return None
+
+
+def _equivalent_row_ids(
+    idx: normalized_index.HashIndex,
+    native_id: str,
+    row_id: str,
+) -> set[str]:
+    """Return `row_id` plus all rotate-alias equivalents in `native_id` (bounded)."""
+    seen = {row_id}
+    queue = [row_id]
+    limit = _MAX_ALIAS_DEPTH * 4
+    while queue and len(seen) < limit:
+        cur = queue.pop()
+        for r in idx.get_all(normalized_index.row_key(native_id, cur)):
+            if r.get('k') == 'a' and r.get('kind') == 'rotate':
+                tgt = r.get('to_row')
+                if isinstance(tgt, str) and tgt and tgt not in seen:
+                    seen.add(tgt)
+                    queue.append(tgt)
+        for r in idx.get_all(normalized_index.alias_target_key(native_id, cur)):
+            if r.get('k') == 'at':
+                al = r.get('row')
+                if isinstance(al, str) and al and al not in seen:
+                    seen.add(al)
+                    queue.append(al)
+    return seen
+
+
+def _row_in_view_set(
+    idx: normalized_index.HashIndex,
+    native_id: str,
+    row_id: str,
+    view_ids: set[str],
+) -> bool:
+    if row_id in view_ids:
+        return True
+    return any(equiv in view_ids for equiv in _equivalent_row_ids(idx, native_id, row_id))
 
 
 def _is_kept_abandoned(
@@ -2533,6 +2572,36 @@ def sync_session(
     return conv_id, changed
 
 
+def _translate_unavailable(error: TranscriptUnavailable) -> transcripts.Unavailable:
+    if error.retry and error.state == 'unavailable':
+        return transcripts.Retry(error.reason)
+    return transcripts.Unavailable(error.reason, retry=error.retry, state=error.state)
+
+
+def _rows_changed(adapter, session: SessionHandle, reader):
+    """An adapter may raise TranscriptRowsChanged for an unreadable transcript; only a readable one is a retry."""
+    source = None
+    view_hook = (
+        'normalization_view' if native.adapter_hook(adapter, 'normalization_view') is not None
+        else ('transcript_view' if native.adapter_hook(adapter, 'transcript_view') is not None else None)
+    )
+    if view_hook is not None:
+        try:
+            source = effects.call(adapter, view_hook, session, reader=reader).source
+        except (Denied, AgentGone, transcripts.Unavailable) as error:
+            return error
+        except TranscriptUnavailable as error:
+            return _translate_unavailable(error)
+        except Exception:  # A provider error can contain native data. It never becomes API text.
+            pass
+    if source is not None and source.state != 'supported':
+        reason = source.reason or 'The harness could not read its transcript'
+        if source.retry and source.state == 'unavailable':
+            return transcripts.Retry(reason)
+        return transcripts.Unavailable(reason, state=source.state, retry=source.retry)
+    return transcripts.Retry('The native transcript changed during synchronization')
+
+
 def sync_session_slice(
     root: Path,
     agent_dir: Path,
@@ -2614,6 +2683,10 @@ def sync_session_slice(
                 res = effects.call(adapter, 'normalize_incremental', req, reader=reader)
             except (Denied, AgentGone, transcripts.Unavailable):
                 raise
+            except TranscriptUnavailable as error:
+                raise _translate_unavailable(error) from None
+            except TranscriptRowsChanged:
+                raise _rows_changed(adapter, session, reader) from None
             except Exception:
                 raise transcripts.Unavailable(
                     'The harness could not incrementally normalize its transcript', state='error') from None
@@ -2824,7 +2897,7 @@ def _find_vanished_turn_specs(
 ) -> list[tuple[int, str, tuple[str, ...]]]:
     """Rule 2(b): collect (min_row_seq, turn_id, row_names) for non-abandoned vanished turns without reading log.jsonl."""
     first_row = sess_pos.get('first_row')
-    if first_row is None or first_row in all_view_row_ids:
+    if first_row is None or _row_in_view_set(idx, native_id, first_row, all_view_row_ids):
         return []  # O(1) fast path when native storage has not been retention-trimmed
     vanished: list[tuple[int, str, tuple[str, ...]]] = []
     for ord_idx in range(sess_pos.get('turn_count', 0)):
@@ -2835,7 +2908,10 @@ def _find_vanished_turn_specs(
             continue
         tid = to_recs[-1]['t']
         tr_recs = idx.get_all(normalized_index.turn_rows_key(native_id, tid))
-        missing_rows = [tr['row'] for tr in tr_recs if tr['row'] not in all_view_row_ids]
+        missing_rows = [
+            tr['row'] for tr in tr_recs
+            if not _row_in_view_set(idx, native_id, tr['row'], all_view_row_ids)
+        ]
         if not missing_rows or len(missing_rows) < len(tr_recs):
             continue
         deduped_rows: list[str] = []
@@ -3025,6 +3101,8 @@ def _read_view_backed(
                 with normalized_index.open_index(
                         conv_fd, position['log_gen'], position['log_offset'],
                         writable=False, reader=snapshot.reader) as idx:
+                    cause_cache: dict[tuple[str, int | None], bool] = {}
+
                     def _is_cause_active(cb_row: str | None, cb_rseq: int | None) -> bool:
                         if cb_row is None:
                             return True
@@ -3032,8 +3110,21 @@ def _read_view_backed(
                             return True
                         if cb_row in all_view_row_ids:
                             return False
+                        cache_key = (cb_row, cb_rseq)
+                        cached = cause_cache.get(cache_key)
+                        if cached is not None:
+                            return cached
+                        equivs = _equivalent_row_ids(idx, native_id, cb_row)
+                        if any(eq in history_row_ids for eq in equivs):
+                            cause_cache[cache_key] = True
+                            return True
+                        if any(eq in all_view_row_ids for eq in equivs):
+                            cause_cache[cache_key] = False
+                            return False
                         cb_wo = _written_ord_for_row(idx, native_id, cb_row) if has_written_cut else None
-                        return not _is_row_abandoned(cb_row, cb_rseq or 0, None, False, rewinds, written_ord=cb_wo)
+                        active = not _is_row_abandoned(cb_row, cb_rseq or 0, None, False, rewinds, written_ord=cb_wo)
+                        cause_cache[cache_key] = active
+                        return active
 
                     vanished_specs = _find_vanished_turn_specs(
                         idx, sess_pos, native_id, all_view_row_ids,
@@ -3168,9 +3259,15 @@ def _assemble_view_page(
                     else:
                         meta = {}
 
-                    if not turn_entries and turn_item.kind == 'preamble' and not meta:
-                        chosen_positions.append(pos)
-                        continue
+                    if turn_item.kind == 'preamble':
+                        meta = {'source': 'harness', **meta}
+                    if meta.get('source_harness') is None:
+                        # A writer treats its own harness's entries differently, so the origin is never left out.
+                        # A moved conversation holds entries from more than one session.
+                        owner = turn_entries[0].native_id if turn_entries else native_id
+                        meta = {**meta, 'source_harness': next(
+                            (each.get('harness') for each in position['sessions'].values()
+                             if each.get('native_id') == owner), session.harness)}
 
                     turn_obj, actual_bytes = _materialize_loaded_turn(
                         turn_item.id,
