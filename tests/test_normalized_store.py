@@ -10604,6 +10604,110 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             store_w = normalization.read_normalized(self.root, ag2)
             self.assertEqual([(t.id, t.in_context) for t in store_w.transcript.turns], [('w1', False), ('n2', True)])
 
+    def test_partial_vanished_turn_computes_entry_in_context_without_and_around_compaction(self):
+        """Vanished entries in a partially-cleaned turn must use _vanished_entry_in_context rather than hardcoded False, matching full-view and store-only reads both without compaction and before/after a compaction."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _PartialCtxAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.context_from: dict[str, int] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=self.context_from.get(session.native_id, 0),
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        def _sig(page):
+            return [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in page.transcript.turns]
+
+        # 1. Partial cleanup with NO compaction: vanished row p1 stays in_context=True.
+        ag, nid = self._make_agent()
+        ad = _PartialCtxAdapter(self.work / 'native-home')
+        full_no_cp = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='r1', kind='assistant', label='reply'),
+        )
+        ad.views[nid] = full_no_cp
+        ad.context_from[nid] = 0
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('hi', ref='p1'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='p1', entries=(_text_entry('ok', ref='r1'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            expected_1 = [('p1', True, (('p1', True), ('r1', True)))]
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected_1)
+            # Clean up p1, leaving r1 in view: p1 must remain in_context=True.
+            ad.views[nid] = full_no_cp[1:]
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected_1)
+            ad.absent.add(nid)
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected_1)
+
+        # 2. Compaction c1 between turn t1 (p1, r1) and turn t2 (p2, m2, r2):
+        #    - vanished row p1 BEFORE c1 must be in_context=False;
+        #    - vanished middle row m2 AFTER c1 (with view.context_from > 0) must be in_context=True.
+        ag2, nid2 = self._make_agent()
+        ad2 = _PartialCtxAdapter(self.work / 'native-home')
+        full_cp = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='r1', kind='assistant', label='reply'),
+            RowFact(position='2', ref='c1', kind='system', label='compaction'),
+            RowFact(position='3', ref='p2', kind='user', label='prompt'),
+            RowFact(position='4', ref='m2', kind='assistant', label='reply'),
+            RowFact(position='5', ref='r2', kind='assistant', label='reply'),
+        )
+        ad2.views[nid2] = full_cp
+        ad2.context_from[nid2] = 2
+        ad2.queue(nid2, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='p1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='p2', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('old', ref='p1'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='p1', entries=(_text_entry('old-r', ref='r1'),)),
+                NormalizedRowRecord(native_row='c1', turn_id='p1', entries=(
+                    nt.Entry(body=nt.Compaction(trigger='harness', summary='cp'), role='harness', ref='c1'),
+                )),
+                NormalizedRowRecord(native_row='p2', turn_id='p2', entries=(_prompt_entry('new', ref='p2'),)),
+                NormalizedRowRecord(native_row='m2', turn_id='p2', entries=(_text_entry('mid', ref='m2'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='p2', entries=(_text_entry('end', ref='r2'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            expected_2 = [
+                ('p1', True, (('p1', False), ('r1', False), ('c1', True))),
+                ('p2', True, (('p2', True), ('m2', True), ('r2', True))),
+            ]
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
+            # Clean up p1 (before compaction) AND m2 (middle of post-compaction turn p2).
+            ad2.views[nid2] = (full_cp[1], full_cp[2], full_cp[3], full_cp[5])
+            ad2.context_from[nid2] = 1
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
+            ad2.absent.add(nid2)
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
+
 
 if __name__ == '__main__':
     unittest.main()

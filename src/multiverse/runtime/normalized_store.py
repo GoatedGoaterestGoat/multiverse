@@ -5251,9 +5251,28 @@ def _assemble_view_page(
                 else:
                     vanished_covered_refs.update(c for c in covers if isinstance(c, str))
 
+        view_ctx_rseq: int | None = None
+        view_ctx_wo: int | None = None
+        view_ctx_all_out = False
+        if vanished_present and loaded.view.context_from > 0:
+            if loaded.view.context_from >= len(loaded.view.history):
+                view_ctx_all_out = True
+            else:
+                ctx_rid = _view_row_id(loaded.view, loaded.view.history[loaded.view.context_from])
+                if ctx_rid is not None:
+                    _, view_ctx_rseq, _, _, view_ctx_wo = _fallback_row_lookup(idx, native_id, ctx_rid)
+                if view_ctx_rseq is None and view_ctx_wo is None:
+                    view_ctx_all_out = True
+
         def _vanished_entry_in_context(le: _LoadedEntry) -> bool:
-            if loaded.view.context_from > 0:
+            if view_ctx_all_out:
                 return False
+            if view_ctx_wo is not None:
+                if le.written_ord is not None and le.written_ord < view_ctx_wo:
+                    return False
+            elif view_ctx_rseq is not None:
+                if le.written_ord is not None or le.row_seq < view_ctx_rseq:
+                    return False
             if vanished_written_ord is not None and le.written_ord is not None:
                 return le.written_ord >= vanished_written_ord
             if vanished_ctx_boundary is not None and le.row_seq < vanished_ctx_boundary:
@@ -5341,8 +5360,8 @@ def _assemble_view_page(
                         reader=snapshot.reader,
                     )
                 elif item[0] == 'partial':
-                    # Partially-vanished stored turn: combine vanished stored rows (out of context)
-                    # and surviving view rows in stored entry order so middle/tail cleanup preserves order.
+                    # Partially-vanished stored turn: combine vanished stored rows and surviving view
+                    # rows in stored entry order so middle/tail cleanup preserves order and context.
                     _, ptid, prows, p_view_indexes = item
                     combined_entries: list[tuple[_LoadedEntry, str, bool]] = []
                     seen_seqs = set()
@@ -5358,7 +5377,7 @@ def _assemble_view_page(
                                     le,
                                     _fallback_entry_cursor(
                                         snapshot.universe_id, session.agent_id, loaded.generation, le, ptid),
-                                    False,
+                                    _vanished_entry_in_context(le),
                                 ))
                         for i in p_view_indexes:
                             rid = _view_row_id(loaded.view, i)
@@ -5443,8 +5462,9 @@ def _assemble_view_page(
                         continue
                     vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness)
                     vanished_empty_in_context = (
-                        loaded.view.context_from == 0
-                        and any(tr['wo'] >= (vanished_written_ord or 0) for tr in active_vanished_written)
+                        not view_ctx_all_out
+                        and (view_ctx_rseq is None or view_ctx_wo is not None)
+                        and any(tr['wo'] >= max(vanished_written_ord or 0, view_ctx_wo or 0) for tr in active_vanished_written)
                         if keep_written_empty
                         else None
                     )
