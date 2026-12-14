@@ -57,6 +57,7 @@ _TASK_STATES = {
     **dict.fromkeys(('failed', 'error'), 'ERROR'),
     **dict.fromkeys(('killed', 'cancelled', 'canceled', 'stopped', 'terminated'), 'CANCELED')}
 
+_GOAL_ENDS = ('goal_met', 'goal_paused', 'goal_cleared')
 # What another harness's `/goal` takes in place of a goal.
 _GOAL_CLOSING_ARGS = frozenset({'clear', 'cancel', 'stop', 'pause', 'off', 'end', 'reset', 'none'})
 
@@ -487,9 +488,11 @@ class _Writer:
         self.turn = 0  # the index of the turn being written
         self.sources: Sequence[nt.Entry] = ()  # the entries the next step is made of
         self.ahead: set[int] = set()  # the `id` of each result written before its own place was reached
-        self.places: dict[int, dict[str, Any]] = {}  # where each entry is, by the entry's `id`
-        for number in range(len(self.transcript.turns)):  # a result can be in a later turn than its call
-            self._locate(number)
+        self.transcript = replace(self.transcript, turns=tuple(
+            replace(turn, entries=_distinct(turn.entries)) for turn in self.transcript.turns))
+        # Where each entry is, by its `id`.
+        self.places = {id(entry): dict(turn_index=number, entry_index=index, turn_id=turn.id)
+                       for number, turn in enumerate(self.transcript.turns) for index, entry in enumerate(turn.entries)}
         entries = [entry for turn in self.transcript.turns for entry in turn.entries if not entry.abandoned]
         self.used_ids = {entry.body.call_id for entry in entries if isinstance(entry.body, (nt.ToolCall, nt.ToolResult))}
         self.given_ids: set[str] = set()
@@ -558,17 +561,10 @@ class _Writer:
             reply += 1
         return answers
 
-    def _locate(self, number: int) -> None:
-        """Note where a turn's entries are."""
-        turn = self.transcript.turns[number]
-        for index, entry in enumerate(turn.entries):
-            self.places[id(entry)] = dict(turn_index=number, entry_index=index, turn_id=turn.id)
-
     # The whole conversation
 
     def write(self, cwd: str | None) -> WrittenSession:
         for self.turn, turn in enumerate(self.transcript.turns):
-            self._locate(self.turn)  # again, as two turns can share an entry
             self.harness, self.execution = turn.source_harness, str(uuid4())
             self.now = _parse_time(turn.started_at) or self.now
             first = len(self.rows)
@@ -945,7 +941,7 @@ class _Writer:
                 continue
             self.sources = (entry,)
             if isinstance(body, nt.Prompt):
-                self._person(entry, *self._prompt_body(body), mv2=body.source in ('mv2', 'harness'))
+                self._person(entry, *self._prompt_body(body), source=body.source)
             elif isinstance(body, nt.Text):  # a message that isn't the assistant's
                 self._person(entry, *self._prompt(body.parts))
             elif isinstance(body, nt.UserCommand):
@@ -979,18 +975,18 @@ class _Writer:
             self.lose('prompt: question without answer')
         return self._prompt(body.parts)
 
-    def _person(self, entry: nt.Entry, text: str, media: Sequence[proto.Message], *, mv2: bool = False,
+    def _person(self, entry: nt.Entry, text: str, media: Sequence[proto.Message], *, source: str | None = None,
                 items: Sequence[Mapping] | None = None, response: str | None = None) -> None:
-        """A USER_INPUT. One from mv2 differs only in its source; mv2's wake-up ping is never written."""
+        """A USER_INPUT. mv2 and harness prompts keep their native source; mv2's wake-up ping is never written."""
         if items is None:
             items = [{'text': text}] if text else []
         if items or media:
             self.add(StepType.USER_INPUT, Status.DONE, at=entry.at, ref=entry.ref,
-                     source=Source.SYSTEM_SDK if mv2 else Source.USER_EXPLICIT,
+                     source=_PROMPT_SOURCES.get(source, Source.USER_EXPLICIT),
                      user_input=dict(user_response=text if response is None else response, items=items, media=media))
 
     def _restored_prompt(self, entries: tuple[nt.Entry, ...]) -> bool:
-        """Put back the whole USER_INPUT these entries came from, if none of them was changed."""
+        """Put back the whole USER_INPUT these entries came from, if what it says wasn't changed. Who sent it can be."""
         base = self._base(entries[0])
         stored = base.get('user_input') if base else None
         if stored is None or any(self._goal_to_plain(entry) for entry in entries):
@@ -1000,9 +996,14 @@ class _Writer:
                    if item.get('item') and item.get('item').get('slash_command')]
         shown = typed if slashes else stored.get('user_response') or typed
         media: tuple[proto.Message, ...] = ()
+        metadata = base.get('metadata')
+        before = metadata.get('source') if metadata else None
+        source = before
         lost = self._lost.copy()
         for entry in entries:
             if isinstance(entry.body, nt.Prompt):
+                if entry.body.source not in (None, _prompt_source(before)):
+                    source = _PROMPT_SOURCES.get(entry.body.source, Source.USER_EXPLICIT)
                 text, media = self._prompt(entry.body.parts)
                 if text != shown:
                     self._lost = lost  # the parts are placed again
@@ -1010,7 +1011,8 @@ class _Writer:
             elif isinstance(entry.body, nt.UserCommand):
                 if entry.body.expansion not in [info.get('model_facing_text') for info in slashes if info]:
                     return False
-        self.add(StepType.USER_INPUT, Status.DONE, at=entries[0].at, source=Source.USER_EXPLICIT, base=base,
+        self.add(StepType.USER_INPUT, Status.DONE, at=entries[0].at, source=source or Source.USER_EXPLICIT, base=base,
+                 metadata=dict(source=source) if metadata and source != before else None,
                  ref=entries[0].ref, user_input=stored.replace(media=media, images=None))
         return True
 
@@ -1029,7 +1031,7 @@ class _Writer:
                 if not args or not self.same and args.lower() in _GOAL_CLOSING_ARGS:
                     return False
                 text, media = self._prompt(prompt.parts) if prompt else (args, ())
-                self._person(entry, f'/goal {text}', media)
+                self._person(entry, f'/goal {text}', media, source=prompt.source if prompt else None)
                 return True
             expansion, kind = self.same and body.expansion or fmt.GOAL_EXPANSION, _SLASH_SYSTEM
         elif body.model_saw is False or not body.expansion:
@@ -1042,7 +1044,8 @@ class _Writer:
         text, media = self._prompt(prompt.parts) if prompt else (args, ())
         items = [{'item': {'slash_command': slash}}, *([{'text': text}] if text else [])]
         # Antigravity reads a goal's text from `user_response` alone.
-        self._person(entry, text, media, items=items, response=f'/{name} {args}'.rstrip())
+        self._person(entry, text, media, items=items, response=f'/{name} {args}'.rstrip(),
+                     source=prompt.source if prompt else None)
         return True
 
     def _context(self, entry: nt.Entry, body: nt.SessionContext) -> None:
@@ -1161,7 +1164,7 @@ class _Writer:
         base, content_id = self._base(entry, body.opaque or entry.native), str(uuid4())
         stored = base.get('checkpoint') if base else None
         kept: Sequence[nt.Entry] = [item for item in body.kept if not item.abandoned]
-        # What was kept is found through the compaction, also where it is the very entry of an earlier turn.
+        # What was kept is found through the compaction.
         place = self.places[id(entry)]
         self.places |= {id(item): {'kept_index': position, **place} for position, item in enumerate(body.kept)}
         if stored and (stored.get('session_summary') or stored.get('memory_summary')) == body.summary:
@@ -1460,7 +1463,7 @@ class _Writer:
                                       else fmt.move_command(change.path, change.move_to), done, _silent))
             if isinstance(change, nt.PatchUpdate):
                 made += self._patch_update(change, done)
-        return made
+        return made or [self._foreign(args, result)]
 
     def _patch_update(self, change: nt.PatchUpdate, done: nt.ToolResult) -> list[_Native]:
         path, edits, made = change.move_to or change.path, [], []
@@ -2198,53 +2201,173 @@ def _command_name(body: nt.UserCommand) -> str:
     return body.name.strip().removeprefix('/')
 
 
+# Who sent a prompt, as Antigravity stores it. A person is anyone else.
+_PROMPT_SOURCES = {'mv2': Source.SYSTEM_SDK, 'harness': Source.USER_IMPLICIT}
+
+
+def _prompt_source(stored: int | None) -> str:
+    """Who sent a stored prompt, as the reader says it. Antigravity has more sources than the transcript."""
+    if stored == Source.SYSTEM_SDK:
+        return 'mv2'
+    return 'person' if stored in (None, Source.UNSPECIFIED, Source.USER_EXPLICIT) else 'harness'
+
+
+def _distinct(entries: Iterable[nt.Entry]) -> tuple[nt.Entry, ...]:
+    """The same entries, each an object of its own. A compaction can keep the very entry of an earlier turn."""
+    return tuple(replace(entry, body=replace(entry.body, kept=_distinct(entry.body.kept)))
+                 if isinstance(entry.body, nt.Compaction) else replace(entry) for entry in entries)
+
+
+def _goal_news(entry: nt.Entry) -> tuple[str, ...] | None:
+    """What an entry says of a goal, to tell a copy of it by, or None when it says nothing."""
+    body = entry.body
+    if isinstance(body, nt.UserCommand) and _command_name(body) == 'goal':
+        return 'command', (body.args or '').strip()
+    if isinstance(body, nt.Text) and entry.role != 'user':
+        said = ''.join(part.text for part in body.parts if isinstance(part, nt.TextPart))
+        return ('reply', said) if fmt.goal_end(said) else None
+    if isinstance(body, (nt.ToolCall, nt.ToolResult)) and body.tool == 'update_goal':
+        return body.entry_kind, body.call_id
+    if isinstance(body, nt.HarnessNote) and body.topic == 'goal':
+        return 'note', body.event or '', ''.join(part.text for part in body.content if isinstance(part, nt.TextPart))
+    return None
+
+
+@dataclass(frozen=True)
+class _Goal:
+    """The goal a conversation works on, if it has one."""
+    entry: nt.Entry | None = None  # its newest `/goal` command
+    paused: bool = False
+    replaced: tuple[int, ...] = ()  # Antigravity's own goals before it, which end only if it is written as a command
+
+    @property
+    def stage(self) -> int:
+        """2 for a goal that runs, 1 for one that is paused, 0 for none."""
+        return 0 if self.entry is None else 1 if self.paused else 2
+
+
 def _goal_commands(turns: Iterable[nt.Turn]) -> frozenset[int]:
     """The `/goal` entries, by `id`, to write as commands: the one still running, and those Antigravity itself ended.
 
     Antigravity runs every `/goal` until a later reply holds its marker or a later `/goal` takes its place. So a goal that
     ended in any other way, or was paused, must be written as plain text.
+
+    What a compaction kept of the past is no news: it neither starts a goal again nor ends the one running now. A goal goes on
+    from its newest copy, since the model sees only what follows the compaction. A copy has the row of the original, another
+    one or none, as harnesses differ, so without the row it is told by what it says.
+
+    But a new pause or end of a goal can say the same as an old one. It is old for sure when its time is before the goal's, or
+    when that goal or a row known from before the compaction was kept after it, as what is kept stays in order. A later time
+    proves nothing, since Claude gives copies the time of the compaction. Where none of this tells, the first repeats can be
+    old and the rest new, from any of them on. The goal runs on only if it does in every such reading: one started by
+    mistake does more harm than one that has to be typed again. It is enough to follow the worst of them, as no event turns a
+    worse state into a better one than it makes of a better state.
+
+    A compaction that was itself kept can hold what is older than the entries before it. So what it kept is read by itself,
+    from each way the goal can stand there, and says nothing of the age of those entries.
     """
     commands: set[int] = set()
-    replaced: list[int] = []  # Antigravity's own goals that end only if the next one is written as a command
-    running: nt.Entry | None = None
-    paused: nt.Entry | None = None
     updates: dict[str, str] = {}
+    known: dict[tuple, nt.Entry] = {}  # the original of what was said last, by its row and by its content
+    originals: dict[int, nt.Entry] = {}  # the entry that each one is a copy of, or itself, by the `id` of the copy
+    order: dict[int, int] = {}  # the place of each original among them, by its `id`
+    recent: set[tuple] = set()  # the rows and contents first seen in the compaction being read
 
-    def ended(event: str) -> None:
-        nonlocal running, paused, replaced
-        paused = running or paused if event == 'goal_paused' else None
-        running, replaced = None, []
+    def copied(entry: nt.Entry) -> tuple[nt.Entry | None, bool, bool]:
+        """The original of an entry, if it has one, whether they have the same row, and whether that row is from before the
+        compaction being read."""
+        way = next((way for way in ways(entry) if way in known), None)
+        return (known[way], way[0] is not None, way[0] is not None and way not in recent) if way else (None, False, False)
 
+    def ways(entry: nt.Entry) -> tuple[tuple, ...]:
+        news = _goal_news(entry)
+        return (*(((entry.ref, news), (entry.ref, news[0])) if entry.ref else ()), (None, news)) if news else ()
+
+    def learn(entry: nt.Entry, original: nt.Entry | None = None) -> None:
+        originals[id(entry)] = original or entry
+        order.setdefault(id(original or entry), len(order))
+        for way in ways(entry):
+            if way not in known:
+                recent.add(way)
+            if original is None or way[0] is not None:
+                known[way] = original or entry
+            else:  # an old copy doesn't take the place of what was said last in these words
+                known.setdefault(way, original)
+
+    def happened(now: _Goal, entry: nt.Entry, own: bool) -> _Goal:
+        """The goal after an entry that says something new."""
+        body, event = entry.body, None
+        if isinstance(body, nt.UserCommand):
+            args = (body.args or '').strip()
+            if own or args.lower() not in _GOAL_CLOSING_ARGS:
+                replaced = (*now.replaced, id(now.entry)) if own and now.stage == 2 else now.replaced
+                return _Goal(entry, replaced=replaced) if args else now
+            event = 'goal_paused' if args.lower() == 'pause' else 'goal_cleared'
+        elif isinstance(body, nt.Text):
+            if own and now.stage == 2:
+                commands.update((*now.replaced, id(now.entry)))
+            event = 'goal_met'
+        elif isinstance(body, nt.ToolCall):
+            updates[body.call_id] = 'goal_met' if body.arguments.status == 'complete' else 'goal_paused'
+        elif isinstance(body, nt.ToolResult):
+            event = updates.get(body.call_id) if body.detail is not None and body.detail.outcome == 'ok' else None
+        elif body.event in _GOAL_ENDS:
+            event = body.event
+        elif body.event in ('goal_continue', 'goal_not_met'):
+            return replace(now, paused=False)  # only a goal that went on is checked or continued
+        elif body.event == 'goal_set' and now.paused:
+            return _Goal()  # it may be another goal than the paused one
+        return now if event is None else _Goal(now.entry, now.entry is not None) if event == 'goal_paused' else _Goal()
+
+    def worst(*goals: _Goal) -> _Goal:
+        return min(goals, key=lambda each: each.stage)
+
+    def carried(old: list[_Goal], kept: Iterable[nt.Entry], own: bool) -> tuple[list[_Goal], _Goal]:
+        """How a goal stands after a compaction that kept these entries: for each way it can stand before, if all repeats are
+        old, and at worst."""
+        new = worst(*old)
+        goal_kept, last = False, -1  # the place of the newest original so far
+        for entry in kept:
+            news = _goal_news(entry)
+            if entry.abandoned:
+                continue
+            if isinstance(entry.body, nt.Compaction):
+                (*old, new), inner = carried([*old, new], entry.body.kept, own)
+                new = worst(new, inner)
+            if news is None:
+                continue
+            original, same_row, known_row = copied(entry)
+            learn(entry, original)
+            if original is None:
+                *old, new = (happened(each, entry, own) for each in (*old, new))
+                continue
+            goal = next((originals[id(each.entry)] for each in (*old, new) if each.entry), None)
+            if known_row or original is goal:
+                new = worst(*old)  # what was kept before an old entry is old too
+            goal_kept = goal_kept or original is goal
+            in_order, last = order[id(original)] > last, max(last, order[id(original)])
+            *old, new = (replace(each, entry=entry) if each.entry and originals[id(each.entry)] is original else each
+                         for each in (*old, new))
+            closing = news[0] == 'command' and not own and news[1].lower() in _GOAL_CLOSING_ARGS
+            # Between the copies of a goal and of what came later, `goal_set` is the copy of what was set with that goal.
+            set_with_it = news[:2] == ('note', 'goal_set') and goal_kept and in_order
+            if goal and (closing or news[0] in ('reply', 'note') and not set_with_it) and not same_row:
+                at, began = _parse_time(entry.at), _parse_time(goal.at)
+                if not (at and began and at < began):
+                    new = happened(worst(*old, new), entry, own)
+        return old, new
+
+    now = _Goal()
     for turn in turns:
         own = turn.source_harness == 'agy'
         for entry in turn.entries:
-            body = entry.body
             if entry.abandoned:
                 continue
-            if isinstance(body, nt.UserCommand) and _command_name(body) == 'goal':
-                args = (body.args or '').strip()
-                if own and running:
-                    replaced.append(id(running))
-                if not own and args.lower() in _GOAL_CLOSING_ARGS:
-                    ended('goal_paused' if args.lower() == 'pause' else 'goal_cleared')
-                elif args:
-                    running, paused = entry, None
-            elif isinstance(body, nt.Text) and entry.role != 'user':
-                said = ''.join(part.text for part in body.parts if isinstance(part, nt.TextPart))
-                if running and fmt.goal_end(said):
-                    if own:
-                        commands.update(replaced, (id(running),))
-                    ended('goal_met')
-            elif isinstance(body, nt.ToolCall) and isinstance(body.arguments, nt.UpdateGoalArgs):
-                updates[body.call_id] = 'goal_met' if body.arguments.status == 'complete' else 'goal_paused'
-            elif isinstance(body, nt.ToolResult) and body.call_id in updates:
-                if body.detail is not None and body.detail.outcome == 'ok':
-                    ended(updates[body.call_id])
-            elif isinstance(body, nt.HarnessNote) and body.topic == 'goal':
-                if body.event in ('goal_met', 'goal_paused', 'goal_cleared'):
-                    ended(body.event)
-                elif body.event in ('goal_continue', 'goal_not_met') and paused:
-                    running, paused = paused, None  # only a goal that went on is checked or continued
-                elif body.event == 'goal_set':
-                    paused = None  # it may be another goal than the paused one
-    return frozenset(commands.union(replaced, (id(running),)) if running else commands)
+            if _goal_news(entry) is not None:
+                learn(entry)
+                now = happened(now, entry, own)
+            elif isinstance(entry.body, nt.Compaction):
+                recent.clear()
+                (old,), new = carried([now], entry.body.kept, own)
+                now = worst(old, new)
+    return frozenset(commands.union(now.replaced, (id(now.entry),)) if now.stage == 2 else commands)

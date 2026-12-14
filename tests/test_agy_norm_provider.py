@@ -2118,3 +2118,18 @@ class AgyProviderTests(PluginTestCase):
             tool_result, = _parts(doc, 'tool_result')
             self.assertEqual(tool_result.content, ())
             self.assertIn(norm_read._CLEARED_LOST, doc.lost)
+
+    def test_from_normalized_falls_back_to_transcript_cwd_when_request_cwd_is_none(self):
+        """Direct NormalizeWriteRequest callers omitting cwd still record transcript.cwd as workspace URI."""
+        tx = n.NormalizedTranscript(
+            schema_version=1, catalog_version=1, cwd='/tmp/fallback-workspace',
+            turns=(n.Turn(id='t0', kind='prompt', source='person', entries=(
+                n.Entry(role='user', body=n.Prompt(parts=(n.TextPart(text='hi'),))),
+                n.Entry(role='assistant', body=n.Text(parts=(n.TextPart(text='hello'),))),
+            )),),
+        )
+        from multiverse.harnesses.types import NormalizeWriteRequest
+        written = self.adapter.from_normalized(NormalizeWriteRequest(transcript=tx, cwd=None, home=str(self.home)))
+        db_bytes = next(item.content for item in written.files if item.path.endswith('.db'))
+        back = norm_read.read_normalized_bytes(db_bytes, native_id=written.native_id).transcript
+        self.assertEqual(back.cwd, '/tmp/fallback-workspace')

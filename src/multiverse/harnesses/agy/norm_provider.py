@@ -643,8 +643,9 @@ def from_normalized(request: NormalizeWriteRequest) -> NormalizeWriteResult:
     from .norm_write import write_normalized_session
 
     home = request.home if request.home is not None else storage.agy_home(request.environment)
+    cwd = request.cwd if request.cwd is not None else request.transcript.cwd
     provenance = asdict(request.provenance) if request.provenance is not None else None
-    written = write_normalized_session(request.transcript, model=request.model, cwd=request.cwd,
+    written = write_normalized_session(request.transcript, model=request.model, cwd=cwd,
                                        settings=request.settings, target_provenance=provenance, home=home,
                                        native_id=request.native_id, now=request.now)
     return NormalizeWriteResult(native_id=written.native_id, lost=written.lost, written=written.written,
