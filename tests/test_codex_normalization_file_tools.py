@@ -185,6 +185,48 @@ class FileToolsNormalizationTest(unittest.TestCase):
         self.assertIsNone(native.nested)
         self.assertEqual(native.item, {'type': 'ImageView', 'id': 'fid-1', 'path': 'file:///work/shots/ref.png'})
 
+    def test_staged_writes_and_edits_stay_foreign_without_claiming_disk_change(self):
+        """Staged writes and edits never changed disk and must return None so foreign pairs keep their explanation."""
+        staged_note = (n.TextPart(text='File edit was staged for review and not written to disk.'),)
+        write_res = n.ToolResult(
+            call_id='st-w',
+            detail=n.WriteFileDetail(outcome='staged', staged_wording='review', wall_time_ms=50),
+            content=staged_note,
+        )
+        for write_args in (
+            n.WriteFileArgs(path='note.txt', content='hello\n'),
+            n.WriteFileArgs(path='raw.txt', content='no-lf'),
+            n.WriteFileArgs(path='log.txt', content='more\n', append=True),
+        ):
+            ctx = self._ctx()
+            call = n.ToolCall(call_id='st-w', arguments=write_args)
+            self.assertIsNone(file_tools.write(call, write_res, ctx=ctx))
+            self.assertEqual(ctx.lost, [])
+
+        raw_patch = '*** Begin Patch\n*** Update File: app.py\n@@\n-old\n+new\n*** End Patch\n'
+        edit_res = n.ToolResult(
+            call_id='st-e',
+            detail=n.EditFileDetail(
+                outcome='staged',
+                staged_wording='review',
+                diff_hunks=(n.DiffHunk(old_start=1, old_lines=1, new_start=1, new_lines=1, lines=('-old', '+new')),),
+            ),
+            content=staged_note,
+        )
+        for edit_call in (
+            n.ToolCall(call_id='st-e', arguments=n.EditFileArgs(
+                path='app.py', edits=(n.TextEdit(old_string='old\n', new_string='new\n'),),
+            )),
+            n.ToolCall(
+                call_id='st-e',
+                arguments=n.EditFileArgs(path='app.py', edits=(n.TextEdit(old_string='old\n', new_string='new\n'),)),
+                native=n.OpaquePayload.from_json({'text': raw_patch}, format='codex.patch', harness='codex'),
+            ),
+        ):
+            ctx = self._ctx()
+            self.assertIsNone(file_tools.write(edit_call, edit_res, ctx=ctx))
+            self.assertEqual(ctx.lost, [])
+
     def test_write_file_patch_vs_shell_printf_and_losses(self):
         """write_file uses apply_patch when trailing newline fits the grammar and shell printf for exact bytes otherwise."""
         # New file with trailing LF -> apply_patch Add

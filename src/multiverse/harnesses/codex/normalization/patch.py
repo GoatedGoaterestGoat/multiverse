@@ -376,7 +376,7 @@ def build_patch_native(call_id: str, patch_text: str, parsed_patch: Patch | None
     detail = result.detail
     outcome = getattr(detail, 'outcome', None)
     wall_time_ms = getattr(detail, 'wall_time_ms', None)
-    if outcome in ('applied', 'created', 'updated', 'appended', 'staged'):
+    if outcome in ('applied', 'created', 'updated', 'appended'):
         wall_seconds = Decimal(str(wall_time_ms)) / Decimal(1000) if wall_time_ms is not None else Decimal('0')
         if parsed_patch is not None:
             out_text = success(parsed_patch, wall_seconds)

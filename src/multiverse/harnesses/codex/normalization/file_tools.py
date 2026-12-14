@@ -322,15 +322,21 @@ def _record_write_file_losses(args: n.WriteFileArgs, result: n.ToolResult | None
         ctx.lost.append('write_file artifact_metadata')
     if result is not None and isinstance(result.detail, n.WriteFileDetail):
         detail = result.detail
-        if detail.outcome == 'staged' or detail.staged_wording is not None:
-            ctx.lost.append('write_file staged outcome')
         if detail.user_modified:
             ctx.lost.append('write_file user_modified')
         if detail.request_feedback:
             ctx.lost.append('write_file request_feedback')
 
 
+def _is_staged(result: n.ToolResult | None) -> bool:
+    detail = result.detail if result else None
+    return (isinstance(detail, (n.WriteFileDetail, n.EditFileDetail))
+            and (detail.outcome == 'staged' or detail.staged_wording is not None))
+
+
 def _write_write_file(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> tuple[Native, ...] | None:
+    if _is_staged(result):
+        return None
     args = call.arguments
     assert isinstance(args, n.WriteFileArgs)
     meta = patch._native_patch_meta(call.native) or {}
@@ -409,8 +415,6 @@ def _record_edit_file_losses(args: n.EditFileArgs, result: n.ToolResult | None, 
         ctx.lost.append('edit_file artifact_metadata')
     if result is not None and isinstance(result.detail, n.EditFileDetail):
         detail = result.detail
-        if detail.outcome == 'staged' or detail.staged_wording is not None:
-            ctx.lost.append('edit_file staged outcome')
         if detail.user_modified:
             ctx.lost.append('edit_file user_modified')
         if detail.stale_recovered:
@@ -470,6 +474,8 @@ def _chunk_from_edit(edit: n.TextEdit) -> patch.UpdateChunk | None:
 
 
 def _write_edit_file(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> tuple[Native, ...] | None:
+    if _is_staged(result):
+        return None
     args = call.arguments
     assert isinstance(args, n.EditFileArgs)
     detail = result.detail if (result is not None and isinstance(result.detail, n.EditFileDetail)) else None

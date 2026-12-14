@@ -365,7 +365,6 @@ Nothing in mv2 writes a session into another harness yet; a plugin can, through 
 Into Codex:
 
 - A foreign tool's result loses its detail when it has content, and a web search loses its sources.
-- An edit Claude staged without changing a file is written as a successful change.
 - A task check is written as a Code Mode `wait` for a model that does not use Code Mode, and an Antigravity task state in capitals is not recognised.
 - Page images Claude took from a PDF are written as one viewed image.
 - A question that timed out or was followed up loses the answers given so far.

@@ -257,3 +257,19 @@ class PatchNormalizationTest(unittest.TestCase):
         )
         written = patch.write(del_action.call, del_action.result, ctx=self._ctx(cwd='/work'))[0]
         self.assertEqual(written.item['changes']['sub/old.txt'], {'type': 'delete', 'content': 'removed\n'})
+
+    def test_build_patch_native_never_claims_success_for_staged_outcome(self):
+        """Staged file writes/edits must never emit apply_patch success text or a completed FileChange item."""
+        raw = '*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch'
+        parsed = patch.parse(raw)
+        explanation = 'Staged change for review; file was not written to disk.'
+        res = n.ToolResult(
+            call_id='st-1',
+            detail=n.WriteFileDetail(outcome='staged', staged_wording='review', wall_time_ms=100),
+            content=(n.TextPart(text=explanation),),
+        )
+        native = patch.build_patch_native('st-1', raw, parsed, res, ctx=self._ctx(), tool='write_file')
+        self.assertEqual(native.output, explanation)
+        self.assertEqual(native.nested, explanation)
+        self.assertIsNone(native.item)
+        self.assertNotIn('Success.', native.output)
