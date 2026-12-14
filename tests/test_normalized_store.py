@@ -1140,18 +1140,29 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         with patch('multiverse.harnesses.load', return_value=adapter):
             normalization.read_normalized(self.root, agent_dir)
 
-        # 2. A held .store.lock cannot outwait the reader deadline.
+        # 2. A held .store.lock polls nonblocking flock against reader.check() and cannot outwait the deadline.
         lock_path = agent_dir / 'normalized' / '.store.lock'
         holder = os.open(lock_path, os.O_RDWR)
         try:
             fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            short_reader = normalized_store._DeadlineReader(time.monotonic() + 0.05)
+            lock_checks = [0]
+
+            class _LockDeadlineReader:
+                def check(self):
+                    lock_checks[0] += 1
+                    if lock_checks[0] >= 3:
+                        raise transcripts._ReadDeadline('lock deadline reached')
+
             started = time.monotonic()
-            with self.assertRaises(transcripts.Unavailable) as caught:
-                with normalized_store._store_lock(agent_dir, create=False, blocking=True, reader=short_reader):
-                    pass
+            with patch.object(normalized_store, '_LOCK_POLL_SECONDS', 0.005):
+                with self.assertRaises(transcripts.Unavailable) as caught:
+                    with normalized_store._store_lock(
+                        agent_dir, create=False, blocking=True, reader=_LockDeadlineReader()
+                    ):
+                        pass
             self.assertTrue(caught.exception.retry)
-            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(lock_checks[0], 3)
+            self.assertLess(time.monotonic() - started, 5.0)
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
             os.close(holder)
@@ -1836,21 +1847,23 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             p4 = normalization.read_normalized(self.root, agent_dir)
             self.assertEqual([e.ref for e in p4.transcript.turns[0].entries], ['r1', 'r2'])
 
-        # 4. mutate_runtime on turn_end/TurnsStored completes immediately even while .store.lock is held exclusively.
+        # 4. mutate_runtime on turn_end/TurnsStored completes without touching .store.lock even while held exclusively.
         lock_file = agent_dir / 'normalized' / '.store.lock'
         holder = os.open(lock_file, os.O_RDWR)
         fcntl.flock(holder, fcntl.LOCK_EX)
         try:
             started = time.monotonic()
-            rt_after = agents.mutate_runtime(
-                agent_dir,
-                'launch-1',
-                lambda cur: {'status': 'idle'},
-                status_observed=True,
-                turn_batch=(self.root, nid, (TurnsStored(through='r2'),)),
-            )
+            with patch.object(normalized_store, '_store_lock',
+                              side_effect=AssertionError('mutate_runtime must not touch .store.lock')):
+                rt_after = agents.mutate_runtime(
+                    agent_dir,
+                    'launch-1',
+                    lambda cur: {'status': 'idle'},
+                    status_observed=True,
+                    turn_batch=(self.root, nid, (TurnsStored(through='r2'),)),
+                )
             self.assertIsNotNone(rt_after)
-            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertLess(time.monotonic() - started, 5.0)
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
             os.close(holder)
@@ -9294,9 +9307,9 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             if not (t == 0 and e == 0)
         ]
         boundary_big = NormalizedWriteBoundary(through=f'r-{n_turns - 1}-3', rows=tuple(orig_links), state={'k': 1})
-        t0 = time.monotonic()
+        t0 = time.process_time()
         filled = normalized_store._with_unwritten_entries(boundary_big, active_turns)
-        elapsed = time.monotonic() - t0
+        elapsed = time.process_time() - t0
         self.assertLess(elapsed, 2.0)
         self.assertEqual(len(filled.rows), n_turns * 4)
         # Missing (0, 0) attaches behind the first turn_ref link (r-0-1); missing (t, 2) attaches behind r-t-1.
@@ -9415,9 +9428,11 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 RowFact(position='4', ref='b4', kind='user', label='prompt'),
             )
             # 3a. Store becomes busy right after _read_view_backed builds the page:
-            #     _record_written_native_read must not wait on .store.lock and watermark stays False.
+            #     _record_written_native_read must use blocking=False on .store.lock and watermark stays False.
             lock_fd_box: list[int] = []
+            post_rvb_blockings: list[bool] = []
             orig_rvb = normalized_store._read_view_backed
+            orig_store_lock = normalized_store._store_lock
 
             def _rvb_and_lock(*args, **kwargs):
                 res = orig_rvb(*args, **kwargs)
@@ -9427,16 +9442,23 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     lock_fd_box.append(lfd)
                 return res
 
-            with patch.object(normalized_store, '_read_view_backed', side_effect=_rvb_and_lock):
+            def _spy_store_lock(*args, **kwargs):
+                if lock_fd_box:
+                    post_rvb_blockings.append(kwargs.get('blocking', True))
+                return orig_store_lock(*args, **kwargs)
+
+            with patch.object(normalized_store, '_read_view_backed', side_effect=_rvb_and_lock), \
+                 patch.object(normalized_store, '_store_lock', side_effect=_spy_store_lock):
                 try:
                     t_lock = time.monotonic()
                     p_busy = normalization.read_normalized(self.root, ag)
-                    self.assertLess(time.monotonic() - t_lock, 1.0)
+                    self.assertLess(time.monotonic() - t_lock, 5.0)
                     self.assertEqual([t.id for t in p_busy.transcript.turns], ['b1', 'b3', 'b4'])
                 finally:
                     for lfd in lock_fd_box:
                         fcntl.flock(lfd, fcntl.LOCK_UN)
                         os.close(lfd)
+            self.assertEqual(post_rvb_blockings, [False])
             _, wm_busy, _ = normalized_store._lookup_stored_session_state(ag, 'claude', nid_w)
             self.assertFalse(wm_busy)
             # 3b. Simulate full-disk OSError inside _record_written_native_read: page still returns, watermark stays False.

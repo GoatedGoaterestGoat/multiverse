@@ -182,12 +182,14 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             finally:
                 stop_started = time.monotonic()
                 stopping.set()
-                proj_thread.join(timeout=2.0)
-                sync_thread.join(timeout=2.0)
+                proj_thread.join(timeout=5.0)
+                sync_thread.join(timeout=5.0)
+                stopped_before_release = not proj_thread.is_alive() and not sync_thread.is_alive()
                 release_event.set()
+        self.assertTrue(stopped_before_release, 'threads waited for the hung worker instead of exiting on stopping')
         self.assertFalse(proj_thread.is_alive())
         self.assertFalse(sync_thread.is_alive())
-        self.assertLess(time.monotonic() - stop_started, 1.5)
+        self.assertLess(time.monotonic() - stop_started, 5.0)
 
     def test_two_agents_round_robin_backoff_doubles_and_scan_cadence_bounded(self):
         """Multi-slice agents rotate round-robin without rescanning between slices, and repeated failures double backoff while logging once."""
@@ -315,9 +317,39 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
         self.assertLessEqual(len(run_calls), 2)
         self.assertEqual(len({p.pid for p in spawned_procs}), 1)
 
-        # Stand-in ignoring SIGTERM is killed at slice + grace limit, and promptly on stop.
-        hung_cmd = [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']
+        # Stand-in ignoring SIGTERM signals readiness after installing SIG_IGN so deadlines and
+        # stop timers are armed only once SIGTERM is guaranteed ignored (no startup race under load).
+        import subprocess
+        ready_file = self.work / 'hung-sigign-ready'
+        hung_cmd = [
+            sys.executable, '-c',
+            f'import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            f'pathlib.Path({str(ready_file)!r}).write_text("ok"); time.sleep(60)',
+        ]
+        orig_popen = subprocess.Popen
+        orig_kill = subprocess.Popen.kill
+        kill_calls: list[int] = []
+
+        def spy_kill(proc_self):
+            kill_calls.append(proc_self.pid)
+            return orig_kill(proc_self)
+
+        def make_ready_popen(on_ready=None):
+            def _popen(*args, **kwargs):
+                proc = orig_popen(*args, **kwargs)
+                wait_until = time.monotonic() + 10.0
+                while not ready_file.exists() and proc.poll() is None and time.monotonic() < wait_until:
+                    time.sleep(0.01)
+                self.assertTrue(ready_file.exists(), 'hung stand-in did not install SIG_IGN in time')
+                if on_ready is not None:
+                    on_ready()
+                return proc
+            return _popen
+
+        ready_file.unlink(missing_ok=True)
         with patch.object(loader, 'module_command', return_value=hung_cmd), \
+             patch.object(normalized_sync.subprocess, 'Popen', make_ready_popen()), \
+             patch.object(orig_popen, 'kill', spy_kill), \
              patch.object(normalized_sync, 'SLICE_SECONDS', 0.1), \
              patch.object(normalized_sync, 'KILL_GRACE_SECONDS', 0.1):
             t0 = time.monotonic()
@@ -326,18 +358,25 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             elapsed_h = time.monotonic() - t0
             self.assertIsNone(proc_h)
             self.assertEqual((code_h, detail_h), ('e', 'TimeoutError'))
-            self.assertLess(elapsed_h, 2.5)
+            self.assertEqual(len(kill_calls), 1, 'hung worker ignoring SIGTERM was not escalated to SIGKILL')
+            self.assertLess(elapsed_h, 10.0)
 
+        kill_calls.clear()
+        ready_file.unlink(missing_ok=True)
+        stop_hung = threading.Event()
         with patch.object(loader, 'module_command', return_value=hung_cmd), \
-             patch.object(normalized_sync, 'SLICE_SECONDS', 10.0):
-            stop_hung = threading.Event()
-            threading.Timer(0.15, stop_hung.set).start()
+             patch.object(normalized_sync.subprocess, 'Popen',
+                          make_ready_popen(lambda: threading.Timer(0.1, stop_hung.set).start())), \
+             patch.object(orig_popen, 'kill', spy_kill), \
+             patch.object(normalized_sync, 'SLICE_SECONDS', 30.0), \
+             patch.object(normalized_sync, 'KILL_GRACE_SECONDS', 0.1):
             t0 = time.monotonic()
             proc_s, code_s, detail_s = normalized_sync._run_slice_on_worker(
                 self.root, None, self.root, agent_dir, stop_hung)
             self.assertIsNone(proc_s)
             self.assertEqual((code_s, detail_s), ('s', ''))
-            self.assertLess(time.monotonic() - t0, 2.5)
+            self.assertEqual(len(kill_calls), 1, 'stopped worker ignoring SIGTERM was not escalated to SIGKILL')
+            self.assertLess(time.monotonic() - t0, 10.0)
 
         # Stand-in exiting on its own reports WorkerExited; garbled reply reports ProtocolError.
         gone_cmd = [sys.executable, '-c', 'raise SystemExit(2)']
