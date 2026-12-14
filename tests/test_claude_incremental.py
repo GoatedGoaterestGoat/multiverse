@@ -11,7 +11,7 @@ from multiverse.harnesses.claude.normalize.tools import schedule
 from multiverse.harnesses.types import (
     NormalizedRowRecord, NormalizedTurnMeta, NormalizeIncrementalResult, NormalizeWriteRequest, SessionHandle)
 from multiverse.runtime import normalization, normalized_store, transcripts as core
-from multiverse.store import read as read_json
+from multiverse.store import read as read_json, write
 from test_claude_normalize_session import HUMAN, Stored, at, call, session, text
 from test_claude_normalizer import ClaudeNormalizerTest
 
@@ -151,6 +151,44 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         t._transcripts.clear()
         with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):  # no process of it runs
             return self.read().turns
+
+    def test_without_a_file_the_read_says_so_and_stores_nothing(self):
+        """An agent that hasn't talked yet has no file, and an old session's can be deleted. Taken for "nothing new", an empty
+        conversation was stored, and the read gave no turns instead of saying that there is nothing to read."""
+        def recorded(**changes):
+            write(self.agent / 'properties.json', {
+                'id': self.agent.name, 'name': 'worker', 'harness': 'claude', 'workspace': str(self.work),
+                'native_session_id': self.native, 'native_session_home': str(self.storage), **changes})
+
+        def earlier(native):  # `native` was the session before this one, until a /clear
+            self.stored(session())
+            (self.agent / 'sessions.jsonl').write_text(json.dumps({
+                'schema': 1, 'id': str(uuid4()), 'at': at(1), 'harness': 'claude', 'home': str(self.storage), 'launch': 'launch',
+                'from': native, 'to': self.native, 'reason': 'clear'}) + '\n')
+            return core.info(self.root, self.agent).earlier[0].generation
+        for case, prepare, stopped in (
+                ('never written, and it runs', recorded, False), ('never written, and it was stopped', recorded, True),
+                ('an earlier session', lambda: earlier(str(uuid4())), True),
+                ('no known home', lambda: recorded(native_session_home=None), True)):
+            with self.subTest(case), patch.object(normalization, '_is_launch_proven_stopped', return_value=stopped):
+                self.renew()
+                generation = prepare()
+                said = []
+                for read in (core.turns, normalization.read_normalized):
+                    with self.assertRaises(core.Unavailable) as raised:
+                        read(self.root, self.agent, limit=5, generation=generation)
+                    said.append((str(raised.exception), raised.exception.state))
+                self.assertEqual(said[1], said[0])
+                self.assertFalse((self.agent / 'normalized' / 'conversations.json').exists())
+        # One that was stored still answers.
+        self.renew()
+        self.stored(session())
+        whole, native, path = plain(self.read().turns), self.native, self.path
+        self.native = str(uuid4())
+        self.path = path.with_name(f'{self.native}.jsonl')
+        generation = earlier(native)
+        path.unlink()
+        self.assertEqual(plain(self.read(generation=generation).turns), whole)
 
     def test_a_growing_transcript_reads_as_the_whole_one(self):
         """A row is read once, and later ones change what it was: wrong here, it stays wrong in the store for good. Where a

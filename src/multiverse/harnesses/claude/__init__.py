@@ -44,7 +44,7 @@ from ...runtime import private_files
 from ...runtime.process import process_snapshot, start_matches
 from ..launch_config import merge_native_settings
 from ..types import Capability, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, ObservedBinding, normalize_session_id
-from ..types import NormalizeIncrementalResult, RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptView, Usage
+from ..types import RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptUnavailable, TranscriptView, Usage
 from ...store import read, retry_missing
 from ..types import CommandSpec, RunFailure, RunFile, RunOptions, RunPlan, RunReply, SlashCommand
 from . import launch as launch_flags
@@ -434,7 +434,8 @@ def _stored_line(handle, item):
 VIEWS = 4  # views kept per transcript index, one per tip a reader asked for
 
 
-def _empty_view(state, reason, *, retry=False, absent=None):
+def _empty_view(state, reason, *, retry=False, absent=False):
+    """A view without rows. `absent`: Claude's home is known and has no file. Only then may core answer from its store."""
     return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry, native_absent=absent), rows=(), history=(),
                           context_from=0, tip=None, gap=None, history_version=0)
 
@@ -2461,8 +2462,11 @@ class ClaudeAdapter(ConfiguredAdapter):
         """The rows that the stored normalized transcript doesn't have yet (normalize/incremental.py)."""
         from .normalize import incremental
         index, check = self._indexed(request.session, reader)
-        if index is None:  # nothing written yet, or the file is gone: what is stored stays
-            return NormalizeIncrementalResult()
+        if index is None:  # say why, as an ordinary read does: core decides whether what is stored may answer
+            source = self.transcript_view(request.session, reader=reader).source
+            if source.state == 'supported':  # Claude has written it since
+                raise TranscriptRowsChanged()
+            raise TranscriptUnavailable(source.reason, state=source.state, retry=source.retry, native_absent=source.native_absent)
         with rows_source.open_regular(index.path) as handle:
             return incremental.normalize(request, index, lambda item: _stored_line(handle, item), check)
 
