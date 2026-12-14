@@ -797,6 +797,85 @@ class AgyProviderTests(PluginTestCase):
         original = normalization.read_normalized(self.root, self.worker)
         self.assertEqual([body.parts[0].text for body in _parts(original.transcript, 'prompt')], ['shared', 'original'])
 
+    def test_store_fork_matched_result_answers_the_forks_own_call(self):
+        """A fork whose batch 1 stored a tool call itself must mark it answered when batch 2 matches the result."""
+        shell = call('run_command', {'CommandLine': 'echo ok'})
+        shared = [prompt(0, 'run'), planner(1, shell),
+                  result(2, shell, fmt.build_shell(fmt.Shell('completed', 'ok', 0)))]
+        self._replace_history([*shared, planner(3, response='done')])
+        fork_id = 'b41f78c2-2d1a-4f10-8e33-9b81e2c44f01'
+        self._replace_history([*shared, prompt(3, 'forked'), planner(4, response='fork reply')],
+                              trajectory='fork-trajectory', parents=((ID, 2, FORK),),
+                              identity=fork_id, parent_conversation=ID)
+        orig_session = self._session(ID)
+        fork_session = self._session(fork_id)
+
+        # 1. Original syncs step-0 only; fork joins on step-0 and stores step-1 (the tool call) as its own row.
+        normalized_store.sync_session_slice(self.root, self.worker, self.adapter, orig_session,
+                                            max_rows=1, max_batches=1)
+        normalized_store.sync_session_slice(self.root, self.worker, self.adapter, fork_session,
+                                            max_rows=2, max_batches=1)
+        # 2. Original finishes syncing through step-2 (the tool result); fork's batch 2 matches step-2 from original.
+        normalized_store.sync_session(self.root, self.worker, self.adapter, orig_session)
+        normalized_store.sync_session(self.root, self.worker, self.adapter, fork_session)
+
+        props = self.worker / 'properties.json'
+        source_props = props.read_text()
+        props.write_text(json.dumps({**json.loads(source_props), 'native_session_id': fork_id}))
+        fork_direct = self.adapter.to_normalized(NormalizeReadRequest(session=fork_session))
+        fork_stored = normalization.read_normalized(self.root, self.worker).transcript
+        for doc in (fork_direct, fork_stored):
+            tool_call, = _parts(doc, 'tool_call')
+            tool_result, = _parts(doc, 'tool_result')
+            self.assertFalse(tool_call.unanswered)
+            self.assertEqual(tool_result.call_id, tool_call.call_id)
+        props.write_text(source_props)
+        orig_stored = normalization.read_normalized(self.root, self.worker).transcript
+        orig_call, = _parts(orig_stored, 'tool_call')
+        self.assertFalse(orig_call.unanswered)
+
+    def test_store_fork_matched_prompt_ends_the_forks_own_turn(self):
+        """A matched prompt must still record the end of an earlier open turn that the fork stored itself."""
+        shell = call('run_command', {'CommandLine': 'echo open'})
+        shared = [
+            prompt(0, 'first'),
+            planner(1, response='first reply'),
+            prompt(2, 'open turn'),
+            planner(3, shell),
+            prompt(4, 'next prompt'),
+        ]
+        self._replace_history([*shared, planner(5, response='orig reply')])
+        fork_id = 'd93c44b1-71a0-4e92-a2c1-5e641f007812'
+        self._replace_history([*shared, planner(5, response='fork reply')],
+                              trajectory='fork-turn-end', parents=((ID, 4, FORK),),
+                              identity=fork_id, parent_conversation=ID)
+        orig_session = self._session(ID)
+        fork_session = self._session(fork_id)
+
+        # 1. Original syncs steps 0..1; fork joins on 0..1 and stores its own open turn (steps 2..3).
+        normalized_store.sync_session_slice(self.root, self.worker, self.adapter, orig_session,
+                                            max_rows=2, max_batches=1)
+        normalized_store.sync_session_slice(self.root, self.worker, self.adapter, fork_session,
+                                            max_rows=4, max_batches=1)
+        # 2. Original finishes through step-4; fork's next slice matches step-4, which closes turn step-2.
+        normalized_store.sync_session(self.root, self.worker, self.adapter, orig_session)
+        normalized_store.sync_session(self.root, self.worker, self.adapter, fork_session)
+
+        props = self.worker / 'properties.json'
+        source_props = props.read_text()
+        props.write_text(json.dumps({**json.loads(source_props), 'native_session_id': fork_id}))
+        fork_direct = self.adapter.to_normalized(NormalizeReadRequest(session=fork_session))
+        fork_stored = normalization.read_normalized(self.root, self.worker).transcript
+        self.assertEqual([turn.id for turn in fork_stored.turns], ['step-0', 'step-2', 'step-4'])
+        self.assertIsNotNone(fork_direct.turns[1].end_state)
+        self.assertEqual((fork_stored.turns[1].end_state, fork_stored.turns[1].ended_at),
+                         (fork_direct.turns[1].end_state, fork_direct.turns[1].ended_at))
+        (self.home / 'conversations' / f'{fork_id}.db').unlink()
+        with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+            fork_gone = normalization.read_normalized(self.root, self.worker).transcript
+        self.assertEqual((fork_gone.turns[1].end_state, fork_gone.turns[1].ended_at),
+                         (fork_direct.turns[1].end_state, fork_direct.turns[1].ended_at))
+
     def test_store_checkpoint_context_and_ordinary_cursors(self):
         """Native positions and the checkpoint context boundary must survive store-backed pagination."""
         rows = [prompt(0, 'old'), planner(1, response='old answer'),

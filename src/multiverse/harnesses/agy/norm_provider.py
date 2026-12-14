@@ -1079,8 +1079,9 @@ class _Batch:
 
         if result is not None and result.call_step is not step:
             self.calls.pop((result.call_step.row.idx, result.ordinal), None)
-            if (emit and not matched and result.part is not None and not result.abandoned
-                    and result.result is not None):
+            call_row = self._stored_row(result.call_step.row.idx)
+            if (emit and (not matched or call_row not in self.request.known_rows) and result.part is not None
+                    and not result.abandoned and result.result is not None):
                 self.updates.append(self._answer_call(engine, result, row_id))
         if (step.kind == proto.CortexStepType.GENERIC and step.background
                 and result is not None and owner is not None and not result.abandoned):
@@ -1090,10 +1091,10 @@ class _Batch:
             _extend_ranges(self.ranges, self.origins(idx), idx)
             if matched:
                 self.matched.append(row_id)
-                return
-            self.rows.append(NormalizedRowRecord(native_row=row_id, turn_id=self._turn_id(owner),
-                                                 entries=tuple(entries), pending=tuple(pending)))
-            for id, turn in owners.items():
+            else:
+                self.rows.append(NormalizedRowRecord(native_row=row_id, turn_id=self._turn_id(owner),
+                                                     entries=tuple(entries), pending=tuple(pending)))
+            for id, turn in owners.items():  # also of a copy: the turn it ends can be the fork's own
                 if patch := _turn_patch(turn, before.get(id, {}), row_id):
                     self.turns.append(replace(patch, id=self._turn_id(turn)))
 
