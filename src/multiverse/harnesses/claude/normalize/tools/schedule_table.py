@@ -12,7 +12,7 @@ So a table is kept while walking the conversation. It decides the form of a sche
 rows, and makes the row a written session needs. A schedule that is still pending at the end is left to carry on in the new
 session, as its history says it does (the user, 2026-12-12). Times are in milliseconds.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import hashlib
 
@@ -34,7 +34,8 @@ def cron_at(at):
 
 @dataclass
 class Schedule:
-    """One schedule: `schedule_id` is the conversation's own name for it, `job_id` the ID of Claude's job."""
+    """One schedule: `schedule_id` is the conversation's own name for it, `job_id` the ID of Claude's job. The incremental reader
+    keeps these fields on disk (`ScheduleTable.saved`), so a renamed or dropped one has to be read under its old name too."""
     schedule_id: str
     harness: str
     form: str  # WAKEUP or CRON
@@ -92,6 +93,14 @@ class ScheduleTable:
         """The schedules that can still fire, oldest first."""
         return [each for each in self._all.values()
                 if not each.ended and not (each.recurring and at - each.made_at >= each.life)]
+
+    def saved(self):
+        """The schedules that haven't ended, as plain data for `take_up`."""
+        return [asdict(each) for each in self._all.values() if not each.ended]
+
+    def take_up(self, schedules):
+        """Know the schedules that `saved` gave, whose calls won't be read."""
+        self._all.update((each['schedule_id'], Schedule(**each)) for each in schedules)
 
     def fired(self, schedule_id, at):
         """A schedule fired. Claude doesn't say which wake-up a firing came from, so None is the one that is pending."""

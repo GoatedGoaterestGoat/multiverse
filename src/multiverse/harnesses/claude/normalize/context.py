@@ -58,6 +58,11 @@ class Context:
         line = what if name is None else f'{what}: {name} is left out'
         self._lost[line] = self._lost.get(line, 0) + 1
 
+    def take(self):
+        """The kinds of what was lost since the last time, without their counts."""
+        lost, self._lost = tuple(self._lost), {}
+        return lost
+
     def losses(self):
         """What was lost, one line for each kind."""
         return tuple(line if count == 1 else f'{line} ({count:,} times)' for line, count in self._lost.items())

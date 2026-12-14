@@ -33,6 +33,7 @@ from .rows import MESSAGE, RECORDS, carried, carried_attachment
 
 FORMAT = 'claude-jsonl'
 PAGE = 'claude-turn'  # the payload of a turn
+FACTS = ('id', 'kind', 'source', 'started_at', 'ended_at', 'end_state', 'end_reason', 'model', 'effort')  # of a turn
 ANOTHER = 'Another Claude session sent a message'
 FORKED = '<fork-boilerplate>'  # how the task of an agent that shares its parent's conversation starts
 MV2 = re.compile(r'Message from [^\n]+:\n')  # how a message that mv2 delivered starts
@@ -66,6 +67,7 @@ BLOCKS = {'text': ('text',), 'thinking': ('thinking', 'signature'), 'redacted_th
 SHAPES = {'message': dict, 'attachment': dict, 'cwd': str, 'sessionId': str}
 _SAID = ('user', 'assistant', 'attachment', 'system/compact_boundary')  # rows that end what came before them
 MISFIT = registry.MISFIT
+LATE = 1000  # more than the entries that a row can have of its own
 LOCAL_SENT = (2, 1, 285)  # the first Claude known to send the model its `local_command` rows
 
 
@@ -152,10 +154,24 @@ def _main(item, subagent):
     return replace(item, sidechain=False) if subagent and item.sidechain else item
 
 
+class Labels(NamedTuple):
+    """What the labels say of a row."""
+    label: str
+    source: str | None
+    span: bool  # it is in a stretch that a compaction stored
+    own: bool  # it is one of the `/compact` itself, also there
+
+
+def labelled(item, state):
+    """What the labels say of the next row, after those that `state` has seen."""
+    label, source = transcripts.label_row(item, state)
+    return Labels(label, source, state.span, _of_compact(item, label, state))
+
+
 class _Here(NamedTuple):
     """The row at hand."""
     item: transcripts.Entry
-    label: str
+    labels: Labels
     anchor: int | None  # the row its turn began with
     order: int
     cursor: str | None
@@ -169,6 +185,7 @@ class _Slot:
     entry: nt.Entry
     order: int = 0  # the row it came from, counted over the transcript
     kept: list | None = None  # of a compaction: what it kept
+    home: tuple[str, int] | None = None  # the row it is stored with, and which of that row's entries it is
 
     def built(self):
         if not self.kept:
@@ -181,6 +198,7 @@ class _Turn:
     facts: dict
     slots: list = field(default_factory=list)
     native: dict = field(default_factory=dict)
+    usage: nt.TokenUsage | None = None  # of all its replies
 
 
 @dataclass
@@ -198,34 +216,41 @@ class _Call:
 class Reader:
     """The conversation as far as its rows have come."""
 
-    def __init__(self, *, ctx=None, subagent=False):
-        self.ctx, self.subagent = ctx or Context(), subagent
+    def __init__(self, *, ctx=None, subagent=False, apart=None):
+        """`apart(call, result)`: whether a turn began between these two rows, also on a branch that isn't read."""
+        self.ctx, self.subagent, self._apart = ctx or Context(), subagent, apart or (lambda call, result: False)
         self._schedules = self.ctx.schedules
         self.title, self.cwd, self.session, self.system = None, None, None, None
-        self._turns, self._from, self._changed = [], 0, set()  # `_from`: the row of the latest compaction
+        self._turns, self._from = [], 0  # `_from`: the row of the latest compaction
+        self._changed = {}  # the places that the row at hand changed: what stood there before
+        self._homes, self._fed = {}, 0  # a row: how many entries are stored with it; and the row at hand
         self._labels, self._count, self._queue = transcripts.LabelState(), 0, deque()
         self._anchors = turn_anchors(iter(self._queue.popleft, None))
         self._by_anchor, self._refs, self._last = {}, {}, None
-        # Calls by their ID, those of them with no result yet, those with one by its row, and results before their call.
-        self._calls, self._waiting, self._answered, self._early = {}, {}, {}, {}
+        # Calls by their ID, those with a result by its row, and results before their call.
+        self._calls, self._answered, self._early = {}, {}, {}
         # What later rows can add to: the reply, the compaction, the command and the shell escape. Then the rows that
         # wait for the next one: a schedule's firing, and the heading of a command.
         self._reply = self._open = self._command = self._shell = self._fire = self._caveat = None
         self._preserved, self._summarised, self._named = (), False, False
-        self._stops = {}  # the rows that say a turn was interrupted
+        self._stops = {}  # the rows that say a turn was interrupted, as an entry for a compaction that keeps them
         self._told = {}  # the row of a compaction's summary: its slot
 
     # What a caller does.
 
-    def feed(self, item, row, cursor=None):
+    def feed(self, item, row, cursor=None, placed=None):
         """Take one row of the history: `item` is its `transcripts.Entry`. Returns the places `(turn, entry)` of what it
-        added or changed. `(turn, None)` stands for the facts of the turn itself."""
-        item, self._changed, row = _main(item, self.subagent), set(), self._sound(item, row)
-        label, source, anchor = self._labelled(item)
-        if label in ('prompt', 'command') and anchor == self._count:
-            self._begin(anchor, label, source, item, row)
-        self._at = _Here(item, label, anchor, self._count, cursor)
-        self._count += 1
+        added or changed. `(turn, None)` stands for the facts of the turn itself.
+
+        `placed`: what the labels say of the row, the row its turn began with and its own number, for a caller that knows
+        them and passes only some rows. Otherwise the reader works them out, and has to get every row, here or by `skip`."""
+        item, self._changed, row = _main(item, self.subagent), {}, self._sound(item, row)
+        labels, anchor, order = placed or self._labelled(item)
+        self._at, self._fed, label = _Here(item, labels, anchor, order, cursor), order, labels.label
+        if not labels.span:  # the stretch is over, so one that opens on another branch isn't this compaction's
+            self._open = None
+        if label in ('prompt', 'command') and anchor == order:
+            self._begin(anchor, label, labels.source, item, row)
         self.cwd = self.cwd or row.get('cwd')
         self.session = self.session or row.get('sessionId')
         self.ctx.cwd, self.ctx.folder, self.ctx.at = self.cwd or '', row.get('cwd'), _milliseconds(item.at)
@@ -238,7 +263,18 @@ class Reader:
         except MISFIT:
             self.ctx.lost(f'a row of the type {item.kind} whose shape is unknown')
         self.ctx.schedules = self._schedules
+        return self._places()
+
+    def _places(self):
         return sorted(self._changed, key=lambda place: (place[0], -1 if place[1] is None else place[1]))
+
+    def before(self, place):
+        """The entry that stood at a place before the row at hand changed it, or None."""
+        return self._changed.get(place)
+
+    def slot(self, place):
+        """What stands at a place `(turn, entry)`."""
+        return self._turns[place[0]].slots[place[1]]
 
     def _sound(self, item, row):
         """The row without the fields that don't have the shape Claude gives them."""
@@ -253,27 +289,27 @@ class Reader:
         if not on_history:
             transcripts.label_row(item, self._labels)
             return
-        if self._labelled(item)[0] == 'prompt':
+        labels, _, order = self._labelled(item)
+        if labels.label == 'prompt':
             self._prompt_over()
         if item.kind == 'system/compact_boundary':
-            self._open, self._from = None, self._count
-        self._count += 1
+            self._open, self._from = None, order
 
     def _labelled(self, item):
-        """The row's label and source, and the row that its turn began with."""
-        label, source = transcripts.label_row(item, self._labels)
-        self._queue.append((self._count, label))
-        return label, source, next(self._anchors)[2]
+        """What the labels say of the next row, the row that its turn began with, and its number."""
+        labels, order = labelled(item, self._labels), self._count
+        self._count += 1
+        self._queue.append((order, labels.label))
+        return labels, next(self._anchors)[2], order
 
     def end(self):
-        """No more rows come. Returns the places of the calls that never got a result."""
-        self._changed = set()
+        """No more rows come. Returns the places of what only that tells."""
+        self._changed = {}
         self._bare_caveat()
-        self._unanswered()
         for _ in self._early:
             self.ctx.lost('the result of a call that is not in the transcript')
         self._early = {}
-        return sorted(self._changed)
+        return self._places()
 
     def turn(self, index):
         """One turn as it is now."""
@@ -281,9 +317,22 @@ class Reader:
         built = tuple(slot.built() if slot.order >= self._from else replace(slot.built(), in_context=False)
                       for slot in made.slots)
         return nt.Turn(
-            **made.facts, entries=built, usage=_total([entry.usage for entry in built if entry.usage is not None]),
-            source_harness='claude', source_format=FORMAT, native=keep(PAGE, made.native),
+            **self.facts(index), entries=built, source_harness='claude', source_format=FORMAT,
             in_context=not self._from or any(entry.in_context for entry in built))
+
+    def facts(self, index):
+        """What is known of a turn beside its entries."""
+        made = self._turns[index]
+        return {**made.facts, 'usage': made.usage, 'native': keep(PAGE, made.native)}
+
+    @property
+    def turns(self):
+        return len(self._turns)
+
+    @property
+    def unpaired(self):
+        """Whether there is a result whose call didn't come."""
+        return bool(self._early)
 
     def named(self, ids):
         """The turns with these IDs, in that order. One that has no entry at all is None."""
@@ -309,12 +358,11 @@ class Reader:
             who = 'harness'
         self._by_anchor[anchor] = len(self._turns)
         self._turns.append(_Turn({'id': item.ref, 'kind': kind, 'source': who, 'started_at': item.at}))
-        self._changed.add((len(self._turns) - 1, None))
+        self._changed[len(self._turns) - 1, None] = None
         self._command = self._shell = None
 
     def _prompt_over(self):
         """A prompt ends the prompt turn before it."""
-        self._unanswered()
         before = next((index for index in reversed(range(len(self._turns)))
                        if self._turns[index].facts['kind'] == 'prompt'), None)
         if before is not None and self._turns[before].facts.get('end_state') is None:
@@ -325,9 +373,20 @@ class Reader:
         here = self._at
         if here.anchor not in self._by_anchor:
             self._by_anchor[here.anchor] = len(self._turns)
-            self._turns.append(_Turn({'id': 'preamble', 'kind': 'preamble', 'started_at': here.item.at}))
-            self._changed.add((len(self._turns) - 1, None))
+            self._turns.append(_Turn({'id': 'preamble', 'kind': 'preamble', 'source': 'harness', 'started_at': here.item.at}))
+            self._changed[len(self._turns) - 1, None] = None
         return self._by_anchor[here.anchor]
+
+    def so_far(self, anchor):
+        """The turn that began with this row: its place among the turns, and what is known of it, without its entries. Or None."""
+        index = self._by_anchor.get(anchor)
+        return None if index is None else (index, nt.Turn(**self.facts(index)))
+
+    def go_on(self, anchor, turn):
+        """Take up a turn that `so_far` gave. The row it began with, and others, won't come."""
+        facts = {name: value for name in FACTS if (value := getattr(turn, name)) is not None}
+        self._by_anchor[anchor] = len(self._turns)
+        self._turns.append(_Turn(facts, native=kept(turn.native), usage=turn.usage))
 
     def _placed(self, index):
         """Where in its turn something without an entry stands: after the entry named here."""
@@ -336,7 +395,7 @@ class Reader:
 
     def _set(self, index, **facts):
         self._turns[index].facts.update(facts)
-        self._changed.add((index, None))
+        self._changed[index, None] = None
 
     # Entries.
 
@@ -344,7 +403,7 @@ class Reader:
         """A new entry for the row at hand, with what `more` says of it. In the stretch that a compaction stored, it is
         one of those the compaction kept. `call`: the entry is its result, and goes into its turn."""
         here, native = self._at if call is None else call.at, {'marks': carried(row), **more.pop('native', {})}
-        item, label, turn, last = here.item, here.label, self._turn() if call is None else call.slot.turn, self._last
+        item, turn, last = here.item, self._turn() if call is None else call.slot.turn, self._last
         # Said after a later turn began. What comes before the first prompt has a turn that is read as the first one, also
         # when a command was run before it.
         late = last is not None and (turn < len(self._turns) - 1 or turn and self._turns[turn].facts['kind'] == 'preamble')
@@ -354,26 +413,44 @@ class Reader:
                          native=keep(ROW, _said_only(native)), **more)
         # A plugin's compaction stores messages alone, so an attachment after them is what Claude says anew of the session.
         stored = self._within() and (self._summarised or item.kind != 'attachment')
-        if stored and not _of_compact(item, label, self._labels):
+        if stored and not here.labels.own:
             slot = _Slot(self._open.turn, self._open.place, entry, here.order)
             self._open.kept.append(slot)
         else:
-            slot = _Slot(turn, len(self._turns[turn].slots), entry, here.order)
+            slot = _Slot(turn, len(self._turns[turn].slots), entry, here.order, home=self._home(here, call))
             self._turns[turn].slots.append(slot)
             self._last = last if late and call is not None else slot
         self._refs.setdefault(item.ref, []).append(slot)
-        self._changed.add((slot.turn, slot.place))
+        self._changed.setdefault((slot.turn, slot.place), None)
         return slot
+
+    def _home(self, here, call):
+        """The row that a new entry is stored with, and its number there. That is its own row, but a result that came after
+        the call's turn, or before the call, stands at the end of that turn. One that only a later row showed has that row's
+        number, since on another branch another row comes next."""
+        if call is not None and (here.order < call.slot.order or self._apart(call.slot.order, here.order)):
+            return self._turns[call.slot.turn].slots[-1].home[0], LATE + here.order
+        if here.order != self._fed:
+            return here.item.ref, LATE + self._fed
+        number = self._homes.get(here.item.ref, 0)
+        self._homes[here.item.ref] = number + 1
+        return here.item.ref, number
 
     def _within(self):
         """Whether the row at hand is one that a compaction stored."""
-        return self._open is not None and self._labels.span
+        return self._open is not None and self._at.labels.span
 
     def _put(self, slot, **changes):
         if 'native' in changes:
             changes['native'] = keep(ROW, _said_only(changes['native']))
-        slot.entry = replace(slot.entry, **changes)
-        self._changed.add((slot.turn, slot.place))
+        before, slot.entry = slot.entry, replace(slot.entry, **changes)
+        if slot.entry == before:
+            return
+        self._changed.setdefault((slot.turn, slot.place), before)
+        made = self._turns[slot.turn]
+        if slot.entry.usage != before.usage and made.slots[slot.place] is slot:
+            made.usage = _moved(made.usage, before.usage, slot.entry.usage)
+            self._changed[slot.turn, None] = None
 
     # Rows.
 
@@ -468,14 +545,14 @@ class Reader:
             return nt.Thinking(redacted=True, opaque=nt.OpaquePayload(
                 format='claude-redacted', data=(block.get('data') or '').encode(), harness='claude', model=model))
         if kind == 'tool_use':
-            return registry.read_call(block, row, self.ctx)
+            return replace(registry.read_call(block, row, self.ctx), unanswered=True)  # until its result comes
         self.ctx.lost(f'a block of the type {kind} in a reply')
         return None
 
     # Calls.
 
     def _called(self, slot, block):
-        self._calls[block['id']] = self._waiting[block['id']] = _Call(slot, canonical(block['name']))
+        self._calls[block['id']] = _Call(slot, canonical(block['name']))
         if (early := self._early.pop(block['id'], None)) is not None:
             self._result(*early)
 
@@ -488,7 +565,6 @@ class Reader:
         else:
             call.stored, call.at, call.part = results.stored(block, row), here, part
             self._answered[here.item.ref] = call
-            self._waiting.pop(block['tool_use_id'], None)
             call.marks = {key: value for key, value in carried(row).items() if key != 'mcpMeta'}
             self._read_result(call, row)
 
@@ -515,11 +591,6 @@ class Reader:
         call.rows.append(row)
         self._read_result(call, row)
         return True
-
-    def _unanswered(self):
-        for call in self._waiting.values():
-            if not call.slot.entry.body.unanswered:
-                self._put(call.slot, body=replace(call.slot.entry.body, unanswered=True))
 
     # What a person, another agent or Claude Code put in.
 
@@ -548,7 +619,9 @@ class Reader:
             self._add(nt.HarnessNote(content=media.to_parts(text), topic='interrupted'), row)
         elif item.mark == 'interrupted':
             index = self._turn()
-            self._stops[item.ref] = nt.HarnessNote(content=media.to_parts(text), topic='interrupted'), row
+            self._stops[item.ref] = nt.Entry(
+                body=nt.HarnessNote(content=media.to_parts(text), topic='interrupted'), role='harness', ref=item.ref,
+                cursor=self._at.cursor, at=item.at, working_dir=row.get('cwd'), native=keep(ROW, {'marks': carried(row)}))
             self._turns[index].native.setdefault('interrupted', []).append(
                 {'text': text, 'marks': carried(row), **self._placed(index)})
             self._set(index, end_state='interrupted', end_reason='user', ended_at=item.at)
@@ -773,7 +846,8 @@ class Reader:
             self._keep(slot)
         self._from, self._reply = slot.order, None
         self._schedules.compacted()
-        self._changed.update((index, None) for index in range(len(self._turns)))
+        for index in range(len(self._turns)):
+            self._changed.setdefault((index, None))
 
     def _summary(self, content, text, row):
         summary, slot = entries.parse_compaction(text) if isinstance(content, str) else None, self._open
@@ -802,8 +876,8 @@ class Reader:
                 slot.kept.append(_Slot(slot.turn, slot.place, replace(
                     told, ref=ref, body=nt.HarnessNote(content=media.to_parts(told.body.summary), topic='summary'),
                     native=keep(ROW, {'summary': kept(told.native)['summary']}))))
-            if ref in self._stops:  # it had no entry: it ended its turn
-                self._add(*self._stops[ref])
+            if ref in self._stops:
+                slot.kept.append(_Slot(slot.turn, slot.place, self._stops[ref]))
 
 
 # What the fields of a row say.
@@ -939,11 +1013,11 @@ def _usage(usage):
                          cache_write_tokens=written)
 
 
-def _total(counts):
-    if not counts:
-        return None
-    return nt.TokenUsage(**{name: sum(getattr(each, name) or 0 for each in counts) for name in (
-        'input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'cache_write_tokens')})
+def _moved(total, before, now):
+    """A turn's usage after one of its replies went from `before` to `now`."""
+    counts = {name: sum(sign * (getattr(each, name, None) or 0) for sign, each in ((1, total), (-1, before), (1, now)))
+              for name in ('input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'cache_write_tokens')}
+    return nt.TokenUsage(**counts) if counts['total_tokens'] else None
 
 
 def _milliseconds(at):

@@ -273,6 +273,7 @@ There is one stored transcript per conversation. A fresh conversation, as after 
 - A read that names no end is refused while the agent is in a turn, whatever its page size. A read with an explicit end is served.
 - Facts that settle after a row is first seen, such as a reply's usage, a late result or a turn's end state, are appended as updates and folded in on reading. An entry keeps its place.
 - A Codex script entry is complete when its result row arrives.
+- Each Claude row is normalized on a history that has it, also when a rewind had left it before the first sync. What a row changes in an earlier entry or turn, such as a call's result, names that row. So a read with an old `tip` gets what was true there.
 
 ### Rewinds
 

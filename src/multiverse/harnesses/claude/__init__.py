@@ -44,7 +44,7 @@ from ...runtime import private_files
 from ...runtime.process import process_snapshot, start_matches
 from ..launch_config import merge_native_settings
 from ..types import Capability, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, ObservedBinding, normalize_session_id
-from ..types import RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptView, Usage
+from ..types import NormalizeIncrementalResult, RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptView, Usage
 from ...store import read, retry_missing
 from ..types import CommandSpec, RunFailure, RunFile, RunOptions, RunPlan, RunReply, SlashCommand
 from . import launch as launch_flags
@@ -434,8 +434,8 @@ def _stored_line(handle, item):
 VIEWS = 4  # views kept per transcript index, one per tip a reader asked for
 
 
-def _empty_view(state, reason, *, retry=False):
-    return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry), rows=(), history=(),
+def _empty_view(state, reason, *, retry=False, absent=None):
+    return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry, native_absent=absent), rows=(), history=(),
                           context_from=0, tip=None, gap=None, history_version=0)
 
 
@@ -2296,7 +2296,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         except rows_source.CantTell as error:
             return _empty_view('error', str(error))
         if index is None:
-            return _empty_view('unavailable', 'Claude has not written a transcript for this session yet', retry=True)
+            return _empty_view('unavailable', 'Claude has not written a transcript for this session yet', retry=True, absent=True)
         _check(reader)  # indexing a large copy cold takes a moment
         # A read takes several pages, each asking again for an unchanged transcript: keep the view while the index
         # is as it was (a change to the file, or to which copy is newest, rebuilds it).
@@ -2419,16 +2419,22 @@ class ClaudeAdapter(ConfiguredAdapter):
                 out.append(value if isinstance(value, dict) else None)
         return out
 
-    def _viewed(self, session, reader):
-        """The index of the copy that a view was made of, read up to date, and the check of the read's deadline."""
+    def _indexed(self, session, reader):
+        """The index of the session's transcript, read up to date, and the check of the read's deadline. The index is None
+        when there is no file."""
         _check(reader)
         home, _ = reading_storage(session)
         check = (lambda: _deadline(reader)) if reader is not None else None
         try:
             index = rows_source.newest_copy(session.native_id, {'CLAUDE_CONFIG_DIR': home}, (session.workspace,),
                                             check, _row_store(session) if _room(reader) else None) if home else None
-        except rows_source.CantTell as error:  # the copies stopped agreeing since the view
+        except rows_source.CantTell as error:  # its copies don't agree
             raise TranscriptRowsChanged() from error
+        return index, check
+
+    def _viewed(self, session, reader):
+        """The same for a read of the rows of a view, whose file was there."""
+        index, check = self._indexed(session, reader)
         if index is None:
             raise TranscriptRowsChanged()
         return index, check
@@ -2450,6 +2456,15 @@ class ClaudeAdapter(ConfiguredAdapter):
         ticked = rows_source.ticker(check)
         with rows_source.open_regular(index.path) as handle:
             return provider.read(request, items, view, lambda number: _stored_line(handle, items[number]), ticked)
+
+    def normalize_incremental(self, request, *, reader=None):
+        """The rows that the stored normalized transcript doesn't have yet (normalize/incremental.py)."""
+        from .normalize import incremental
+        index, check = self._indexed(request.session, reader)
+        if index is None:  # nothing written yet, or the file is gone: what is stored stays
+            return NormalizeIncrementalResult()
+        with rows_source.open_regular(index.path) as handle:
+            return incremental.normalize(request, index, lambda item: _stored_line(handle, item), check)
 
     def from_normalized(self, request):
         """A Claude session with the conversation of a normalized transcript (normalize/writer.py), as its file."""

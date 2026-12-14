@@ -18,15 +18,19 @@ from test_multiverse import BaseTest
 class ClaudeNormalizerTest(BaseTest):
     def setUp(self):
         super().setUp()
-        self.storage, self.native = self.work / 'claude-config', str(uuid4())
-        project = self.storage / 'projects' / t.project_key(os.path.realpath(self.work))
-        project.mkdir(parents=True)
-        self.path, self.agent = project / f'{self.native}.jsonl', self.root / 'state' / 'agents' / str(uuid4())
-        t._transcripts.clear()
+        self.storage = self.work / 'claude-config'
+        self.renew()
         self.addCleanup(t._transcripts.clear)
 
-    def stored(self, source):
-        self.path.write_bytes(b''.join(source.lines()))
+    def renew(self):
+        """Another agent, with a session of its own."""
+        self.native, t._transcripts = str(uuid4()), type(t._transcripts)()
+        project = self.storage / 'projects' / t.project_key(os.path.realpath(self.work))
+        project.mkdir(parents=True, exist_ok=True)
+        self.path, self.agent = project / f'{self.native}.jsonl', self.root / 'state' / 'agents' / str(uuid4())
+
+    def stored(self, source, begins=0):
+        self.path.write_bytes(b''.join(source.lines()[begins:]))
         write(self.agent / 'properties.json', {
             'id': self.agent.name, 'name': 'worker', 'harness': 'claude', 'workspace': str(self.work),
             'native_session_id': self.native, 'native_session_home': str(self.storage)})
@@ -87,7 +91,7 @@ class ClaudeNormalizerTest(BaseTest):
                 source.prompt('Go on', **HUMAN)
                 source.rows[-1]['parentUuid'] = goes_on
                 source.say('m3', text('Yes'))
-                t._transcripts.clear()
+                self.renew()
                 self.stored(source)
                 whole, turns, page = reader.read(source.lines()).turns, [], None
                 while page is None or not page.at_end:
