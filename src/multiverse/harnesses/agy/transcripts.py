@@ -533,6 +533,7 @@ def _build_view_from_entries(
             format=fmt,
             size=size,
             updated_at=updated_at,
+            refs_reused=True,
         ),
         rows=facts,
         history=history,

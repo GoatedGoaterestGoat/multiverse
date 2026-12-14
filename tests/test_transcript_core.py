@@ -691,3 +691,98 @@ class TranscriptCoreTest(BaseTest):
         with self.assertRaises(t.Changed) as changed:
             t.rows(self.root, self.directory, before=tail.previous, history=True)
         self.assertEqual(changed.exception.reason, 'diverged')
+
+    def test_refs_reused_disables_ref_based_resume_on_rewrite_and_divergence(self):
+        """A source that reuses refs after a rewind must return resume=None on both rewrite and divergence rather than guessing by ref."""
+        def _make_view(specs, *, history=None, refs_reused=True):
+            rows = tuple(
+                RowFact(position=pos, size=10, kind=kind, label=label, ref=ref, at=f'2026-12-13T00:00:0{i}Z')
+                for i, (pos, kind, label, ref) in enumerate(specs)
+            )
+            hist = tuple(range(len(rows))) if history is None else tuple(history)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=self.home, format='v', refs_reused=refs_reused),
+                rows=rows, history=hist, context_from=0,
+                tip=rows[hist[-1]].ref if hist else None, gap=None, history_version=1,
+            )
+
+        # 1. _rewrite path: 6 steps, cursor at end, rewind to step-1, 3 new prompts reusing step-2..step-7.
+        old_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:2', 'user', 'prompt', 'step-2'), ('A:3', 'assistant', 'response', 'step-3'),
+            ('A:4', 'user', 'prompt', 'step-4'), ('A:5', 'assistant', 'response', 'step-5'),
+        ]
+        new_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('B:2', 'user', 'prompt', 'step-2'), ('B:3', 'assistant', 'response', 'step-3'),
+            ('B:4', 'user', 'prompt', 'step-4'), ('B:5', 'assistant', 'response', 'step-5'),
+            ('B:6', 'user', 'prompt', 'step-6'), ('B:7', 'assistant', 'response', 'step-7'),
+        ]
+        self.provider.views[self.native_id] = _make_view(old_specs, refs_reused=True)
+        self.provider.bodies = [{'text': f'row-{i}'} for i in range(10)]
+        at_turns = t.turns(self.root, self.directory).next
+        at_rows = t.rows(self.root, self.directory, history=True).next
+
+        self.provider.views[self.native_id] = _make_view(new_specs, refs_reused=True)
+        for reader_call in (
+            lambda: t.turns(self.root, self.directory, after=at_turns),
+            lambda: t.rows(self.root, self.directory, after=at_rows, history=True),
+        ):
+            with self.assertRaises(t.Changed) as rew:
+                reader_call()
+            self.assertEqual((rew.exception.reason, rew.exception.resume), ('rewritten', None))
+        # Starting over reads all three new prompts; explicit plain ref still resolves on the current view.
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory).turns],
+                         ['step-0', 'step-2', 'step-4', 'step-6'])
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after='step-2').turns],
+                         ['step-4', 'step-6'])
+
+        # With refs_reused=False, _rewrite keeps the existing ref-based resume behavior.
+        self.provider.views[self.native_id] = _make_view(new_specs, refs_reused=False)
+        with self.assertRaises(t.Changed) as stable_rew:
+            t.rows(self.root, self.directory, after=at_rows, history=True)
+        self.assertEqual(stable_rew.exception.reason, 'rewritten')
+        self.assertIsNotNone(stable_rew.exception.resume)
+
+        # 2. _resolve diverged path: saved position stays in rows but leaves history; a reused nearest ref
+        #    must NOT trigger a historical-view lookup or guess a resume cursor when refs_reused=True.
+        combined_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:5', 'assistant', 'response', 'step-5-old'),
+            ('B:2', 'user', 'prompt', 'step-2'), ('B:5', 'assistant', 'response', 'step-5'),
+        ]
+        # Give the old view A:5 with ref='step-5', then move A:5 off history while new B:5 reuses ref='step-5'.
+        old_div_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:5', 'assistant', 'response', 'step-5'),
+        ]
+        self.provider.views[self.native_id] = _make_view(old_div_specs, refs_reused=True)
+        cur_old = t.rows(self.root, self.directory, history=True).next
+
+        new_div_view = _make_view(combined_specs, history=(0, 1, 3, 4), refs_reused=True)
+        self.provider.views[self.native_id] = new_div_view
+        self.provider.views[(self.native_id, 'step-5')] = new_div_view  # trap: reused ref points at the NEW branch!
+        seen_tips = []
+        orig_view = self.provider.transcript_view
+
+        def _spy_view(session, *, tip=None, reader=None):
+            if tip is not None:
+                seen_tips.append(tip)
+            return orig_view(session, tip=tip, reader=reader)
+
+        with patch.object(self.provider, 'transcript_view', side_effect=_spy_view):
+            with self.assertRaises(t.Changed) as div:
+                t.rows(self.root, self.directory, after=cur_old, history=True)
+        self.assertEqual((div.exception.reason, div.exception.resume), ('diverged', None))
+        self.assertEqual(seen_tips, [])
+
+        # With refs_reused=False, _resolve keeps the existing common-position resume via tip lookup.
+        stable_div_view = _make_view(combined_specs, history=(0, 1, 3, 4), refs_reused=False)
+        self.provider.views[self.native_id] = stable_div_view
+        self.provider.views[(self.native_id, 'step-5')] = _make_view(old_div_specs, refs_reused=False)
+        with self.assertRaises(t.Changed) as stable_div:
+            t.rows(self.root, self.directory, after=cur_old, history=True)
+        self.assertEqual(stable_div.exception.reason, 'diverged')
+        self.assertIsNotNone(stable_div.exception.resume)
+        self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=stable_div.exception.resume, history=True).rows],
+                         ['step-2', 'step-5'])

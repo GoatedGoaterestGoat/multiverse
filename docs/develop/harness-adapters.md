@@ -640,6 +640,9 @@ between those page checks, without re-reading agent records for every row. All r
 storage. An unrecorded home can be resolved from inherited values only inside
 that agent's own session. A provider can set `TranscriptSource.retry` when an
 unavailable transcript may appear shortly, such as before its first write.
+Set `TranscriptSource.refs_reused` when a new row can take an old row's ref,
+as after an Antigravity rewind. Core then gives no place to resume when a cursor's
+row is gone, in every view the adapter returns for that transcript.
 A turn edge with a reported row can retry that read within the existing event
 deadline. The working status can publish while the row is still being proved.
 

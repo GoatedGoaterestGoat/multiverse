@@ -79,8 +79,14 @@ When history changed under a cursor, the read raises
 | Reason | Means | `resume` |
 | --- | --- | --- |
 | `replaced` | The cursor's generation is no longer the agent's | The current generation's start |
-| `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none |
-| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share |
+| `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none. None where the harness reuses refs |
+| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or none where the harness reuses refs |
+
+A place to resume is proved or not given. With none, read again from the
+start: the cursor's place is gone, and a guess could skip new rows without a
+sign. A harness that can give a new row an old row's ref sets
+`TranscriptSource.refs_reused`, and core then never looks a cursor's place up
+by ref.
 
 ## Copies
 
@@ -215,6 +221,7 @@ Antigravity reads `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` un
 - `USER_INPUT` is `prompt` (`source="human"` for `USER_EXPLICIT`). `USER_INPUT` with `source: SYSTEM_SDK` is a message mv2's hooks injected: `prompt` with `source="plugin"` when no turn is open and `mid_turn` while one is. `PLANNER_RESPONSE` is `response` and ends the turn when `status` is `DONE` with text and no `tool_calls` (or `CANCELED`/`CANCELLED`/`INTERRUPTED`). `GENERIC` rows from `MODEL` are `tool_result`; a `GENERIC` row with `status` `CANCELED`/`CANCELLED`/`INTERRUPTED` closes the prior open turn only when the next row is a `SYSTEM_MESSAGE` or hook-injected `SYSTEM_SDK` `USER_INPUT` (never when another `MODEL` row continues the turn, and without setting `ends_turn` on the tool row itself).
 - `SYSTEM_MESSAGE` rows carrying Antigravity's `Stop hook blocked termination:` envelope (follow-ups from mv2 releases before hook injection) are `prompt` (`source="plugin"`). Rows carrying `[Message] ... content=` with `sender=system` and `priority=MESSAGE_PRIORITY_HIGH`, `priority=MESSAGE_PRIORITY_NORMAL` or no priority field (excluding server-restart notices and mv2's fixed wake ping, which is `injected`) are `agentapi` deliveries: `mid_turn` while a turn is open and `prompt` when idle (`source="plugin"`). Rows with `sender=<conversation>/task-<n>` (background-task notifications) use `source="task-notification"` (`mid_turn` while a turn is open, `prompt` when idle). Low-priority system notices (such as Antigravity's `priority=MESSAGE_PRIORITY_LOW` server-restart notice), other `[Message]` senders and all other system messages are `injected`.
 - `CHECKPOINT` rows are `compaction` and advance `context_from` so earlier rows read as out of context.
+- A rewind deletes the later steps from `conversations/<uuid>.db`, and the next steps take their numbers. `transcript_full.jsonl` isn't rewritten: it stays as it was until the next prompt, and the new steps are then appended under the same numbers (checked live on 1.5.30). So a `step-<n>` ref or turn ID can name another row after a rewind, and the source sets `refs_reused`.
 
 ## History and context
 

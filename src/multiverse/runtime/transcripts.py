@@ -429,6 +429,8 @@ def _validate_view(view):
     if not isinstance(view, TranscriptView):
         raise Unavailable('The harness returned invalid transcript metadata', state='error')
     source = view.source
+    if type(source.refs_reused) is not bool:
+        raise Unavailable('The harness returned invalid transcript metadata', state='error')
     if source.state != 'supported':
         error = _PendingTranscript if source.retry is True else Unavailable
         raise error(source.reason or 'The native transcript is unavailable', state=source.state)
@@ -590,7 +592,7 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
 
 
 def _rewrite(loaded, nearest):
-    index = loaded.refs.get(nearest)
+    index = None if loaded.view.source.refs_reused else loaded.refs.get(nearest)
     return Changed('rewritten', _cursor(loaded, index) if index is not None else None, loaded.generation)
 
 
@@ -627,7 +629,7 @@ def _resolve(loaded, value, *, history=False):
     if history and index not in loaded.analysis.history_set and not (saved and saved.get('b')):
         resume = None
         nearest = saved['r'] if saved else loaded.view.rows[index].ref
-        if nearest is not None:
+        if nearest is not None and not loaded.view.source.refs_reused:
             old_view = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=nearest)
             _validate_view(old_view)
             # The provider can reconstruct the old branch, including preserved
