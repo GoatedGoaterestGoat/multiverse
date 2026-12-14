@@ -413,7 +413,7 @@ class _Writer:
         first, *more = rows or (LOCAL, LOCAL)
         say = self.session.prompt if self._first(entry) else self.session.note
         say(entries.SHELL_INPUT.render(command=body.command), at=entry.at, marks=first)
-        if more and (rows or body.output is not None or body.stderr is not None):
+        if more and (rows or any(said is not None for said in (body.output, body.stderr, body.exit_code))):
             said = entries.ShellOutput(body.output or '', body.stderr or '', body.exit_code)
             self.session.note(entries.render_shell_output(said), at=entry.at, marks=more[0])
 
@@ -438,6 +438,7 @@ class _Writer:
         self._settle()
         metadata, said, text = native.get('metadata'), native.get('summary'), body.summary
         if not self.own or metadata is None:
+            # 0 is what Claude itself puts in where the count is missing, and it shows none then.
             metadata = {'trigger': 'manual' if body.trigger == 'person' else 'auto', 'preTokens': 0}
         self.session.boundary(metadata, at=entry.at, marks=self._marks(native))
         if said is not None:

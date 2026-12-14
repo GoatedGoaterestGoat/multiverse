@@ -555,6 +555,17 @@ class ClaudeSessionTest(unittest.TestCase):
                 self.assertIn('<command-name>/review</command-name>', built[0]['message']['content'])
                 self.assertEqual((built[1]['message']['content'], built[1]['isMeta']), ('Review PR 1', True))
 
+    def test_a_shell_escape_that_printed_nothing_keeps_its_exit_code(self):
+        """A command such as `test` says all it has to say with its exit code. Left out, the model isn't told that it failed."""
+        for code, said in ((1, '<bash-stdout></bash-stdout><bash-stderr></bash-stderr><bash-exit-code>1</bash-exit-code>'),
+                           (None, None)):
+            with self.subTest(code=code):
+                turn = nt.Turn(id='x:0', source_harness='codex', kind='prompt', entries=(
+                    nt.Entry(at=at(0), body=nt.UserShell(command='test -e a', exit_code=code)),))
+                built, lost = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+                self.assertEqual(([row['message']['content'] for row in built], lost), (
+                    ['<bash-input>test -e a</bash-input>', *([said] if said else [])], ()))
+
     def test_a_command_the_model_never_saw_stays_on_the_screen(self):
         """Claude sends the `local_command` rows of its own commands. One for another harness's `/fast` would tell the
         model of something it was never told."""
