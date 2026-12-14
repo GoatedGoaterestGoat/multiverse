@@ -208,7 +208,7 @@ class CodexIncrementalStoreTest(BaseTest):
                 self.assertEqual((refused.exception.state, str(refused.exception)), ('unavailable', view.source.reason))
             for call in opened.call_args_list + headers.call_args_list:
                 self.assertEqual(call.args[0], self.path)
-        self.assertFalse(list((agent_dir / 'normalized').glob('*/position.json')))
+        self.assertFalse(list((agent_dir / normalized_store.STORE_DIR).glob('*/position.json')))
 
         missing = self.path.with_stem(f'{self.path.stem}_{uuid4()}')
         db = self.select_rollout(missing)

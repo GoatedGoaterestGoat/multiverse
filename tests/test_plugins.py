@@ -45,10 +45,12 @@ class ManifestTest(PluginTestCase):
         path outside the plugin, unknown fields and bad JSON make a manifest invalid, a newer API reads as update
         mv2 and an enabled absent plugin as missing; fragile because the newer-API check must come before the
         unknown-name checks and the path checks keep a plugin's files inside it."""
+        from multiverse.runtime import normalized_store
         cases = {
             "name": ({"name": "Hello_World"}, "name must be"),
             "reserved": ({"name": "launches"}, "reserved"),
             "reserved normalized": ({"name": "normalized"}, "reserved"),
+            f"reserved {normalized_store.STORE_DIR}": ({"name": normalized_store.STORE_DIR}, "reserved"),
             "api": ({"api": 1}, "api must be"),
             "point": ({"extends": ["teleport"]}, "does not have: teleport"),
             "permission": ({"permissions": ["root"]}, "unknown permissions: root"),

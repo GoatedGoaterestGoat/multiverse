@@ -255,7 +255,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                         read(self.root, self.agent, limit=5, generation=generation)
                     said.append((str(raised.exception), raised.exception.state))
                 self.assertEqual(said[1], said[0])
-                self.assertFalse((self.agent / 'normalized' / 'conversations.json').exists())
+                self.assertFalse((self.agent / normalized_store.STORE_DIR / 'conversations.json').exists())
         # One that was stored still answers.
         self.renew()
         self.stored(session())
@@ -364,7 +364,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.stored(source)
         self.sync(max_rows=2)
         self.same(source)
-        log = next(self.agent.glob('normalized/**/log.jsonl')).read_text().splitlines()
+        log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
         self.assertEqual(sum('"kind":"compaction"' in line for line in log), 1)  # not once more for each kept row
 
     def test_rows_that_were_off_the_history_before_the_first_sync(self):
@@ -755,8 +755,8 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.rows = [*rows, {**source.rows[-1], 'uuid': 'on', 'sessionId': 'old'}]
         self.stored(source)
         self.same(source)
-        self.assertEqual(len(read_json(self.agent / 'normalized' / 'conversations.json')['conversations']), 1)
-        log = next(self.agent.glob('normalized/**/log.jsonl')).read_text().splitlines()
+        self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 1)
+        log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
         self.assertEqual(sum(f'"caused_by_row":"{answered}"' in line for line in log), 1)  # the copy doesn't tell it again
 
     def test_a_call_that_a_copy_stored_itself_is_answered_by_a_row_it_shares(self):
