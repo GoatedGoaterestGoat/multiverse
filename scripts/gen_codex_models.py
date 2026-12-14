@@ -10,6 +10,24 @@ import json
 from pathlib import Path
 
 
+def routing(item):
+    """The regular catalog determines history imports. One-shot runs disable tools."""
+    fields = {}
+    for key, choices in [('tool_mode', ('direct', 'code_mode', 'code_mode_only')),
+                         ('multi_agent_version', ('disabled', 'v1', 'v2', 'v3'))]:
+        if item.get(key) is not None:
+            if item[key] not in choices:
+                raise ValueError(f'Unknown Codex {key}')
+            fields[key] = item[key]
+    for key in ('use_responses_lite', 'deferred_message_user_tools', 'multi_agent_tools_in_code_mode',
+                'supports_search_tool'):
+        if item.get(key) is not None:
+            if type(item[key]) is not bool:
+                raise ValueError(f'Invalid Codex {key}')
+            fields[key] = item[key]
+    return fields
+
+
 def generate(source, version):
     path = source / 'codex-rs/models-manager/models.json'
     raw = path.read_bytes()
@@ -32,7 +50,7 @@ def generate(source, version):
         if default is not None and default not in efforts:
             raise ValueError('Default reasoning effort is unsupported')
         inputs = item['input_modalities']
-        if not isinstance(inputs, list) or not all(value in ('text', 'image') for value in inputs):
+        if not isinstance(inputs, list) or not all(value in ('text', 'image', 'audio') for value in inputs):
             raise ValueError('Unknown input modality')
         window = item['context_window']
         if window is not None and (type(window) is not int or window <= 0):
@@ -40,7 +58,7 @@ def generate(source, version):
         models.append(dict(id=item['slug'], name=item['display_name'], efforts=efforts,
                            default_effort=default, inputs=inputs, context_window=window,
                            hidden=item['visibility'] != 'list', priority=item['priority'],
-                           supported_in_api=item['supported_in_api']))
+                           supported_in_api=item['supported_in_api'], **routing(item)))
     if len({item['id'] for item in models}) != len(models):
         raise ValueError('Duplicate model ID')
     models.sort(key=lambda item: item['priority'])

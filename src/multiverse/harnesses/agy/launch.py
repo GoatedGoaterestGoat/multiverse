@@ -19,7 +19,7 @@ ADDITIVE_SETTINGS = frozenset((
     ('permissions', 'deny'),
 ))
 
-KNOWN_EFFORTS = frozenset(('low', 'medium', 'high', 'xhigh', 'max'))
+KNOWN_EFFORTS = frozenset(('none', 'low', 'medium', 'high', 'xhigh', 'max'))
 
 # Antigravity CLI 1.5.21 flags (Go flag package accepts both `--name` and `-name`).
 _BOOL_FLAGS: Mapping[str, str] = {
@@ -210,7 +210,6 @@ def parse_explicit_arguments(
     requested_effort: str | None = None,
     explicit_effort: str | None = None,
     default_model: str | None = None,
-    restricted_models: Mapping[str, object] | None = None,
 ) -> ParsedLaunchArgs:
     """Classify and validate user `args` and `<mode>_args` before formatting placeholders into argv."""
     kept: list[str] = []
@@ -473,44 +472,6 @@ def parse_explicit_arguments(
             effective_model = def_base
         else:
             effective_model = def_model
-
-    if (model_from_args or effort_from_args) and isinstance(restricted_models, Mapping) and restricted_models:
-        allowed_efforts: dict[str, tuple[str, ...] | None] = {}
-        for key, opts in restricted_models.items():
-            if not isinstance(key, str):
-                continue
-            checked_key = agy_models.check(key, None, None)
-            canon = checked_key.model if checked_key.ok and checked_key.model else agy_models.split_model_effort(key)[0]
-            effs = (
-                tuple(opts['efforts'])
-                if isinstance(opts, Mapping) and isinstance(opts.get('efforts'), list)
-                else None
-            )
-            if canon:
-                allowed_efforts[canon] = effs
-            allowed_efforts[key] = effs
-        if model_from_args:
-            check_base = agy_models.split_model_effort(effective_model)[0] if effective_model else None
-            if check_base not in allowed_efforts and effective_model not in allowed_efforts:
-                allowed_list = ', '.join(sorted(restricted_models))
-                raise LaunchRefused(
-                    f'{definition}: {raw_model_source} sets --model {effective_model!r}, which is not in '
-                    f'settings.models ({allowed_list}). Remove --model from {raw_model_source} or allow it in settings.models.'
-                )
-        if effort_from_args and effective_effort is not None:
-            if effective_model is None:
-                raise LaunchRefused(
-                    f'{definition}: {raw_effort_source} sets --effort {effective_effort!r} without a model, '
-                    'which is not allowed when settings.models restricts choices.'
-                )
-            check_base = agy_models.split_model_effort(effective_model)[0]
-            effs = allowed_efforts.get(check_base, allowed_efforts.get(effective_model))
-            if effs is not None and effective_effort not in effs:
-                eff_source = raw_effort_source or raw_model_source
-                raise LaunchRefused(
-                    f'{definition}: {eff_source} sets effort {effective_effort!r} for {effective_model!r}, '
-                    f'which is not in settings.models ({", ".join(effs)}). Remove it from {eff_source} or allow it in settings.models.'
-                )
 
     # Checked on agy 1.5.21: exebox runs by default; `--sandbox` keeps it on even alongside
     # `--dangerously-skip-permissions` (in either flag order); `--sandbox=false` turns it off.

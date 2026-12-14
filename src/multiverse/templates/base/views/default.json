@@ -1,5 +1,6 @@
 {
   "columns": ["name", "harness", "live", "status", "tokens", "phase", "blocked_on", "summary"],
+  "sort": "name",
   "accent": "auto",
   "description": "Process observations and agent-reported progress stay separate."
 }

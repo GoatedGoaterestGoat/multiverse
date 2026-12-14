@@ -69,6 +69,8 @@ def delivery_waits_for_restart(receipt):
 def delivery_summary(receipt):
     """Expose delivery evidence without provider or core message identifiers."""
     result = {key: receipt[key] for key in ('state', 'reason', 'ok', 'reused') if key in receipt}
+    if receipt.get('expected_turn_id') and receipt.get('mode') == 'steer':
+        result['mode'] = 'steer'
     value = receipt.get('value')
     if isinstance(value, dict) and 'transcript_confirmed' in value:
         result['transcript_confirmed'] = value['transcript_confirmed']

@@ -1,10 +1,15 @@
 """Native control protocol plans, with no provider or terminal assumptions."""
 from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from multiverse.harnesses.codex import CodexAdapter, observation
 from multiverse.harnesses.codex.protocol import check_connection, send_message, get_delivery, stop_session
-from multiverse.harnesses.types import SessionHandle, Message
+from multiverse.harnesses.types import FollowUpSteerOutcome, NativeEndpoint, SessionHandle, Message
 
 
 class CodexControlTest(unittest.TestCase):
@@ -15,7 +20,7 @@ class CodexControlTest(unittest.TestCase):
             'restart': {'id': self.message.id, 'state': 'claimed'}})
         self.requests = []
 
-    def run_plan(self, operation, *, state='active', overrides=None):
+    def run_plan(self, operation=None, *, state='active', overrides=None, plan=None):
         overrides = overrides or {}
         answers = {
             'initialize': {'userAgent': 'test/0.154.0'},
@@ -28,7 +33,7 @@ class CodexControlTest(unittest.TestCase):
             'turn/interrupt': {}, 'thread/backgroundTerminals/clean': {},
             'thread/queue/delete': {'deleted': True},
         }
-        generator = (check_connection(self.ctx) if operation is None else
+        generator = plan or (check_connection(self.ctx) if operation is None else
                      stop_session(self.ctx) if operation == 'stop' else send_message(self.ctx, self.message, operation))
         request = next(generator)
         while True:
@@ -63,6 +68,8 @@ class CodexControlTest(unittest.TestCase):
                 overrides = {'thread/queue/list': {'result': queue}} if queue else None
                 result = self.run_plan(operation, state=state, overrides=overrides)
                 self.assertEqual(result.state, 'native_queued')
+                self.assertEqual(result.value.get('queued_behind_turn', False),
+                                 operation == 'follow-up' and state == 'active')
                 self.assertEqual([r.method for r in self.requests], methods)
                 submitted = next(r for r in self.requests if r.method in ('turn/steer', 'thread/queue/add'))
                 self.assertEqual(submitted.params['threadId'], self.ctx.native_id)
@@ -96,6 +103,133 @@ class CodexControlTest(unittest.TestCase):
                 self.assertEqual(methods.count('thread/queue/start'), starts)
                 if starts:
                     self.assertEqual(self.requests[-1].params, {'threadId': self.ctx.native_id})
+
+    def persistent_rollout(self):
+        home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        location = home / 'sessions' / f'rollout-2026-12-13T01-00-00-{self.ctx.native_id}.jsonl'
+        location.parent.mkdir()
+        self.ctx = replace(self.ctx, home=str(home), state='running', status='working',
+                           endpoint=NativeEndpoint('unix-websocket', '/tmp/fake.sock'),
+                           native_relay={'state': 'ready'},
+                           native_versions={'cli': '0.177.4', 'daemon': '0.177.4'})
+        return location
+
+    def write_rollout(self, location, *rows):
+        header = {'type': 'session_meta', 'payload': {'id': self.ctx.native_id, 'source': 'cli'}}
+        location.write_text(''.join(json.dumps(row) + '\n' for row in (header, *rows)))
+
+    @staticmethod
+    def started(turn_id='exact-turn'):
+        return {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': turn_id,
+                                                'turn_attribution': {'turn_id': turn_id}}}
+
+    @staticmethod
+    def turn_context(**extra):
+        return {'type': 'turn_context', 'payload': {'turn_id': 'exact-turn', 'model': 'gpt-6.3-astra',
+                                                  'effort': 'persistent', **extra}}
+
+    def live_replies(self, location, *, kind='active', flags=(), version='0.177.4'):
+        return {'initialize': {'result': {'userAgent': f'test/{version}'}},
+                'thread/read': {'result': {'thread': {
+                    'id': self.ctx.native_id, 'cwd': self.ctx.workspace, 'path': str(location),
+                    'status': {'type': kind, 'activeFlags': list(flags)}}}}}
+
+    def test_automatic_steer_requires_the_working_primary_turns_own_settings(self):
+        """Saved defaults, another turn or review must never authorize steering native input."""
+        location = self.persistent_rollout()
+        path = location
+        flags = []
+        version = '0.177.4'
+
+        def rpc(spec, *, timeout):
+            return self.run_plan(plan=spec.plan(), overrides=self.live_replies(path, flags=flags, version=version))
+
+        adapter = CodexAdapter.configured('codex', {})
+        executor = Mock()
+        executor.rpc.side_effect = rpc
+        began = self.started()
+        context = self.turn_context
+        review = {'type': 'event_msg', 'payload': {'type': 'entered_review_mode'}}
+        for name, rows, flags, expected in (
+                ('proved', [began, context()], [], 'exact-turn'),
+                ('other model', [began, context(model='other')], [], None),
+                ('new effort', [began, context(), context(effort='high')], [], None),
+                ('other turn', [began, context(turn_id='older')], [], None),
+                ('stale snapshot', [self.started('older'), context(turn_id='older')], [], None),
+                ('no start proof', [context()], [], None),
+                ('review', [began, context(), review], [], None),
+                ('waiting', [began, context()], ['waitingOnApproval'], None)):
+            with self.subTest(name):
+                self.write_rollout(location, *rows)
+                self.assertEqual(adapter.follow_up_steer(self.ctx, executor), expected)
+
+        self.write_rollout(location, began, context())
+        flags = []
+        for versions in (None, {'cli': '0.177.3', 'daemon': '0.177.4'},
+                         {'cli': '0.177.4', 'daemon': '0.177.3'}):
+            with self.subTest(versions=versions):
+                executor.rpc.reset_mock()
+                self.assertIsNone(adapter.follow_up_steer(replace(self.ctx, native_versions=versions), executor))
+                executor.rpc.assert_not_called()
+        version = '0.177.3'
+        self.requests.clear()
+        self.assertIsNone(adapter.follow_up_steer(self.ctx, executor))
+        self.assertEqual([request.method for request in self.requests], ['initialize'])
+        self.assertEqual(self.run_plan('follow-up', overrides=self.live_replies(path, version=version)).state,
+                         'native_queued')
+        version = '0.177.4'
+        large_output = {'type': 'response_item', 'payload': {'output': 'x' * (128 << 10)}}
+        self.write_rollout(location, began, context(), *([large_output] * 72), context())
+        with self.subTest('more than 8 MiB since the turn began'):
+            self.assertEqual(adapter.follow_up_steer(self.ctx, executor), 'exact-turn')
+        path = location.with_name(f'{location.stem}_{uuid4()}.jsonl')
+        self.write_rollout(path, began, context())
+        with self.subTest('post-revert rollout filename'), patch.object(observation, 'ACTIVE_TURN_BLOCK_BYTES', 80):
+            self.assertEqual(adapter.follow_up_steer(self.ctx, executor), 'exact-turn')
+        with self.subTest('deadline'), patch.object(observation.time, 'monotonic', side_effect=[0, 1, 1]):
+            self.assertIs(adapter.follow_up_steer(self.ctx, executor), FollowUpSteerOutcome.TIMED_OUT)
+        with self.subTest('RPC deadline'), patch.object(executor, 'rpc', side_effect=TimeoutError):
+            self.assertIs(adapter.follow_up_steer(self.ctx, executor), FollowUpSteerOutcome.TIMED_OUT)
+        with self.subTest('incomplete last row'), path.open('ab') as rollout:
+            rollout.write(b'{"type":')
+        self.assertIsNone(adapter.follow_up_steer(self.ctx, executor))
+        path = location.parent.parent / location.name
+        self.write_rollout(path, began, context())
+        self.assertIsNone(adapter.follow_up_steer(self.ctx, executor))
+
+    def test_redirected_follow_up_steers_only_the_selected_turn(self):
+        """After selection, a changed turn or effort must never send under the recorded steer."""
+        location = self.persistent_rollout()
+        adapter = CodexAdapter.configured('codex', {})
+        executor = Mock()
+        executor.rpc.side_effect = lambda spec, **_: self.run_plan(plan=spec.plan(),
+                                                                   overrides=self.live_replies(location))
+        for name, effort, kind, flags, version, rejected, expected, writes in (
+                ('same turn', 'persistent', 'active', [], '0.177.4', False, 'native_queued', True),
+                ('rolled over', 'persistent', 'active', [], '0.177.4', True, 'error', True),
+                ('idle', 'persistent', 'idle', [], '0.177.4', False, 'error', False),
+                ('approval', 'persistent', 'active', ['waitingOnApproval'], '0.177.4', False, 'error', False),
+                ('new effort', 'high', 'active', [], '0.177.4', False, 'error', False),
+                ('new daemon', 'persistent', 'active', [], '0.177.3', False, 'unavailable', False)):
+            with self.subTest(name):
+                started, initial = self.started(), self.turn_context()
+                self.write_rollout(location, started, initial)
+                pinned = adapter.follow_up_steer(self.ctx, executor)
+                self.assertEqual(pinned, 'exact-turn')
+                self.message = replace(self.message, delivery='steer', expected_turn_id=pinned)
+                self.write_rollout(location, started, initial, self.turn_context(effort=effort))
+                self.requests.clear()
+                overrides = self.live_replies(location, kind=kind, flags=flags, version=version)
+                if rejected:
+                    overrides['turn/steer'] = {'error': {'code': -32600, 'message': 'turn changed'}}
+                self.assertEqual(self.run_plan('steer', overrides=overrides).state, expected)
+                methods = ['initialize']
+                if version == '0.177.4':
+                    methods.append('thread/read')
+                if writes:
+                    methods.append('turn/steer')
+                    self.assertEqual(self.requests[-1].params['expectedTurnId'], pinned)
+                self.assertEqual([request.method for request in self.requests], methods)
 
     def test_failure_after_acceptance_is_never_resent(self):
         """Every failure after Codex accepted a message is reported without a second submission; a break goes unnoticed

@@ -15,7 +15,7 @@ from ..runtime import lifecycle, model_choices as model_policy, prompts
 from . import columns, plugin_panels, theme
 from .columns import BLOCKED_ON, COLUMNS, EFFORT, INACTIVE, MARKS, UNREAD
 from .panels import error_widget
-from .tree import counts, within
+from .tree import counts, ordered, within
 from .views import view
 
 
@@ -203,6 +203,11 @@ class LocalBackend:
                     member.update(last[1])
                 else:
                     member["usage_pending"] = True  # shown as … until read_usage lands
+        scopes = list(universe.tree(root))
+        styles = {scope: config if scope == root else view(scope) for scope in scopes}
+        # Each universe's agents in its own view's order, whichever dashboard shows them.
+        members = [agent for scope in scopes for agent in
+                   ordered([a for a in members if a["universe"] == str(scope)], styles[scope]["sort"])]
         for member in members:  # a leftover folder is not a damaged agent: say what to do with it, not what failed to read
             if isinstance(member.get("damaged"), dict) and member["damaged"].get("recover") == "remove":
                 member["summary"] = "damaged: a leftover folder with no agent records · d moves it to the trash"
@@ -234,7 +239,6 @@ class LocalBackend:
             # Each agent row says which plugins its universe has on and carries its plugin cells; rendering only
             # reads them.
             try:
-                scopes = list(universe.tree(root))
                 columns.PLUGIN_COLUMNS = columns.resolve_plugin_columns(scopes, config["columns"], replace=replace)
                 on = {str(scope): sorted(plugins.on_here(scope)) for scope in scopes} if columns.PLUGIN_COLUMNS else {}
                 for member in members:
@@ -255,12 +259,12 @@ class LocalBackend:
             widgets = [error_widget(widget["title"], "plugin widgets could not be read; see the header")
                        if widget.get("type") == "plugin" else widget for widget in config["widgets"]]
         groups = []
-        for scope in universe.tree(root):
+        for scope in scopes:
             group = {"path": str(scope), "parent": str(scope.parent.parent) if scope != root else None,
                      "harnesses": harnesses(scope),
                      **counts([a for a in members if within(a, scope)])}
             try:
-                data, style = read(scope / "universe.json"), view(scope)
+                data, style = read(scope / "universe.json"), styles[scope]
                 groups.append({**group, "name": style["title"] or data["name"],
                                "description": data.get("description", ""), "accent": style["accent"]})
                 if on:
@@ -309,9 +313,10 @@ class LocalBackend:
             name(default) if default else None)
         return {"models": [{"id": m["id"], "name": name(m), "efforts": list(m.get("efforts") or ()),
                             "aliases": list(m.get("aliases") or ()), "effort_unset": m["effort_unset"],
-                            "verified": m["verified"]}
+                            "verified": m["verified"], "configured_effort": m["configured_effort"]}
                            for m in found["models"]],
-                "free_form": found["free_form"], "narrowed": found["narrowed"], "unset": found["unset"],
+                "free_form": found["free_form"], "effort_free_form": found["effort_free_form"],
+                "narrowed": found["narrowed"], "unset": found["unset"],
                 "default_model": found["default_model"], "default_label": default_label,
                 "problems": list(found["problems"])}
 

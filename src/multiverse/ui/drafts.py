@@ -116,9 +116,9 @@ class AgentDraft(Draft):
 
     A harness with a model list (core's, narrowed by the universe's harness settings) offers it as a picker, with
     `default` (leave it unset, for the harness to decide) only where core allows that; where the harness settings
-    configure the model that leaves it unset (core's `default_model`), the effort follows that model. Where core also takes IDs it
-    doesn't list (no subset is set), a model can be typed beside the list; a harness without a list takes a typed
-    model. The list is read off the event
+    configure the model that leaves it unset (core's `default_model`), the effort follows that model. The lists show
+    only what the settings offer; where core also takes a model or an effort they don't list, from a person, it is
+    typed beside them. A harness without a list takes a typed model. The list is read off the event
     loop and kept in `choices`, per harness: absent while it is being read, None when the harness has none."""
     labels = {"name": "Name", "harness": "Harness", "model": "Model", "effort": "Effort"}
     columns = ("name", "harness", "summary")
@@ -129,10 +129,11 @@ class AgentDraft(Draft):
         self.harnesses = tuple(harnesses)
         self.choices = {}
         self.asking = set()  # harnesses whose list is being read
+        self.effort_for = None  # the model the effort was last settled for
 
     @property
     def fields(self):
-        return ("name", "harness", "model", "effort") if self.efforts() else ("name", "harness", "model")
+        return ("name", "harness", "model", "effort") if self.takes_effort() else ("name", "harness", "model")
 
     @property
     def key(self):
@@ -143,9 +144,9 @@ class AgentDraft(Draft):
         found = self.choices.get(self.values["harness"])
         return found if isinstance(found, dict) and found.get("models") else None
 
-    def typed(self):
-        """Whether a model may also be typed beside the list: core takes IDs it doesn't list."""
-        return bool((self.listed() or {}).get("free_form"))
+    def typed(self, field="model"):
+        """Whether a model, or an effort, may also be typed beside its list: core takes ones it doesn't list."""
+        return bool((self.listed() or {}).get("free_form" if field == "model" else "effort_free_form"))
 
     def reading(self):
         return self.values["harness"] not in self.choices
@@ -161,16 +162,27 @@ class AgentDraft(Draft):
         return next((m for m in listed["models"] if m["id"] == wanted), None) if wanted else None
 
     def effective(self):
-        """The listed model the effort follows: the one picked, or with `default` the one the harness settings
-        configure (core's default_model, never the table's), which leaving the model unset launches."""
-        listed = self.listed()
-        if not self.values["model"]:
+        """The listed model the effort follows: the one picked (or typed, by its ID or an alias), or with `default`
+        the one the harness settings configure (core's default_model, never the table's), which leaving the model
+        unset launches."""
+        listed, wanted = self.listed(), self.values["model"].strip()
+        if not wanted:
             return self.configured()
-        return next((m for m in listed["models"] if m["id"] == self.values["model"]), None) if listed else None
+        return self.model() or next((m for m in (listed or {}).get("models", ())
+                                     if wanted == m["id"] or wanted in (m.get("aliases") or ())), None)
 
     def efforts(self):
         model = self.effective()
         return tuple(model.get("efforts") or ()) if model else ()
+
+    def takes_effort(self):
+        """Whether there is an effort to choose: the model lists some, or one may be typed for a model mv2 can't
+        check. A known model that lists none takes none, and core takes no effort without a model."""
+        if self.efforts():
+            return True
+        model = self.effective()
+        known = model.get("verified") is not False if model else not self.values["model"].strip()
+        return self.typed("effort") and not known
 
     def unset_allowed(self, field):
         """Whether core lets this field be left to the harness: a narrowed list may not, since the harness's own
@@ -191,6 +203,15 @@ class AgentDraft(Draft):
             return ("", *efforts) if self.unset_allowed("effort") else efforts
         return None
 
+    def missing(self, values):
+        """A (field, message) for a field that can't be left to the harness and has no choice yet."""
+        for key in ("model", "effort"):
+            if key in self.fields and self.options(key) is not None and not values[key] and not self.unset_allowed(key):
+                why = ("name no default one" if self.typed(key) else "allow only those listed")
+                return key, (f"Choose{' or type' if self.typed(key) else ''} a{'n' if key == 'effort' else ''} {key}: "
+                             f"this harness's settings {why}.")
+        return None
+
     def option_label(self, field, value):
         if not value and not self.unset_allowed(field):
             return f"choose a{'n' if field == 'effort' else ''} {field}"
@@ -198,6 +219,8 @@ class AgentDraft(Draft):
             label = self.listed().get("default_label") or configured.get("name") or configured["id"]
             suffix = " · unverified" if configured.get("verified") is False else ""
             return f"default ({clean(label)}{suffix})"
+        if field == "effort" and not value and (level := (self.effective() or {}).get("configured_effort")):
+            return f"default ({clean(level)})"  # what the harness settings start it with when none is chosen
         if field == "model" and value:
             model = next((m for m in self.listed()["models"] if m["id"] == value), None)
             name = clean(model.get("name") or value) if model else clean(value)
@@ -218,7 +241,11 @@ class AgentDraft(Draft):
         if ((listed := self.listed()) and not self.typed()
                 and self.values["model"] not in {m["id"] for m in listed["models"]}):
             self.values["model"] = ""
-        if self.values["effort"] not in self.efforts():
+        model, efforts = self.values["model"], self.efforts()
+        moved, self.effort_for = self.effort_for not in (None, model), model
+        # An effort that isn't listed was typed, or saved, for the model it is with: another listed model drops it.
+        if not self.takes_effort() or (self.values["effort"] not in efforts
+                                       and (not self.typed("effort") or moved and efforts)):
             self.values["effort"] = ""
         if self.active not in self.fields:
             self.focus("model")
@@ -227,8 +254,8 @@ class AgentDraft(Draft):
         super().focus_column("model" if column == "summary" else column)
 
     def insert(self, text):
-        if self.active == "name" or (self.active == "model" and not self.reading()
-                                     and (self.options() is None or self.typed())):
+        if self.active == "name" or (self.active in ("model", "effort") and not self.reading()
+                                     and (self.options() is None or self.typed(self.active))):
             super().insert(text)
             self.settle()
 
@@ -239,8 +266,9 @@ class AgentDraft(Draft):
         if self.active == "model" and self.reading():
             return  # nothing to edit until the harness's list is read
         options = self.options()
-        if options is None or (self.active == "model" and self.typed() and key not in ("up", "down")):
-            super().edit(event)  # typing, or editing a typed model; ↑↓ still choose from the list
+        if options is None or (self.active in ("model", "effort") and self.typed(self.active)
+                               and key not in ("up", "down")):
+            super().edit(event)  # typing, or editing what was typed; ↑↓ still choose from the list
             return self.settle()
         if options and key in ("left", "up", "right", "down", "space", "home", "end"):
             current = self.values[self.active]
@@ -257,20 +285,25 @@ class AgentDraft(Draft):
             return Text(clean(self.values[name]) + " ▾", style="reverse" if name == self.active else theme.SUBTEXT0)
         if name == "model" and self.reading():
             return Text("reading models…", style="reverse" if name == self.active else HINT)
-        if (name == "model" and self.typed() and self.values[name]
-                and (self.model() is None or (name == self.active and not self.select_all))):
-            return super().cell(name)  # a typed ID, or one being typed
+        if self.typing(name):
+            return super().cell(name)
         if name in ("model", "effort") and self.options(name) is not None:
             model = self.model() if name == "model" else None
             label = clean(model.get("name") or self.values[name]) if model else self.option_label(name, self.values[name])
             return Text(label + " ▾", style="reverse" if name == self.active else theme.SUBTEXT0)
         return super().cell(name)
 
+    def typing(self, name):
+        """Whether this field holds a typed model or effort, or one being typed, so it shows as text, not as a pick."""
+        return bool(name in ("model", "effort") and self.typed(name) and self.values[name]
+                    and (self.values[name] not in (self.options(name) or ())
+                         or (name == self.active and not self.select_all)))
+
     def column_cell(self, column):
         if column != "summary":
             return self.cell(column)
         text = Text("Model: ", style=HINT) + self.cell("model")
-        if self.efforts():
+        if self.takes_effort():
             text += Text(" · Effort: ", style=HINT) + self.cell("effort")
         return text
 
@@ -297,10 +330,7 @@ class AgentDraft(Draft):
                 return key, "That name is already used in this group."
         if self.reading():
             return "model", "Still reading this harness's models; try again in a moment."
-        for key in ("model", "effort"):
-            if key in self.fields and self.options(key) is not None and not values[key] and not self.unset_allowed(key):
-                return key, f"Choose a{'n' if key == 'effort' else ''} {key}: this harness's settings allow only those listed."
-        return None
+        return self.missing(values)
 
     def created_key(self, agent):
         return agent_key({**agent, "universe": str(self.scope)})
@@ -329,7 +359,7 @@ class ModelDraft(AgentDraft):
 
     @property
     def fields(self):
-        return ("model", "effort") if self.efforts() else ("model",)
+        return ("model", "effort") if self.takes_effort() else ("model",)
 
     @property
     def key(self):
@@ -395,11 +425,7 @@ class ModelDraft(AgentDraft):
             return "model", "Still reading this harness's models; try again in a moment."
         if self.unlisted and not values["model"]:
             return "model", f"{clean(self.unlisted)} isn't allowed here any more: choose a model."
-        for key in ("model", "effort"):
-            if key in self.fields and self.options(key) is not None and not values[key] and not self.unset_allowed(key):
-                article = "an" if key == "effort" else "a"
-                return key, f"Choose {article} {key}: this harness's settings allow only those listed."
-        return None
+        return self.missing(values)
 
     def arguments(self, values):
         return self.scope, self.row["id"], values["model"], self.effort(values)

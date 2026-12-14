@@ -23,6 +23,7 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("claude", FIXTURES / "claude/screens-2.1.318.json"), ("claude", FIXTURES / "claude/screens-2.1.334.json"),
            ("claude", FIXTURES / "claude/screens-2.1.335.json"), ("claude", FIXTURES / "claude/screens-2.1.336.json"),
            ("claude", FIXTURES / "claude/screens-2.1.337.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.346.json"),
            ("codex", FIXTURES / "codex/screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.166.0.json"),
@@ -37,12 +38,15 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("codex", FIXTURES / "codex/refusal-0.174.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.174.0.json"),
            ("codex", FIXTURES / "codex/screens-0.174.0.json"),
+           ("codex", FIXTURES / "codex/refusal-0.177.4.json"),
+           ("codex", FIXTURES / "codex/screens-0.177.4.json"),
            ("codex", FIXTURES / "codex/screens-0.166.0.json"),
            ("agy", FIXTURES / "agy/screens-1.5.14.json"),
            ("agy", FIXTURES / "agy/screens-1.5.16.json"),
            ("agy", FIXTURES / "agy/screens-1.5.23.json"),
            ("agy", FIXTURES / "agy/screens-1.5.24.json"),
-           ("agy", FIXTURES / "agy/screens-1.5.25.json"))
+           ("agy", FIXTURES / "agy/screens-1.5.25.json"),
+           ("agy", FIXTURES / "agy/screens-1.5.30.json"))
 # Screens that stay exactly as they are: dialogs, which the person answers in the pane, and screens whose end the
 # harness can't be sure is its input.
 UNCHANGED = {"model dialog", "trust dialog", "permission dialog", "question dialog", "command approval",
@@ -58,6 +62,10 @@ CODEX_BUILT = {
     "a draft on the footer": ("› fix it\n  100% context left\n", None),
     "the warning count beside the status line": ("› fix it\n\n  gpt-5 default · /tmp/project      ⚠ 1 warning · "
                                                  "f2 to view\n", "• Previous conversation\n"),
+    "Astra persistent with a title and no folder": ("› fix it\n\n  GPT-6.3-Astra persistent · Work session\n",
+                                                    "• Previous conversation\n"),
+    "Astra persistent fast with a title": ("› fix it\n\n  GPT-6.3-Astra persistent fast · Work session\n",
+                                           "• Previous conversation\n"),
     "no footer": ("› Ask Codex to do anything\n", None),
     "three rows that look like footer": ("› fix it\n\n  ? for shortcuts\n  100% context left\n"
                                          "  gpt-5 default · /tmp\n", None),
@@ -141,6 +149,7 @@ class PaneDisplayTest(BaseTest):
             ("stacked default and mv2 footer",
              f"{rule40}\n> Auto mode\n{rule40}\n? for shortcuts   auto · Gemini 4 Hydrogen · medium\nmv2:worker · phase working · bridge\n",
              False),
+            ("model footer with none effort", f"{rule40}\n> hello\n{rule40}\nGemini 4 Hydrogen · none\n", False),
         ):
             with self.subTest(harness="agy", screen=name):
                 full = CONVERSATION + end

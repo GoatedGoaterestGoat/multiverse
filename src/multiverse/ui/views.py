@@ -13,8 +13,10 @@ from . import theme
 from .columns import COLUMNS, MARKS
 from .panels import error_widget, normalize_widgets
 from .plugin_panels import option_of
+from .tree import SORTS
 
 DEFAULT_COLUMNS = ["name", "harness", "live", "status", "context", "phase", "summary"]
+DEFAULT_SORT = ["-created_at"]  # the oldest first
 # Former column keys that views written for older versions still use (the plugin API reads the same table).
 COLUMN_ALIASES = CORE_COLUMN_ALIASES
 
@@ -26,7 +28,7 @@ def view(root):
         return _read_view(root)
     except Exception as error:
         return {"columns": DEFAULT_COLUMNS, "accent": theme.ACCENTS[0], "title": "", "replace": True,
-                "widgets": [error_widget("View configuration error", error)]}
+                "sort": DEFAULT_SORT, "widgets": [error_widget("View configuration error", error)]}
 
 
 def _read_view(root):
@@ -66,10 +68,24 @@ def _read_view(root):
     except ValueError as error:
         plugin_panels = "auto"
         widgets = [*widgets, error_widget("View configuration error", error)]
+    try:
+        sort = _sort(config.get("sort", DEFAULT_SORT))
+    except ValueError as error:
+        sort = DEFAULT_SORT
+        widgets = [*widgets, error_widget("View configuration error", error)]
     if not any(key not in MARKS for key in selected):  # nothing to show but a mark: the default columns, with it
         selected = [*DEFAULT_COLUMNS, *selected]
-    return {"columns": selected, "accent": accent, "replace": replace,
+    return {"columns": selected, "accent": accent, "replace": replace, "sort": sort,
             "title": str(config.get("title", "")), "widgets": widgets, "plugin_panels": plugin_panels}
+
+
+def _sort(value):
+    """A view's `sort` as a list of fields, each with `-` before it when reversed; ValueError otherwise."""
+    fields = [value] if isinstance(value, str) else value
+    if (isinstance(fields, list) and fields
+            and all(isinstance(field, str) and field.removeprefix("-") in SORTS for field in fields)):
+        return fields
+    raise ValueError(f"sort must be one of {', '.join(SORTS)}, or a list of them; a - before one reverses it")
 
 
 def columns(root):

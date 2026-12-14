@@ -387,8 +387,17 @@ def person_policy(settings, home, workspace, sources=None):
     return {**result, 'supplied': supplied}
 
 
-TIGHTER = {('allowUnsandboxedCommands',): False, ('failIfUnavailable',): True, ('network', 'strictAllowlist'): True}
+# Switches that open something when on, and nothing when off.
+OPENERS = ('enableWeakerNestedSandbox', 'enableWeakerNetworkIsolation', 'allowAppleEvents', 'autoAllowBashIfSandboxed',
+           'allowNestedUserNamespaces', 'allowNewRepositories', 'filesystem.disabled', 'filesystem.allowGitConfig',
+           'network.allowAllUnixSockets', 'network.allowLocalBinding')
+TIGHTER = {('allowUnsandboxedCommands',): False, ('failIfUnavailable',): True, ('network', 'strictAllowlist'): True,
+           ('network', 'allowManagedDomainsOnly'): True, ('filesystem', 'allowManagedReadPathsOnly'): True,
+           ('credentials', 'preset'): 'standard', **{tuple(key.split('.')): False for key in OPENERS}}
 DENIES = (('filesystem', 'denyRead'), ('filesystem', 'denyWrite'), ('network', 'deniedDomains'))
+# Each entry denies or masks a credential, by what names it. A masked file can make the rest of its hidden folder
+# readable (Claude's docs).
+CREDENTIALS = {('credentials', 'files'): 'path', ('credentials', 'envVars'): 'name'}
 
 
 def takes_back(settings):
@@ -398,6 +407,11 @@ def takes_back(settings):
             if rule.partition('(')[2].lstrip().startswith('!'):
                 return f'permissions.{key}'
     return None
+
+
+def _denies(entry):
+    """Whether an entry of a list of denials only denies: one starting with "!" may undo another."""
+    return isinstance(entry, str) and not entry.lstrip().startswith('!')
 
 
 def _sandbox_keys(offer, policy):
@@ -410,8 +424,12 @@ def _sandbox_keys(offer, policy):
             old = base.get(key) if isinstance(base, dict) else None
             if isinstance(item, dict):
                 walk(item, old or {}, here)
-            elif item == old or here in TIGHTER and item is TIGHTER[here] or here in DENIES and isinstance(item, list) and all(
-                    isinstance(entry, str) and not entry.lstrip().startswith('!') for entry in item):
+            elif item == old or here in TIGHTER and (type(item), item) == (type(TIGHTER[here]), TIGHTER[here]):
+                continue
+            elif here in DENIES and isinstance(item, list) and all(map(_denies, item)):
+                continue
+            elif here in CREDENTIALS and isinstance(item, list) and all(
+                    isinstance(entry, dict) and entry.get('mode') == 'deny' and _denies(entry.get(CREDENTIALS[here])) for entry in item):
                 continue
             elif isinstance(item, list) and isinstance(old, list) and all(entry in old for entry in item):
                 continue
@@ -490,7 +508,7 @@ REQUEST = '{"type":"control_request","request_id":"mv2","request":{"subtype":"in
 SKIPPED = re.compile(r'Invalid setting skipped[^\n]*?(?:--settings \([^)]*\)|/mv2-checked\.json): ([A-Za-z0-9_.\-]+)')
 UNKNOWN, LATE, EMPTY_HOME = "Claude could not check them", 'it ran out of time', 'in an empty home folder'
 # Hook events that only watch, start or stop something. Any other, and one this mv2 doesn't know, may block or change
-# what the agent does, so a plugin's hook there counts as a limit (2.1.337's events). Stop, SubagentStop and PreCompact
+# what the agent does, so a plugin's hook there counts as a limit (2.1.346's events). Stop, SubagentStop and PreCompact
 # hooks can hold something up, too; counting them as no limit is a choice, so that a plugin like compaction still starts.
 WATCHING = frozenset((
     'SessionStart', 'SessionEnd', 'Setup', 'Notification', 'Stop', 'StopFailure', 'SubagentStart', 'SubagentStop',

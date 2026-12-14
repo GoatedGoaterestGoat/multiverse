@@ -44,7 +44,7 @@ from ...runtime import private_files
 from ...runtime.process import process_snapshot, start_matches
 from ..launch_config import merge_native_settings
 from ..types import Capability, LaunchContext, LaunchRefused, NativeEndpoint, NativeResult, ObservedBinding, normalize_session_id
-from ..types import RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptView, Usage
+from ..types import RowFact, TranscriptRowsChanged, TranscriptSource, TranscriptUnavailable, TranscriptView, Usage
 from ...store import read, retry_missing
 from ..types import CommandSpec, RunFailure, RunFile, RunOptions, RunPlan, RunReply, SlashCommand
 from . import launch as launch_flags
@@ -422,11 +422,21 @@ def _deadline(reader):
         reader.check()
 
 
+def _stored_line(handle, item):
+    """A row's line from the open transcript, which must still hold what the index read there."""
+    handle.seek(item.offset)
+    line = handle.read(item.size)
+    if len(line) != item.size or hashlib.sha256(line).hexdigest()[:16] != item.digest:
+        raise TranscriptRowsChanged()
+    return line
+
+
 VIEWS = 4  # views kept per transcript index, one per tip a reader asked for
 
 
-def _empty_view(state, reason, *, retry=False):
-    return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry), rows=(), history=(),
+def _empty_view(state, reason, *, retry=False, absent=False):
+    """A view without rows. `absent`: Claude's home is known and has no file. Only then may core answer from its store."""
+    return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry, native_absent=absent), rows=(), history=(),
                           context_from=0, tip=None, gap=None, history_version=0)
 
 
@@ -2287,7 +2297,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         except rows_source.CantTell as error:
             return _empty_view('error', str(error))
         if index is None:
-            return _empty_view('unavailable', 'Claude has not written a transcript for this session yet', retry=True)
+            return _empty_view('unavailable', 'Claude has not written a transcript for this session yet', retry=True, absent=True)
         _check(reader)  # indexing a large copy cold takes a moment
         # A read takes several pages, each asking again for an unchanged transcript: keep the view while the index
         # is as it was (a change to the file, or to which copy is newest, rebuilds it).
@@ -2316,7 +2326,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         view = TranscriptView(source=source, rows=facts, history=analysis.history.rows,
                               context_from=rows_source.context_from(entries, analysis.history), tip=analysis.history.tip,
                               gap=analysis.history.gap, summary=analysis.history.summary,
-                              history_version=analysis.version)
+                              history_version=analysis.version, replaced=analysis.history.replaced)
         if check is not None:
             check()  # last, right before the view is kept
         while len(index.views) >= VIEWS:
@@ -2387,16 +2397,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         a row over `max_bytes` (or 16 MiB) or one that isn't an object. Raises TranscriptRowsChanged when a row's
         bytes changed since the view: its position names the offset after it and a hash chained over every line up
         to it, so an earlier row changing changes it too."""
-        _check(reader)
-        home, _ = reading_storage(session)
-        try:
-            check = (lambda: _deadline(reader)) if reader is not None else None
-            index = rows_source.newest_copy(session.native_id, {'CLAUDE_CONFIG_DIR': home}, (session.workspace,),
-                                            check, _row_store(session) if _room(reader) else None) if home else None
-        except rows_source.CantTell as error:  # the copies stopped agreeing since the view
-            raise TranscriptRowsChanged() from error
-        if index is None:
-            raise TranscriptRowsChanged()
+        index, check = self._viewed(session, reader)
         out = []
         if check is not None:
             check()  # right before the body file opens
@@ -2408,11 +2409,7 @@ class ClaudeAdapter(ConfiguredAdapter):
                 # (its chained hash covers every earlier byte), and its own line's bytes, read now, must still match.
                 if number >= len(index.entries) or rows_source.position_of(index.entries[number]) != fact.position:
                     raise TranscriptRowsChanged()
-                item = index.entries[number]
-                handle.seek(item.offset)
-                line = handle.read(item.size)
-                if len(line) != item.size or hashlib.sha256(line).hexdigest()[:16] != item.digest:
-                    raise TranscriptRowsChanged()
+                line = _stored_line(handle, index.entries[number])
                 if fact.size > min(max_bytes, BODY_LIMIT):
                     out.append(None)
                     continue
@@ -2422,6 +2419,67 @@ class ClaudeAdapter(ConfiguredAdapter):
                     value = None
                 out.append(value if isinstance(value, dict) else None)
         return out
+
+    def _indexed(self, session, reader):
+        """The index of the session's transcript, read up to date, and the check of the read's deadline. The index is None
+        when there is no file."""
+        _check(reader)
+        home, _ = reading_storage(session)
+        check = (lambda: _deadline(reader)) if reader is not None else None
+        try:
+            index = rows_source.newest_copy(session.native_id, {'CLAUDE_CONFIG_DIR': home}, (session.workspace,),
+                                            check, _row_store(session) if _room(reader) else None) if home else None
+        except rows_source.CantTell as error:  # its copies don't agree
+            raise TranscriptRowsChanged() from error
+        return index, check
+
+    def _viewed(self, session, reader):
+        """The same for a read of the rows of a view, whose file was there."""
+        index, check = self._indexed(session, reader)
+        if index is None:
+            raise TranscriptRowsChanged()
+        return index, check
+
+    def normalization_options(self, *, environment):
+        """Which versions of the normalized transcript the Claude normalizer reads and writes."""
+        from .normalize import provider
+        return provider.OPTIONS
+
+    def to_normalized(self, request, *, reader=None):
+        """The asked turns of the view as normalized ones (normalize/reader.py)."""
+        from .normalize import provider
+        index, check = self._viewed(request.session, reader)
+        view = request.view
+        items = index.entries[:len(view.rows)]
+        # A row's position covers every byte before it, so the last one proves them all.
+        if len(items) < len(view.rows) or items and rows_source.position_of(items[-1]) != view.rows[-1].position:
+            raise TranscriptRowsChanged()
+        ticked = rows_source.ticker(check)
+        with rows_source.open_regular(index.path) as handle:
+            return provider.read(request, items, view, lambda number: _stored_line(handle, items[number]), ticked)
+
+    def normalize_incremental(self, request, *, reader=None):
+        """The rows that the stored normalized transcript doesn't have yet (normalize/incremental.py)."""
+        from .normalize import incremental
+        index, check = self._indexed(request.session, reader)
+        if index is None:  # say why, as an ordinary read does: core decides whether what is stored may answer
+            source = self.transcript_view(request.session, reader=reader).source
+            if source.state == 'supported':  # Claude has written it since
+                raise TranscriptRowsChanged()
+            raise TranscriptUnavailable(source.reason, state=source.state, retry=source.retry, native_absent=source.native_absent)
+        with rows_source.open_regular(index.path) as handle:
+            return incremental.normalize(request, index, lambda item: _stored_line(handle, item), check)
+
+    def from_normalized(self, request):
+        """A Claude session with the conversation of a normalized transcript (normalize/writer.py), as its file."""
+        from .normalize import provider
+        model = request.model
+        if model is not None:
+            checked = self.check_model(model, environment=request.environment)
+            if not checked.ok:
+                raise ValueError(checked.reason or f'{model} cannot be used here')
+            model = checked.model or model
+        return provider.write(request, model)
 
     def models(self, *, environment):
         """The models offered on the provider a launch with `environment` uses, from mv2's table (models.py)."""
@@ -2433,8 +2491,12 @@ class ClaudeAdapter(ConfiguredAdapter):
 
     def check_model(self, model, *, effort=None, environment):
         """Whether a launch with `environment` can use `model` at `effort` (models.py)."""
-        checked = model_table.check(model, effort, environment)
-        if checked.ok and not checked.verified and 'models' in (getattr(self, 'settings', None) or {}):
+        return model_table.check(model, effort, environment)
+
+    def check_offered_model(self, model, *, effort=None, environment):
+        """Require an exact, provider-specific choice when mv2 checks an offer list."""
+        checked = self.check_model(model, effort=effort, environment=environment)
+        if checked.ok and not checked.verified:
             # Claude reads names in any case. A known one must not pass as an ID mv2 hasn't heard of.
             name = checked.model.lower().removesuffix(model_table.SUFFIX).strip()
             if name in model_table.COMPUTED:
@@ -2450,7 +2512,8 @@ class ClaudeAdapter(ConfiguredAdapter):
 
     def run_options(self, *, environment):
         """What a one-shot run can do (the run protocol, run.py): any Claude Code from 2.1.267 on, which takes
-        --system-prompt-snapshot; images kept; rows of Claude's own transcripts passed through."""
+        --system-prompt-snapshot; images kept; rows of Claude's own transcripts passed through, and normalized turns."""
+        from .normalize import provider
         executable = self._run_executable(environment)
         if executable is None:
             return RunOptions(supported=False,
@@ -2459,7 +2522,8 @@ class ClaudeAdapter(ConfiguredAdapter):
         if version is not None and version < SNAPSHOT_FLAG_VERSION:
             return RunOptions(supported=False, reason=f"Claude Code {'.'.join(map(str, version))} is older than "
                                                       f"{'.'.join(map(str, SNAPSHOT_FLAG_VERSION))}, which runs need")
-        return RunOptions(supported=True, images=True, formats=(one_shot.FORMAT,), transport_retries=one_shot.RETRIES)
+        return RunOptions(supported=True, images=True, formats=(one_shot.FORMAT,), transport_retries=one_shot.RETRIES,
+                          normalized_schemas=provider.OPTIONS.write_schema_versions, normalized_media=True)
 
     def _run_executable(self, environment):
         """The Claude a run with `environment` starts, as one absolute path, or None when it isn't installed.
@@ -2483,8 +2547,9 @@ class ClaudeAdapter(ConfiguredAdapter):
         effort = checked.effort if checked.verified else request.effort
         cwd = os.path.realpath(run.path)
         key = rows_source.project_key(cwd)  # Claude's own name for the folder, a long path's shortened one included
+        lost = []
         try:
-            rows = one_shot.session(request.messages, session_id=run.id, cwd=cwd, model=model,
+            rows = one_shot.session(request.messages, session_id=run.id, cwd=cwd, model=model, lost=lost,
                                     at=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'))
             extra = one_shot.ENVIRONMENT if request.transport_retries is None else \
                 one_shot.environment(request.transport_retries)
@@ -2504,7 +2569,7 @@ class ClaudeAdapter(ConfiguredAdapter):
                 raise RunFailure(result['kind'], result['message'], usage=result.get('usage'),
                                  cost_usd=result.get('cost_usd'), model=result.get('model'))
             return RunReply(text=result['text'], model=result['model'], usage=result['usage'],
-                            cost_usd=result['cost_usd'], stop=result['stop'])
+                            cost_usd=result['cost_usd'], stop=result['stop'], lost=tuple(lost))
 
         return RunPlan(command=CommandSpec(tuple(argv), one_shot.UNSET, environment=dict(extra)),
                        files=(RunFile(path=f'projects/{key}/{run.id}.jsonl', content=content, root='store'),) if rows

@@ -108,6 +108,8 @@ class CodexUsageRuntimeTest(unittest.TestCase):
         empty = dict.fromkeys(expected)
         for label, rows, wanted in (
                 ('latest context', [first, context()], expected),
+                ('persistent effort', [context('gpt-6.3-astra', 'persistent')],
+                 {**expected, 'model': 'gpt-6.3-astra', 'effort': 'persistent'}),
                 ('missing effort', [first, {**context(), 'payload': {'model': 'Provider/Model.raw'}}],
                  {**expected, 'effort': None}),
                 ('settings effort is not turn effort', [first, {**context(), 'payload': {
@@ -149,7 +151,7 @@ class CodexUsageRuntimeTest(unittest.TestCase):
                          + json.dumps(context('Side', 'high', '2026-11-12T10:05:00Z')) + '\n')
         self.assertEqual(observe(), expected)
         self.assertEqual(self.adapter.get_usage(session).value.get('native_session_id'), native)
-        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0'):
+        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4'):
             with self.subTest(checked_version=version):
                 value = self.adapter.get_usage(replace(session,
                     native_versions={'cli': version, 'daemon': version})).value

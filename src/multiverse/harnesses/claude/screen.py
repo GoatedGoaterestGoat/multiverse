@@ -3,7 +3,8 @@
 Claude asks some questions before it starts a session at all: whether to trust the folder, whether to add a
 directory `--add-dir` named, whether to accept bypass-permissions mode. Its plugin can't report them, because Claude
 runs a plugin's calls only once the session has started, so they are read from the pane. Each is a selection list
-(one row marked `❯`) with an "Enter to confirm" footer and no input box; its first line under the top rule names it.
+(one row marked `❯`) with an "enter to confirm" footer (capitalized before Claude 2.1.341) and no input box; its first
+line under the top rule names it.
 A dialog inside a session (a tool's approval, `/model`) has another footer, and the plugin reports those itself.
 """
 import re
@@ -12,7 +13,7 @@ RULE = re.compile(r'^\s*[─━]{8,}')
 CHOICE = re.compile(r'^\s*❯\s+\S')
 INPUT = re.compile(r'^[❯!](\s|$)')  # the box's first row: a prompt, or `!` in shell mode
 BOX_ROWS = 20  # how far a draft can run before the rule under the box
-CONFIRM = 'Enter to confirm'
+CONFIRM = 'enter to confirm'  # in lower case: Claude wrote "Enter" until 2.1.341
 TITLE_CHARS = 120
 
 
@@ -43,7 +44,7 @@ def startup_prompt(text):
         return None
     # The dialog is the block that ends in the confirm footer: the rule nearest above that footer, and the selected
     # row inside it. Another section of the screen, above that rule, never names it.
-    footer = next((n for n in range(len(lines) - 1, -1, -1) if CONFIRM in lines[n]), None)
+    footer = next((n for n in range(len(lines) - 1, -1, -1) if CONFIRM in lines[n].lower()), None)
     if footer is None:
         return None
     top = next((n for n in range(footer - 1, -1, -1) if _rule(lines[n])), None)

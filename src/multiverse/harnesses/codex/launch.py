@@ -47,7 +47,7 @@ def grant_policy(observed):
 
 def requires_local_environment(version):
     return (isinstance(version, (list, tuple)) and all(type(part) is int for part in version)
-            and tuple(version) in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0)))
+            and tuple(version) in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4)))
 
 
 def navigation_workspace(value, expected):
@@ -176,8 +176,8 @@ def startup_retryable(snapshot):
     return compact == diagnostic
 
 
-def remote_arguments(argv, context, *, retain_roots=False):
-    """Move roots, bootstrap and explicit grants from CLI flags to RPC."""
+def remote_arguments(argv, context, *, retain_roots=False, rpc_mcp=()):
+    """Move roots, bootstrap, explicit grants and scoped MCP settings from CLI flags to RPC."""
     end = argv.index('--') if '--' in argv else len(argv)
     output, roots, permissions = [], [], {}
     permission_flags = {'--sandbox': 'sandbox', '-s': 'sandbox',
@@ -238,7 +238,7 @@ def remote_arguments(argv, context, *, retain_roots=False):
                         roots.extend(str((Path(context.values['workspace']) / root).resolve()) for root in configured)
                 elif name == 'sandbox_workspace_write':
                     raise ValueError('Codex bridge requires individual sandbox_workspace_write keys')
-                elif not (name == 'shell_environment_policy' or name.startswith('shell_environment_policy.')):
+                elif value not in rpc_mcp and name.split('.', 1)[0] != 'shell_environment_policy':
                     output.extend(['-c', value])
         else:
             output.append(arg)

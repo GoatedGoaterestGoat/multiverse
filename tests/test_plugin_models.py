@@ -123,10 +123,15 @@ class HarnessModelsTest(PluginTestCase):
             self.assertEqual(next(item.efforts for item in catalog.models if item.id == "claude-haiku-5-5"), ("low",))
             self.assertEqual((claude.check("haiku", effort="low").ok, claude.check("haiku", effort="low").model),
                              (True, "claude-haiku-5-5"))
-            for model, effort in (("haiku", "high"), ("haiku", None), ("claude-opus-5-5", None)):
+            self.assertEqual((claude.check("haiku").ok, claude.check("haiku").effort), (True, None))
+            for model, effort in (("haiku", "high"), ("claude-opus-5-5", None)):
                 refused = claude.check(model, effort=effort)
                 self.assertFalse(refused.ok, (model, effort))
                 self.assertTrue(refused.reason, (model, effort))
+        with self.subTest("the list's default effort, which a run without an effort uses"):
+            choose({"haiku": {"efforts": ["low", "high"], "default_effort": "high"}})
+            self.assertEqual([item.default_effort for item in claude.models().models], ["high"])
+            self.assertEqual([claude.check("haiku", effort=effort).effort for effort in (None, "low")], ["high", "low"])
         with self.subTest("a configured ID can be used before it appears in mv2's table"):
             choose({"haiku": {}, "claude-private": {"efforts": ["medium"]}})
             catalog = claude.models()

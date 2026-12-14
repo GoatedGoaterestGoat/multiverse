@@ -760,8 +760,8 @@ class FakeRuns:
     (1.16) both run: the test's bin/ gets a stand-in claude and codex that only print a checked version, and its
     home a Codex file login whose contents are never read. Each run takes
     the next answer: an api.Reply it returns, or an api.RunError it raises. `requests` holds each run's request
-    in full, oldest first: a dict of messages (an api.Message, or a row's data as passed), prompt, system, model,
-    effort, transport_retries, agent (its directory, or None) and timeout."""
+    in full, oldest first: a dict of messages (an api.Message, an api.normalized.Turn, or a row's data as passed),
+    prompt, system, model, effort, transport_retries, agent (its directory, or None) and timeout."""
 
     def __init__(self, test, answers, version="2.1.312"):
         from ..harnesses import types
@@ -789,9 +789,13 @@ class FakeRuns:
         def execute(executor, plan, payload):
             request, keywords = calling[-1]
             self.requests.append({
-                "messages": [item.data if isinstance(item, types.RunRow) else api.Message(item.role, [
-                    api.TextBlock(block.text) if isinstance(block, types.RunText)
-                    else api.ImageBlock(block.media_type, block.data) for block in item.blocks])
+                "messages": [
+                    item.data if isinstance(item, types.RunRow)
+                    else api.Message(item.role, [
+                        api.TextBlock(block.text) if isinstance(block, types.RunText)
+                        else api.ImageBlock(block.media_type, block.data) for block in item.blocks])
+                    if isinstance(item, types.RunMessage)
+                    else item
                     for item in request.messages],
                 "prompt": request.prompt, "system": request.system, "model": request.model,
                 "effort": request.effort, "transport_retries": request.transport_retries,

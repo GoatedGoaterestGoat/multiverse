@@ -165,8 +165,15 @@ def _harness_problems(scope, entry, workspace, saved, cache, *, unused, required
 
     def inspect(check, label, *, explicit_model=None, explicit_effort=None):
         try:
+            before = check.model, check.effort
             check = lifecycle.select_launch_options(adapter, check,
                                                     explicit_model=explicit_model, explicit_effort=explicit_effort)
+            if model_choices.restricted(adapter) and before != (check.model, check.effort):
+                checked = model_choices.check(scope, adapter, check.model, effort=check.effort,
+                                              environment=check.environment, allow_model=bool(explicit_model),
+                                              allow_effort=bool(explicit_effort or explicit_model))
+                if not checked.ok:
+                    raise ValueError(checked.reason)
             lifecycle.validate_launch_inputs(adapter, check)
         except (OSError, ValueError, TypeError) as error:
             problems[str(error)][label] = None

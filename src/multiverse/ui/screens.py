@@ -180,5 +180,5 @@ class Details(ModalScreen):
 
 
 class Refusal(Details):
-    """A failure too long for a toast, whole and scrollable; Enter or Esc closes it."""
+    """A failure, or notices, too long for a toast, whole and scrollable; Enter or Esc closes it."""
     BINDINGS = [Binding("escape", "close", "Close"), Binding("enter", "close", "Close")]

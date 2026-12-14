@@ -5,7 +5,8 @@ its live connection. A definition's `args`, `spawn_args` and `resume_args` may r
 may add text to the instructions and more settings. Anything that would change what mv2 starts is refused, by name.
 Every other flag goes to Claude unchanged, in order.
 
-The table is Claude Code 2.1.337's, hidden flags included, so a value that looks like a flag is never taken for one.
+The table is Claude Code 2.1.346's, with most of its hidden flags, so a value that looks like a flag is never taken for
+one. A flag the table lacks is read as unknown.
 """
 from dataclasses import dataclass
 import os
@@ -32,7 +33,9 @@ REFUSED = {
     '--input-format': (ONE, "is not an interactive session"), '--sdk-url': (ONE, "is not an interactive session"),
     '--bg': (NONE, "runs in the background, outside mv2's pane"), '--desktop': (NONE, "opens another app"),
     '--cloud': (MAYBE, "runs in the cloud"), '--remote': (MAYBE, "runs in the cloud"), '--web': (NONE, "runs in the cloud"),
-    '--environment': (ONE, "runs in the cloud"), '--worktree': (MAYBE, "runs in another folder"),
+    '--environment': (ONE, "runs in the cloud"), '--pool': (ONE, "runs in the cloud"),
+    '--worktree': (MAYBE, "runs in another folder"), '--deep-link-cwd-b64': (ONE, "runs in another folder"),
+    '--inherit-permission-mode': (ONE, "carries over another session's permission mode"),
     '--tmux': (MAYBE, "runs in another terminal"), '--version': (NONE, "exits at once"), '--help': (NONE, "exits at once"),
     '--managed-settings': (ONE, "replaces mv2's settings"),
     '--managed-settings-in-initialize': (NONE, "replaces mv2's settings"),
@@ -44,14 +47,16 @@ MANAGED = {'--name': ONE, '--session-id': ONE, '--resume': MAYBE, '--append-syst
 # These turn the multiverse mod off, and with it the live connection.
 NO_MOD = ('--safe-mode', '--bare')
 KEPT = {
-    **dict.fromkeys(('--allow-dangerously-skip-permissions', '--ax-screen-reader', '--brief', '--chrome', '--no-chrome',
+    **dict.fromkeys(('--allow-account-switch', '--allow-dangerously-skip-permissions', '--ax-screen-reader', '--brief', '--chrome', '--no-chrome',
                      '--dangerously-skip-permissions', '--debug-to-stderr', '--disable-slash-commands',
                      '--enable-auth-status', '--enable-auto-mode', '--exclude-dynamic-system-prompt-sections',
                      '--forward-subagent-text', '--ide', '--include-hook-events', '--include-partial-messages', '--init',
                      '--interview', '--maintenance', '--plan-mode-required', '--replay-user-messages', '--restricted',
-                     '--strict-mcp-config', '--verbose', *NO_MOD), NONE),
+                     '--self-hosted-runner-wizard', '--stand-in-rules-from-checkout', '--strict-mcp-config',
+                     '--verbose', *NO_MOD), NONE),
     **dict.fromkeys(('--debug', '--prompt-suggestions', '--remote-control'), MAYBE),
-    **dict.fromkeys(('--add-dir', '--allowedTools', '--betas', '--channels', '--dangerously-load-development-channels',
+    **dict.fromkeys(('--add-dir', '--allowedTools', '--betas', '--channels', '--checkout-stand-in',
+                     '--dangerously-load-development-channels',
                      '--disallowedTools', '--file', '--mcp-config', '--tools'), MANY),
     **dict.fromkeys(('--advisor', '--agent', '--agent-color', '--agent-id', '--agent-name', '--agent-type', '--agents',
                      '--append-subagent-system-prompt', '--append-subagent-system-prompt-file', '--autocompact',

@@ -21,6 +21,7 @@ SWITCHES = frozenset(('--all', '--include-non-interactive', '--oss', '--approve-
                       '--search', '--no-alt-screen', '--no-daemon', '--strict-config'))
 SELECTORS = frozenset(('--last', '--worktree', '--print-startup-config', '--startup-sign-out',
                        '--help', '-h', '--version', '-V'))
+NATIVE_CONFIG_FLAGS_SINCE = (0, 175, 0)
 SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
 APPROVALS = ('on-request', 'never')
 CONFIG_APPROVALS = (*APPROVALS, 'untrusted', 'on-failure')
@@ -109,9 +110,31 @@ class LaunchFlags:
                 pairs[key] = value
         return pairs
 
-    def config_argv(self, *, omit=()):
-        return [token for key, value in self.effective_config().items() if key not in omit
-                for token in ('-c', f'{key}={toml_value(value)}')]
+    def config_argv(self, *, version=None, omit=()):
+        native_flags = version is not None and version >= NATIVE_CONFIG_FLAGS_SINCE
+        argv = []
+        for key, value in self.effective_config().items():
+            if key in omit:
+                continue
+            if native_flags and key == 'features' and _native_feature_table(value):
+                for feature, setting in value.items():
+                    if type(setting) is bool:
+                        argv.extend(('--enable' if setting else '--disable', feature))
+                    else:
+                        # A child CLI override on resume can replace a whole table
+                        # after Codex expands the feature flags. Keep residual leaves.
+                        argv.extend(('-c', f'features.{feature}={toml_value(setting)}'))
+            elif native_flags and key == 'tui.alternate_screen' and value == 'never':
+                if '--no-alt-screen' not in self.options:
+                    argv.append('--no-alt-screen')
+            else:
+                argv.extend(('-c', f'{key}={toml_value(value)}'))
+        return argv
+
+
+def _native_feature_table(value):
+    return (isinstance(value, dict) and any(type(setting) is bool for setting in value.values())
+            and all(re.fullmatch(r'[a-z0-9_]+', feature) for feature in value))
 
 
 def launch_flags(sources, mode, workspace, *, values=None, definition=None):

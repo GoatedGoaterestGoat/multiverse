@@ -27,7 +27,7 @@ project/
     workflows/NAME/
       entry.json
       prompt.md
-    views/default.json         # dashboard title, accent, columns and widgets
+    views/default.json         # dashboard title, accent, columns, sort order and widgets
     artifacts/                 # optional files that view widgets show
     state/
       agents/UUID/             # one directory per agent
@@ -241,6 +241,7 @@ This file sets how the dashboard shows this universe. Every field is optional. S
 | `title` | Name on the universe's row. It defaults to `universe.json` `name`. |
 | `accent` | `#rrggbb`, or `auto` for a color picked from the universe ID. |
 | `columns` | Agent columns, in order: `name`, `harness`, `live`, `status`, `focus`, `context`, `cost`, `phase`, `summary`, `id`, `universe`, `task`, `updated_at`. `activity` and `tokens` are aliases of `status` and `context`. `name` always shows. The default is `name`, `harness`, `live`, `status`, `context`, `phase`, `summary`. The universe the dashboard opens at sets the columns for the whole tree. |
+| `sort` | What this universe's own agents are sorted by, in the dashboard: one or a list of `name`, `status`, `phase`, `last_activity`, `created_at`, with `-` before one to reverse it. The default is `-created_at`, the oldest first; the bundled templates set `name`. See [sort agents](dashboard.md#sort-agents). |
 | `widgets` | Up to 32 panels shown when you open this universe. |
 
 | Widget `type` | Fields |
@@ -268,6 +269,7 @@ Each agent has one directory, named by its UUID. mv2 writes everything in it.
 | `slash/pending.json` | A bounded index of unfinished command IDs. Listing and resume settle available receipts without scanning command history; the index is removed when empty. |
 | `session.jsonl` | The native conversation, for Pi and other harnesses that use `{session_file}`. |
 | `sessions.jsonl` | The agent's session lineage: verified native session changes, such as Claude's `/clear`, and explicit missing-conversation retirements. A retirement keeps the old ID owned and records the replacement storage before properties change; reported IDs remain unbound until the new conversation binds. Written only after a change. See [session lineage](../design/session-lineage.md). |
+| `normalized/` | Core's stored normalized transcript (name reserved for core, private `0700` directories and `0600` files, accessed strictly through no-follow directory descriptors): `.store.lock`, `conversations.json` (mapping native conversations, copies and continued sessions to conversation subfolders), and one subfolder per conversation holding `log.jsonl` (append-only authoritative typed records for entries, updates, turn metadata, aliases, written links, compactions and rewind marks), `media/<sha256>` (deduplicated raw media blobs), `state-<hash>.json` (crash-safe content-addressed per-session adapter resume state, replaced atomically before `position.json`), `position.json` (compact atomic commit point with `log_gen`, `log_offset`, state-file pointers, written-prefix boundaries and log-offset pointers for rewinds and compactions; long row lists stay only in `log.jsonl`) and `index.dat` (rebuildable hash-bucket byte-offset index verified against `log_gen` and `log_offset` for O(page) reads). See [transcript normalization](../design/transcript-normalization.md#the-stored-transcript). |
 | `NAME/` | A plugin's state for this agent. The compaction plugin's `compaction/` holds `config.json` (the agent's own scheduler), `trees/`, `status.json` and `build.log`. |
 | `status-items/NAME.txt` | The text of a plugin's status-line item for this agent. |
 | `prompts/ID.json`, `prompts/ID.answer.json`, `prompts/ID.answer.taken.json` | Core's [waiting prompt](../design/waiting-prompts.md) or navigation input record and its outcome. The private answer file hands the answer to the harness and can contain secret inputs. Claude claims it by renaming it to `ID.answer.taken.json` and removes it after reading. Retained outcomes use markers for secret inputs. |

@@ -102,7 +102,7 @@ class BaseTemplateTest(unittest.TestCase):
                 self.assertEqual([key for key in overrides if key not in names], [])
                 self.assertEqual([key for key in overrides if overrides[key] == names[key]], [])
                 if harness == "codex":
-                    for model, expected in (("gpt-6.2-sol", "Sol"), ("gpt-6.2-astra", "Astra"),
+                    for model, expected in (("gpt-6.2-sol", "Sol"), ("gpt-6.3-astra", "Astra"),
                                             ("gpt-6.1-sol", "GPT 6.1 Sol"), ("gpt-6-astra", "GPT 6 Astra")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
                 elif harness == "agy":
@@ -119,7 +119,7 @@ class BaseTemplateTest(unittest.TestCase):
         allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6",
                                 "claude-haiku-5-5"},
                               ("fable", "opus", "sonnet", "haiku"), "claude-opus-4-7"),
-                   "codex": ({"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"}, (), "gpt-6-sol"),
+                   "codex": ({"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}, (), "gpt-6-sol"),
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
         for template in ("base", "Silicon23"):
             root = templates.create(self.work / template, template, template, self.work)
@@ -130,6 +130,17 @@ class BaseTemplateTest(unittest.TestCase):
                     model_choices.validate_settings(root, adapter, environment=environment)
                     self.assertTrue(model_choices.check(root, adapter, default, environment=environment).ok)
                     self.assertEqual(model_choices.for_launch(root, harness)["default_model"], default)
+                    if harness == "codex":
+                        astra = "gpt-6.3-astra"
+                        for operator in (False, True):
+                            persistent = model_choices.check(root, adapter, astra, effort="persistent",
+                                                             environment=environment, allow_effort=operator)
+                            self.assertEqual(persistent.ok, operator or template == "base", persistent.reason)
+                        if template == "Silicon23":
+                            omitted = model_choices.check(root, adapter, astra, environment=environment,
+                                                          use_default=True)
+                            self.assertTrue(omitted.ok, omitted.reason)
+                            self.assertEqual(omitted.effort, "high")
                     if template == "base":
                         self.assertFalse(model_choices.restricted(adapter))
                         continue

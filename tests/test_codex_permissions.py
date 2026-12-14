@@ -178,8 +178,12 @@ class CodexPermissionTest(TerminalBase):
                 self.assertEqual(lifecycle.listing(self.root)[0]['live'], 'alive')
                 self.assertEqual(read(directory / 'properties.json')['task'], 'permission-probe-spawn')
                 if stage.endswith('-wake'):
-                    receipt = next(m['tracking'] for m in inbox(directory, all_messages=True)['messages']
-                                   if m['text'] == 'permission-probe-' + stage)
+                    def accepted_receipt():
+                        message, = [m for m in inbox(directory, all_messages=True)['messages']
+                                    if m['text'] == 'permission-probe-' + stage]
+                        tracking = message['tracking']
+                        return tracking if tracking['submission_state'] == 'accepted' else None
+                    receipt = until(accepted_receipt)
                     self.assertEqual(receipt['submission_state'], 'accepted')
                     self.assertEqual(receipt['delivery_method'], 'resume_prompt')
                     self.assertIsNone(receipt['native_receipt']['transcript_confirmed'])

@@ -18,8 +18,8 @@ from typing import Any
 
 from .. import harnesses
 from ..harnesses.transcript_groups import turn_anchors
-from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptRowsChanged, TurnCursorProjection,
-                              StoredTurnRange, StoredTurnRow, TurnProjection,
+from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptRowsChanged, TranscriptUnavailable,
+                              TurnCursorProjection, StoredTurnRange, StoredTurnRow, TurnProjection,
                               normalize_session_id)
 from ..plugins.access import Denied
 from ..plugins.agent_files import AgentGone
@@ -44,14 +44,14 @@ class Changed(ValueError):
 
 
 class Unavailable(ValueError):
-    def __init__(self, reason, *, retry=False, state='unavailable'):
-        self.retry, self.state = retry, state
+    def __init__(self, reason, *, retry=False, state='unavailable', in_turn=False, native_absent=None):
+        self.retry, self.state, self.in_turn, self.native_absent = retry, state, bool(in_turn), native_absent
         super().__init__(reason)
 
 
 class Retry(Unavailable):
-    def __init__(self, reason='Transcript identity is changing; retry shortly'):
-        super().__init__(reason, retry=True)
+    def __init__(self, reason='Transcript identity is changing; retry shortly', *, in_turn=False, native_absent=None):
+        super().__init__(reason, retry=True, in_turn=in_turn, native_absent=native_absent)
 
 
 class _OwnershipBusy(Retry):
@@ -381,6 +381,11 @@ def _provider(snapshot, method, session, *args, **kwargs):
         result = effects.call(snapshot.adapter, method, session, *args, reader=snapshot.reader, **kwargs)
     except (Denied, AgentGone, Unavailable, TranscriptRowsChanged):
         raise
+    except TranscriptUnavailable as error:
+        if error.retry and error.state == 'unavailable':
+            raise Retry(error.reason, native_absent=error.native_absent) from None
+        raise Unavailable(error.reason, retry=error.retry, state=error.state,
+                          native_absent=error.native_absent) from None
     except Exception:
         # A provider error can contain native data. It never becomes API text.
         raise Unavailable('The harness could not read its transcript', state='error') from None
@@ -401,6 +406,7 @@ class _Loaded:
     history_places: dict
     history_nearest: tuple
     analysis: object
+    view_method: str = 'transcript_view'
 
 
 # Only native metadata is cached, never a snapshot, session claim or row body.
@@ -424,9 +430,12 @@ def _validate_view(view):
     if not isinstance(view, TranscriptView):
         raise Unavailable('The harness returned invalid transcript metadata', state='error')
     source = view.source
+    if type(source.refs_reused) is not bool or (source.native_absent is not None and type(source.native_absent) is not bool):
+        raise Unavailable('The harness returned invalid transcript metadata', state='error')
     if source.state != 'supported':
         error = _PendingTranscript if source.retry is True else Unavailable
-        raise error(source.reason or 'The native transcript is unavailable', state=source.state)
+        raise error(source.reason or 'The native transcript is unavailable', state=source.state,
+                    native_absent=source.native_absent)
     positions = set()
     for row in view.rows:
         if (not isinstance(row, RowFact) or not isinstance(row.position, str) or not row.position
@@ -436,9 +445,35 @@ def _validate_view(view):
                 or (row.ref is not None and not isinstance(row.ref, str))):
             raise Unavailable('The harness returned invalid transcript rows', state='error')
         positions.add(row.position)
+    if not isinstance(view.position_aliases, tuple):
+        raise Unavailable('The harness returned invalid transcript positions', state='error')
+    for alias in view.position_aliases:
+        if not isinstance(alias, tuple) or len(alias) != 2:
+            raise Unavailable('The harness returned invalid transcript positions', state='error')
+        position, index = alias
+        if (not isinstance(position, str) or not position or position in positions
+                or type(index) is not int or not 0 <= index < len(view.rows)):
+            raise Unavailable('The harness returned invalid transcript positions', state='error')
+        positions.add(position)
+    if not isinstance(view.row_ids, tuple) or (view.row_ids and len(view.row_ids) != len(view.rows)):
+        raise Unavailable('The harness returned invalid transcript row IDs', state='error')
+    if view.row_ids:
+        seen_row_ids = set()
+        for row_id in view.row_ids:
+            if row_id is None:
+                continue
+            if not isinstance(row_id, str) or not row_id or row_id in seen_row_ids:
+                raise Unavailable('The harness returned invalid transcript row IDs', state='error')
+            seen_row_ids.add(row_id)
     if (any(type(i) is not int or i < 0 or i >= len(view.rows) for i in view.history)
             or len(set(view.history)) != len(view.history) or type(view.context_from) is not int
             or not 0 <= view.context_from <= len(view.history)):
+        raise Unavailable('The harness returned invalid transcript history', state='error')
+    if not isinstance(view.replaced, tuple) or view.replaced and (
+        any(type(i) is not int for i in view.replaced)
+        or len(set(view.replaced)) != len(view.replaced)
+        or not set(view.replaced).issubset(view.history)
+    ):
         raise Unavailable('The harness returned invalid transcript history', state='error')
 
 
@@ -467,12 +502,24 @@ def _selected_session(snapshot, generation):
     return session
 
 
-def _load(root, directory, *, generation=None, tip=None, snapshot=None):
+def _load(root, directory, *, generation=None, tip=None, snapshot=None, for_normalization=False):
     if tip is not None and not isinstance(tip, str):
         raise ValueError('Transcript tip must be a row ref')
     snapshot = snapshot or _snapshot(root, directory, allow_navigation=generation is not None)
     session = _selected_session(snapshot, generation)
-    view = _provider(snapshot, 'transcript_view', session, tip=tip)
+    method = 'transcript_view'
+    if for_normalization and native.adapter_hook(snapshot.adapter, 'normalization_view') is not None:
+        method = 'normalization_view'
+    view = _provider(snapshot, method, session, tip=tip)
+    if for_normalization:
+        # The normalized form holds a compaction's kept messages inside the compaction entry, so their originals stay
+        # where they were stored, before it: the history's rows in stored order, in context from the latest
+        # compaction's row on.
+        _validate_view(view)
+        order = tuple(sorted(view.history))
+        start = order.index(view.history[view.context_from]) if view.context_from < len(order) else len(order)
+        if (order, start) != (view.history, view.context_from):
+            view = replace(view, history=order, context_from=start)
     analysis = _analyze(view)
     home = view.source.home
     if not isinstance(home, str) or not Path(home).is_absolute():
@@ -500,7 +547,7 @@ def _load(root, directory, *, generation=None, tip=None, snapshot=None):
     if generation is not None and selected_generation != generation:
         raise Unavailable('Unknown transcript generation')
     return _Loaded(snapshot=snapshot, session=session, view=view, generation=selected_generation,
-                   explicit=generation is not None, analysis=analysis, **analysis.maps)
+                   explicit=generation is not None, analysis=analysis, view_method=method, **analysis.maps)
 
 
 def _analyze(view):
@@ -521,9 +568,12 @@ def _analyze(view):
     for index in view.history:
         previous = view.rows[index].ref or previous
         history_nearest.append(previous)
+    positions = {r.position: i for i, r in enumerate(view.rows)}
+    positions.update(view.position_aliases)
     analysis = _Analysis(view=view, stored_order=tuple(range(len(view.rows))),
-                         history_set=frozenset(view.history), context=frozenset(view.history[view.context_from:]),
-                         maps={'positions': {r.position: i for i, r in enumerate(view.rows)}, 'refs': refs,
+                         history_set=frozenset(view.history),
+                         context=frozenset(view.history[view.context_from:]).difference(view.replaced),
+                         maps={'positions': positions, 'refs': refs,
                                'nearest': tuple(nearest),
                                'history_places': {index: place for place, index in enumerate(view.history)},
                                'history_nearest': tuple(history_nearest)})
@@ -545,17 +595,94 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
     value = {'u': loaded.snapshot.universe_id, 'a': loaded.session.agent_id, 'g': loaded.generation,
              'p': row.position if row else None, 'r': nearest,
              'h': history, 's': side, 'b': boundary or ('start' if index is None else None)}
+    if (boundary == 'end' and loaded.view.source.refs_reused
+            and index is not None and index not in loaded.analysis.history_set):
+        value['d'] = True
     if turn is not None:
         value.update(t=turn, e=edge)
     return _pack(CURSOR_PREFIX, value)
 
 
 def _rewrite(loaded, nearest):
-    index = loaded.refs.get(nearest)
+    index = None if loaded.view.source.refs_reused else loaded.refs.get(nearest)
     return Changed('rewritten', _cursor(loaded, index) if index is not None else None, loaded.generation)
 
 
-def _resolve(loaded, value, *, history=False):
+def _reused_diverged_resume(loaded, index):
+    """Proved resume cursor when a refs_reused source discarded `index` while keeping it stored."""
+    hist = loaded.view.history
+    if any(a >= b for a, b in zip(hist, hist[1:])):
+        return None
+    earlier = [i for i in hist if i < index]
+    if not earlier:
+        return None
+    last_kept = earlier[-1]
+    groups = _groups(loaded)
+    containing = next(((item, indexes) for item, indexes in groups if last_kept in indexes), None)
+    if containing is None:
+        return None
+    item, indexes = containing
+    if any(other is not indexes and other[0] < index
+           and (other[-1] > last_kept or (other_item.kind == 'prompt' and other_item.finished is False))
+           for other_item, other in groups):
+        return None
+    if (indexes[-1] > last_kept or item.finished is False
+            or loaded.view.rows[last_kept + 1].label not in ('prompt', 'command')):
+        return _cursor(loaded, indexes[0], history=True, side='before')
+    return _cursor(loaded, last_kept, history=True)
+
+
+def _turn_cursor(loaded, item, indexes, edge):
+    index = indexes[0] if edge == 'before' else indexes[-1]
+    return _cursor(loaded, index, history=True, side=edge, turn=item.id, edge=edge)
+
+
+def _before_turn(loaded, groups, place):
+    """Name the turn before its opening row, or name the last turn after its end."""
+    if not groups:
+        return None
+    if place < len(groups):
+        return _turn_cursor(loaded, *groups[place], 'before')
+    return _turn_cursor(loaded, *groups[-1], 'after')
+
+
+def _first_turn_from(loaded, groups, place):
+    return next((n for n, (_, indexes) in enumerate(groups) if loaded.history_places[indexes[-1]] >= place), len(groups))
+
+
+def _lost_turn_resume(loaded, turn, index):
+    """Recover up to the turn's opening row. A late row can follow turns the old page never gave."""
+    opener, groups = loaded.refs.get(turn), _groups(loaded)
+    if loaded.view.source.refs_reused:
+        if index is None:
+            return None
+        if opener not in loaded.analysis.history_set or opener >= index:
+            resume = _reused_diverged_resume(loaded, index)
+            return None if resume is None else _before_turn(loaded, groups, _turn_boundary(loaded, groups, resume))
+    if opener is None:
+        return None
+    if opener in loaded.analysis.history_set:
+        place = loaded.history_places[opener]
+    else:
+        old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=turn)
+        _validate_view(old)
+        opening = loaded.view.rows[opener].position
+        positions = set()
+        for i in old.history:
+            position = old.rows[i].position
+            if position == opening:
+                break
+            positions.add(position)
+        else:
+            return None
+        shared = next((i for i in reversed(loaded.view.history) if loaded.view.rows[i].position in positions), None)
+        if shared is None:
+            return None
+        place = loaded.history_places[shared] + 1
+    return _before_turn(loaded, groups, _first_turn_from(loaded, groups, place))
+
+
+def _resolve(loaded, value, *, history=False, forward_turn=False):
     """Return a stored-row index, with None denoting the start boundary."""
     if not isinstance(value, str):
         raise ValueError('A transcript position must be a cursor or row ref')
@@ -566,11 +693,12 @@ def _resolve(loaded, value, *, history=False):
         saved = None
     else:
         saved = _unpack(value, CURSOR_PREFIX)
-        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b'}
+        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd'}
                 or not {'u', 'a', 'g', 'p', 'r', 'h'} <= saved.keys()
                 or not isinstance(saved['g'], str) or type(saved['h']) is not bool
                 or saved.get('s') not in ('before', 'after')
                 or saved.get('b') not in (None, 'start', 'end', 'context')
+                or ('d' in saved and saved['d'] is not True)
                 or (saved['p'] is not None and not isinstance(saved['p'], str))
                 or (saved['r'] is not None and not isinstance(saved['r'], str))):
             raise ValueError('Invalid transcript cursor')
@@ -585,18 +713,27 @@ def _resolve(loaded, value, *, history=False):
         index = loaded.positions.get(saved['p'])
         if index is None:
             raise _rewrite(loaded, saved['r'])
-    if history and index not in loaded.analysis.history_set and not (saved and saved.get('b')):
-        resume = None
-        nearest = saved['r'] if saved else loaded.view.rows[index].ref
-        if nearest is not None:
-            old_view = _provider(loaded.snapshot, 'transcript_view', loaded.session, tip=nearest)
-            _validate_view(old_view)
-            # The provider can reconstruct the old branch, including preserved
-            # rows whose history order differs from their storage order.
-            old_positions = {old_view.rows[i].position for i in old_view.history}
-            common = [i for i in loaded.view.history if loaded.view.rows[i].position in old_positions]
-            if common:
-                resume = _cursor(loaded, common[-1], history=True)
+    # An end cursor minted on a history row carries no d flag; if a rewind later discards it under refs_reused,
+    # treat it as diverged, whereas a fresh end cursor minted while the raw tail is already off history has d=True.
+    discarded_end = bool(saved and saved.get('b') == 'end' and not saved.get('d'))
+    if (history and index not in loaded.analysis.history_set
+            and (not (saved and saved.get('b')) or (discarded_end and loaded.view.source.refs_reused))):
+        if forward_turn and saved and 't' in saved:
+            raise Changed('diverged', _lost_turn_resume(loaded, saved['t'], index), loaded.generation)
+        if loaded.view.source.refs_reused:
+            resume = _reused_diverged_resume(loaded, index)
+        else:
+            resume = None
+            nearest = saved['r'] if saved else loaded.view.rows[index].ref
+            if nearest is not None:
+                old_view = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=nearest)
+                _validate_view(old_view)
+                # The provider can reconstruct the old branch, including preserved
+                # rows whose history order differs from their storage order.
+                old_positions = {old_view.rows[i].position for i in old_view.history}
+                common = [i for i in loaded.view.history if loaded.view.rows[i].position in old_positions]
+                if common:
+                    resume = _cursor(loaded, common[-1], history=True)
         raise Changed('diverged', resume, loaded.generation)
     return index
 
@@ -637,7 +774,7 @@ def _row_page(loaded, order, *, after=None, before=None, limit=200, max_bytes=DE
         # history; the first newer stored row is the continuation in history.
         boundary = next((place for place, row in enumerate(order) if row > index), len(order))
     elif history and saved and saved.get('b') == 'context' and location is not None and index not in location:
-        boundary = min(loaded.view.context_from, len(order))
+        boundary = next((place for place, i in enumerate(order) if i in loaded.analysis.context), len(order))
     elif location is None or index in location:
         boundary = (index if location is None else location[index]) + (side == 'after')
     else:
@@ -1042,6 +1179,18 @@ def stored_turn_rows(root, directory, storage, after, through, *, since=None, fi
     return StoredTurnRange(through=through, rows=tuple(rows)), generation, snap.universe_id
 
 
+def _turn_anchor(anchor):
+    if not isinstance(anchor, str) or not anchor.startswith(CURSOR_PREFIX):
+        return None
+    saved = _unpack(anchor, CURSOR_PREFIX)
+    if 't' in saved or 'e' in saved:
+        if (not isinstance(saved.get('t'), str) or not saved['t']
+                or saved.get('e') not in ('before', 'after')
+                or not isinstance(saved.get('p'), str) or not saved['p']):
+            raise ValueError('Invalid transcript turn cursor')
+    return saved
+
+
 def _turn_boundary(loaded, groups, anchor, *, before=False):
     if anchor is None:
         return 0
@@ -1050,11 +1199,17 @@ def _turn_boundary(loaded, groups, anchor, *, before=False):
     ids = {item.id: n for n, (item, _) in enumerate(groups)}
     if anchor in ids:
         return ids[anchor] + (0 if before else 1)
-    saved = _unpack(anchor, CURSOR_PREFIX) if isinstance(anchor, str) and anchor.startswith(CURSOR_PREFIX) else None
-    index = _resolve(loaded, anchor, history=True)
+    saved = _turn_anchor(anchor)
+    index = _resolve(loaded, anchor, history=True, forward_turn=not before)
     if saved is not None and 't' in saved:
-        if not isinstance(saved['t'], str) or saved['t'] not in ids or saved.get('e') not in ('before', 'after'):
-            raise ValueError('Unknown transcript turn cursor')
+        if saved['t'] not in ids:
+            resume = None
+            if any(index in indexes for _, indexes in groups):
+                if before:
+                    resume = _cursor(loaded, index, history=True)
+                else:
+                    resume = _before_turn(loaded, groups, _first_turn_from(loaded, groups, loaded.history_places[index]))
+            raise Changed('diverged', resume, loaded.generation)
         return ids[saved['t']] + (saved['e'] == 'after')
     if index is None:
         return 0
@@ -1116,7 +1271,14 @@ def info(root, directory, *, generation=None, tip=None):
             return TranscriptInfo(state=error.state, reason=str(error), native_id=snapshot.session.native_id,
                                   earlier=tuple(earlier), retry=error.retry is True)
         view = loaded.view
-        context_start = (view.history[view.context_from] if view.context_from < len(view.history) else None)
+        context = loaded.analysis.context
+        first_context = next((i for i in view.history[view.context_from:] if i in context), None)
+        if not view.history or first_context == view.history[0]:
+            context_start = _cursor(loaded)
+        elif first_context is None:
+            context_start = _cursor(loaded, view.history[-1], history=True, boundary='context')
+        else:
+            context_start = _cursor(loaded, first_context, history=True, side='before', boundary='context')
         grouped = _groups(loaded)
         snapshot.reader.check()
         return TranscriptInfo(state='supported', format=view.source.format, version=view.source.version,
@@ -1124,10 +1286,9 @@ def info(root, directory, *, generation=None, tip=None):
                               start=_cursor(loaded), end=_cursor(loaded, len(view.rows) - 1 if view.rows else None, boundary='end'),
                               rows=len(view.rows), bytes=view.source.size, updated_at=view.source.updated_at,
                               tip=view.tip, gap=view.gap, summary=view.summary, turns=len(grouped),
-                              context_rows=len(view.history) - view.context_from,
+                              context_rows=len(context),
                               context_turns=sum(item.in_context for item, _ in grouped),
-                              context_start=(_cursor(loaded) if not view.context_from else
-                                             _cursor(loaded, context_start, history=True, side='before', boundary='context')),
+                              context_start=context_start,
                               history_version=view.history_version, stable_rows=view.source.stable_rows,
                               earlier=tuple(earlier))
     except Unavailable as error:

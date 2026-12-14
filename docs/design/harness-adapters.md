@@ -1036,6 +1036,28 @@ The private model catalog changes only its release stamp. The isolated
 one-shot fixture used a local provider and synthetic file login to verify
 empty tool inventories for fresh and copied-history requests.
 
+### Codex 0.177.4 compatibility audit
+
+The [official release](https://github.com/openai/codex/releases/tag/rust-v0.177.4) pins source `50c90d2e9294`. The arm64 macOS package matches the GitHub asset digest and the installed CLI binary. The experimental app-server export contains 495 schemas. It adds eight schemas without removing any. The additions cover temporary directories, voice settings, environment attachment, turn metadata and text previews.
+
+Codex marks `-c` (`--config`) deprecated and restricts it to a fixed list of legacy keys. The keys in mv2's launch, plugin and private-run recipes still work. A harness or plugin override that passes a newer key through `-c` can make Codex refuse to start. Codex also removes the old `cloud` and `apply` subcommands.
+
+The checked response fields still carry the complete local permission projection. A normal TUI turn sends null cwd, runtime workspace roots and environments. App-server inherits the thread's existing selection when all three are null. Native `/new`, `/clear` and `/resume` still prove their exact local environment, roots and grants before mv2 commits the selection.
+
+The generated catalog adds GPT-6.3-Astra with audio input metadata and the Persistent effort. The bundled catalog selects it by default. Both mv2 templates select GPT-6.2-Sol explicitly. Silicon23's Astra label points to GPT-6.3-Astra. The live pane recognizes the `persistent` footer label, and isolated captures cover the bordered composer and ownership refusal.
+
+The isolated macOS matrix checked the shared daemon, plain and bridged wakes, grant preservation, recovery, in-terminal switches and temporary `/btw`. The stale-view case uses bracketed paste to submit the shell draft after entering shell mode. The permission fixture waits for the existing wake receipt to settle and checks the replacement pane after the retry notice. The private-run probe captured zero tools for both copied history and a fresh GPT-6.3-Astra request at low effort.
+
+The native queue can delete an exact entry by its submission ID before dispatch. The queue probe observed successful deletion, a false result on repeat, and normal draining of the remaining entries. mv2 uses deletion for explicit stop. Focus holds mv2 delivery and an already queued native follow-up can still start. The TUI adds the feature-gated `/dot` command. Its dispatcher registers built-ins and built-in service tier commands. Skills and plugins can expose skill mentions, and the stock TUI has no per-launch custom slash registration for `/multiverse` or catalog names.
+
+mv2 still uses accepted legacy overrides for plain startup instructions, tool
+environment restoration and shell policy, reasoning effort, granular approvals
+and workspace permissions, startup update checks, other TUI settings, and plugin
+settings that need to reach the frontend. Named profiles read from your existing
+Codex home. The private runner's app-server accepts its configuration overrides
+on 0.177.4. A version check must requalify any of these paths if Codex rejects a
+needed key, changes which layer wins, or restricts app-server overrides.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other
@@ -1132,7 +1154,10 @@ and their notes folder), and the `CLAUDE_CODE_PROJECT_DIR_NAME` and
 the parent's scratchpad. Also its `CLAUDE_CODE_CHROME_MCP_ORG_DENIED` (that its
 organization denied the Chrome tools), and since 2.1.330 the
 `CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE` Claude sets for its own tool shells
-when its host holds connector downloads, and since 2.1.332
+when its host holds connector downloads, with two more such marks of the session that
+started a Claude (`CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`,
+`CLAUDE_CODE_STARTER_SAVES_NOTHING`; Claude 2.1.337 reads them only beside
+`CLAUDE_CODE_CHILD_SESSION`, so on their own they do nothing), and since 2.1.332
 `CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO` (Remote Control's hold on a session it
 starts: any permission mode but auto is dropped, so an agent spawned from inside
 such a session would lose its harness's mode), beside `CLAUDE_PID` and `CLAUDE_EFFORT`.
@@ -1444,8 +1469,8 @@ launch's pane. Raw screen text never leaves the observer.
 
 Claude implements both hooks from its screen (`harnesses/claude/screen.py`), since its plugin can't report these:
 Claude runs a plugin's calls only once a session has started. A startup prompt is a selection list (one row marked
-`❯`) with an "Enter to confirm" footer and no input box, named by the first line under the rule that opens the
-block ending in that footer (output above it, another section of the screen, never names it): the folder-trust
+`❯`) with an "enter to confirm" footer (capitalized before Claude 2.1.341) and no input box, named by the first line
+under the rule that opens the block ending in that footer (output above it, another section of the screen, never names it): the folder-trust
 question ("Accessing workspace", with the folder), its variant for a folder whose settings declare hooks, and the
 `--add-dir` question ("Adding a new directory"). A dialog inside a session (a tool's approval, a question, `/model`)
 has another footer, and the plugin reports those itself. Claude has started once its input box shows: a rule, a row
@@ -1737,7 +1762,8 @@ nothing on the person's behalf. A harness with its own launch recipe (schema 1)
 passes exactly the flags its recipe names.
 
 `claude/launch.py` reads the definition's flags as Claude's own parser does, from
-the unexpanded `args` and mode arguments, with Claude 2.1.337's whole option table.
+the unexpanded `args` and mode arguments, with Claude 2.1.346's option table and
+most of its hidden options.
 mv2's command comes from its recipe alone, and the kept flags follow it, so order
 decides nothing. A flag the table lacks is passed on. If it is the last word, the
 name follows once more as `--name=NAME`, so a flag that takes a value can swallow
@@ -1806,8 +1832,10 @@ Anthropic's side that is off by default, Claude saves where it first found 66 pr
 Linux it turns the sandbox off when `PATH` finds `bwrap` or `socat` somewhere else, until a
 person runs `claude accept-program` (read in 2.1.337, not run). The check has its own home
 with no saved paths, so it can't see that. Only `sandbox.failIfUnavailable: true` makes such
-a start refuse. So on Linux, a launch with a required plugin that turns a sandbox on without
-it, in the plugin's settings or the person's, carries a note saying so (`plugin_checks.check`).
+a start refuse. From 2.1.346 Claude starts the system's own `bwrap` and `socat`, whatever
+comes first on `PATH` (its changelog, not run). So on Linux, a launch with a required
+plugin that turns a sandbox on without `failIfUnavailable`, in the plugin's settings or the
+person's, carries a note saying so (`plugin_checks.check`).
 On macOS and Windows that check leaves the sandbox alone. One launch has 30 s for all its
 checks, the person's settings first.
 
@@ -1884,7 +1912,7 @@ What it doesn't show: a flag of the person's, such as `--permission-mode`, can o
 plugin's mode. Managed settings can also come from device management or a server, which
 mv2 doesn't read. And a project's `.claude/settings.json` can loosen a sandbox, unless
 `allowUnsandboxedCommands` is false in `--settings`. Claude's
-[docs](https://code.claude.com/docs/en/sandboxing) say that it then ignores what loosens
+[docs](https://code.claude.com/docs/en/sandbox-admin-config) say that it then ignores what loosens
 one in a repository's files. Claude's file tools can write such a file.
 
 `claude/weaker.py` reports what weakens a plugin's sandbox or permission mode, in
@@ -1925,19 +1953,21 @@ force already:
 | Added by the plugin | The sandbox | From |
 | --- | --- | --- |
 | `Edit(//path/**)`, `additionalDirectories`, `filesystem.allowRead`, `WebFetch(domain:...)` | opened | runs |
-| A rule for `Bash`, `PowerShell` or `Monitor` | opened, unless leaving is forbidden | docs: "if an allow rule such as `Bash(curl *)` matches the command, it also approves the retry, so the command runs outside the sandbox with no prompt" |
-| `defaultMode: bypassPermissions` or `acceptEdits` | counted as opened | Claude's file tools run outside the sandbox and would write without asking. In the first, also: "the retry runs without a prompt" |
-| `defaultMode: dontAsk` | closed | docs: "Claude Code denies the retry" |
-| `defaultMode: default` | closed | docs: "you get a prompt" |
+| A rule for `Bash`, `PowerShell` or `Monitor` | opened, unless leaving is forbidden | docs: among the commands that "can skip approval" are "Unsandboxed retries and excluded commands that match an allow rule such as `Bash(curl *)`" |
+| `defaultMode: bypassPermissions` or `acceptEdits` | counted as opened | Claude's file tools run outside the sandbox and would write without asking. In the first, also, for an unsandboxed command: "The command can run with no prompt" |
+| `defaultMode: dontAsk` | closed | docs: an unsandboxed command that needs approval is "Denied" |
+| `defaultMode: default` | closed | docs: "In the Manual permission mode, you see a prompt" |
 | `WebSearch` | closed | docs: "runs a query against Anthropic's web search backend and returns result titles and URLs" |
 | `WebFetch` without a site | closed | docs: "Doesn't change which hosts sandboxed commands can reach" |
-| `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "The sandbox covers shell commands only." These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
-| `Read`, or an MCP tool | passes | docs: "Claude's file tools, MCP servers, and hooks run outside it." |
+| `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "Claude's file and web tools, such as Read, Edit, Write, WebFetch, and WebSearch, run outside the sandbox". These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
+| `Read`, or an MCP tool | passes | docs: the same sentence, and "Local MCP servers" are listed among what runs with your access |
 
-Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores the
-`dangerouslyDisableSandbox` parameter." The sandbox covers `Bash`, `PowerShell` and
+Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores that
+parameter" (`dangerouslyDisableSandbox`). The sandbox covers `Bash`, `PowerShell` and
 `Monitor` commands. The quotes are from Claude's pages on
-[sandboxing](https://code.claude.com/docs/en/sandboxing),
+[sandboxing](https://code.claude.com/docs/en/sandbox-reference), its
+[setup](https://code.claude.com/docs/en/sandbox-setup), the
+[settings](https://code.claude.com/docs/en/settings-reference),
 [permissions](https://code.claude.com/docs/en/permissions) and
 [tools](https://code.claude.com/docs/en/tools-reference).
 
@@ -1952,7 +1982,8 @@ question. A person's own `Edit` rule without a path, or `*`, brings no question.
 nor a prompt" where bypass is available ([permission
 modes](https://code.claude.com/docs/en/permission-modes)). So is every other rule, mode and
 permission key, and any other `sandbox` key that isn't proved to keep or tighten it. A newer
-Claude may add one that opens a sandbox.
+Claude may add one that opens a sandbox. Credentials that are only denied pass, but a masked
+one doesn't: the docs say that masking a file can make the rest of its hidden folder readable.
 
 Two more things refuse a launch: a rule or denial starting with `!`, which may undo
 another, and a change of the provider of the launch's model.
@@ -1987,8 +2018,10 @@ only on tagged text and shows the model the text alone:
   that no tool result took would start its own turn as a wrapped peer prompt, so
   `prompt.submit` drops it and submits it. This path goes once Claude's stable
   channel reaches 2.1.333.
-- After an interruption (a main-loop turn that ended aborted, such as Esc),
-  Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
+- After an interruption (a main-loop turn that ended aborted, such as Esc; a
+  `/compact` the person stopped, which Claude's abort signal tells whichever plugin
+  compacts; or Claude's "[Request interrupted by user]" note, all that Esc on a `!`
+  command leaves), Claude refuses a plugin's prompt ("the session was stopped and nobody has sent
   input since") until the person types, but not a peer prompt. Until the person's
   own input at the terminal, the mod leaves each message in Claude's queue
   without its tags: it runs as Claude's own peer prompt, and `session.append`
@@ -2512,7 +2545,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.337; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.346; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

@@ -400,6 +400,37 @@ class TranscriptCoreTest(BaseTest):
             t._analyze(replace(original_view, history_version=version))
         self.assertLessEqual(len(t._VIEW_CACHE), t.VIEW_CACHE_SIZE)
 
+    def test_replaced_rows_stay_in_history_outside_the_models_context(self):
+        """A summary can leave holes in context and normalized order can move a replaced row before the boundary."""
+        self.set_rows(['prompt', 'response', 'prompt', 'response', 'compaction', 'response', 'response'],
+                      history=(0, 4, 2, 1, 3, 5), context_from=1)
+        view = self.provider.views[self.native_id]
+        self.provider.views[self.native_id] = replace(view, replaced=(4, 1, 3))
+
+        rows = t.rows(self.root, self.directory, history=True, bodies=False).rows
+        self.assertEqual([(r.ref, r.in_context) for r in rows],
+                         [('r0', False), ('r4', False), ('r2', True), ('r1', False), ('r3', False), ('r5', True)])
+        info = t.info(self.root, self.directory)
+        self.assertEqual((info.context_rows, info.context_turns), (2, 1))
+        turns = t.turns(self.root, self.directory).turns
+        self.assertEqual([(turn.id, turn.in_context) for turn in turns], [('r0', False), ('r2', True)])
+        page = t.rows(self.root, self.directory, history=True, bodies=False, after=info.context_start)
+        self.assertEqual(page.rows[0].ref, 'r2')
+
+        normalized = t._load(self.root, self.directory, for_normalization=True)
+        self.assertEqual(normalized.view.context_from, 4)
+        self.assertEqual(normalized.analysis.context, {5})
+
+        self.provider.views[self.native_id] = replace(view, replaced=view.history)
+        empty = t.info(self.root, self.directory)
+        self.assertEqual((empty.context_rows, empty.context_turns), (0, 0))
+        self.assertEqual(t.rows(self.root, self.directory, history=True, after=empty.context_start, bodies=False).rows, ())
+
+        for invalid in ((6,), (1, 1), (True,), ('1',)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(t.Unavailable, 'invalid transcript history'):
+                self.provider.views[self.native_id] = replace(view, replaced=invalid)
+                t.rows(self.root, self.directory, history=True, bodies=False)
+
     def test_history_reorders_rows_and_distinguishes_rewrite_from_branch_divergence(self):
         """Compaction history order and a rewound branch must never be confused with raw-file positions."""
         self.set_rows(['prompt', 'response', 'compaction', 'prompt'], history=[2, 0, 3], context_from=1)
@@ -432,6 +463,90 @@ class TranscriptCoreTest(BaseTest):
         for bad in ('mv2-row-v1:bad', t._pack(t.CURSOR_PREFIX, {'u': 'someone else'}), 'missing ref'):
             with self.subTest(bad), self.assertRaises(ValueError):
                 t.rows(self.root, self.directory, after=bad)
+
+    def test_forward_turn_cursor_recovers_before_unseen_prompts_and_a_second_rewind(self):
+        """A late command output must not make two unseen prompt turns count as read after a rewind."""
+        self.set_rows(['prompt', 'command', 'prompt', 'response', 'prompt', 'response', 'command_output', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, history=(0, 1, 2, 3, 4, 5, 6), tip='r6')
+        self.provider.views[self.native_id] = old
+        self.provider.views[(self.native_id, 'r6')] = old
+        first = t.turns(self.root, self.directory, limit=2)
+        self.assertEqual([turn.id for turn in first.turns], ['r0', 'r1'])
+
+        self.provider.views[self.native_id] = replace(view, history=(0, 1, 2, 3, 4, 5, 7), history_version=1)
+        with self.assertRaises(t.Changed) as lost:
+            t.turns(self.root, self.directory, after=first.next)
+        self.assertEqual(lost.exception.reason, 'diverged')
+        saved = t._unpack(lost.exception.resume, t.CURSOR_PREFIX)
+        self.assertEqual((saved['t'], saved['e']), ('r1', 'before'))
+        restarted = t.turns(self.root, self.directory, after=lost.exception.resume)
+        self.assertEqual([turn.id for turn in restarted.turns], ['r1', 'r2', 'r4'])
+
+        with self.assertRaises(t.Changed) as row:
+            t.rows(self.root, self.directory, after=first.next, history=True, bodies=False)
+        self.assertEqual(row.exception.reason, 'diverged')
+        self.assertIsNotNone(row.exception.resume)
+
+        # Rewind again before the follower uses its turn-page resume.
+        self.provider.views[(self.native_id, 'r1')] = replace(view, history=(0, 1), tip='r1')
+        self.provider.views[self.native_id] = replace(view, history=(0, 2, 3, 4, 5, 7), history_version=2)
+        with self.assertRaises(t.Changed) as again:
+            t.turns(self.root, self.directory, after=lost.exception.resume)
+        self.assertEqual(again.exception.reason, 'diverged')
+        resumed = t.turns(self.root, self.directory, after=again.exception.resume)
+        self.assertEqual([turn.id for turn in resumed.turns], ['r2', 'r4'])
+
+        # Reusing the discarded output's ref for a new row cannot hide either intervening prompt.
+        reused = replace(old, source=replace(old.source, refs_reused=True))
+        self.provider.views[self.native_id] = reused
+        first_reused = t.turns(self.root, self.directory, limit=2)
+        rows = (*reused.rows[:6], replace(reused.rows[6], ref=None), replace(reused.rows[7], ref='r6'))
+        self.provider.views[self.native_id] = replace(
+            reused, rows=rows, history=(0, 1, 2, 3, 4, 5, 7), history_version=3)
+        with self.assertRaises(t.Changed) as changed_reused:
+            t.turns(self.root, self.directory, after=first_reused.next)
+        self.assertEqual(changed_reused.exception.reason, 'diverged')
+        self.assertIsNotNone(changed_reused.exception.resume)
+        resumed = t.turns(self.root, self.directory, after=changed_reused.exception.resume)
+        self.assertEqual([turn.id for turn in resumed.turns], ['r1', 'r2', 'r4'])
+
+    def test_turn_cursor_diverges_when_its_row_survives_in_another_turn(self):
+        """A follower must see the reshaped turn when the saved turn's opener drops out of history."""
+        self.set_rows(['prompt', 'response', 'prompt', 'command', 'command_output', 'response', 'prompt', 'response'])
+        first = t.turns(self.root, self.directory, limit=2)
+        self.assertEqual([turn.id for turn in first.turns], ['r0', 'r2'])
+        old = self.provider.views[self.native_id]
+        self.provider.views[self.native_id] = replace(old, history=(0, 1, 3, 4, 5, 6, 7), history_version=1)
+
+        for direction, expected in (
+            ('after', [('r0', 3), ('r3', 2), ('r6', 2)]),
+            ('before', [('r0', 3), ('r3', 2)]),
+        ):
+            with self.assertRaises(t.Changed) as caught:
+                t.turns(self.root, self.directory, **{direction: first.next})
+            self.assertEqual(caught.exception.reason, 'diverged')
+            self.assertIsNotNone(caught.exception.resume)
+            resumed = t.turns(self.root, self.directory, **{direction: caught.exception.resume})
+            self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], expected)
+
+        # A later command output can join a turn that opened before the containing turn.
+        self.set_rows(['prompt', 'command', 'response', 'prompt', 'command_output'])
+        first = t.turns(self.root, self.directory, limit=1)
+        old = self.provider.views[self.native_id]
+        self.provider.views[self.native_id] = replace(old, history=(1, 2, 3, 4), history_version=1)
+        with self.assertRaises(t.Changed) as caught:
+            t.turns(self.root, self.directory, after=first.next)
+        self.assertIsNotNone(caught.exception.resume)
+        resumed = t.turns(self.root, self.directory, after=caught.exception.resume)
+        self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r1', 2), ('preamble', 1), ('r3', 1)])
+
+        saved = t._unpack(first.next, t.CURSOR_PREFIX)
+        for override in ({'e': 'wrong'}, {'a': str(uuid4())}):
+            bad = t._pack(t.CURSOR_PREFIX, {**saved, **override})
+            with self.assertRaises(ValueError) as rejected:
+                t.turns(self.root, self.directory, after=bad)
+            self.assertNotIsInstance(rejected.exception, t.Changed)
 
     def test_turns_group_only_labels_and_need_native_end_evidence(self):
         """A mid-turn command must not take the prompt's later response or mark that prompt finished from idle status."""
@@ -691,3 +806,179 @@ class TranscriptCoreTest(BaseTest):
         with self.assertRaises(t.Changed) as changed:
             t.rows(self.root, self.directory, before=tail.previous, history=True)
         self.assertEqual(changed.exception.reason, 'diverged')
+
+    def test_refs_reused_disables_ref_based_resume_on_rewrite_and_divergence(self):
+        """A source that reuses refs after a rewind must return resume=None on both rewrite and divergence rather than guessing by ref."""
+        def _make_view(specs, *, history=None, refs_reused=True):
+            rows = tuple(
+                RowFact(position=pos, size=10, kind=kind, label=label, ref=ref, at=f'2026-12-13T00:00:0{i}Z')
+                for i, (pos, kind, label, ref) in enumerate(specs)
+            )
+            hist = tuple(range(len(rows))) if history is None else tuple(history)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=self.home, format='v', refs_reused=refs_reused),
+                rows=rows, history=hist, context_from=0,
+                tip=rows[hist[-1]].ref if hist else None, gap=None, history_version=1,
+            )
+
+        # 1. _rewrite path: 6 steps, cursor at end, rewind to step-1, 3 new prompts reusing step-2..step-7.
+        old_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:2', 'user', 'prompt', 'step-2'), ('A:3', 'assistant', 'response', 'step-3'),
+            ('A:4', 'user', 'prompt', 'step-4'), ('A:5', 'assistant', 'response', 'step-5'),
+        ]
+        new_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('B:2', 'user', 'prompt', 'step-2'), ('B:3', 'assistant', 'response', 'step-3'),
+            ('B:4', 'user', 'prompt', 'step-4'), ('B:5', 'assistant', 'response', 'step-5'),
+            ('B:6', 'user', 'prompt', 'step-6'), ('B:7', 'assistant', 'response', 'step-7'),
+        ]
+        self.provider.views[self.native_id] = _make_view(old_specs, refs_reused=True)
+        self.provider.bodies = [{'text': f'row-{i}'} for i in range(10)]
+        at_turns = t.turns(self.root, self.directory).next
+        at_rows = t.rows(self.root, self.directory, history=True).next
+
+        self.provider.views[self.native_id] = _make_view(new_specs, refs_reused=True)
+        for reader_call in (
+            lambda: t.turns(self.root, self.directory, after=at_turns),
+            lambda: t.rows(self.root, self.directory, after=at_rows, history=True),
+        ):
+            with self.assertRaises(t.Changed) as rew:
+                reader_call()
+            self.assertEqual((rew.exception.reason, rew.exception.resume), ('rewritten', None))
+        # Starting over reads all three new prompts; explicit plain ref still resolves on the current view.
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory).turns],
+                         ['step-0', 'step-2', 'step-4', 'step-6'])
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after='step-2').turns],
+                         ['step-4', 'step-6'])
+
+        # With refs_reused=False, _rewrite keeps the existing ref-based resume behavior.
+        self.provider.views[self.native_id] = _make_view(new_specs, refs_reused=False)
+        with self.assertRaises(t.Changed) as stable_rew:
+            t.rows(self.root, self.directory, after=at_rows, history=True)
+        self.assertEqual(stable_rew.exception.reason, 'rewritten')
+        self.assertIsNotNone(stable_rew.exception.resume)
+
+        # 2. _resolve diverged path: saved position stays in rows but leaves history; a reused nearest ref
+        #    must NOT trigger a historical-view lookup, resuming from stored order instead.
+        combined_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:5', 'assistant', 'response', None),
+            ('B:2', 'user', 'prompt', 'step-2'), ('B:5', 'assistant', 'response', 'step-5'),
+        ]
+        # Give the old view A:5 with ref='step-5', then move A:5 off history while new B:5 reuses ref='step-5'.
+        old_div_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:5', 'assistant', 'response', 'step-5'),
+        ]
+        self.provider.views[self.native_id] = _make_view(old_div_specs, refs_reused=True)
+        cur_old = t.rows(self.root, self.directory, history=True).next
+        end_old = t.info(self.root, self.directory).end
+
+        new_div_view = _make_view(combined_specs, history=(0, 1, 3, 4), refs_reused=True)
+        self.provider.views[self.native_id] = new_div_view
+        self.provider.views[(self.native_id, 'step-5')] = new_div_view  # trap: reused ref points at the NEW branch!
+        seen_tips = []
+        orig_view = self.provider.transcript_view
+
+        def _spy_view(session, *, tip=None, reader=None):
+            if tip is not None:
+                seen_tips.append(tip)
+            return orig_view(session, tip=tip, reader=reader)
+
+        # 2a. Discarded line at last_kept+1 is 'response' (cut inside step-0, both with replacement turns and
+        #     before any replacement rows arrive): restarts before step-0 with no tip lookup.
+        with patch.object(self.provider, 'transcript_view', side_effect=_spy_view):
+            with self.assertRaises(t.Changed) as div:
+                t.rows(self.root, self.directory, after=cur_old, history=True)
+        self.assertEqual(div.exception.reason, 'diverged')
+        self.assertEqual(seen_tips, [])
+        self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=div.exception.resume, history=True).rows],
+                         ['step-0', 'step-1', 'step-2', 'step-5'])
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after=div.exception.resume).turns],
+                         ['step-0', 'step-2'])
+        self.provider.views[self.native_id] = _make_view(combined_specs[:3], history=(0, 1), refs_reused=True)
+        with self.assertRaises(t.Changed) as cut_only_div:
+            t.turns(self.root, self.directory, after=cur_old)
+        self.assertEqual(cut_only_div.exception.reason, 'diverged')
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after=cut_only_div.exception.resume).turns],
+                         ['step-0'])
+        # A fresh info().end minted while the raw tail is already off history must NOT raise diverged on the same view,
+        # and still reads new turns/rows appended later (keeping raw-row end semantics too).
+        fresh_end = t.info(self.root, self.directory).end
+        self.assertTrue(t._unpack(fresh_end, t.CURSOR_PREFIX).get('d') is True)
+        bad_d = t._pack(t.CURSOR_PREFIX, {**t._unpack(fresh_end, t.CURSOR_PREFIX), 'd': 1})
+        with self.assertRaises(ValueError):
+            t.rows(self.root, self.directory, after=bad_d, history=True)
+        self.assertEqual(t.turns(self.root, self.directory, after=fresh_end).turns, ())
+        self.assertEqual(t.rows(self.root, self.directory, after=fresh_end, history=True).rows, ())
+        self.assertEqual(t.rows(self.root, self.directory, after=fresh_end, history=False).rows, ())
+        self.provider.views[self.native_id] = _make_view(combined_specs[:3], history=(0, 1), refs_reused=False)
+        self.assertNotIn('d', t._unpack(t.info(self.root, self.directory).end, t.CURSOR_PREFIX))
+        self.provider.views[self.native_id] = new_div_view
+        self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after=fresh_end).turns], ['step-2'])
+        self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=fresh_end, history=True).rows],
+                         ['step-2', 'step-5'])
+        self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=fresh_end, history=False).rows],
+                         ['step-2', 'step-5'])
+
+        # 2b. Clean cut between turns (discarded line at last_kept+1 is 'prompt'): resumes right after step-1.
+        clean_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:5', 'user', 'prompt', None),
+            ('B:2', 'user', 'prompt', 'step-2'), ('B:5', 'assistant', 'response', 'step-5'),
+        ]
+        self.provider.views[self.native_id] = _make_view(clean_specs, history=(0, 1, 3, 4), refs_reused=True)
+        for cursor in (cur_old, end_old):
+            with self.assertRaises(t.Changed) as clean_div:
+                t.turns(self.root, self.directory, after=cursor)
+            self.assertEqual(clean_div.exception.reason, 'diverged')
+            self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after=clean_div.exception.resume).turns],
+                             ['step-2'])
+            self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=clean_div.exception.resume, history=True).rows],
+                             ['step-2', 'step-5'])
+
+        # 2c. Retained turn continues past the cut (replacement rows inside step-0): both row/turn cursors and
+        #     info().end restart before step-0 so turns() never skips the replacement part.
+        cont_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'assistant', 'response', 'step-1'),
+            ('A:5', 'tool', 'tool_result', None),
+            ('B:2', 'tool', 'tool_result', 'step-2'), ('B:3', 'assistant', 'response', 'step-3'),
+        ]
+        self.provider.views[self.native_id] = _make_view(cont_specs, history=(0, 1, 3, 4), refs_reused=True)
+        for cursor in (cur_old, end_old):
+            with self.assertRaises(t.Changed) as cont_div:
+                t.turns(self.root, self.directory, after=cursor)
+            self.assertEqual(cont_div.exception.reason, 'diverged')
+            self.assertEqual([turn.id for turn in t.turns(self.root, self.directory, after=cont_div.exception.resume).turns],
+                             ['step-0'])
+            self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=cont_div.exception.resume, history=True).rows],
+                             ['step-0', 'step-1', 'step-2', 'step-3'])
+
+        # 2d. Unprovable cases (cut before row 0, overlapping command spanning cut, non-monotonic history) give resume=None.
+        overlap_specs = [
+            ('A:0', 'user', 'prompt', 'step-0'), ('A:1', 'cmd', 'command', 'step-1'),
+            ('A:5', 'assistant', 'response', None),
+            ('B:2', 'assistant', 'response', 'step-2'),
+        ]
+        for label, specs, hist in (
+            ('before-row-0', [('A:5', 'user', 'prompt', None), ('B:0', 'user', 'prompt', 'step-0')], (1,)),
+            ('overlapping-group', overlap_specs, (0, 1, 3)),
+            ('non-monotonic-history', clean_specs, (1, 0, 3, 4)),
+        ):
+            self.provider.views[self.native_id] = _make_view(specs, history=hist, refs_reused=True)
+            for cursor in (cur_old, end_old):
+                with self.assertRaises(t.Changed) as none_div:
+                    t.rows(self.root, self.directory, after=cursor, history=True)
+                self.assertEqual((none_div.exception.reason, none_div.exception.resume), ('diverged', None), label)
+
+        # With refs_reused=False, _resolve keeps the existing common-position resume via tip lookup.
+        stable_div_view = _make_view(combined_specs, history=(0, 1, 3, 4), refs_reused=False)
+        self.provider.views[self.native_id] = stable_div_view
+        self.provider.views[(self.native_id, 'step-5')] = _make_view(old_div_specs, refs_reused=False)
+        with self.assertRaises(t.Changed) as stable_div:
+            t.rows(self.root, self.directory, after=cur_old, history=True)
+        self.assertEqual(stable_div.exception.reason, 'diverged')
+        self.assertIsNotNone(stable_div.exception.resume)
+        self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=stable_div.exception.resume, history=True).rows],
+                         ['step-2', 'step-5'])

@@ -1039,6 +1039,18 @@ class TurnJournalTest(BaseTest):
         [start] = [data for kind, data in self.drain() if kind == 'turn.started']
         self.assertEqual((start['source'], start['message'], start['first_task']), ('harness', None, False))
 
+    def test_turn_attribution_keeps_delivery_from_a_growing_inbox(self):
+        """The receipt read limit must not erase the message that started a turn."""
+        message = mailbox.append_message(self.agent, 'fixture', {'name': 'sender'}, 'steer')
+        mailbox.update_message(self.agent, message['id'], submission_state='accepted', attempts=[{
+            'native_message_id': 'wire', 'mode': 'steer', 'agent_id': 'worker',
+            'launch_id': 'launch', 'native_session_id': 'native',
+        }], padding='x' * records.MAX_BYTES)
+        edge = TurnStarted(turn='turn', kind='prompt', ref=None, source='harness', attempt='wire')
+        prompt_events.stage_turns(self.root, self.agent, 'launch', 'native', (edge,), generation=0)
+        [(kind, data)] = self.drain()
+        self.assertEqual((kind, data['source'], data['message']), ('turn.started', 'mv2', message['id']))
+
     def test_turn_attribution_keeps_a_saved_attempt_after_brief_inbox_contention(self):
         """A concurrent inbox reader must not turn a proved delivery into a harness-origin input."""
         (self.agent / 'inbox.jsonl').write_text(json.dumps({
@@ -1051,13 +1063,13 @@ class TurnJournalTest(BaseTest):
         read_snapshot = mailbox.delivery_observation_snapshot
         reads = 0
 
-        def briefly_busy(directory):
+        def briefly_busy(directory, *, growing=False):
             nonlocal reads
             reads += 1
             if reads == 1:
                 with lock(directory / '.inbox.lock'):
-                    return read_snapshot(directory)
-            return read_snapshot(directory)
+                    return read_snapshot(directory, growing=growing)
+            return read_snapshot(directory, growing=growing)
 
         edge = TurnJoined(turn='turn', ref='row', source='harness', attempt='wire')
         with patch.object(mailbox, 'delivery_observation_snapshot', side_effect=briefly_busy):

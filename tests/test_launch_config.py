@@ -15,7 +15,7 @@ from multiverse.harnesses.launch_config import merge_native_settings
 from multiverse.harnesses.types import (BridgeUnavailable, CommandSpec, LaunchRefused, ModelCheck, NativeEndpoint,
                                         SharedServiceSpec, StartupRetrySpec, WeakenedLimit)
 from multiverse.plugins import requirements
-from multiverse.runtime import launch_size, lifecycle, native, required_plugins
+from multiverse.runtime import launch_size, lifecycle, native, normalization, required_plugins
 from multiverse.store import read, write
 from multiverse.tools import doctor, inspect, resume, spawn, subverse
 from multiverse.universe import agents, mailbox, templates
@@ -127,6 +127,29 @@ class LaunchConfigTest(BaseTest):
 
     def start(self, **options):
         return lifecycle.start(self.root, harness=self.name, socket_path=self.socket, **options)
+
+    def test_launch_timestamps_survive_runtime_replacement(self):
+        """Normalization needs each launch's start after resume or wake replaces runtime.json."""
+        times = ('2026-12-12T00:00:01+00:00', '2026-12-12T00:00:02+00:00', '2026-12-12T00:00:03+00:00')
+        with patch.object(lifecycle, 'now', return_value=times[0]):
+            spawned = self.start(name='worker')
+        directory = agents.directory(self.root, spawned['id'])
+        first_request = directory / 'launches' / spawned['runtime']['launch_id'] / 'request.json'
+        self.assertEqual(read(first_request).get('started_at'), spawned['runtime']['started_at'])
+
+        message = mailbox.append_message(directory, 'saved wake', {'kind': 'person'}, delivery='steer')
+        for options, at in zip(({}, {'resume_message_id': message['id']}), times[1:]):
+            with patch.object(lifecycle, 'now', return_value=at):
+                launch = self.start(resume=spawned['id'], **options)
+            facts = launch['runtime']
+            request = read(directory / 'launches' / facts['launch_id'] / 'request.json')
+            self.assertEqual(request['started_at'], facts['started_at'])
+        self.assertEqual(normalization._launch_times(directory), times)
+
+        legacy_request = read(first_request)
+        del legacy_request['started_at']
+        write(first_request, legacy_request)
+        self.assertEqual(normalization._launch_times(directory), times[1:])
 
     def test_weaker_limits_need_fresh_confirmation_for_the_current_plan(self):
         """A yes to one warning must not cover a changed native value or a later launch."""
@@ -948,6 +971,32 @@ class LaunchConfigTest(BaseTest):
         self.assertEqual(request['argv'], [sys.executable, 'bridge', actual])
         self.assertEqual(request['fallback']['argv'], [sys.executable, 'plain', actual])
         self.assertEqual(request['fallback']['startup_retry']['argv'], [sys.executable, 'retry', actual])
+
+    def test_relative_socket_is_refused_before_a_terminal_or_launch_record(self):
+        """Tmux can start on a bare socket name, then the saved terminal fails mv2's absolute-path check."""
+        saved = self.start(name='saved')
+        directory = agents.directory(self.root, saved['id'])
+        messages = [mailbox.append_message(directory, text, {'kind': 'person'}, delivery='steer')['id']
+                    for text in ('No previous socket', 'Previous default socket gone')]
+        before = (directory / 'runtime.json').read_bytes()
+        launches = list((directory / 'launches').iterdir())
+        self.backend.reset_mock()
+        cases = (('spawn', {'name': 'refused', 'harness': self.name}), ('resume', {'resume': saved['id']}),
+                 ('wake with no socket', {'resume': saved['id'], 'resume_message_id': messages[0]}),
+                 ('wake after a default socket is gone',
+                  {'resume': saved['id'], 'resume_message_id': messages[1], 'socket_path': self.socket}))
+        with patch.dict(os.environ, {'MV2_TMUX_SOCKET': 'bare-name'}), \
+                patch.object(lifecycle, '_wake_socket', return_value=None):
+            for mode, options in cases:
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Set MV2_TMUX_SOCKET to an absolute path'):
+                    lifecycle.start(self.root, **options)
+        self.backend.create.assert_not_called()
+        self.assertEqual(list(agents.record_paths(self.root)), [directory / 'properties.json'])
+        self.assertEqual((directory / 'runtime.json').read_bytes(), before)
+        self.assertEqual(list((directory / 'launches').iterdir()), launches)
+        for message_id in messages:
+            _, tracking = mailbox.message_record(directory, message_id)
+            self.assertEqual(tracking.get('submission_state', 'pending'), 'pending')
 
     def test_final_launch_arguments_must_keep_the_program_and_use_text(self):
         """The last argv change must keep the checked executable and be safe to hand to the runner."""

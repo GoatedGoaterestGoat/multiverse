@@ -1,0 +1,711 @@
+"""A stored Claude session goes into the normalized form and comes back, and a conversation of another harness goes in."""
+import base64
+from dataclasses import replace
+import json
+import re
+import unittest
+
+from multiverse import normalized_transcript as nt
+from multiverse.harnesses.claude import transcripts
+from multiverse.harnesses.claude.normalize import entries, reader, rows, writer
+from multiverse.harnesses.claude.normalize.context import Context, keep
+from multiverse.harnesses.claude.normalize.tools import schedule
+
+HUMAN = {'origin': {'kind': 'human'}, 'promptSource': 'typed'}
+MV2 = {'origin': {'kind': 'plugin', 'name': 'multiverse', 'asUser': True}, 'promptSource': 'system'}
+PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+
+def at(minute):
+    return f'2026-12-12T01:{minute:02d}:00.000Z'
+
+
+def reminder(text):
+    return [{'content': f'<system-reminder>\n{text}\n</system-reminder>'}]
+
+
+class Stored:
+    """Rows as Claude stores them: each under the one before it, unless a `parent` is named."""
+
+    def __init__(self):
+        self.rows, self.prompts = [], 0
+
+    def add(self, kind, parent=None, **fields):
+        number = len(self.rows)
+        self.rows.append({'type': kind, 'uuid': f'u{number}', 'parentUuid': parent or (f'u{number - 1}' if number else None),
+                          'isSidechain': False, 'timestamp': at(number), 'sessionId': 'old', 'cwd': '/work', **fields})
+        return f'u{number}'
+
+    def prompt(self, content, **marks):
+        self.prompts += 1
+        return self.add('user', message={'role': 'user', 'content': content}, promptId=f'p{self.prompts}', **marks)
+
+    def hidden(self, content, **marks):
+        return self.add('user', message={'role': 'user', 'content': content}, promptId=f'p{self.prompts}', **marks)
+
+    def say(self, reply, *blocks, parent=None, **marks):
+        usage = {} if marks.pop('copied', False) else {'input_tokens': 2, 'cache_read_input_tokens': 5, 'output_tokens': 3}
+        return self.add('assistant', parent, effort='high', perTurnEffort='high', **marks, message={
+            'id': reply, 'role': 'assistant', 'model': 'claude-haiku-5-5', 'content': list(blocks), 'usage': usage,
+            'stop_reason': 'tool_use' if blocks[-1]['type'] == 'tool_use' else 'end_turn'})
+
+    def result(self, call, content, parent, record='same', **marks):
+        block = {'type': 'tool_result', 'tool_use_id': call, 'content': content}
+        record = {} if record is None else {'toolUseResult': content if record == 'same' else record}
+        return self.add('user', parent, message={'role': 'user', 'content': [block]}, **record, **marks)
+
+    def attach(self, kind, text=None, **fields):
+        marks = {'renderedRole': 'system', 'rendered': reminder(text)} if text is not None else {}
+        return self.add('attachment', attachment={'type': kind, **fields}, **marks)
+
+    def compact(self):
+        return self.add('system', subtype='compact_boundary', compactMetadata={'trigger': 'auto', 'preTokens': 9},
+                        logicalParentUuid=f'u{len(self.rows) - 1}', parentUuid=None)
+
+    def lines(self):
+        return [json.dumps(row).encode() + b'\n' for row in self.rows]
+
+
+def text(said):
+    return {'type': 'text', 'text': said}
+
+
+def call(id, name='view_thing', /, **given):
+    return {'type': 'tool_use', 'id': id, 'name': name, 'input': given, 'caller': {'type': 'direct'}}
+
+
+def session():
+    """Every kind of row, in the order Claude stores them while it works."""
+    s = Stored()
+    s.attach('environment', 'You are in /work', snapshot={'workingDirectory': '/work'})
+    s.attach('prompt_snapshot', systemPrompt=['Old instructions'])
+    image = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': PNG}}
+    s.prompt([text('See [Image #3] here'), image], imagePasteIds=[3], **HUMAN)
+    s.say('m1', {'type': 'thinking', 'thinking': '', 'signature': 'c2ln'})
+    first = s.say('m1', call('a', x=1), wireToolInputs={'a': {'x': 1, 'y': 2}})
+    s.result('a', 'A', first, permissionDecision='asked')  # the reply still streams
+    s.attach('hook_additional_context', 'Mind the gap', content=['Mind the gap'], hookEvent='PostToolUse', toolUseID='a')
+    second = s.say('m1', call('b', 'Skill', skill='tidy'))
+    s.result('b', 'Launching skill: tidy', second, {'success': True, 'commandName': 'tidy'})
+    s.hidden([text('Tidy up like this')], isMeta=True, sourceToolUseID='b', turnCompanion=True)
+    s.add('attachment', attachment={'type': 'queued_command', 'prompt': 'Message from lead:\nFaster', 'commandMode': 'prompt',
+                                    'origin': MV2['origin'], 'sentAs': 'system', 'delivery_id': 'd'})
+    s.prompt(entries.CAVEAT.render(), isMeta=True)  # the person runs a command while the turn goes on
+    s.hidden(entries.render_command(entries.Command('cost')))
+    s.hidden(entries.render_command_output(entries.CommandOutput('Total: 1')))
+    s.say('m2', text('Done'))
+    s.add('system', subtype='turn_duration', durationMs=5, messageCount=4)
+    s.prompt('Message from lead:\nNext', **MV2)
+    s.say('m3', text('On it'))
+    s.hidden('[Request interrupted by user]')
+    s.prompt('<bash-input>ls</bash-input>')
+    s.hidden('<bash-stdout>a &lt; b</bash-stdout><bash-stderr></bash-stderr>')
+    s.prompt(entries.render_notice(entries.TaskNotice('t1', 'completed', 'shell', 'make', exit_code=0)),
+             origin={'kind': 'task-notification'})
+    s.say('m4', text('It broke'), isApiErrorMessage=True)
+    s.compact()
+    s.add('user', message={'role': 'user', 'content': 'What happened before'})
+    again = s.say('k1', call('a', x=1), copied=True)  # a compaction keeps the calls' IDs
+    s.result('a', 'A', again, None)
+    s.prompt('Go on', **HUMAN)
+    s.say('m5', text('Yes'))
+    s.attach('goal_status', condition='Ship it', met=True, reason='Shipped')
+    return s
+
+
+def sent(built):
+    """What the model is given of the rows in each stretch between compactions: its messages, a reply with its results
+    as one, and the attachments."""
+    stretches, calls, replies = [([], [])], {}, {}
+    for row in built:
+        said, attached = stretches[-1]
+        if row.get('subtype') == 'compact_boundary':
+            stretches.append(([], []))
+        elif row['type'] == 'attachment' and row['attachment']['type'] != 'prompt_snapshot':
+            fields = {key: value for key, value in row['attachment'].items() if key != 'delivery_id'}
+            attached.append((fields, row.get('rendered'), row.get('renderedRole')))
+        elif row['type'] == 'assistant' and not row.get('isApiErrorMessage'):
+            if row['message']['id'] not in replies:
+                effort = row.get('effort'), row.get('perTurnEffort')
+                replies[row['message']['id']] = {'blocks': [], 'results': [], 'effort': effort}
+                said.append(replies[row['message']['id']])
+            for block in row['message']['content']:
+                replies[row['message']['id']]['blocks'].append((block, row.get('wireToolInputs')))
+                calls[block.get('id')] = replies[row['message']['id']]
+        elif row['type'] == 'user':
+            content = row['message']['content']
+            for block in [text(content)] if isinstance(content, str) else content:
+                if block['type'] == 'tool_result':
+                    calls[block['tool_use_id']]['results'].append(block)
+                else:
+                    said.append(block)
+    return stretches
+
+
+def kinds(transcript):
+    return [[entry.kind for entry in turn.entries] for turn in transcript.turns]
+
+
+class ClaudeSessionTest(unittest.TestCase):
+    maxDiff = None
+
+    def test_a_stored_session_comes_back_as_it_was(self):
+        """The model resumes on these rows. A message that is lost, changed or moved gives it another past, and nothing
+        reports it."""
+        source = session()
+        read = reader.read(source.lines())
+        read = nt.transcript_from_data(json.loads(json.dumps(nt.transcript_to_data(read))))  # as mv2 stores it
+        built, lost = writer.write(read, cwd='/new', model='claude-sonnet-5-5')
+        self.assertEqual((sent(built), lost, read.lost), (sent(source.rows), (), ()))
+        self.assertEqual(kinds(read), [
+            ['session_context'],
+            ['prompt', 'thinking', 'tool_call', 'tool_result', 'harness_note', 'tool_call', 'tool_result', 'prompt', 'text'],
+            ['user_command'], ['prompt', 'text'], ['user_shell'], ['task_notice', 'compaction'], ['prompt', 'text', 'harness_note']])
+        goal = read.turns[6].entries[2].body
+        self.assertEqual((goal.topic, goal.event, goal.content[0].text), ('goal', 'goal_met', 'Goal met: Ship it\nShipped'))
+        self.assertEqual([(turn.source, turn.end_state) for turn in read.turns[1:]], [
+            ('person', 'finished'), ('person', 'finished'), ('mv2', 'interrupted'), ('person', 'finished'),
+            ('task_notice', 'error'), ('person', None)])
+        work, command = read.turns[1:3]
+        self.assertEqual([part.kind for part in work.entries[0].body.parts], ['text', 'image', 'text'])
+        self.assertIn('Tidy up like this', repr(work.entries[6].body.content))  # the skill's text is its result
+        self.assertEqual((command.entries[0].body.name, command.entries[0].body.output), ('cost', 'Total: 1'))
+        self.assertEqual((work.usage.input_tokens, work.usage.cached_input_tokens, work.effort), (14, 10, 'high'))
+        self.assertEqual([turn.in_context for turn in read.turns], [False] * 5 + [True] * 2)
+        self.assertEqual([entry.kind for entry in read.turns[5].entries[1].body.kept], ['prompt', 'tool_call', 'tool_result'])
+        self.assertEqual((read.system, {row['cwd'] for row in built}), ('Old instructions', {'/new'}))
+        self.assertNotIn('Old instructions', json.dumps(built))
+        self.assertEqual([row['permissionDecision'] for row in built if 'permissionDecision' in row], ['asked'])
+        models = {row['message']['model'] for row in built if row['type'] == 'assistant'}
+        self.assertEqual(models, {'claude-haiku-5-5', '<synthetic>'})  # its own, and Claude's for an error
+
+    def test_claudes_own_words_are_told_from_what_was_said(self):
+        """Read as a prompt or a note, they go into every other harness: as something the person said, or as an order
+        not to answer messages that aren't there."""
+        def framed(name, *values):
+            return entries.FRAMES[name].render(**dict(zip(('text', 'plugin'), values)))
+        condition = 'Stop hook feedback:\n[tests pass]: one fails'
+        cases = (  # a hidden or marked user row, and (kind, source, topic or kind of context, event, text) of its entry
+            (framed('plugin', 'Message from lead:\nGo', 'multiverse'), {}, ('prompt', 'mv2', None, None, 'Message from lead:\nGo')),
+            (framed('plugin', 'Go', 'other'), {'origin': {'kind': 'plugin'}}, ('prompt', 'harness', None, None, 'Go')),
+            (framed('person', 'Wait'), {'isMeta': True, 'origin': {'kind': 'human'}}, ('prompt', 'person', None, None, 'Wait')),
+            (entries.CAVEAT.render(), {'isMeta': True}, ('session_context', None, 'command', None, entries.CAVEAT.render())),
+            ([text(condition)], {}, ('harness_note', None, 'goal', 'goal_not_met', condition)),
+            ([text('Stop hook feedback:\nno')], {}, ('harness_note', None, 'hook', 'Stop', 'Stop hook feedback:\nno')),
+            ('Go on', {'isMeta': True, 'origin': {'kind': 'auto-continuation'}}, ('harness_note', None, 'usage_limit', None, 'Go on')),
+            ('<fork-boilerplate>Do this', {}, ('agent_message', 'coordinator', None, None, '<fork-boilerplate>Do this')),
+        )
+        for content, marks, wanted in cases:
+            s = Stored()
+            s.prompt('Hi', **HUMAN)
+            s.say('m1', text('Yes'))
+            s.hidden(content, **marks)
+            s.say('m2', text('Well'))
+            read = reader.read(s.lines())
+            body = next(entry.body for turn in read.turns for entry in turn.entries if entry.ref == 'u2')
+            said = getattr(body, 'parts', None) or getattr(body, 'content', None)
+            found = (body.entry_kind, getattr(body, 'source', None) or getattr(body, 'relation', None), getattr(body, 'topic', None) or getattr(body, 'kind', None),
+                     getattr(body, 'event', None), said[0].text if said else body.text)
+            with self.subTest(wanted=wanted):
+                self.assertEqual(found, wanted)
+                self.assertEqual(sent(writer.write(read, cwd='/new')[0]), sent([
+                    {**row, 'message': {**row['message'], 'content': content if isinstance(content, str) else content[0]['text']}}
+                    if row['uuid'] == 'u2' else row for row in s.rows]))
+
+    def test_every_entry_has_a_name_of_its_own(self):
+        """The stored transcript finds an entry by its row and its place in it. Two with one name would be marked or replaced
+        together."""
+        s = session()
+        parent = s.say('m9', call('z'))
+        s.result('z', 'Z', parent)
+        s.rows[-1]['message']['content'] += [text('<fork-boilerplate>Do this')]
+        names = [(entry.ref, entry.part_index) for turn in reader.read(s.lines()).turns for entry in turn.entries]
+        self.assertEqual([name for name in names if names.count(name) > 1], [])
+        self.assertEqual(names[-2:], [(s.rows[-1]['uuid'], 0), (s.rows[-1]['uuid'], 1)])
+
+    def test_what_started_no_turn_starts_none_afterwards(self):
+        """mv2 tells what Claude says of a typed /compact by the prompt ID of the typed row, from before the boundary. With
+        another one it would count a second command that nobody ran. The same goes for a shell escape inside a turn."""
+        s = Stored()
+        s.prompt('Hi', **HUMAN)
+        s.say('m1', text('Yes'))
+        s.prompt('/compact')
+        s.compact()
+        s.hidden('Earlier work', isCompactSummary=True)
+        s.hidden(entries.CAVEAT.render(), isMeta=True)
+        s.hidden(entries.render_command(entries.Command('compact')))
+        s.hidden(entries.render_command_output(entries.CommandOutput('Compacted')))
+        s.prompt('On', **HUMAN)
+        read = reader.read(s.lines())
+        again = reader.read(rows.encode(writer.write(read, cwd='/new')[0]).splitlines(keepends=True))
+        self.assertEqual(kinds(read), kinds(again))
+        self.assertEqual([turn.kind for turn in again.turns], ['prompt', 'command', 'prompt'])
+        s.hidden('<bash-input>ls</bash-input>')  # run while the turn goes on: it starts none
+        read = reader.read(s.lines())
+        again = reader.read(rows.encode(writer.write(read, cwd='/new')[0]).splitlines(keepends=True))
+        self.assertEqual((kinds(read), len(read.turns)), (kinds(again), 3))
+
+    def test_a_timer_that_a_restart_ended_does_not_start_again(self):
+        """Claude starts a transcript's jobs again when it resumes. So a timer that Antigravity lost in a restart would fire in the
+        written session, long after, with nobody expecting it."""
+        def said(minute, body):
+            return nt.Entry(body=body, at=at(minute))
+
+        def timer(minute, name):
+            return (said(minute, nt.ToolCall(call_id=name, arguments=nt.SchedulePromptArgs(prompt='Look', delay_seconds=7200))),
+                    said(minute, nt.ToolResult(call_id=name, detail=nt.SchedulePromptDetail(outcome='scheduled', schedule_id=name))))
+        stopped = said(3, nt.HarnessNote(topic='restart', content=(nt.TextPart(text='All stopped'),)))
+        unfinished = said(3, nt.TaskNotice(task_id='t', task_kind='shell', status='unfinished_at_restart'))
+        for notes, ended in (((), 0), ((stopped,), 2), ((unfinished,), 2)):
+            with self.subTest(notes=[each.kind for each in notes]):
+                turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(
+                    said(0, nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True)),
+                    *timer(1, 'one'), *timer(2, 'two'), *notes))
+                built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+                self.assertEqual(sum(len(row['attachment'].get('ended', ())) for row in built if row['type'] == 'attachment'), ended)
+
+    def test_a_reply_goes_back_with_what_only_claude_reads(self):
+        """Claude sends a redacted block back as it is, and takes a null `perTurnEffort` as no effort at all. An entry
+        that a rewind left behind was never sent again."""
+        s = Stored()
+        s.prompt('Hi', **HUMAN)
+        s.say('m1', {'type': 'redacted_thinking', 'data': 'c2VjcmV0'})
+        s.say('m1', text('Yes'))
+        for row in s.rows[1:]:
+            row['perTurnEffort'] = None
+        read = reader.read(s.lines())
+        thinking = read.turns[0].entries[1]
+        self.assertEqual((thinking.body.redacted, thinking.body.opaque.data, thinking.effort), (True, b'c2VjcmV0', None))
+        built, _ = writer.write(read, cwd='/new')
+        self.assertEqual(sent(built), sent(s.rows))
+        self.assertEqual([row.get('perTurnEffort', 'absent') for row in built if row['type'] == 'assistant'], [None, None])
+        turn = read.turns[0]
+        gone = replace(read, turns=(replace(turn, entries=(*turn.entries[:2], replace(turn.entries[2], abandoned=True))),))
+        self.assertNotIn('"Yes"', json.dumps(writer.write(gone, cwd='/new')[0]))
+
+    def test_an_interruption_a_compaction_kept_is_written_back(self):
+        """Claude's compaction only names the rows it kept. An interruption has no entry of its own in its turn, so the
+        model would read a reply that breaks off as a whole one."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('It beg'))
+        stop = s.hidden([text('[Request interrupted by user]')])
+        s.compact()
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {
+            'anchorUuid': 'u4', 'uuids': ['u0', 'u1', stop], 'allUuids': ['u0', 'u1', stop]}
+        s.hidden('Earlier work', isCompactSummary=True)
+        s.prompt('On', **HUMAN)
+        read = reader.read(s.lines())
+        self.assertEqual([entry.kind for entry in read.turns[0].entries[-1].body.kept], ['prompt', 'text', 'harness_note'])
+        built, _ = writer.write(read, cwd='/new')
+        stops = [text('[Request interrupted by user]')]
+        self.assertEqual([row['message']['content'] == stops for row in built if row['type'] == 'user'],
+                         [False, True, False, False, True, False])
+
+    def test_a_summary_after_what_was_kept_stays_after_it(self):
+        """After "Summarize from here" the summary is of what came after the kept messages. In front of them, the model
+        would take the older messages for the newer ones. A rewind can leave the summary behind, but not what was kept."""
+        s = Stored()
+        for word in ('One', 'Two'):
+            s.prompt(word, **HUMAN)
+            s.say(f'm-{word}', text(f'Said {word}'))
+        s.compact()
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'anchorUuid': 'u4', 'uuids': ['u0', 'u1'], 'allUuids': ['u0', 'u1']}
+        stored = entries.render_compaction(entries.Summary('Two was said', False, {'transcript': '/old/session.jsonl'}))
+        s.hidden(stored, isCompactSummary=True)
+        s.attach('environment', 'You are in /work')  # said anew of the session: not one of the kept entries
+        s.prompt('Three', **HUMAN)
+
+        def words(transcript):
+            built, lost = writer.write(transcript, cwd='/new')
+            self.assertEqual(lost, ())
+            start = max(place for place, row in enumerate(built) if row.get('subtype') == 'compact_boundary')
+            return built, [re.search('One|Two was said|Two|Three|Four', json.dumps(row['message']['content']))[0]
+                           for row in built[start + 1:] if 'message' in row]
+        read = reader.read(s.lines())
+        compaction = next(entry.body for turn in read.turns for entry in turn.entries if entry.kind == 'compaction')
+        self.assertIsNone(compaction.summary)
+        self.assertEqual([(entry.kind, getattr(entry.body, 'topic', None)) for entry in compaction.kept],
+                         [('prompt', None), ('text', None), ('harness_note', 'summary')])
+        for each in (read, reader.read(rows.encode(words(read)[0]).splitlines(keepends=True))):  # and once more
+            built, said = words(each)
+            self.assertEqual(said, ['One', 'One', 'Two was said', 'Three'])
+            self.assertEqual([row['message']['content'] for row in built if row.get('isCompactSummary')], [stored])
+        foreign = replace(read, turns=tuple(replace(turn, source_harness='codex', entries=tuple(
+            replace(entry, native=None, **({'body': replace(compaction, kept=tuple(replace(
+                each, native=None) for each in compaction.kept))} if entry.kind == 'compaction' else {}))
+            for entry in turn.entries)) for turn in read.turns))
+        self.assertEqual(words(foreign)[1], ['One', 'One', 'Two was said', 'Three'])
+        note = nt.Entry(body=nt.HarnessNote(content=(nt.TextPart(text='Two was said'),), topic='summary'), at=at(9))
+        noted = replace(foreign.turns[-1], entries=(*foreign.turns[-1].entries, note))  # no compaction's: a note like others
+        self.assertEqual([row.get('isCompactSummary') for row in writer.write(replace(foreign, turns=(noted,)), cwd='/new')[0]],
+                         [None, None])
+        s.prompt('Four', **HUMAN)
+        s.rows[-1]['parentUuid'] = 'u1'  # a rewind to a prompt that was kept
+        self.assertEqual(words(reader.read(s.lines()))[1], ['One', 'One', 'Four'])
+
+    def test_an_earlier_compaction_that_was_kept_is_its_summary_alone(self):
+        """"Summarize from here" after another compaction names that one's boundary, its summary and what is left of its
+        messages, one by one. With the earlier compaction as a whole, the model would read those messages twice."""
+        def keep(*uuids):
+            s.compact()
+            s.rows[-1]['compactMetadata']['preservedMessages'] = {'uuids': list(uuids), 'allUuids': list(uuids), 'anchorUuid': None}
+            return s.rows[-1]
+        s, summary = Stored(), lambda said: entries.render_compaction(entries.Summary(said, False))
+        for word in ('One', 'Two', 'Three'):
+            s.prompt(word, **HUMAN)
+            s.say(f'm-{word}', text(f'Said {word}'))
+        keep('u2', 'u3', 'u4', 'u5')
+        s.hidden(summary('One was said'), isCompactSummary=True)
+        second = keep('u6', 'u7', 'u2', 'u3')
+        second['compactMetadata']['preservedMessages']['anchorUuid'] = second['uuid']
+        s.hidden(summary('Three was said'), isCompactSummary=True)
+        s.prompt('Four', **HUMAN)
+        read = reader.read(s.lines())
+        last = [entry.body for turn in read.turns for entry in turn.entries if entry.kind == 'compaction'][-1]
+        self.assertEqual([(entry.kind, getattr(entry.body, 'topic', None)) for entry in last.kept], [
+            ('harness_note', 'summary'), ('prompt', None), ('text', None), ('harness_note', 'summary')])
+        built, _ = writer.write(read, cwd='/new')
+        self.assertEqual([row.get('subtype') for row in built].count('compact_boundary'), 2)
+        start = max(place for place, row in enumerate(built) if row.get('subtype') == 'compact_boundary')
+        self.assertEqual([re.search('(One|Two|Three|Four)( was said)?', json.dumps(row['message']['content']))[0]
+                          for row in built[start + 1:]], ['One was said', 'Two', 'Two', 'Three was said', 'Four'])
+
+    def test_rows_one_at_a_time_give_the_same_transcript(self):
+        """The stored transcript grows row by row and takes over only the places a row is said to have changed. One that is
+        left out stays stale for good."""
+        source, whole, grown, place = session(), reader.Reader(), [], 0
+
+        def take(places):
+            for turn, entry in places:
+                now = whole.turn(turn)
+                if entry is not None:
+                    old = grown[turn].entries
+                    grown[turn] = replace(grown[turn], entries=(*old[:entry], now.entries[entry], *old[entry + 1:]))
+                elif turn == len(grown):
+                    grown.append(replace(now, entries=()))
+                else:
+                    grown[turn] = replace(now, entries=tuple(
+                        replace(each, in_context=mine.in_context) for each, mine in zip(grown[turn].entries, now.entries)))
+        for line in source.lines():
+            item = transcripts.entry(place, line)
+            place += item.size
+            take(whole.feed(item, json.loads(line)))
+        take(whole.end())
+        self.assertEqual(tuple(grown), reader.read(source.lines()).turns)
+
+    def test_a_job_that_ended_stays_ended_through_a_compaction(self):
+        """A compaction stores old calls again. Read as new ones they would bring a deleted job back, and it would run in
+        the resumed session."""
+        made, s = {'cron': '0 9 * * *', 'prompt': 'Check', 'recurring': True}, Stored()
+
+        def create(id, **marks):
+            parent = s.say(f'm{len(s.rows)}', call(id, 'CronCreate', **made), **marks)
+            said = schedule.RESULTS['CronCreate'][1](made, schedule.Job(id, 'Every day at 9am', True, expires_after_ms=30 * 86_400_000))
+            s.result(id, said.content, parent, None if marks else said.structured)
+        s.prompt('Go', **HUMAN)
+        create('keep')
+        create('gone')
+        parent = s.say('m9', call('c3', 'CronDelete', id='gone'))
+        s.result('c3', 'Cancelled job gone.', parent, {'id': 'gone'})
+        s.compact()
+        create('gone', copied=True)
+        create('old', copied=True)  # from before an earlier compaction: Claude doesn't find it either
+        s.prompt('On', **HUMAN)
+        s.say('mx', text('Yes'))
+        ctx = Context()
+        read, place = reader.Reader(ctx=ctx), 0
+        for line in s.lines():
+            item = transcripts.entry(place, line)
+            place += item.size
+            read.feed(item, json.loads(line))
+        self.assertEqual([job.schedule_id for job in ctx.schedules.pending(ctx.at)], ['keep'])
+        built, _ = writer.write(read.transcript(), cwd='/new')
+        carried = [row['attachment'] for row in built if row['type'] == 'attachment']
+        self.assertEqual([[task['id'] for task in row['tasks']] for row in carried], [['keep']] * 2)
+
+    def test_a_message_names_its_sender_also_without_a_relation(self):
+        """Antigravity doesn't say how the sender of an agent's message is related. Claude names a sender only in an envelope, so
+        without one the model can't tell who wrote it, or that another agent did."""
+        sent = nt.AgentMessage(sender='worker', content=(nt.TextPart(text='done'),), started_turn=True)
+        for body, sender in ((sent, 'worker'), (replace(sent, sender=None), 'agent'), (replace(sent, started_turn=False), 'worker')):
+            turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(
+                nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True), at=at(0)),
+                nt.Entry(body=nt.ToolCall(call_id='c', arguments=nt.OtherToolArgs(name='view', arguments={})), at=at(1)),
+                nt.Entry(body=nt.ToolResult(call_id='c', detail=nt.OtherToolDetail(outcome='ok'), content=sent.content), at=at(2)),
+                nt.Entry(body=body, at=at(3))))
+            built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+            self.assertIn(f'<agent-message from="{sender}">\ndone\n</agent-message>',
+                          built[-1]['message']['content'] if body.started_turn else built[-1]['attachment']['prompt'])
+
+    def test_sealed_thinking_goes_back_only_into_its_own_harness(self):
+        """Claude keeps its thinking when the person switches the model, and the API leaves out what doesn't fit. So it goes back
+        whatever the model. Another harness's payload would go to Anthropic as a signature it never gave."""
+        def sealed(harness, **more):
+            return nt.Entry(at=at(1), body=nt.Thinking(
+                **more, opaque=nt.OpaquePayload(format='x', data=b'c2ln', harness=harness, model='some-other-model')))
+        for harness, entry, kept, lost in (
+                ('claude', sealed('claude', text='Hm'), [{'type': 'thinking', 'thinking': 'Hm', 'signature': 'c2ln'}], 0),
+                ('claude', sealed('claude', redacted=True), [{'type': 'redacted_thinking', 'data': 'c2ln'}], 0),
+                ('codex', sealed('codex', redacted=True), [], 1), ('codex', sealed('codex', text='Hm'), [], 1)):
+            turn = nt.Turn(id='x:0', source_harness=harness, kind='prompt', entries=(
+                nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True), at=at(0)), entry,
+                nt.Entry(body=nt.Text(parts=(nt.TextPart(text='Done'),)), at=at(2))))
+            built, missing = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new', model='claude-haiku-5-5')
+            blocks = [block for row in built if row['type'] == 'assistant' for block in row['message']['content']]
+            self.assertEqual((blocks, len(missing)), ([*kept, text('Done')], lost))
+            self.assertEqual('c2ln' in json.dumps(built), bool(kept))
+
+    def test_a_marker_is_one_only_where_its_image_is(self):
+        """A person can type "[Image #9]", or attach a PDF beside a picture. The real markers must still place their pictures,
+        or another harness's model reads them as words, and Claude's own prompt must come back as it was."""
+        def block(kind, mime):
+            return {'type': kind, 'source': {'type': 'base64', 'media_type': mime, 'data': PNG}}
+        first, second, file = block('image', 'image/png'), block('image', 'image/gif'), block('document', 'application/pdf')
+        for said, files, ids, expected in (
+                ('As in [Image #9], see [Image #1] here', [first], [1], ['As in [Image #9], see ', 'image/png', ' here']),
+                ('See [Image #1] and the file', [first, file], [1], ['See ', 'image/png', ' and the file', 'application/pdf']),
+                ('[Image #2] before [Image #1]', [file, first, second], [1, 2], ['image/gif', ' before ', 'image/png', 'application/pdf']),
+                ('Only [Image #1]', [first, second], [1, 2], ['Only ', 'image/png', 'image/gif']),
+                ('Which? [Image #1]', [first, second], None, ['Which? [Image #1]', 'image/png', 'image/gif'])):
+            with self.subTest(said):
+                s = Stored()
+                s.prompt([text(said), *files], **HUMAN, **({'imagePasteIds': ids} if ids else {}))
+                found = reader.read(s.lines())
+                self.assertEqual([getattr(part, 'mime_type', None) or part.text for part in found.turns[0].entries[0].body.parts], expected)
+                row = writer.write(found, cwd='/work')[0][0]
+                self.assertEqual((row['message']['content'], row.get('imagePasteIds')), ([text(said), *files], ids))
+
+    def test_a_turn_that_names_no_harness_is_not_claudes(self):
+        """Taken for Claude's own, another harness's instructions are stored as what the person said, and the model follows
+        them as such."""
+        note = nt.HarnessNote(content=(nt.TextPart(text='Use the other tool'),), topic='instructions')
+        call = nt.ToolCall(call_id='c', arguments=nt.OtherToolArgs(name='Read', arguments={'path': 'a'}))
+        result = nt.ToolResult(call_id='c', detail=nt.OtherToolDetail(outcome='ok'), content=(nt.TextPart(text='A'),))
+        turn = nt.Turn(kind='preamble', source='harness', end_state='interrupted', native=keep('claude-turn', {'ended': {'marks': {}}}),
+                       entries=tuple(nt.Entry(body=body, at=at(1)) for body in (
+                           note, call, result, nt.Compaction(trigger='harness', summary='Read a', kept=(nt.Entry(body=note, at=at(2)),)))))
+        for name in (None, 'codex'):
+            built, _ = writer.write(nt.NormalizedTranscript(turns=(replace(turn, source_harness=name),)), cwd='/new')
+            with self.subTest(source_harness=name):
+                self.assertEqual([row['type'] for row in built if 'Use the other tool' in json.dumps(row)], ['attachment'] * 2)
+                tool = next(row['message']['content'][0]['name'] for row in built if row['type'] == 'assistant')
+                self.assertEqual(tool, f"{name or 'other'}_Read")  # not Claude's tool of that name
+                self.assertIn('[Request interrupted by user]', json.dumps(built))
+
+    def test_another_harness_is_told_in_claudes_words(self):
+        """What describes the other session misleads the model here, and a foreign thinking block or token count makes
+        Claude refuse or compact the conversation."""
+        def said(minute, body, **more):
+            return nt.Entry(body=body, at=at(minute), model='gpt-6', effort='high',
+                            usage=nt.TokenUsage(input_tokens=900_000), **more)
+
+        def part(words):
+            return (nt.TextPart(text=words),)
+        picture = nt.ImagePart(mime_type='image/png', data=base64.b64decode(PNG))
+        turns = (nt.Turn(source_harness='codex', kind='prompt', end_state='interrupted', ended_at=at(9), entries=(
+            said(0, nt.SessionContext(kind='environment', text='Other folder')),
+            said(0, nt.Prompt(parts=(*part('Look '), picture, *part(' here')), source='person', started_turn=True)),
+            said(1, nt.Thinking(text='Hm, reasoning')),
+            said(1, nt.Text(parts=part('Looking'))),
+            said(2, nt.ToolCall(call_id='x|1', arguments=nt.OtherToolArgs(name='view', arguments={'n': float('inf')}))),
+            said(2, nt.ToolCall(call_id='x|2', arguments=nt.OtherToolArgs(name='Read', arguments='plain'))),
+            said(3, nt.ToolResult(call_id='x|1', detail=nt.OtherToolDetail(outcome='ok'), content=part('Seen'))),
+            said(4, nt.Prompt(parts=part('Message from lead:\nFaster'), source='mv2', started_turn=False)),
+            said(5, nt.TaskNotice(task_id='t', task_kind='shell', status='failed', summary='make', started_turn=False)),
+            said(6, nt.HarnessNote(content=part('a.txt changed'), topic='file_changed')))),
+            nt.Turn(source_harness='agy', kind='prompt', entries=(
+                said(10, nt.AgentMessage(sender='helper', relation='subagent', content=part('Report'), started_turn=True)),
+                said(11, nt.Text(parts=part('Good'))),
+                said(12, nt.Compaction(trigger='harness', opaque=nt.OpaquePayload(format='x', data=b'x', harness='agy'),
+                                       kept=(said(12, nt.Prompt(parts=part('Kept'), source='person')),)))))
+        )
+        built, lost = writer.write(nt.NormalizedTranscript(turns=turns), cwd='/new', model='claude-haiku-5-5')
+        self.assertEqual([row['type'] for row in built], [
+            'user', 'system', 'assistant', 'assistant', 'assistant', 'user', 'user', 'attachment', 'attachment', 'attachment',
+            'user', 'user', 'assistant', 'system', 'user', 'user'])
+        prompt, aside, reply, viewed, readed, seen, missing, steer, notice, note, stopped, report, _, _, summary, kept = built
+        self.assertEqual(prompt['message']['content'][0]['text'], 'Look [Image #1] here')
+        self.assertEqual((aside['subtype'], aside['content']), ('informational', 'Hm, reasoning'))  # the model never sees it
+        self.assertEqual({row['message']['id'] for row in (viewed, readed)}, {reply['message']['id']})
+        self.assertEqual((viewed['message']['content'][0]['name'], readed['message']['content'][0]['name']), ('view', 'codex_Read'))
+        self.assertTrue(missing['message']['content'][0]['is_error'])
+        self.assertEqual((seen['parentUuid'], missing['parentUuid']), (viewed['uuid'], readed['uuid']))
+        self.assertEqual((steer['attachment']['origin'], steer['attachment']['sentAs']), (rows.MV2['origin'], 'system'))
+        self.assertIn('Background command "make" failed', notice['attachment']['prompt'])
+        self.assertEqual(note['rendered'], reminder('a.txt changed'))
+        self.assertEqual(stopped['message']['content'], [text('[Request interrupted by user for tool use]')])
+        self.assertIn('<agent-message from="helper">\nReport\n</agent-message>', report['message']['content'])
+        self.assertTrue(summary['isCompactSummary'] and writer.NO_SUMMARY in summary['message']['content'])
+        self.assertEqual((kept['message']['content'], 'origin' in kept), ('Kept', False))
+        whole = json.dumps(built)
+        self.assertFalse([word for word in ('gpt-6', '900000', 'Other folder', 'Infinity') if word in rows.encode(built).decode()])
+        self.assertEqual({row['message']['model'] for row in built if row['type'] == 'assistant'}, {'claude-haiku-5-5'})
+        self.assertEqual(len(lost), 2, whole)
+
+    def test_the_instructions_of_a_command_are_written_also_when_nobody_says_the_model_saw_them(self):
+        """`model_saw` can be left open. Taken for "no", the command became a line on the screen, and what it told the model
+        was gone, with nothing in `lost`."""
+        for saw, kinds in ((None, ['user', 'user']), (True, ['user', 'user']), (False, ['system'])):
+            turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(nt.Entry(at=at(0), body=nt.UserCommand(
+                name='review', args='1', expansion='Review PR 1', model_saw=saw)),))
+            built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+            self.assertEqual([row['type'] for row in built], kinds)
+            if saw is not False:
+                self.assertIn('<command-name>/review</command-name>', built[0]['message']['content'])
+                self.assertEqual((built[1]['message']['content'], built[1]['isMeta']), ('Review PR 1', True))
+
+    def test_a_command_the_model_never_saw_stays_on_the_screen(self):
+        """Claude sends the `local_command` rows of its own commands. One for another harness's `/fast` would tell the
+        model of something it was never told."""
+        turn = nt.Turn(source_harness='agy', kind='prompt', entries=(
+            nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='Hi'),), source='person'), at=at(1)),
+            nt.Entry(body=nt.UserCommand(name='fast', args='on', output='Fast mode on', model_saw=False), at=at(2)),
+            nt.Entry(body=nt.TaskNotice(task_id='t', task_kind='shell', status='unfinished_at_restart', summary='watch'), at=at(3)),
+            nt.Entry(body=nt.Compaction(trigger='person', instructions='Keep the names', summary='Short'), at=at(4)),
+            nt.Entry(body=nt.Compaction(trigger='harness'), at=at(5))))
+        built, lost = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+        shown = built[1]
+        self.assertEqual((shown['subtype'], shown['content']), ('informational', '/fast on\nFast mode on'))
+        self.assertNotIn('local_command', [row.get('subtype') for row in built])
+        self.assertEqual(lost, ('task_notice: summary is left out', 'compaction: instructions is left out',
+                                'what came before a compaction that left neither a summary nor messages'))
+        self.assertIn(writer.NOTHING_LEFT, built[-1]['message']['content'])
+        s = Stored()
+        s.prompt('Hi', **HUMAN)
+        s.add('system', subtype='local_command', content=entries.render_command(entries.Command('cost')))
+        self.assertTrue(reader.read(s.lines()).turns[1].entries[0].body.model_saw)
+        s.rows[1]['version'] = '2.1.280'  # this Claude didn't send them yet
+        old = reader.read(s.lines())
+        self.assertFalse(old.turns[1].entries[0].body.model_saw)
+        built, _ = writer.write(old, cwd='/new')  # today's Claude would send it
+        self.assertEqual([row.get('subtype') for row in built], [None, 'informational'])
+        s = Stored()  # a command that it was told of, and whose output it wasn't
+        s.prompt(entries.render_command(entries.Command('cost')))
+        s.add('system', subtype='local_command', version='2.1.280',
+              content=entries.render_command_output(entries.CommandOutput('Total: 1')))
+        old = reader.read(s.lines())
+        body = old.turns[0].entries[0].body
+        self.assertEqual((body.model_saw, body.output), (True, None))
+        self.assertEqual((old.turns[0].end_state, old.turns[0].ended_at), ('finished', at(1)))
+        built, _ = writer.write(old, cwd='/new')
+        self.assertEqual([(row.get('subtype'), row.get('content')) for row in built], [(None, None), ('informational', 'Total: 1')])
+
+    def test_a_reply_to_a_command_before_any_prompt_stays_behind_it(self):
+        """The reply belongs to the turn before the first prompt, which core puts first. Written in that order, the model
+        would have answered a command that nobody had given yet."""
+        s = Stored()
+        s.prompt(entries.render_command(entries.Command('tidy')))
+        s.say('m1', text('Tidied'))
+        s.say('m2', text('All of it'))
+        s.prompt('Next', **HUMAN)
+        read = reader.read(s.lines())
+        command, preamble, after = read.turns
+        self.assertEqual((command.kind, preamble.kind), ('command', 'preamble'))
+        built, _ = writer.write(replace(read, turns=(preamble, command, after)), cwd='/new')
+        self.assertEqual(sent(built), sent(s.rows))
+
+    def test_a_plugins_compaction_holds_its_messages_alone(self):
+        """GOAT's summaries are messages. The context that Claude announces again after them is this session's, and the note
+        that a summary can't be read would be wrong in another harness's copy."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.compact()
+        s.hidden('Summary of turns 1–1 of this conversation:\n\nWent.', rowSource='hook')
+        s.say('k1', text('I went.'), copied=True)
+        s.attach('environment', 'You are in /work')
+        s.say('m1', text('And on'))
+        read = reader.read(s.lines())
+        self.assertEqual(kinds(read), [['prompt', 'compaction', 'session_context', 'text']])
+        compaction = read.turns[0].entries[1].body
+        self.assertEqual((compaction.trigger, compaction.summary), ('harness', None))
+        self.assertEqual([(entry.kind, 'hook' in repr(entry.native)) for entry in compaction.kept],
+                         [('prompt', True), ('text', False)])  # GOAT's mark stays with the copy
+        s.rows[1]['compactMetadata']['trigger'] = 'manual'  # the person typed /compact, and GOAT did it
+        self.assertEqual(reader.read(s.lines()).turns[0].entries[1].body.trigger, 'person')
+        foreign = nt.Turn(source_harness='codex', entries=(replace(read.turns[0].entries[1], native=None),))
+        built, lost = writer.write(nt.NormalizedTranscript(turns=(foreign,)), cwd='/new')
+        self.assertEqual(([row['type'] for row in built], lost), (['system', 'user', 'assistant'], ()))
+
+    def test_a_script_is_written_as_the_calls_it_made(self):
+        """Most Codex models do all their work in scripts. Written as they are, the next model would see a tool it doesn't
+        have, and little of what the commands said."""
+        def ran(id, command, output):
+            return nt.ScriptAction(
+                call=nt.ToolCall(call_id=id, arguments=nt.ShellArgs(command=command)),
+                result=nt.ToolResult(call_id=id, detail=nt.ShellDetail(state='completed', exit_code=0),
+                                     content=(nt.TextPart(text=output),)))
+
+        def scripts(*scripts):
+            said = []
+            for number, (outcome, actions) in enumerate(scripts):
+                said += [nt.Entry(body=nt.ToolCall(call_id=f's{number}', arguments=nt.RunScriptArgs(source='go()')), at=at(1)),
+                         nt.Entry(body=nt.ToolResult(call_id=f's{number}', content=(nt.TextPart(text='short'),), detail=(
+                             nt.RunScriptDetail(outcome=outcome, actions=actions))), at=at(2))]
+            turn = nt.Turn(source_harness='codex', entries=tuple(said))
+            return writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+        built, lost = scripts(('completed', (ran('e1', 'ls', 'all of it'), ran('e2', 'pwd', '/work'))), ('completed', ()))
+        blocks = [row['message']['content'][0] for row in built]
+        self.assertEqual([block.get('name') or block['content'] for block in blocks],
+                         ['Bash', 'Bash', 'all of it', '/work', 'run_script', 'Script completed\nOutput:\nshort'])
+        self.assertEqual([block['tool_use_id'] for block in blocks if 'tool_use_id' in block], ['e1', 'e2', 's1'])
+        self.assertEqual(lost, ('run_script: source is left out', 'run_script: output is left out'))
+
+    def test_a_command_that_was_seen_to_end_is_over(self):
+        """Codex has no notices: its model asks a command in the background. Claude goes by notices alone, so without one
+        it would tell the next model on resume that the command didn't finish."""
+        def asked(state, code, *more, action='poll'):
+            said = (nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person'),
+                    nt.ToolCall(call_id='r', arguments=nt.ShellArgs(command='make\npart')),
+                    nt.ToolResult(call_id='r', detail=nt.ShellDetail(state='running', task_id='7', wall_time_ms=9)),
+                    *(each for n, (s, c) in enumerate((('running', None), (state, code), (state, code))) for each in (
+                        nt.ToolCall(call_id=f'p{n}', arguments=nt.TaskControlArgs(action=action, task_id='7')),
+                        nt.ToolResult(call_id=f'p{n}', detail=nt.TaskControlDetail(outcome='ok', state=s, exit_code=c)))), *more)
+            turn = nt.Turn(source_harness='codex', entries=tuple(nt.Entry(body=body, at=at(1)) for body in said))
+            built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+            return [(number, entries.parse_notice(row['attachment']['prompt'])) for number, row in enumerate(built)
+                    if row['type'] == 'attachment']
+        (place, notice), = asked('completed', 2)
+        self.assertEqual((place, notice.task_id, notice.status, notice.exit_code), (7, '7', 'failed', 2))
+        self.assertEqual([each.status for _, each in asked('completed', 0)], ['completed'])
+        self.assertEqual([each.status for _, each in asked('killed', None)], ['stopped'])
+        self.assertEqual(asked('running', None), [])
+        self.assertEqual(asked('killed', None, action='kill'), [])  # its TaskStop says it
+        self.assertEqual([each.status for _, each in asked('completed', None, action='kill')], ['completed'])  # it came too late
+        own = nt.TaskNotice(task_id='7', task_kind='shell', status='completed', summary='make', started_turn=False)
+        self.assertEqual(len(asked('completed', 0, own)), 1)
+
+    def test_a_row_nobody_knows_never_stops_a_read(self):
+        """Claude adds row and attachment types in most versions. The rest of a conversation must still be read, and the
+        loss named."""
+        s = session()
+        s.attach('brand_new', 'You have a new thing', field=1)
+        s.attach('brand_new_too')
+        s.hidden([text('a'), {'type': 'brand_new_block', 'field': 2}])
+        s.add('user', message={'role': 'user', 'content': 7}, promptId='px')
+        s.add('assistant', message={'id': 'mx', 'content': [{'type': 'tool_use', 'id': 'q'}, 'words']})
+        s.add('user', message='words', cwd=7, sessionId=['x'])
+        s.add('attachment', attachment={'field': 1})
+        s.add('attachment', attachment={'type': 'hook_additional_context', 'toolUseID': ['x']})
+        s.say('my', {'type': 'text', 'text': 7})
+        s.add('system', subtype='informational', content='For the screen')
+        s.add('brand_new_row')
+        s.say('m9', text('Still here'))
+        s.result('nobody', 'A result without its call', None)
+        read = reader.read([*s.lines(), b'{"type": "user", "mess'])
+        self.assertEqual(kinds(read)[-2:], [
+            ['prompt', 'text', 'harness_note', 'session_context', 'prompt'], ['harness_note', 'text']])
+        new = read.turns[-2].entries[3].body
+        self.assertEqual((new.kind, new.text), ('unknown', 'You have a new thing'))
+        self.assertEqual(len(read.lost), 10, read.lost)
+        odd = keep('claude-row', {'attachment': {'type': 7}})
+        odd = nt.Entry(body=nt.HarnessNote(content=(nt.TextPart(text='x'),)), native=odd, at=at(1))
+        read = replace(read, turns=(*read.turns, replace(read.turns[-1], entries=(odd,))))
+        built, lost = writer.write(read, cwd='/new')
+        self.assertEqual(lost, ('an entry of the kind harness_note whose shape is unknown',))
+        self.assertIn(reminder('You have a new thing'), [row.get('rendered') for row in built])
+        self.assertIn('brand_new_block', json.dumps(built))
+
+
+if __name__ == '__main__':
+    unittest.main()

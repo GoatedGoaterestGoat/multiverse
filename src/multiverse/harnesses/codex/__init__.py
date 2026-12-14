@@ -12,7 +12,7 @@ from ..types import (SessionHandle, Message, Executor, Capability, CommandSpec, 
 from .launch import launch_settings, tui_arguments, plain_arguments, name_session
 from .protocol import (check_connection, send_message, get_delivery, stop_session, recovery_check,
                        RECOVERY_MAX_REQUESTS, continue_queued, CONTINUATION_MAX_REQUESTS)
-from ..types import BridgeUnavailable, LaunchRefused
+from ..types import BridgeUnavailable, FollowUpSteerOutcome, LaunchRefused
 
 
 class CodexAdapter(ConfiguredAdapter):
@@ -40,6 +40,22 @@ class CodexAdapter(ConfiguredAdapter):
     def transcript_readable(self, session, *, reader=None):
         from .transcripts import readable
         return readable(session, reader=reader)
+
+    def normalization_options(self, *, environment):
+        from .normalization.provider import options
+        return options()
+
+    def to_normalized(self, request, *, reader=None):
+        from .normalization.provider import to_normalized
+        return to_normalized(request, reader=reader)
+
+    def normalize_incremental(self, request, *, reader=None):
+        from .normalization.incremental import normalize
+        return normalize(request, reader=reader)
+
+    def from_normalized(self, request):
+        from .normalization.provider import from_normalized
+        return from_normalized(request)
 
     def models(self, *, environment):
         from .models import catalog
@@ -222,7 +238,7 @@ class CodexAdapter(ConfiguredAdapter):
 
     def _base_command(self, context, flags):
         from .launch_flags import APPROVALS
-        from .plugins import toml_value
+        from .plugins import codex_version, toml_value
         model, effort = flags.apply_selection(context.model, context.effort)
         recipe = self.launch_arguments(context.mode).recipe
         options = [*flags.options]
@@ -241,12 +257,13 @@ class CodexAdapter(ConfiguredAdapter):
         # recipe exactly once, then add the already rendered user options.
         command = super()._launch_command(replace(context, model=model), recipe=recipe)
         argv = list(command.argv)
+        self._validate_tool_settings(flags.shell)
+        version = codex_version(argv[0], context.values['workspace'])
         position = argv.index('--') if '--' in argv else len(argv)
         if effort is not None:
             options.extend(('-c', 'model_reasoning_effort=' + json.dumps(effort)))
-        options += flags.config_argv(omit=('developer_instructions',))
+        options += flags.config_argv(version=version, omit=('developer_instructions',))
         argv[position:position] = options
-        self._validate_tool_settings(flags.shell)
         command = replace(command, argv=tuple(tui_arguments(argv)), attachment=AttachmentSpec(mouse=True))
         overrides = flags.effective_config()
         if effort is not None:
@@ -255,14 +272,13 @@ class CodexAdapter(ConfiguredAdapter):
             overrides['tui.alternate_screen'] = 'never'
         inputs = {'config': overrides, 'instructions': flags.explicit.get('developer_instructions'),
                   'unset': getattr(self, 'settings', {}).get('unset_env', ()), 'shell': flags.shell}
-        return command, inputs
+        return command, inputs, version
 
     def _launch_command(self, context):
         flags = self._flags(context)
-        command, inputs = self._base_command(context, flags)
-        from .plugins import prepare, codex_version, CHECKED_VERSION, version_text
+        command, inputs, version = self._base_command(context, flags)
+        from .plugins import prepare, CHECKED_VERSION, version_text
         from .refusal import SCREEN_VERSIONS
-        version = codex_version(command.argv[0], context.values['workspace'])
         if version is not None and version not in SCREEN_VERSIONS:  # their screen checks and /btw stay on
             relation = 'older' if version < CHECKED_VERSION else 'newer'
             note = (f'Codex {version_text(version)} is {relation} than the checked release {version_text(CHECKED_VERSION)}; '
@@ -434,15 +450,22 @@ class CodexAdapter(ConfiguredAdapter):
         storage = storage_environment(context)
         tool_context = replace(context, environment={
             **{key: value for key, value in context.environment.items() if not key.startswith('MV2_')}, **stable})
-        from .plugins import prepare, merge_config, config_tree
+        from .plugins import prepare, merge_config, config_tree, toml_value
         from .launch_flags import prove_tool_identity
         bridge_inputs = {**inputs, 'binding_bootstrap': self.bootstrap}
+        daemon_version = native_settings.get('daemon_version')
         additions = prepare(tool_context, command, flags=bridge_inputs, cli=cli_version, bridge=True,
-                            daemon=native_settings.get('daemon_version'), final=context.executor is not None,
-                            harness_name=self.name)
+                            daemon=daemon_version, final=context.executor is not None, harness_name=self.name)
         command = additions.apply(command)
-        argv = list(command.argv)
-        argv, bootstrap, roots, permissions = remote_arguments(argv, context, retain_roots=retain_roots)
+        rpc_mcp = set()
+        if context.mode == 'spawn' and cli_version == daemon_version == (0, 177, 4):
+            # This TUI's LaunchOverrides omits mcp_servers. The final plan
+            # supplies these exact operands through the initial thread/start.
+            rpc_mcp = {f'{key}={toml_value(value)}'
+                       for config in (additions.defaults, inputs['config']) for key, value in config.items()
+                       if key.split('.', 1)[0] == 'mcp_servers'}
+        argv, bootstrap, roots, permissions = remote_arguments(
+            command.argv, context, retain_roots=retain_roots, rpc_mcp=rpc_mcp)
         # Bridge registration is the generation-owned relay's job. Cached old
         # bootstrap instructions are handled by core's already-bound verifier.
         position = argv.index('--') if '--' in argv else len(argv)
@@ -701,6 +724,23 @@ class CodexAdapter(ConfiguredAdapter):
             return NativeResult('unavailable', 'No running bound Codex bridge for queue continuation')
         return executor.rpc(RpcSpec(session.endpoint.address,
             partial(continue_queued, session, dict(accepted_receipts)), max_requests=CONTINUATION_MAX_REQUESTS), timeout=5)
+
+    def follow_up_steer(self, session: SessionHandle, executor: Executor) -> str | FollowUpSteerOutcome | None:
+        from .plugins import version_text
+        from .protocol import FOLLOW_UP_STEER_VERSION, follow_up_steer_turn
+        versions = session.native_versions or {}
+        checked = version_text(FOLLOW_UP_STEER_VERSION)
+        if (session.state != 'running' or session.status != 'working' or not session.native_id
+                or not self._uses_bridge(session) or not session.endpoint or session.endpoint.transport != 'unix-websocket'
+                or (session.native_relay or {}).get('state') != 'ready' or not session.home
+                or not isinstance(versions, Mapping) or versions.get('cli') != checked or versions.get('daemon') != checked):
+            return None
+        try:
+            result = executor.rpc(RpcSpec(session.endpoint.address, partial(follow_up_steer_turn, session),
+                                          max_requests=3), timeout=2)
+        except TimeoutError:
+            return FollowUpSteerOutcome.TIMED_OUT
+        return result.value if result.state == 'ok' or result.value is FollowUpSteerOutcome.TIMED_OUT else None
 
     def send(self, session: SessionHandle, message: Message, executor: Executor) -> NativeResult:
         if session.native_relay and session.native_relay.get('state') == 'lost':

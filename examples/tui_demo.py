@@ -86,7 +86,8 @@ class DemoBackend:
                             "aliases": ["opus"], "default": True, "effort_unset": True},
                            {"id": "claude-haiku-4-5", "name": "Haiku 4.5", "efforts": [], "default": False,
                             "effort_unset": True}],
-                "free_form": False, "narrowed": False, "unset": True, "default_model": None, "problems": []}
+                "free_form": False, "effort_free_form": False, "narrowed": False, "unset": True,
+                "default_model": None, "problems": []}
 
     def set_model(self, root, reference, model, effort):
         """The saved model and effort for the next resume; None keeps the saved effort, as core does."""

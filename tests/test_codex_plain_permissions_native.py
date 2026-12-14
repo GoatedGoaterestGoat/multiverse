@@ -177,6 +177,12 @@ class NativePlainPermissionsTest(TerminalBase):
                         until(lambda: agents.runtime(directory).get('startup_checked'), seconds=10)
                         backend, pane = owned(read(directory / 'properties.json'), agents.runtime(directory))
                         screen = backend.run('capture-pane', '-p', '-t', pane)
+                        if not explicit_readonly:
+                            # The runner verified the first child's refusal before printing this
+                            # notice and starting the replacement. Old output can stay visible.
+                            _, notice, retry_screen = screen.partition('Codex runs this folder read-only, so ')
+                            if notice:
+                                screen = retry_screen
                         self.assertNotIn('Error adding directories', screen)
                         current = read(directory / 'launches' / facts['launch_id'] / 'request.json')
                         self.assertIsNone(current['startup_retry'], 'No startup retry remains armed')

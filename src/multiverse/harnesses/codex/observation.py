@@ -8,14 +8,16 @@ from pathlib import Path
 import re
 import stat
 from threading import RLock
+import time
 
-from ..types import normalize_session_id
+from ..types import FollowUpSteerOutcome, normalize_session_id
 from . import transcripts
 from .rollout import MAX_ROWS, open_rollout, preferred
 from .storage import HEADER_BYTES, MAX_ENTRIES
 
 CACHE_LIMIT = 64
 TAIL_BYTES = 4096
+ACTIVE_TURN_BLOCK_BYTES = 1 << 20
 _states = OrderedDict()
 _copies = OrderedDict()
 _lock = RLock()
@@ -246,3 +248,92 @@ def read(home, native_id):
             raise Unstable('Rollout copies changed during observation')
         remember(_copies, key, (stamps, dict(value)))
         return value
+
+
+def persistent_turn(session, filename):
+    try:
+        settings = _active_turn_settings(session, filename)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+    if settings is FollowUpSteerOutcome.TIMED_OUT:
+        return settings
+    return settings[0] if settings and settings[1:] == ('gpt-6.3-astra', 'persistent') else None
+
+
+def _active_turn_settings(session, filename):
+    """Read back to the active turn's start in one stable rollout, within a deadline."""
+    if not session.home or not isinstance(filename, str):
+        return None
+    path, home = Path(filename), Path(session.home)
+    if (not home.is_absolute() or not path.is_relative_to(home / 'sessions') or path.suffix != '.jsonl'
+            or not transcripts.rollout_pattern(session.native_id).fullmatch(path.name) or path.resolve(strict=True) != path):
+        return None
+    deadline = time.monotonic() + 0.5
+    with open_rollout(path) as handle:
+        stamp = transcripts.signature(os.fstat(handle.fileno()))
+        header = handle.readline(HEADER_BYTES + 1)
+        identity = State(session.native_id, stamp)
+        identity.row(header)
+        if not header.endswith(b'\n') or not identity.valid:
+            return None
+        end = stamp[2] - 1
+        if end < len(header):
+            return None
+        handle.seek(end)
+        if handle.read(1) != b'\n':
+            return None
+        rows = _reverse_rows(handle, len(header), end, deadline)
+        settings = _active_context(rows, deadline)
+        stable = (transcripts.signature(os.fstat(handle.fileno())) == stamp == transcripts.signature(path.lstat())
+                  and path.resolve(strict=True) == path)
+        if time.monotonic() >= deadline:
+            return FollowUpSteerOutcome.TIMED_OUT
+        return settings if stable else None
+
+
+def _reverse_rows(handle, start, end, deadline):
+    partial = b''
+    while end > start and time.monotonic() < deadline:
+        size = min(ACTIVE_TURN_BLOCK_BYTES, end - start)
+        end -= size
+        handle.seek(end)
+        block = handle.read(size)
+        if len(block) != size:
+            return
+        partial, *rows = (block + partial).split(b'\n')
+        yield from reversed(rows)
+        if len(partial) > transcripts.BODY_LIMIT:
+            return
+    if end == start:
+        yield partial
+
+
+def _active_context(rows, deadline):
+    turn_id = None
+    settings = None
+    for line in rows:
+        if time.monotonic() >= deadline or len(line) > transcripts.BODY_LIMIT:
+            return None
+        row = transcripts.mapping(transcripts.row_value(line))
+        payload = transcripts.mapping(row.get('payload'))
+        kind = row.get('type')
+        if kind == 'turn_context' and settings is None:
+            turn_id = transcripts.string(payload.get('turn_id'))
+            if turn_id is None or payload.get('type') is not None:
+                return None
+            settings = transcripts.turn_settings(payload)
+        elif kind == 'event_msg':
+            event = payload.get('type')
+            if event in ('task_started', 'turn_started'):
+                # Pinned Codex writes this attribution only on regular turns.
+                attribution = transcripts.mapping(payload.get('turn_attribution'))
+                if settings is not None and payload.get('turn_id') == attribution.get('turn_id') == turn_id:
+                    return turn_id, *settings
+                return None
+            item = transcripts.mapping(payload.get('item')).get('type')
+            if (event in ('entered_review_mode', 'exited_review_mode', 'task_complete', 'turn_complete', 'turn_aborted')
+                    or item in ('EnteredReviewMode', 'ExitedReviewMode')):
+                return None
+        elif kind in (None, 'session_meta'):
+            return None
+    return None

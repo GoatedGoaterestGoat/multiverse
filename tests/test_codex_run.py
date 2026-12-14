@@ -71,11 +71,14 @@ class CodexRunTests(unittest.TestCase):
         with patch.object(Path, 'open', opened):
             self.assertEqual(run.login_home(environment), home)
             with patch.object(run, 'executable', return_value='/fake/codex'), patch.object(run, 'codex_version') as version:
-                for observed, supported in (((0, 166, 0), True), ((0, 167, 0), True), ((0, 166, 1), False), ((0, 167, 1), True), ((0, 167, 2), True), ((0, 169, 0), True), ((0, 170, 0), True), ((0, 171, 0), True), ((0, 172, 0), True), ((0, 173, 0), True), ((0, 174, 0), True), ((0, 174, 1), False), ((0, 173, 1), False), ((0, 172, 1), False), ((0, 171, 1), False), ((0, 169, 1), False), ((0, 170, 1), False), (None, False)):
+                for observed, supported in (((0, 166, 0), True), ((0, 167, 0), True), ((0, 166, 1), False), ((0, 167, 1), True), ((0, 167, 2), True), ((0, 169, 0), True), ((0, 170, 0), True), ((0, 171, 0), True), ((0, 172, 0), True), ((0, 173, 0), True), ((0, 174, 0), True), ((0, 177, 4), True), ((0, 177, 3), False), ((0, 174, 1), False), ((0, 173, 1), False), ((0, 172, 1), False), ((0, 171, 1), False), ((0, 169, 1), False), ((0, 170, 1), False), (None, False)):
                     version.return_value = observed
                     self.assertEqual(run.options({'spawn': ['codex']}, environment).supported, supported)
                     if supported:
-                        self.assertIsNone(run.options({'spawn': ['codex']}, environment).transport_retries)
+                        options = run.options({'spawn': ['codex']}, environment)
+                        self.assertIsNone(options.transport_retries)
+                        self.assertEqual(options.normalized_schemas, (1,))
+                        self.assertTrue(options.normalized_media)
             for store in ('keyring', 'auto', 'ephemeral'):
                 (home / 'config.toml').write_text(f'cli_auth_credentials_store = "{store}"\n')
                 with self.assertRaises(RunFailure) as caught:

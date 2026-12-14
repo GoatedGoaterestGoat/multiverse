@@ -21,11 +21,10 @@ OPENING_RULE = re.compile(r'(Edit|Write|MultiEdit|NotebookEdit|WebFetch)\(.+\)',
 OPENING_MODES = ('bypassPermissions', 'auto')
 # What Claude ignores from a project's files: two modes, and reading again what --settings denies.
 HELD = ('sandbox.filesystem.allowRead', 'permissions.defaultMode')
-# Left empty or false, these open nothing. Any other key's false may be its loose value.
-OFF = tuple(f'sandbox.{key}' for key in (
+# Left empty, these open nothing (native_settings.OPENERS has those that open nothing when off).
+EMPTY = tuple(f'sandbox.{key}' for key in (
     'excludedCommands', 'filesystem.allowWrite', 'filesystem.allowRead', 'network.allowedDomains', 'network.allowUnixSockets',
-    'network.allowMachLookup', 'network.allowAllUnixSockets', 'network.allowLocalBinding', 'enableWeakerNestedSandbox',
-    'enableWeakerNetworkIsolation', 'filesystem.allowGitConfig', 'allowAppleEvents', 'autoAllowBashIfSandboxed'))
+    'network.allowMachLookup'))
 FORBID = ("Or set sandbox.allowUnsandboxedCommands to false in the plugin, or in the harness definition's native_settings. "
           'It holds even when a project says true.')
 
@@ -161,7 +160,7 @@ def _leaving(content):
 def opened(content, policy, stays):
     """The keys of these settings that open the sandbox in `policy`. permissions.shell: an allow rule for a shell command."""
     mine, theirs = policy.get('permissions') or {}, content.get('permissions') or {}
-    found = [key for key in native_settings.opens(content, policy) if key.startswith('sandbox.') and (_value(content, key) or key not in OFF)]
+    found = [key for key in native_settings.opens(content, policy) if key.startswith('sandbox.') and (_value(content, key) or key not in EMPTY)]
     rules = [rule for rule in _texts(theirs.get('allow')) if rule not in mine.get('allow', ())]
     if any(OPENING_RULE.fullmatch(rule) for rule in rules):
         found.append('permissions.allow')

@@ -1,4 +1,4 @@
-"""Claude's models, from mv2's table of the catalog built into Claude Code.
+"""Claude's models, from mv2's table.
 
 `models.json` is written by `scripts/gen_claude_models.py` at each Claude Code version check; nothing here reads the
 binary or Claude's own caches. A model is named for a provider, which Claude Code picks from its environment, and an
@@ -47,6 +47,12 @@ def _aliases(data, key):
     return {name: alias['per_provider'].get(key, alias['default']) for name, alias in data['aliases'].items()}
 
 
+def _efforts(item, key):
+    """The efforts this model takes on this provider, and its default there."""
+    efforts = item.get('efforts_on', {}).get(key, item['efforts'])
+    return efforts, item['default_effort'] if item['default_effort'] in efforts else None
+
+
 def catalog(environment):
     """The models offered on this launch's provider, each under that provider's ID and aliases."""
     data, key = table(), provider(environment)
@@ -54,7 +60,7 @@ def catalog(environment):
     return ModelCatalog(models=tuple(
         ModelInfo(id=item['provider_ids'][key], name=item['name'], family=item['family'],
                   aliases=tuple(sorted(name for name, target in aliases.items() if target == item['id'])),
-                  efforts=tuple(item['efforts']), default_effort=item['default_effort'], inputs=tuple(item['inputs']),
+                  efforts=tuple(_efforts(item, key)[0]), default_effort=_efforts(item, key)[1], inputs=tuple(item['inputs']),
                   context_window=item['context_window'], long_context_window=item['long_context_window'],
                   max_output_tokens=item['max_output_tokens'], default=item['default'], hidden=key not in item['picker'])
         for item in data['models'] if item['provider_ids'].get(key)),
@@ -93,7 +99,8 @@ def takes_effort(model, effort):
     name = (model or '').strip()
     name = name[:-len(SUFFIX)] if name.endswith(SUFFIX) else name
     item = next((item for item in table()['models'] if name == item['id'] or name in item['provider_ids'].values()), None)
-    return item is not None and effort in item['efforts']
+    return item is not None and any(effort in _efforts(item, key)[0] for key, ident in item['provider_ids'].items()
+                                    if name in (ident, item['id']))
 
 
 def check(model, effort, environment):
@@ -117,9 +124,9 @@ def check(model, effort, environment):
     resolved = ident + SUFFIX if long else ident
     if long and not item['long_context_window']:
         return ModelCheck(ok=False, model=resolved, reason=f"{item['id']} does not take the {SUFFIX} suffix")
-    if effort is not None and effort not in item['efforts']:
-        reason = (f"{item['id']} does not take effort {effort}" if item['efforts']
-                  else f"{item['id']} does not take an effort")
-        return ModelCheck(ok=False, model=resolved, reason=reason)
-    return ModelCheck(ok=True, model=resolved, effort=effort if effort is not None else item['default_effort'],
+    efforts, usual = _efforts(item, key)
+    if effort is not None and effort not in efforts:
+        what, where = f'effort {effort}' if efforts else 'an effort', f' on {PLACES[key]}' if key in item.get('efforts_on', {}) else ''
+        return ModelCheck(ok=False, model=resolved, reason=f"{item['id']} does not take {what}{where}")
+    return ModelCheck(ok=True, model=resolved, effort=effort if effort is not None else usual,
                       verified=True)

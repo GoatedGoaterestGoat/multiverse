@@ -90,15 +90,16 @@ def _validate_cursor(data, cursor):
         raise ValueError("Invalid inbox cursor; refusing to skip messages")
 
 
-def _messages(agent_dir, *, observed_missing=(), max_bytes=None):
+def _messages(agent_dir, *, observed_missing=(), max_bytes=None, strict=False):
     path = agent_dir / 'inbox.jsonl'
     try:
         data = _bytes(path) if max_bytes is None else _bytes(path, max_bytes=max_bytes)
     except FileNotFoundError:
         _empty_history(agent_dir, observed_missing=observed_missing)
         data = b''
-    cursor = (_cursor(agent_dir, observed_missing=observed_missing) if max_bytes is None else
-              _cursor(agent_dir, observed_missing=observed_missing, max_bytes=4096))
+    strict = strict or max_bytes is not None
+    cursor = (_cursor(agent_dir, observed_missing=observed_missing, max_bytes=4096) if strict else
+              _cursor(agent_dir, observed_missing=observed_missing))
     _validate_cursor(data, cursor)
     offset = 0
     messages = []
@@ -106,7 +107,7 @@ def _messages(agent_dir, *, observed_missing=(), max_bytes=None):
         if not line.endswith(b'\n'):
             break
         offset += len(line)
-        message = json.loads(line) if max_bytes is None else json.loads(line, object_pairs_hook=records._unique)
+        message = json.loads(line, object_pairs_hook=records._unique) if strict else json.loads(line)
         messages.append((offset, message))
     return data, cursor, messages
 
@@ -906,11 +907,12 @@ def update_message(agent_dir, message_id, **changes):
     return after
 
 
-def _observation_records(agent_dir):
-    """Caller holds the inbox lock; every opened read, including final CAS, is bounded."""
+def _observation_records(agent_dir, *, growing=False):
+    """Caller holds the inbox lock. The receipt snapshot and final CAS use the same bounds."""
     names = ('inbox.jsonl', 'inbox-state.json', 'native-delivery.json', 'inbox.cursor')
     observed_missing = missing_records(agent_dir / name for name in names)
-    _, _, messages = _messages(agent_dir, observed_missing=observed_missing, max_bytes=records.MAX_BYTES)
+    max_bytes = None if growing else records.MAX_BYTES
+    _, _, messages = _messages(agent_dir, observed_missing=observed_missing, max_bytes=max_bytes, strict=True)
     identifiers, seen = set(), set()
     for _, message in messages:
         identifier = message.get('id') if isinstance(message, dict) else None
@@ -920,15 +922,15 @@ def _observation_records(agent_dir):
         if message.get('schema') == 2 and message.get('delivery') in ('steer', 'follow-up'):
             identifiers.add(identifier)
     states = _states(agent_dir, observed_missing=observed_missing,
-                     budget=records.ReadBudget(3 * records.MAX_BYTES))
+                     budget=records.ReadBudget(None if growing else 3 * records.MAX_BYTES))
     return states, identifiers
 
 
-def delivery_observation_snapshot(agent_dir):
-    """A bounded canonical delivery snapshot; no raw-state/canonical-state CAS mismatch."""
+def delivery_observation_snapshot(agent_dir, *, growing=False):
+    """Read canonical delivery evidence. Transcript attribution can opt into growing files."""
     agent_dir = Path(agent_dir)
     with lock(agent_dir / '.inbox.lock', create_parent=False, blocking=False):
-        states, identifiers = _observation_records(agent_dir)
+        states, identifiers = _observation_records(agent_dir, growing=growing)
         return {identifier: states.get(identifier, {}) for identifier in identifiers}
 
 

@@ -657,6 +657,62 @@ describe('delivery', () => {
     expect(w.submitted.filter((s) => s.asUser)).toEqual([{ text: 'Again.', asUser: true }])
   })
 
+  test('an Esc that ends no turn, as on a ! command, sends the next message the peer way too', async ($, on) => {
+    // Claude then refuses a plugin's prompt as after any Esc, so the next message was reported not delivered (2.1.346).
+    const w = world(on)
+    await $.turn.complete(turnComplete('t0'))  // an observed idle moment
+    const note = { message: { type: 'user', role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, uuid: 'row-9' }
+    const send = (id: string, text: string) => $.session.receive({ origin: { kind: 'peer' }, text: `<<MV2 steer id=${id}>>${text}<</MV2>>` })
+    // Someone's own words, another sender's note, a command's row, or a subagent's Esc, are no interruption of this session.
+    await append($, { ...note, door: 'prompt', origin: { kind: 'composer' } })
+    await append($, { ...note, door: 'note', origin: { kind: 'peer' } })
+    await append($, { ...note, door: 'command', origin: { kind: 'engine' } })
+    await append($, { ...note, door: 'note', origin: { kind: 'engine' }, agentId: 'sub' })
+    expect(await send(STEER, 'Before.')).toEqual({ consumed: expect.any(String) })
+    await append($, { ...note, door: 'note', origin: { kind: 'engine' } })
+    expect(await send(FOLLOW_UP, 'After.')).toEqual({ text: 'After.' })
+    await w.clock.settle()
+    expect(w.submitted.filter((s) => s.asUser).map((s) => s.text)).toEqual(['Before.'])
+  })
+
+  test('only an Esc on /compact counts as an interruption, whichever plugin compacts', async () => {
+    // Missed, the next message is refused and lost until a retry; taken for one wrongly, an agent nobody types to
+    // would get every later message as another session's prompt. The hooks are called straight: the kit replaces the
+    // error a hook beneath throws, and the signal Claude aborts on an Esc.
+    type Hook = ($: unknown, e: unknown, next: unknown) => Promise<{ consumed?: string } | undefined>
+    const hooks: { name: string; match: string; run: Hook }[] = []
+    register(((name: string, match: unknown, run?: Hook) => {
+      hooks.push({ name, match: JSON.stringify(run === undefined ? null : match), run: run ?? match as Hook })
+      return { catch: () => undefined }
+    }) as never, undefined as never)
+    const hook = (name: string, match = '') => hooks.find((h) => h.name === name && h.match.includes(match))!.run
+    // Claude's engine: nothing answers, and what is left for right after a hook runs.
+    const engine: unknown = new Proxy(() => undefined, {
+      get: (_, key) => key === 'then' ? undefined : engine,
+      apply: (_, __, [delay, run]: unknown[]) => Promise.resolve(delay === 0 && typeof run === 'function' ? run() : undefined) })
+    const abortError = new Error('API Error: Request was aborted.')
+    const skip = { skip: 'stopped before it finished' }
+    const spent = { ms: 40000, remainingMs: 0 }
+    const cases: [string, { trigger: string; agentId?: string }, unknown, { aborted: boolean; budget?: typeof spent }, boolean][] = [
+      ["Esc on Claude's own", { trigger: 'manual' }, abortError, { aborted: true }, true],
+      ["Esc on another plugin's, which ends with a reason", { trigger: 'manual' }, skip, { aborted: true }, true],
+      ['one that finished', { trigger: 'manual' }, { messages: [] }, { aborted: false }, false],
+      ['a timeout', { trigger: 'manual' }, new Error('The operation was aborted due to timeout'), { aborted: false }, false],
+      ["the hook's own time ran out", { trigger: 'manual' }, abortError, { aborted: true, budget: spent }, false],
+      ['a background one Claude dropped', { trigger: 'precompute' }, abortError, { aborted: true }, false],
+      ["an automatic one: its turn's end tells", { trigger: 'auto' }, abortError, { aborted: true }, false],
+      ["a subagent's", { trigger: 'manual', agentId: 'sub' }, abortError, { aborted: true }, false]]
+    for (const [label, e, outcome, { aborted, budget }, interrupted] of cases) {
+      await hook('prompt.submit', 'composer')(engine, {}, async () => undefined)  // the person types: a clean start
+      const next = Object.assign(async () => { if (outcome instanceof Error) throw outcome; return outcome },
+        { signal: { aborted }, budget: budget ?? { ms: 40000, remainingMs: 40000 } })
+      await hook('session.compact')(engine, { ...e, messages: [] }, next).catch(() => undefined)
+      const answer = await hook('session.receive', 'peer')(engine, { origin: { kind: 'peer' }, text: `<<MV2 follow-up id=${FOLLOW_UP}>>Next.<</MV2>>` },
+        async (taken: unknown) => taken)
+      expect([label, answer?.consumed === undefined]).toEqual([label, interrupted])
+    }
+  })
+
   test('a submit Claude refuses moves later messages to the peer route', async ($, on) => {
     // A reload forgets the interruption; Claude's refusal tells the mod again.
     const w = world(on, { refuse: 'the session was stopped and nobody has sent input since' })

@@ -221,6 +221,27 @@ class HostStartTest(PluginTestCase):
         self.assertEqual(prompt_events.outbox_stamp(directory), stamp)
         self.assertEqual(prompt_events.turn_work(directory, stamp), (False, None))
 
+    def test_a_host_never_starts_on_a_socket_no_other_folder_can_reach(self):
+        """tmux takes a bare socket name and makes it in the current folder, so a host started there can't be reached
+        or stopped from anywhere else, and nothing says so."""
+        from multiverse.terminal import tmux
+        started = {"socket": "s", "session": "mv2-plugins-x", "pane": "%1", "server_identity": None}
+        path = host.host_directory(self.root) / "status.json"
+        with mock.patch.object(tmux.Tmux, "create", return_value=started) as create:
+            for variables, named in (({"MV2_TMUX_SOCKET": "bare-name"}, "MV2_TMUX_SOCKET to an absolute path"),
+                                     ({"MV2_TMUX_SOCKET": "/tmp/" + "x" * 110}, "MV2_TMUX_SOCKET to a shorter"),
+                                     ({"MV2_TMUX_SOCKET": "", "MV2_RUN_DIR": "/tmp/" + "x" * 110},
+                                      "MV2_RUN_DIR to a shorter")):
+                with self.subTest(**variables), mock.patch.dict(os.environ, variables):
+                    with self.assertRaisesRegex(ValueError, named):
+                        host.start(self.root)
+                    create.assert_not_called()
+                    self.assertFalse(path.exists())
+            with self.subTest("a host that runs is only reported"), \
+                    mock.patch.dict(os.environ, {"MV2_TMUX_SOCKET": "bare-name"}):
+                self.status()
+                self.assertFalse(host.start(self.root)["started"])
+
     def test_a_second_start_that_finds_the_session_is_already_starting(self):
         """Concurrent host starts never make two supervisors or overwrite a running one's status, whether the other
         start's session or its supervisor comes first; fragile because it races tmux session creation, and it

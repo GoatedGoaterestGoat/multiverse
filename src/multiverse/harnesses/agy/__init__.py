@@ -100,7 +100,7 @@ AGY_USED_FILES = ('installation_id', 'cli.log')  # agy writes these on its first
 ACCOUNT_MODELS_SECONDS = 60.0  # how long one process reuses an account's listing
 _account_models = {}
 _account_models_lock = threading.Lock()  # the dashboard launches from several threads at once
-_EFFORT_LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
+_EFFORT_LEVELS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
 _MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -280,6 +280,22 @@ def _hooks_config(launch_id: str | None = None, *, agy_executable: str | None = 
             ],
             'Stop': [
                 {'type': 'command', 'command': _bridge_command('hook', 'Stop', *extra), 'timeout': 15},
+            ],
+            'PreToolUse': [
+                {
+                    'matcher': '^ask_question$',
+                    'hooks': [
+                        {'type': 'command', 'command': _bridge_command('hook', 'PreToolUse', *extra), 'timeout': 10},
+                    ],
+                },
+            ],
+            'PostToolUse': [
+                {
+                    'matcher': '^ask_question$',
+                    'hooks': [
+                        {'type': 'command', 'command': _bridge_command('hook', 'PostToolUse', *extra), 'timeout': 10},
+                    ],
+                },
             ],
         },
     }
@@ -1660,7 +1676,6 @@ class AgyAdapter(ConfiguredAdapter):
             requested_effort=asked_effort,
             explicit_effort=explicit_effort,
             default_model=check.model,
-            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
         )
         return parsed.model, parsed.effort
 
@@ -1676,7 +1691,6 @@ class AgyAdapter(ConfiguredAdapter):
             session_id=check.session.native_id if check.session else None,
             requested_model=check.model,
             requested_effort=check.effort,
-            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
         )
         str_env = _safe_str_env(check.environment)
         home_dir = _safe_home_dir(str_env)
@@ -1834,7 +1848,6 @@ class AgyAdapter(ConfiguredAdapter):
             session_id=session.native_id if session is not None else None,
             requested_model=context.model,
             requested_effort=getattr(context, 'effort', None),
-            restricted_models=(getattr(self, 'settings', None) or {}).get('models'),
         )
         base_command = self._launch_command(
             replace(context, model=parsed.model),
@@ -2204,6 +2217,26 @@ class AgyAdapter(ConfiguredAdapter):
     def transcript_readable(self, session, *, reader=None):
         """Whether this exact conversation's Antigravity transcript is readable, absent or unknown."""
         return agy_transcripts.readable(session, reader=reader)
+
+    def normalization_options(self, *, environment):
+        from .norm_provider import options
+        return options()
+
+    def normalization_view(self, session, *, tip=None, reader=None):
+        from .norm_provider import view
+        return view(session, tip=tip, reader=reader)
+
+    def to_normalized(self, request, *, reader=None):
+        from .norm_provider import to_normalized
+        return to_normalized(request, reader=reader)
+
+    def normalize_incremental(self, request, *, reader=None):
+        from .norm_provider import normalize_incremental
+        return normalize_incremental(request, reader=reader)
+
+    def from_normalized(self, request):
+        from .norm_provider import from_normalized
+        return from_normalized(request)
 
     def project_turn_event(self, session, view, transition, *, reader=None):
         """Project a native turn transition onto exact row positions within `view`."""

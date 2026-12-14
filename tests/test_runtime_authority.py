@@ -15,7 +15,7 @@ from multiverse.store import read, write, uid
 from multiverse.terminal.tmux import Tmux
 from multiverse.tools import doctor, send
 from multiverse.universe import records, relocate, templates
-from test_multiverse import BaseTest, FixtureTmux, TerminalBase, until
+from test_multiverse import BaseTest, FixtureTmux, TerminalBase, until, until_runner_exits
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is required for terminal integration")
@@ -211,6 +211,7 @@ class DamagedRuntimeTest(unittest.TestCase):
                     self.assertEqual((cleanup['child_pid'], cleanup['child_started']),
                                      (facts['pid'], facts['pid_started']))
                 lifecycle.kill(self.lab, 'worker')
+                until_runner_exits(facts)  # a damaged record can't be resumed before that
                 if label == 'resume without runtime.json':
                     self.path.unlink()
                 else:

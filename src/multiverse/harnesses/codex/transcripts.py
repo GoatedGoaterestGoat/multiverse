@@ -3,7 +3,8 @@
 Only the exact recorded thread and home are searched. Recovery's stronger
 absence proof in storage.py is independent of this display reader.
 """
-from collections import OrderedDict, defaultdict
+from bisect import bisect_right
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, fields, replace
 import hashlib
 import json
@@ -14,8 +15,8 @@ import stat
 import time
 
 from ..types import (RowFact, TranscriptSource, TranscriptView,
-                     TranscriptRowsChanged, TurnEnded, TurnProjection, normalize_session_id)
-from . import transcript_index
+                     TranscriptRowsChanged, TurnEnded, TurnJoined, TurnProjection, TurnStarted, normalize_session_id)
+from . import transcript_index, transcript_state
 from .receipt_events import identifier
 from .turn_events import end_ref
 from .storage import session_home, _header, _metadata_object, MAX_ENTRIES
@@ -23,11 +24,19 @@ from .rollout import open_rollout, preferred, decoder, CompressionUnavailable, M
 
 BODY_LIMIT = 16 << 20
 _indexes = OrderedDict()  # bounded metadata only; never retain row bodies
+_last_chain = None
 NO_STORAGE = "mv2 has no record of this agent's Codex storage; resume it once"
 
 
 class Unreadable(ValueError):
     pass
+
+
+FORK_UNAVAILABLE = "This Codex conversation is a fork of another one. mv2 can't read forks yet."
+
+
+class _ForkedThread(Unreadable):
+    """The child header names a distinct parent outside the recorded thread."""
 
 
 class _UnwrittenHeader(Unreadable):
@@ -60,15 +69,19 @@ def open_regular(path):
     return open_rollout(path)
 
 
+def rollout_pattern(native_id):
+    uuid = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    return re.compile(r'rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-' + re.escape(native_id)
+                      + r'(?:_' + uuid + r')?\.jsonl(?:\.zst)?')
+
+
 def copies(home, native_id, reader=None):
     """Find all exact-thread copies, including archives; uncertainty never means absence."""
     try:
         native_id = normalize_session_id(native_id)
     except (TypeError, ValueError):
         raise Unreadable("No valid Codex session ID recorded") from None
-    uuid = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
-    name = re.compile(r'rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-' + re.escape(native_id)
-                      + r'(?:_' + uuid + r')?\.jsonl(?:\.zst)?')
+    name = rollout_pattern(native_id)
     roots = [Path(home) / part for part in ('sessions', 'archived_sessions')]
     pending, found, scanned = list(roots), set(), 0
     header_pending = False
@@ -78,7 +91,15 @@ def copies(home, native_id, reader=None):
         try:
             if directory.is_symlink():
                 raise Unreadable('A Codex sessions directory is linked')
-            with os.scandir(directory) as entries:
+            # Only a missing optional root is empty. An entry disappearing
+            # during enumeration leaves the rest of that scan unverified.
+            try:
+                scan = os.scandir(directory)
+            except FileNotFoundError:
+                if directory in roots:
+                    continue
+                raise Unreadable('A Codex sessions directory disappeared') from None
+            with scan as entries:
                 for entry in entries:
                     check(reader)
                     scanned += 1
@@ -103,9 +124,6 @@ def copies(home, native_id, reader=None):
                         raise Unreadable('A Codex sessions entry is linked')
                     elif stat.S_ISDIR(mode):
                         pending.append(path)
-        except FileNotFoundError:
-            if directory not in roots:
-                raise Unreadable('A Codex sessions directory disappeared') from None
         except CompressionUnavailable:
             raise
         except OSError:
@@ -160,6 +178,8 @@ class Entry:
     effort: str | None = None
     review: bool | None = None
     primary: bool | None = None
+    ordinal: int | None = None
+    legacy: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -205,6 +225,8 @@ def decode_entry(row, previous):
     fact, extra = dict(zip(_INDEX_FACT, fact)), dict(zip(_INDEX_ENTRY, extra))
     if (type(fact['size']) is not int or fact['size'] <= 0
             or not all(isinstance(fact[key], str) for key in ('kind', 'label', 'preview'))
+            or type(extra['legacy']) is not bool
+            or (extra['ordinal'] is not None and type(extra['ordinal']) is not int)
             or len(fact['preview']) > 200 or type(extra['rollback']) is not int or extra['rollback'] < 0
             or any(value is not None and not isinstance(value, str)
                    for key, value in fact.items() if key != 'size')
@@ -507,7 +529,9 @@ def entry(line, offset, previous):
                  outer == 'session_meta' and payload.get('history_base') is not None,
                  string(payload.get('id')) if outer == 'session_meta' else None, rollback_boundary, trim_context,
                  clear_ordinary_text(content) if outer == 'response_item' and role == 'user' else False,
-                 member, model=model, effort=effort, review=review, primary=primary)
+                 member, model=model, effort=effort, review=review, primary=primary,
+                 ordinal=row.get('ordinal') if type(row.get('ordinal')) is int else None,
+                 legacy=outer == 'session_meta' and payload.get('history_mode', 'legacy') == 'legacy')
 
 
 def signature(status):
@@ -603,23 +627,213 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
     return entries, stamp
 
 
-def newest(home, native_id, reader=None, *, index_dir=None):
-    paths = copies(home, native_id, reader)
-    if not paths:
-        return None, [], None
-    path = paths[-1]
+@dataclass(frozen=True)
+class Segment:
+    path: Path
+    entries: tuple[Entry, ...]
+    stamp: tuple
+    selection: str | None = None
+
+
+def read_segment(path, native_id, reader, index_dir=None):
     entries, stamp = read_copy(path, reader, index_dir=index_dir, native_id=native_id)
     verify_thread(entries, native_id)
-    if any(item.history_base for item in entries):
-        raise Unreadable('Referenced Codex rollout history is not supported')
-    for older in paths[:-1]:
+    if any(item.history_base for i, item in enumerate(entries) if i):
+        raise Unreadable('Only the first Codex header can reference a parent')
+    return Segment(path, entries, stamp)
+
+
+def verify_copies(segment, paths, native_id, reader):
+    """Copies of one physical rollout must agree, even when it has descendants."""
+    entries = segment.entries
+    for older in paths:
+        if older == segment.path:
+            continue
         prior, _ = read_copy(older, reader)
         verify_thread(prior, native_id)
-        if any(item.history_base for item in prior):
-            raise Unreadable('Referenced Codex rollout history is not supported')
         if len(prior) > len(entries) or any(a.chain != b.chain for a, b in zip(prior, entries)):
             raise Unreadable('Copies of the Codex rollout disagree')
-    return path, entries, stamp
+
+
+def active_rollout(session, home, reader):
+    check(reader)
+    return transcript_state.selected(session, home, lambda: deadline(reader),
+                                     deadline=getattr(reader, 'deadline', float('inf')))
+
+
+def parent_position(segment, reader):
+    """Read a strict header from the same snapshot, without caching arbitrary header fields."""
+    first = segment.entries[0]
+    with open_rollout(segment.path, check=lambda: deadline(reader)) as handle:
+        line = handle.read(first.fact.size)
+    if hashlib.sha256(line).hexdigest() != first.digest:
+        raise Unreadable('The Codex header changed')
+    payload = mapping(mapping(row_value(line)).get('payload'))
+    if payload.get('history_mode') != 'paginated':
+        raise Unreadable('Referenced Codex histories must be paginated')
+    base = payload.get('history_base')
+    if base is None:
+        return None
+    base = mapping(base)
+    parent, end, size = base.get('thread_id'), base.get('end_ordinal_exclusive'), base.get('end_byte_offset')
+    if (not isinstance(parent, str) or type(end) is not int or end <= 0
+            or type(size) is not int or size <= 0):
+        raise Unreadable('Invalid Codex history position')
+    # An external-looking physical ID alone may just be a missing rewind
+    # segment. Name a fork only on the confirmed direct-parent shape.
+    if parent == payload.get('forked_from_id') and first.ordinal == end:
+        try:
+            distinct = normalize_session_id(parent) != normalize_session_id(payload.get('id'))
+        except ValueError as error:
+            raise Unreadable('Invalid Codex fork identity') from error
+        if distinct:
+            raise _ForkedThread(FORK_UNAVAILABLE)
+    return parent, end, size
+
+
+def verify_lineage(session, home, segments, reader):
+    for segment in segments:
+        deadline(reader)
+        after = signature(preferred(segment.path).lstat())
+        if after == segment.stamp:
+            continue
+        with open_regular(segment.path) as handle:
+            if validate_scan(handle, segment.entries, segment.stamp, reader) != after:
+                raise Unreadable('Codex history changed during prefix validation')
+    if active_rollout(session, home, reader) != segments[-1].selection:
+        raise Unreadable('Codex switched rollouts during the read')
+
+
+def lineage(session, home, paths, reader, active, selected):
+    # Only use the database to select among already verified exact-thread files.
+    # Neither a stored path nor a history_base ID grants access to another thread.
+    by_id = defaultdict(list)
+    current = None
+    for path in paths:
+        suffix = path.name.removesuffix('.zst').removesuffix('.jsonl').partition('_')[2]
+        rollout_id = suffix or session.native_id
+        by_id[rollout_id].append(path)
+        if path == selected:
+            current = rollout_id
+    if current is None:
+        raise Unreadable('Active Codex rollout is missing')
+    segments, cut = [], None
+    while True:
+        check(reader)
+        candidates = by_id.pop(current, None)
+        if not candidates:
+            raise Unreadable('Missing or cyclic Codex history reference')
+        segment = read_segment(candidates[-1] if segments else selected, session.native_id, reader)
+        verify_copies(segment, candidates, session.native_id, reader)
+        base = parent_position(segment, reader)
+        start = base[1] if base else 0
+        if cut:
+            count = cut[1] - start
+            if not 0 < count <= len(segment.entries):
+                raise Unreadable('Invalid Codex ancestor ordinal')
+            last = segment.entries[count - 1]
+            if last.offset + last.fact.size != cut[2]:
+                raise Unreadable('Invalid Codex ancestor byte offset')
+            segment = replace(segment, entries=segment.entries[:count])
+        for ordinal, item in enumerate(segment.entries, start):
+            deadline(reader)
+            if item.ordinal != ordinal:
+                raise Unreadable('Discontinuous Codex history ordinals')
+        segments.append(segment)
+        if not base:
+            break
+        current, cut = base[0], base
+    segments.reverse()
+    segments[-1] = replace(segments[-1], selection=active)
+    verify_lineage(session, home, segments, reader)
+    return segments
+
+
+def row_identities(segments, native_id, reader):
+    """Use physical IDs because a replacement can reuse its ancestor's discarded ordinals."""
+    ids, starts = [], {}
+    occurrences = Counter()
+    for segment in segments:
+        stem = segment.path.name.removesuffix('.zst').removesuffix('.jsonl')
+        physical = stem.partition('_')[2] or native_id
+        starts[physical] = len(ids)
+        for item in segment.entries:
+            deadline(reader)
+            if item.ordinal is not None and not segment.entries[0].legacy:
+                identity = f'{physical}:{item.ordinal}'
+            else:
+                # Legacy items may have neither an ordinal nor a native ID. The
+                # occurrence keeps repeated identical lifecycle records distinct.
+                key = item.fact.ref or item.digest
+                identity = f'{physical}:legacy:{key}:{occurrences[key]}'
+                occurrences[key] += 1
+            ids.append(identity)
+    if len(set(ids)) != len(ids):
+        raise TranscriptRowsChanged()
+    return tuple(ids), starts
+
+
+def snapshot(session, home, reader=None, *, index_dir=None):
+    paths = copies(home, session.native_id, reader)
+    if not paths:
+        return (), ()
+    single = None
+    if len(paths) == 1 or not any('_' in path.name for path in paths):
+        single = read_segment(paths[-1], session.native_id, reader, index_dir)
+        # The native history mode defaults to legacy. Only paginated
+        # threads can have a committed replacement missing from this scan.
+        if single.entries[0].legacy:
+            if single.entries[0].history_base:
+                raise Unreadable('No same-thread Codex history base')
+            verify_copies(single, paths, session.native_id, reader)
+            return (single,), single.entries
+
+    active = active_rollout(session, home, reader)
+    selected = next((path for path in paths if str(path).removesuffix('.zst') == active), None)
+    if active and selected is None:
+        raise Unreadable('Active Codex rollout is missing')
+    if single:
+        if selected and selected != single.path:
+            single = read_segment(selected, session.native_id, reader, index_dir)
+        verify_copies(single, paths, session.native_id, reader)
+        if active_rollout(session, home, reader) != active:
+            raise Unreadable('Codex switched rollouts during the read')
+        if single.entries[0].history_base:
+            parent_position(single, reader)  # Classify only the selected child's strict header.
+            raise Unreadable('No same-thread Codex history base')
+        return (replace(single, selection=active),), single.entries
+
+    segments = lineage(session, home, paths, reader, active, selected)
+    return segments, _positions(segments, reader)
+
+
+def _positions(segments, reader):
+    """Reuse logical positions only after revalidating the physical files and all cuts."""
+    global _last_chain
+    # Each ancestor is sliced afresh. Tuple equality compares the retained
+    # entries, including their digests, even when a replacement reuses ordinals.
+    key = tuple((part.path, part.entries) for part in segments)
+    cached = _last_chain
+    if cached is not None and cached[0] == key:
+        check(reader)
+        return cached[1]
+
+    # Chain logical positions across files. Keep each seek offset physical.
+    entries = list(segments[0].entries)
+    offset = entries[-1].offset + entries[-1].fact.size
+    previous = entries[-1].chain
+    for segment in segments[1:]:
+        for item in segment.entries:
+            deadline(reader)
+            previous = hashlib.sha256((previous + ':' + item.digest).encode()).hexdigest()
+            offset += item.fact.size
+            fact = replace(item.fact, position=f'{offset}:{previous}')
+            entries.append(replace(item, fact=fact, chain=previous))
+    result = tuple(entries)
+    check(reader)
+    if len(result) <= MAX_ROWS:
+        _last_chain = key, result
+    return result
 
 
 def trim_pre_input_context(entries, history, cut, first_input, native_inputs, reader=None):
@@ -697,6 +911,13 @@ def analyse(entries, tip=None, reader=None):
                 prompted = True
             elif kind == 'inter_agent_communication' and item.trigger:
                 prompted = True
+            elif (kind == 'response_item/agent_message' and number > 0
+                  and entries[number - 1].fact.kind == 'inter_agent_communication_metadata'):
+                # Newer Codex writes the turn trigger and the actual model
+                # input as a pair. The message still owns the public turn ID.
+                trigger = entries[number - 1].trigger
+                facts[number] = replace(facts[number], label='prompt' if trigger else 'mid_turn', source='peer')
+                prompted = prompted or trigger
             if kind in ('event_msg/task_complete', 'event_msg/turn_complete', 'event_msg/turn_aborted'):
                 # Stop hooks can finish after a newer turn starts. Only exact
                 # native attribution can finish this segment's current prompt.
@@ -721,7 +942,11 @@ def analyse(entries, tip=None, reader=None):
     for number, item in enumerate(entries[:cutoff]):
         deadline(reader)
         if number in native_inputs:
-            starts.append(len(history))
+            start = len(history)
+            if (item.fact.kind == 'response_item/agent_message' and history and history[-1] == number - 1
+                    and entries[number - 1].fact.kind == 'inter_agent_communication_metadata'):
+                start -= 1
+            starts.append(start)
         if item.rollback:
             if any(i in uncertain_inputs for i in history):
                 raise Unreadable('Codex rollback input boundaries cannot be established')
@@ -737,29 +962,83 @@ def analyse(entries, tip=None, reader=None):
     return tuple(facts), tuple(history), context, latest, None, version
 
 
+def input_links(view, *, reader=None):
+    """Yield each history index, its active native turn, and any input proved by this echo."""
+    check(reader)
+    active = candidate = None
+    ambiguous = False
+    for index in view.history:
+        # This pass only scans pinned metadata. Revalidate the binding on
+        # either side without reopening the agent records for every fact.
+        deadline(reader)
+        fact = view.rows[index]
+        chosen = None
+        if fact.kind in ('event_msg/task_started', 'event_msg/turn_started'):
+            active = fact.native_turn
+            candidate, ambiguous = None, False
+        elif (active is not None and fact.native_turn in (None, active) and fact.kind == 'response_item/message'
+              and fact.label in ('prompt', 'mid_turn')):
+            # Do not choose between multiple unclaimed inputs by text.
+            ambiguous = candidate is not None
+            candidate = index
+        elif (candidate is not None and not ambiguous and fact.native_turn == active
+              and fact.user_item_thread == view.native_id and fact.user_item_id is not None):
+            input_hash, echo_hash = view.text_hashes[candidate], view.text_hashes[index]
+            if input_hash is None or echo_hash is None or input_hash == echo_hash:
+                chosen, candidate = candidate, None
+        yield index, active, chosen
+        if fact.ends_turn:
+            active = candidate = None
+            ambiguous = False
+    check(reader)
+
+
+def delivery_candidates(view, bodies_by_index, *, reader=None):
+    """Return possible delivery edges by model input index for core's receipt join.
+
+    The call site supplies all user echoes in this history. No client ID goes into
+    the index, and even a unique ID alone never proves delivery by mv2.
+    """
+    candidates = {}
+    identities, attempts = Counter(), Counter()
+    for index, active, chosen in input_links(view, reader=reader):
+        fact = view.rows[index]
+        if fact.user_item_id is None or fact.user_item_thread != view.native_id:
+            continue
+        identities[fact.native_turn, fact.user_item_id] += 1
+        row = bodies_by_index.get(index)
+        if not row:
+            # An unreadable echo could contain a duplicate attempt.
+            return {}
+        item = mapping(mapping(row.get('payload')).get('item'))
+        client = item.get('client_id')
+        if not identifier(client):
+            continue
+        attempts[client] += 1
+        if chosen is None:
+            continue
+        if view.rows[chosen].label == 'prompt':
+            edge = TurnStarted(turn=active, kind='prompt', ref=fact.user_item_id, source='harness', attempt=client)
+        else:
+            edge = TurnJoined(turn=active, ref=fact.user_item_id, source='harness', attempt=client)
+        candidates[chosen] = edge
+    return {i: edge for i, edge in candidates.items()
+            if identities[edge.turn, edge.ref] == attempts[edge.attempt] == 1}
+
+
 def project_turn_event(session, view, transition, *, reader=None):
     if (not isinstance(view, CodexView) or view.source.state != 'supported'
             or view.native_id != session.native_id or view.source.home != session.home):
         return TurnProjection()
-    active = anchor = row = candidate = None
-    ambiguous = False
+    anchor = row = None
     anchors = matches = 0
     ending = isinstance(transition, TurnEnded)
     # Check the whole validated history for duplicate identities, with no second
     # rollout read or truncated per-view index that could hide an older match.
-    for index in view.history:
-        check(reader)
+    for index, active, chosen in input_links(view, reader=reader):
         fact = view.rows[index]
-        if fact.kind in ('event_msg/task_started', 'event_msg/turn_started'):
-            active = fact.native_turn
-            candidate, ambiguous = None, False
-        if active == transition.turn and fact.native_turn in (None, active):
-            if fact.label in ('prompt', 'command'):
-                anchor, anchors = fact.position, anchors + 1
-            if (not ending and fact.kind == 'response_item/message' and fact.label in ('prompt', 'mid_turn')):
-                # Do not choose between multiple unclaimed inputs by text.
-                ambiguous = candidate is not None
-                candidate = index
+        if active == transition.turn and fact.native_turn in (None, active) and fact.label in ('prompt', 'command'):
+            anchor, anchors = fact.position, anchors + 1
         if transition.ref is None or fact.native_turn != transition.turn:
             continue  # A recovered end cannot borrow the previous occurrence.
         if ending:
@@ -769,21 +1048,16 @@ def project_turn_event(session, view, transition, *, reader=None):
                 matches += 1
                 if fact.ends_turn:
                     row = fact.position
-        elif fact.user_item_thread == session.native_id and fact.user_item_id is not None:
-            chosen = None
-            if active == transition.turn and candidate is not None and not ambiguous:
-                input_hash, echo_hash = view.text_hashes[candidate], view.text_hashes[index]
-                if input_hash is None or echo_hash is None or input_hash == echo_hash:
-                    chosen, candidate = view.rows[candidate].position, None
-            if fact.user_item_id == transition.ref:
-                row, matches = chosen, matches + 1
+        elif fact.user_item_thread == session.native_id and fact.user_item_id == transition.ref:
+            row = view.rows[chosen].position if chosen is not None else None
+            matches += 1
     return TurnProjection(turn_position=anchor if anchors == 1 else None,
                           row_position=row if matches == 1 else None)
 
 
-def empty(state, reason, *, retry=False):
-    return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry), rows=(), history=(),
-                          context_from=0, tip=None, gap=None, history_version=0)
+def empty(state, reason, *, retry=False, native_absent=False):
+    source = TranscriptSource(state=state, reason=reason, retry=retry, native_absent=native_absent)
+    return TranscriptView(source=source, rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0)
 
 
 def view(session, *, tip=None, reader=None):
@@ -794,19 +1068,26 @@ def view(session, *, tip=None, reader=None):
     if home is None:
         return empty('unavailable', NO_STORAGE)
     try:
-        path, entries, _ = newest(home, session.native_id, reader,
-                                  index_dir=transcript_index.location(session))
+        segments, entries = snapshot(session, home, reader, index_dir=transcript_index.location(session))
     except CompressionUnavailable as error:
         return empty('error', str(error))
+    except _ForkedThread:
+        return empty('unavailable', FORK_UNAVAILABLE)
     except _UnwrittenHeader:
         return empty('error', 'Codex rollout storage cannot be read consistently', retry=True)
     except (Unreadable, OSError):
         return empty('error', 'Codex rollout storage cannot be read consistently')
-    if path is None:
-        return empty('unavailable', 'Codex has not written a rollout for this session yet', retry=True)
+    if not segments:
+        # Only a completed scan with no matching file can justify using a
+        # stored generation. A pending header or an unsupported fork cannot.
+        return empty('unavailable', 'Codex has not written a rollout for this session yet',
+                     retry=True, native_absent=True)
     check(reader)
     try:
         facts, history, context, latest, gap, version = analyse(entries, tip, reader)
+        ids, _ = row_identities(segments, session.native_id, reader)
+    except TranscriptRowsChanged:
+        return empty('error', 'Codex rollout row identities are ambiguous')
     except Unreadable:
         return empty('error', 'Codex rollback input boundaries cannot be established')
     check(reader)
@@ -815,6 +1096,7 @@ def view(session, *, tip=None, reader=None):
                           size=sum(item.fact.size for item in entries),
                           updated_at=next((item.fact.at for item in reversed(entries) if item.fact.at), None)),
                           rows=facts, history=history, context_from=context, tip=latest, gap=gap,
+                          row_ids=ids,
                           history_version=version, text_hashes=tuple(item.text_hash for item in entries))
 
 
@@ -840,49 +1122,74 @@ def prove_prefix(handle, entries, last, reader=None):
             raise TranscriptRowsChanged()
 
 
-def bodies(session, view, indexes, *, max_bytes, reader=None):
+def read_bodies(segment, start, requests, out, max_bytes, reader, echo_only):
+    path, entries, expected = segment.path, segment.entries, segment.stamp
+    last = max(number for _, number in requests)
+    with open_regular(path) as handle:
+        if getattr(handle, 'compressed', False):
+            handle.set_check(lambda: deadline(reader))
+        stamp = signature(os.fstat(handle.fileno()))
+        if (not same_file_prefix(expected, stamp)
+                or getattr(handle, 'compressed', False) and stamp != expected):
+            raise TranscriptRowsChanged()
+        if stamp != expected:
+            prove_prefix(handle, entries, last, reader)
+        for slot, number in requests:
+            if number + start in echo_only:
+                deadline(reader)
+            else:
+                check(reader)
+            item = entries[number]
+            handle.seek(item.offset)
+            line = handle.read(item.fact.size)
+            if hashlib.sha256(line).hexdigest() != item.digest:
+                raise TranscriptRowsChanged()
+            if item.fact.kind == 'unreadable' or item.fact.size > min(max_bytes, BODY_LIMIT):
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                row = None
+            if number + start in echo_only and isinstance(row, dict):
+                client = mapping(mapping(row.get('payload')).get('item')).get('client_id')
+                row = {'payload': {'item': {'client_id': client if identifier(client) else None}}}
+            out[slot] = row if isinstance(row, dict) else None
+        after = signature(os.fstat(handle.fileno()))
+        if after != stamp:
+            if getattr(handle, 'compressed', False):
+                raise TranscriptRowsChanged()
+            prove_prefix(handle, entries, last, reader)
+            if not same_file_prefix(stamp, signature(os.fstat(handle.fileno()))):
+                raise TranscriptRowsChanged()
+
+
+def bodies(session, view, indexes, *, max_bytes, reader=None, echo_only=()):
     check(reader)
     home = reading_home(session)
     try:
-        path, entries, expected = newest(home, session.native_id, reader) if home else (None, [], None)
-        if path is None:
+        segments, entries = snapshot(session, home, reader) if home else ((), ())
+        if not segments:
             raise TranscriptRowsChanged()
+        starts, offset = [], 0
+        for segment in segments:
+            starts.append(offset)
+            offset += len(segment.entries)
+        requests = defaultdict(list)
         out = []
         for number in indexes:
-            if number >= len(entries) or entries[number].fact.position != view.rows[number].position:
+            if (not 0 <= number < min(len(entries), len(view.rows))
+                    or entries[number].fact.position != view.rows[number].position):
                 raise TranscriptRowsChanged()
-        last = max(indexes, default=-1)
-        with open_regular(path) as handle:
-            if getattr(handle, 'compressed', False):
-                handle.set_check(lambda: deadline(reader))
-            stamp = signature(os.fstat(handle.fileno()))
-            if (not same_file_prefix(expected, stamp)
-                    or getattr(handle, 'compressed', False) and stamp != expected):
-                raise TranscriptRowsChanged()
-            if stamp != expected:
-                prove_prefix(handle, entries, last, reader)
-            for number in indexes:
-                check(reader)
-                item = entries[number]
-                handle.seek(item.offset)
-                line = handle.read(item.fact.size)
-                if hashlib.sha256(line).hexdigest() != item.digest:
-                    raise TranscriptRowsChanged()
-                if view.rows[number].kind == 'unreadable' or item.fact.size > min(max_bytes, BODY_LIMIT):
-                    out.append(None)
-                    continue
-                try:
-                    row = json.loads(line)
-                except (ValueError, RecursionError):
-                    row = None
-                out.append(row if isinstance(row, dict) else None)
-            after = signature(os.fstat(handle.fileno()))
-            if after != stamp:
-                if getattr(handle, 'compressed', False):
-                    raise TranscriptRowsChanged()
-                prove_prefix(handle, entries, last, reader)
-                if not same_file_prefix(stamp, signature(os.fstat(handle.fileno()))):
-                    raise TranscriptRowsChanged()
+            index = bisect_right(starts, number) - 1
+            requests[index].append((len(out), number - starts[index]))
+            out.append(None)
+        for index, batch in requests.items():
+            read_bodies(segments[index], starts[index], batch, out, max_bytes, reader, echo_only)
+        if len(segments) > 1:
+            verify_lineage(session, home, segments, reader)
+        elif not entries[0].legacy and active_rollout(session, home, reader) != segments[-1].selection:
+            raise TranscriptRowsChanged()
+        check(reader)
         return out
     except (OSError, Unreadable):
         raise TranscriptRowsChanged() from None

@@ -4,10 +4,11 @@ import asyncio
 from functools import partial
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import work
 
-from ..display import clean
+from ..display import clean, notice_lines
 from ..errors import WeakenedLimits
 from ..tools.inbox import readable
 from ..tools.unfocus import summary as unfocus_summary
@@ -43,8 +44,11 @@ class AgentCommands:
         succeeded, result, question = False, None, None
         try:
             result = await (in_daemon(callback, *args) if plugin else asyncio.to_thread(callback, *args))
-            message, error = (describe(result) if describe else None) or (label + " complete.", False)
+            message, error = (describe(result) if describe else None) or (noticed(label + " complete.", result), False)
             self.set_status(message, error=error)
+            notes = notices(result)
+            if notes and isinstance(message, str) and cell_len(message) > self.size.width - 2:  # its one row cuts them
+                self.tell(label, "\n".join(notes))
             succeeded = True
         except WeakenedLimits as error:  # nothing has started
             question = error
@@ -52,10 +56,7 @@ class AgentCommands:
         except Exception as error:
             reason = self.code_watch.explain(error)  # old code mixed with new code gets its own sentence
             self.set_status(f"{label} failed: {reason}", error=True)
-            if self.toast_fits(label, reason):
-                self.notify(reason, title=label, severity="error", markup=False)
-            else:  # a toast grows upwards from the bottom, and its start would be above the top of the screen
-                self.push_screen(Refusal(f"{label} failed", reason))
+            self.tell(label, reason, failed=True)
             if self.draft:
                 self.draft.failed = True  # its menu would cover the reason: closed until the next key or click
         finally:
@@ -69,6 +70,13 @@ class AgentCommands:
         if question:
             self.ask_weaker_limits(question, label, callback, args, after, describe, starts)
         self.refresh_snapshot()
+
+    def tell(self, label, text, failed=False):
+        """Show `text` whole, over the dashboard: a failure's reason, or notices the status line cuts."""
+        if self.toast_fits(label, text):
+            self.notify(text, title=label, severity="error" if failed else "information", markup=False)
+        else:  # a toast grows upwards from the bottom, and its start would be above the top of the screen
+            self.push_screen(Refusal(f"{label} failed" if failed else label, text))
 
     def toast_fits(self, title, text):
         """Whether a toast with this title and text fits on the screen. Textual's toast is 60 cells wide but at most
@@ -289,6 +297,16 @@ class AgentCommands:
             self.refresh_snapshot()
 
 
+def notices(result):
+    """What an operation's result adds to its outcome, such as a saved effort a launch dropped, as mv2 prints it."""
+    return notice_lines(result.get("notices")) if isinstance(result, dict) else []
+
+
+def noticed(line, result):
+    """`line` with the result's notices, on the status line's one row."""
+    return " · ".join([line, *notices(result)])
+
+
 def sent(result):
     """Status for a sent message: saved, then whatever native delivery reported."""
     result = result or {}
@@ -299,7 +317,7 @@ def sent(result):
     receipt = result.get('native_delivery', {})
     state = receipt.get('state', 'queued')
     detail = receipt.get('reason', 'delivery and an answer may follow')
-    return f"Message saved; {state}: {detail}", state in ('error', 'unavailable')
+    return noticed(f"Message saved; {state}: {detail}", result), state in ('error', 'unavailable')
 
 
 def focused(result):

@@ -166,9 +166,12 @@ the cached grants before forwarding. On releases that require one local
 environment, the owning terminal's ordinary turn-start request carries that
 verified selection when its explicit cwd, roots and any grant settings match
 the cached grants. Codex would otherwise rebuild the selection from daemon
-defaults. Other requests that reselect an unverified environment invalidate the
-cached grants before forwarding. Native settings notifications omit top-level runtime workspace roots.
-Codex 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0 and 0.174.0 require an ordinary root conversation with
+defaults. An ordinary 0.177.4 turn start sends null cwd, runtime workspace roots
+and environments. Those fields preserve the thread's existing selection.
+Other requests that reselect an unverified environment invalidate the cached
+grants before forwarding. Native settings notifications omit top-level runtime
+workspace roots.
+Codex 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 and 0.177.4 require an ordinary root conversation with
 explicitly null parent, attachment and fork relations and no feature thread source. Each
 initial, selected or reselected reply must expose exactly one built-in `local`
 environment. Its native cwd and complete runtime root set must match the known

@@ -265,7 +265,7 @@ where to look, and core can check, edit and refresh them the same way:
   `state/agents/<id>/NAME/`, set through the plugin's own command or screen.
 - **Reserved names.** A plugin may not be named after something an agent
   directory already holds (`launches`, `claude-asks`, `claude-receipts`,
-  `claude-commands`, `slash`, `prompts`, `claude-prompts`, `codex-prompts`, `status-items`, `events`, …), so `state/agents/<id>/NAME/` never collides.
+  `claude-commands`, `slash`, `prompts`, `claude-prompts`, `codex-prompts`, `normalized`, `status-items`, `events`, …), so `state/agents/<id>/NAME/` never collides.
   Compaction's existing `state/agents/<id>/compaction/` already fits this rule,
   so it needs no move.
 
@@ -589,6 +589,12 @@ So the host is a general **supervisor** for plugins' long-running work:
   stopped with the reason in `mv2 plugins` and the dashboard header.
 - **Events.** The supervisor tails the journals (see above) and hands each
   worker the events its plugin subscribed to, keeping each plugin's cursor.
+- **Normalized transcripts.** A separate supervisor thread (`runtime/normalized_sync.py`)
+  keeps agents' stored normalized transcripts caught up in bounded round-robin
+  slices using one low-priority worker process (`--normalized-sync`) for the
+  whole tree that exits as soon as nothing is left to do. It scans stamps on
+  its own cadence, never shares the event projection wake pipe, never holds up
+  turn events, `caught_up` or a stop, and backs off on failures.
 - Disabling one plugin stops only its worker. Turning it off and on again gives
   a worker that was left stopped a fresh start. Turning a plugin on or off in
   one more universe, while it stays on elsewhere, restarts its services with
@@ -645,8 +651,10 @@ launch suggests, work in an mv2 that has no checkout.
 
 ### Versioning
 
-- `api.VERSION` is `(1, 26)` today. Adding something raises the minor version.
-  1.26 adds renaming and retiring agents ([design](rename-retire.md#plugin-api-and-journal)).
+- `api.VERSION` is `(1, 27)` today. Adding something raises the minor version.
+  1.26 adds renaming and retiring agents ([design](rename-retire.md#plugin-api-and-journal));
+  1.27 adds normalized transcripts, in-memory session conversion and normalized
+  turns in one-shot runs ([design](transcript-normalization.md#the-plugin-api)).
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,
@@ -666,7 +674,10 @@ launch suggests, work in an mv2 that has no checkout.
 
   It does not cover names starting with `_`, a result's `.record` (the tool's
   full record), or anything else in `multiverse`, which a plugin does not
-  import.
+  import. `api.normalized` follows versions of its own, `SCHEMA_VERSION` and
+  `CATALOG_VERSION`: a shape may change when one of them rises, which a minor
+  version may do. Check `page.schema_version` and `page.catalog_version` before
+  you rely on a shape, and expect entry kinds and tools you don't know.
 
   1.13 makes two documented changes to it, both the user's decisions: the
   access levels (a call where the plugin is off, or one above its level, is

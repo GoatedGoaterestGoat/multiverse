@@ -47,7 +47,7 @@ class ReceiptObservationTest(unittest.TestCase):
         """Queue receipts or child events must never become confirmation of another input."""
         expected = {'kind': 'user_message', 'native_session_id': 'primary', 'turn_id': 'old-turn',
                     'item_id': 'native-item', 'client_message_id': 'wire-attempt'}
-        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0'):
+        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4'):
             connection = self.connection(tuple(map(int, version.split('.'))), 'codex/' + version)
             for method in ('item/started', 'item/completed'):
                 with self.subTest(version=version, method=method):

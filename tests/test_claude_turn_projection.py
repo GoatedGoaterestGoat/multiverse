@@ -335,11 +335,11 @@ class ClaudeTurnProjectionTest(BaseTest):
         real = mailbox.delivery_observation_snapshot
         busy = []
 
-        def snapshot(directory):
+        def snapshot(directory, *, growing=False):
             if len(busy) < 10:
                 busy.append(1)
                 raise BlockingIOError
-            return real(directory)
+            return real(directory, growing=growing)
 
         published, journal = self.capture()
         with patch.object(events, 'subscribers', return_value=['fixture']), \

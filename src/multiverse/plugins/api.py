@@ -37,6 +37,13 @@ from ..store import exists_replaced, retry_missing, is_file_replaced
 
 VERSION = loader.API_VERSION
 DELETE = settings_files.DELETE
+
+
+def __getattr__(name):
+    if name == "normalized":
+        from .. import normalized_transcript
+        return normalized_transcript
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 BOOTSTRAP_LINES = 2
 BOOTSTRAP_CHARACTERS = 300
 
@@ -1196,8 +1203,9 @@ class TranscriptChanged(Error):
     """The transcript changed under a cursor (1.13). `reason`: "replaced" (the agent is on another generation
     now, after a /clear; `resume` is its start), "rewritten" (the bytes before the cursor changed; `resume` is the
     same place found again by the nearest ref, or None), or "diverged" (a history read's cursor row is no longer
-    on the history; `resume` is after the last row both histories share). `generation` is the current one. Later
-    1.x minors may add reasons; treat an unknown one as "replaced"."""
+    on the history; `resume` is after the last row both histories share, or None). With None, read again from the
+    start and drop what you had. `generation` is the current one. Later 1.x minors may add reasons; treat an
+    unknown one as "replaced"."""
 
     def __init__(self, message, *, reason, resume=None, generation=None):
         super().__init__(message)
@@ -1205,12 +1213,15 @@ class TranscriptChanged(Error):
 
 
 class TranscriptUnavailable(Error):
-    """The transcript can't be read now (1.13). `retry`: True when the agent's identity was busy or changing, so
-    trying again soon may work; False when it stays unavailable until something is fixed (the message says what)."""
+    """The transcript can't be read now (1.13). `retry`: True when trying again soon may work, unless `in_turn`
+    is true; False when it stays unavailable until something is fixed (the message says what). `in_turn` (1.27):
+    True when a normalized read with no explicit end (`before` or `tip`) was refused because the agent is in a
+    turn — wait for `turn.ended` rather than polling tightly."""
 
-    def __init__(self, message, *, retry=False):
+    def __init__(self, message, *, retry=False, in_turn=False):
         super().__init__(message)
         self.retry = retry
+        self.in_turn = bool(in_turn)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1335,7 +1346,7 @@ class Model:
     aliases: tuple = ()              # names that resolve to it for this provider ("sonnet")
     efforts: tuple = ()              # the efforts it takes, low to high; () when it takes none, or when mv2 doesn't
                                      # know them (an unverified model the person's list names: ModelCheck.verified)
-    default_effort: str | None = None
+    default_effort: str | None = None   # the person's for it (harness.json), else the harness's, where known
     inputs: tuple = ("text",)        # "text", plus "image" where it takes images; () when mv2 doesn't know
     context_window: int | None = None
     long_context_window: int | None = None   # with the "[1m]" suffix, where the model supports it
@@ -1361,7 +1372,8 @@ class ModelCheck:
     ok: bool
     model: str | None = None         # the resolved ID, when it resolves
     effort: str | None = None        # the effort a run would use: the given one when the model takes it, the
-                                     # model's default_effort when none was given, None when it takes none
+                                     # model's default_effort when none was given, None when it takes none or, under
+                                     # the person's list of models, when that leaves it to the harness
     verified: bool = False           # True when the model is in mv2's table; False when ok only because the harness
                                      # also takes others, or the person's list names this one (reason says so)
     reason: str | None = None        # why not ok, or why ok is unverified
@@ -1440,6 +1452,68 @@ class RunOptions:
     images: bool = False             # image blocks are kept
     formats: tuple = ()              # native row formats a Row can be passed in ("claude-jsonl")
     transport_retries: tuple | None = None   # (lowest, highest) transport_retries the harness takes
+    normalized_schemas: tuple = ()   # normalized schema_version values accepted as Turn items in run_once (1.27)
+    normalized_media: bool = False   # whether normalized turns keep media in run_once (1.27)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizationOptions:
+    """What transcript normalization a harness supports, per direction (1.27; observe)."""
+    read_schema_versions: tuple = ()
+    read_catalog_versions: tuple = ()
+    write_schema_versions: tuple = ()
+    write_catalog_versions: tuple = ()
+    reason: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class TargetProvenance:
+    """Verified destination identity for restoring source-harness opaque payloads (1.27)."""
+    account: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedFile:
+    """One generated session file, as a path relative to the harness's home and its bytes (1.27)."""
+    path: str
+    content: bytes
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedSession:
+    """Resumable native session built in memory by harness.from_normalized() (1.27)."""
+    native_id: str
+    files: tuple                     # tuple[NormalizedFile, ...]
+    lost: tuple = ()                 # what the target could not carry, one line each
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedTranscriptPage:
+    """One bounded, whole-turn page of an agent's normalized transcript (1.27)."""
+    transcript: object               # api.normalized.NormalizedTranscript
+    next: str
+    previous: str
+    at_end: bool
+    generation: str
+    remaining: int | None = None
+
+    @property
+    def turns(self):
+        return self.transcript.turns
+
+    @property
+    def lost(self):
+        return self.transcript.lost
+
+    @property
+    def schema_version(self):
+        return self.transcript.schema_version
+
+    @property
+    def catalog_version(self):
+        return self.transcript.catalog_version
 
 
 class RunError(Error):
@@ -1506,11 +1580,78 @@ class Harness:
                                                 root=self._universe.path,
                                                 plugin=self._universe._plugin.name))
 
+    def normalization_options(self):
+        """What transcript normalization versions this harness supports for reading and writing (1.27; observe,
+        needs transcripts.read)."""
+        self._universe._plugin._need("transcripts.read")
+        from .. import harnesses
+        from ..runtime import normalization, transcripts
+
+        def read():
+            try:
+                adapter = harnesses.load(self._universe.path, self.name)
+                environment = _absolute_storage(adapter, _launch_environment(adapter), os.getcwd())
+                return normalization.options(adapter, environment=environment)
+            except transcripts.Unavailable as error:
+                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False)),
+                                            in_turn=bool(getattr(error, "in_turn", False))) from None
+        with _acting(self._universe._plugin._loaded, "observe", self._universe,
+                     f"reading {self.name}'s normalization options"):
+            return _from_core(NormalizationOptions, _call(read))
+
+    def from_normalized(self, transcript, *, model=None, cwd=None, settings=None, home=None, provenance=None,
+                        native_id=None):
+        """Build a resumable native session of this harness in memory (1.27; observe, needs transcripts.read).
+
+        Writes nothing to disk and returns files relative to the harness's home. `model` (subject to the person's
+        model choices) and `settings` (target-harness-specific overrides) default per target harness; `cwd` (an
+        absolute path) defaults to `transcript.cwd`; `home` (the destination harness home, resolved against the
+        current directory if relative) defaults to this process's harness home; `provenance` is an optional verified
+        api.TargetProvenance; `native_id` sets the session ID instead of generating a fresh one.
+        """
+        self._universe._plugin._need("transcripts.read")
+        from .. import harnesses, normalized_transcript as normalized
+        if not isinstance(transcript, normalized.NormalizedTranscript):
+            raise Error("transcript must be an api.normalized.NormalizedTranscript")
+        if type(transcript.schema_version) is not int or type(transcript.catalog_version) is not int:
+            raise Error("transcript schema_version and catalog_version must be integers")
+        if (transcript.schema_version == normalized.SCHEMA_VERSION
+                and transcript.catalog_version == normalized.CATALOG_VERSION):
+            try:
+                normalized.transcript_to_data(transcript)
+            except (TypeError, ValueError) as error:
+                raise Error(str(error)) from None
+        from ..harnesses import types
+        from ..runtime import normalization, transcripts
+
+        core_provenance = None
+        if provenance is not None:
+            if not isinstance(provenance, TargetProvenance):
+                raise Error("provenance must be an api.TargetProvenance or None")
+            core_provenance = types.TargetProvenance(
+                account=provenance.account, provider=provenance.provider, model=provenance.model)
+
+        def build():
+            try:
+                adapter = harnesses.load(self._universe.path, self.name)
+                environment = _absolute_storage(adapter, _launch_environment(adapter), os.getcwd())
+                return normalization.write_normalized(
+                    self._universe.path, adapter, transcript, model=model, cwd=cwd, home=home,
+                    settings=settings, environment=environment, provenance=core_provenance,
+                    native_id=native_id)
+            except transcripts.Unavailable as error:
+                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False)),
+                                            in_turn=bool(getattr(error, "in_turn", False))) from None
+        with _acting(self._universe._plugin._loaded, "observe", self._universe,
+                     f"writing normalized transcript for {self.name}"):
+            return _from_core(NormalizedSession, _call(build))
+
     def run_once(self, messages=(), *, prompt, system, model, effort=None, agent=None, transport_retries=None,
                  timeout=600, cancel=None):
         """Run the model once, with no tools and no saved conversation, on `messages` then `prompt` (1.14; spend,
         needs models.FAMILY). `messages`: Rows of this harness's format with their bodies (the native passthrough,
-        in the order given) or Messages it builds; the last is the model's. `system` replaces the harness's own
+        in the order given), Messages it builds, or normalized Turns (1.27) when run_options().normalized_schemas
+        includes api.normalized.SCHEMA_VERSION; the last is the model's. `system` replaces the harness's own
         system prompt. A model or effort the harness doesn't take is RunError("invalid_request") before anything
         is sent. `agent`: an Agent of this universe running this harness, whose recorded storage (its login and
         settings) the run uses; its provider routing is this process's. `cancel`: a threading.Event. Each run's
@@ -1581,7 +1722,14 @@ class Harness:
                         raise Error("a Message's blocks are TextBlocks, and ImageBlocks in user messages")
                 converted.append(types.RunMessage(role=item.role, blocks=tuple(blocks)))
             else:
-                raise Error("messages must be a list of Rows and Messages")
+                from .. import normalized_transcript as normalized
+                if not isinstance(item, normalized.Turn):
+                    raise Error("messages must be a list of Rows, Messages and normalized Turns")
+                try:
+                    normalized.turn_to_data(item)
+                except (TypeError, ValueError) as error:
+                    raise Error(str(error)) from None
+                converted.append(copy.deepcopy(item))
         for name, value in (("prompt", prompt), ("system", system), ("model", model)):
             if not isinstance(value, str) or (name != "system" and not value.strip()):
                 raise Error(f"{name} must be text")
@@ -1637,6 +1785,12 @@ class Harness:
             if isinstance(item, Message) and not options.images and any(isinstance(block, ImageBlock)
                                                                          for block in item.blocks):
                 raise Error(f"{self.name} keeps no images")
+            if not isinstance(item, (Row, Message)):
+                from .. import normalized_transcript as normalized
+                if isinstance(item, normalized.Turn) and normalized.SCHEMA_VERSION not in (
+                        options.normalized_schemas or ()):
+                    raise Error(f"{self.name} does not accept normalized turns (schema v{normalized.SCHEMA_VERSION}) "
+                                f"in run_once")
         bounds = options.transport_retries
         if retries is not None and bounds and not bounds[0] <= retries <= bounds[1]:
             raise Error(f"transport_retries is {bounds[0]} to {bounds[1]} for {self.name}")
@@ -1669,7 +1823,8 @@ class Harness:
                 if method == "models":
                     result = model_choices.catalog(root, adapter, environment=environment)
                 else:
-                    result = model_choices.check(root, adapter, *args, environment=environment, **kwargs)
+                    result = model_choices.check(root, adapter, *args, environment=environment, use_default=True,
+                                                 **kwargs)
             except model_choices.ModelChoicesError as error:  # the person's own setting, its file named: shown
                 reason = str(error).strip().splitlines()[0][:500] if str(error).strip() else ""
                 raise ModelsUnavailable(reason or f"{self.name}'s model choices can't be used") from None
@@ -1747,6 +1902,14 @@ def _from_core(kind, value):
     elif kind is RunOptions:
         values["reason"] = values.get("reason") or None
         values["formats"] = tuple(values.get("formats") or ())
+        values["normalized_schemas"] = tuple(values.get("normalized_schemas") or ())
+    elif kind is NormalizationOptions:
+        values["reason"] = values.get("reason") or None
+        for key in ("read_schema_versions", "read_catalog_versions", "write_schema_versions", "write_catalog_versions"):
+            values[key] = tuple(values.get(key) or ())
+    elif kind is NormalizedSession:
+        values["files"] = tuple(_from_core(NormalizedFile, item) for item in values.get("files") or ())
+        values["lost"] = tuple(values.get("lost") or ())
     return kind(**values)  # a row's data is already a fresh copy: core re-reads each body per call
 
 
@@ -2288,15 +2451,17 @@ class Agent:
         """A transcript read (observe, transcripts.read) through core, for this agent's own universe."""
         self._plugin._need("transcripts.read")
         from ..runtime import transcripts
+        fn = call if callable(call) else getattr(transcripts, call)
 
         def read():
             try:
-                return getattr(transcripts, call)(self.universe.path, self.directory, **arguments)
+                return fn(self.universe.path, self.directory, **arguments)
             except transcripts.Changed as error:
                 raise TranscriptChanged(str(error), reason=error.reason, resume=error.resume,
                                         generation=getattr(error, "generation", None)) from None
             except transcripts.Unavailable as error:
-                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False))) from None
+                raise TranscriptUnavailable(str(error), retry=bool(getattr(error, "retry", False)),
+                                            in_turn=bool(getattr(error, "in_turn", False))) from None
         with _acting(self._plugin._loaded, "observe", self.universe, what):
             return _call(read)
 
@@ -2355,6 +2520,19 @@ class Agent:
         return _from_core(RowPage, self._transcript("turn", "reading a transcript turn", turn_id=turn_id,
                                                     after=after, limit=limit, max_bytes=max_bytes, tip=tip,
                                                     generation=generation))
+
+    def normalized_transcript(self, *, after=None, before=None, limit=50, max_bytes=1 << 20, tip=None,
+                              generation=None, include_media=True):
+        """A bounded, whole-turn page of this agent's conversation in normalized form (1.27; observe, needs
+        transcripts.read). Uses the cursors, tips and generations of transcript_turns and `max_bytes` of
+        transcript_rows (a page always holds at least one turn, so a large turn can exceed `max_bytes`).
+        `include_media=False` omits media bytes. A read of the current conversation with no explicit end
+        (`before` and `tip` both omitted) is refused with TranscriptUnavailable(retry=True, in_turn=True)
+        while the agent is in a turn."""
+        from ..runtime import normalization
+        return _from_core(NormalizedTranscriptPage, self._transcript(
+            normalization.read_normalized, "reading normalized transcript", after=after, before=before,
+            limit=limit, max_bytes=max_bytes, tip=tip, generation=generation, include_media=bool(include_media)))
 
     def history(self, last=20):
         """The last `last` messages, read or not, oldest first (needs messages.read): [{at, from, text, delivery,

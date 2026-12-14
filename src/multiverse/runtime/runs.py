@@ -5,7 +5,8 @@ and its files, including when a plugin's worker dies. No agent lock spans a mode
 """
 import base64
 import copy
-from dataclasses import dataclass, fields, replace
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, fields, is_dataclass, replace
 import json
 import math
 import os
@@ -63,13 +64,43 @@ def options(adapter, *, environment, root=None, plugin=None, agent_directory=Non
         return RunOptions(supported=False, reason='This harness has no one-shot run provider')
     try:
         value = effects.call(adapter, 'run_options', environment=_environment(environment))
-        if not isinstance(value, RunOptions) or type(value.supported) is not bool:
+        if (not isinstance(value, RunOptions) or type(value.supported) is not bool
+                or not isinstance(value.normalized_schemas, tuple)
+                or any(type(v) is not int or v < 1 for v in value.normalized_schemas)
+                or type(value.normalized_media) is not bool):
             raise TypeError
         return value
     except (RunFailure, access.Denied):
         raise
     except Exception:
         raise RunFailure('unavailable', 'The harness could not describe its one-shot run support') from None
+
+
+def _normalized_size(value, limit: int) -> int:
+    """Bounded byte-size estimate of a normalized Turn (including nested entries and media bytes)."""
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, (bool, int, float)):
+            continue
+        if isinstance(item, str):
+            total += len(item.encode())
+        elif isinstance(item, (bytes, bytearray)):
+            total += len(item)
+        elif isinstance(item, (tuple, list)):
+            stack.extend(item)
+        elif isinstance(item, MappingABC):
+            for k, v in item.items():
+                if isinstance(k, str):
+                    total += len(k.encode())
+                stack.append(v)
+        elif is_dataclass(item) and not isinstance(item, type):
+            for f in fields(item):
+                stack.append(getattr(item, f.name))
+        if total > limit:
+            return total
+    return total
 
 
 def _request(request, supported):
@@ -109,7 +140,20 @@ def _request(request, supported):
                 else:
                     raise RunFailure('invalid_request', 'Invalid run content block')
         else:
-            raise RunFailure('invalid_request', 'Invalid run message')
+            from ..normalized_transcript import (
+                SCHEMA_VERSION as NORMALIZED_SCHEMA_VERSION,
+                Turn as NormalizedTurn,
+                turn_to_data,
+            )
+            if not isinstance(message, NormalizedTurn):
+                raise RunFailure('invalid_request', 'Invalid run message')
+            if NORMALIZED_SCHEMA_VERSION not in (supported.normalized_schemas or ()):
+                raise RunFailure('invalid_request', 'This harness does not accept normalized turns in run_once')
+            try:
+                turn_to_data(message)
+            except (TypeError, ValueError) as error:
+                raise RunFailure('invalid_request', str(error)) from None
+            size += _normalized_size(message, INPUT_BYTES - size + 1)
         if size > INPUT_BYTES:
             raise RunFailure('too_long', 'The run input exceeds 32 MiB')
     if size > INPUT_BYTES:
@@ -438,12 +482,13 @@ def run_once(adapter, request, *, root, plugin, environment, agent_directory=Non
         if not callable(getattr(adapter, 'check_model', None)):
             raise RunFailure('unavailable', 'The harness cannot check a run model')
         from . import model_choices
-        checked = model_choices.check(root, adapter, request.model, effort=request.effort, environment=environment)
+        checked = model_choices.check(root, adapter, request.model, effort=request.effort, environment=environment,
+                                      use_default=True)
         executor.check()
         if not isinstance(checked, ModelCheck) or checked.ok is not True:
             raise RunFailure('invalid_request', checked.reason if isinstance(checked, ModelCheck) else 'Invalid model check')
         if model_choices.restricted(adapter):
-            request = replace(request, model=checked.model)
+            request = replace(request, model=checked.model, effort=checked.effort)
         plan = effects.call(adapter, 'run_plan', request, environment=environment, run=directory)
         executor.check()
         payload = _plan(plan, directory, environment, adapter)

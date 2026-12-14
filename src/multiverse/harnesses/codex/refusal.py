@@ -8,7 +8,7 @@ from .pane import composer_rules
 OPEN_ELSEWHERE = 'This conversation is open in another app'
 CLOSE_ELSEWHERE = 'Close it there and press R to continue here.'
 # Retain earlier checked screens and unmanaged side-thread protocols when adding a release.
-COMMAND_CENTER_VERSIONS = ((0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0))
+COMMAND_CENTER_VERSIONS = ((0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4))
 SCREEN_VERSIONS = ((0, 163, 0), (0, 164, 0), (0, 166, 0)) + COMMAND_CENTER_VERSIONS
 
 
@@ -47,7 +47,8 @@ def plain_started(evidence):
             or any(line.strip() in ('loading', 'Resuming session…', 'Forking session…') for line in lines[:y])):
         return False
     footer_start = y + 1
-    if (evidence.get('cli_version') in ('0.174.0', 'codex-cli 0.174.0', (0, 174, 0), [0, 174, 0])
+    if (evidence.get('cli_version') in ('0.174.0', 'codex-cli 0.174.0', (0, 174, 0), [0, 174, 0],
+                                        '0.177.4', 'codex-cli 0.177.4', (0, 177, 4), [0, 177, 4])
             and width is not None and 0 < y < len(lines) - 1
             and composer_rules(lines[y - 1], lines[y + 1], width=width)):
         footer_start += 1

@@ -1,0 +1,50 @@
+[
+ {
+  "name": "new session",
+  "note": "a new session with nothing sent yet. A real capture from claude-check's 2.1.346 check; its folder is renamed the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.346",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.346\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n                                                            ◐ medium · /effort\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ Try \"write a test for <filepath>\"\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.346\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "draft",
+  "note": "a typed draft in the box. A real capture from claude-check's 2.1.346 check; its folder is renamed the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.346",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.346\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n                                                            ◐ medium · /effort\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ a draft I am typing\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.346\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "shell mode",
+  "note": "the box in shell mode. A real capture from claude-check's 2.1.346 check; its folder is renamed the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.346",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.346\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n\n\n\n\n\n\n\n\n\n                                                  ctrl+y to paste deleted text\n──────────────────────────────────────────────────────────────────────────── q ─\n! Try \"write a test for <filepath>\"\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | weekly 00% left\n  ! for shell mode",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.346\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u"
+ },
+ {
+  "name": "after a question",
+  "note": "idle after a question answered through mv2. A real capture from claude-check's 2.1.346 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.346",
+  "width": 80,
+  "text": "\n\n⏺ CHARLIE\n\n✻ Baked for 0s · done 10:33 PM\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice in one word.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ Blue\n\n✻ Baked for 1s · done 10:33 PM\n\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 41k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n\n⏺ CHARLIE\n\n✻ Baked for 0s · done 10:33 PM\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice in one word.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ Blue\n\n✻ Baked for 1s · done 10:33 PM"
+ },
+ {
+  "name": "permission dialog",
+  "note": "a permission dialog, which stays whole. A real capture from claude-check's 2.1.346 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.346",
+  "width": 80,
+  "text": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n⏺ Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n──────────────────────────────────────────────────────────────────────────── q ─",
+  "shown": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n⏺ Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n──────────────────────────────────────────────────────────────────────────── q ─"
+ },
+ {
+  "name": "permission dialog under a draft",
+  "note": "Claude Code 2.1.346, a permission prompt that waits while the person has unsent text in the box (from 2.1.339): the box is drawn under the dialog.",
+  "cli_version": "2.1.346",
+  "width": 80,
+  "text": "\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n   1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n  Send or clear your message to answer · ctrl+s to stash\n                                                  ctrl+y to paste deleted text\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ my unsent words\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 24k · 3% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n   1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n  Send or clear your message to answer · ctrl+s to stash"
+ }
+]

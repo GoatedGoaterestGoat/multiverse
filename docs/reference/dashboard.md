@@ -81,7 +81,7 @@ In forms, `Tab` and `Shift-Tab` move between fields, `Ctrl+Enter` submits and `E
 
 ## Create agents and subverses
 
-Press `n` to add a draft row in the selected folder. Type the name, then press `Tab` to choose a harness with `↑`/`↓`. Press `Tab` again for the model. A harness with a model list (Claude, Codex and Antigravity CLI) offers it to choose from with `↑`/`↓`, each model named as the Model column names it, with its ID. Without a narrowed list in the universe's harness settings you can also type any model ID; with one, only its models are offered. `default` leaves the choice to the harness, and is offered only where the settings allow that. Where the harness settings name the model (`settings.model`), `default` says which, such as `default (Opus 5.5)`, and its efforts are offered as for that model. Where the chosen model takes an effort, `Tab` again chooses one the same way. For a harness without a list, type the model, or leave it empty for the harness's default. `mv2 spawn` checks the choice, and its reason shows on the status line if it refuses.
+Press `n` to add a draft row in the selected folder. Type the name, then press `Tab` to choose a harness with `↑`/`↓`. Press `Tab` again for the model. A harness with a model list (Claude, Codex and Antigravity CLI) offers it to choose from with `↑`/`↓`, each model named as the Model column names it, with its ID. You can also type any model ID there. If the universe's harness settings narrow the list, it shows only their models, and a model you type can still be another one. A dashboard an agent runs takes only the listed ones. `default` leaves the choice to the harness, and is offered only where the settings allow that. Where the harness settings name the model (`settings.model`), `default` says which, such as `default (Opus 5.5)`, and its efforts are offered as for that model. Where the chosen model takes an effort, `Tab` again chooses one the same way, or you type another. `default` names the effort the harness settings start that model with, such as `default (high)`. For a model mv2 has no effort list for, type the effort, or leave it empty. A listed model that takes none has no Effort field. For a harness without a list, type the model, or leave it empty for the harness's default. `mv2 spawn` checks the choice, and its reason shows on the status line if it refuses.
 
 `Enter` creates the agent, and `Esc` discards the draft. If it can't be created, the list closes so you can read why; the next key or paste, or a click on the row, opens it again. A reason too long for the screen opens in a dialog instead of a pop-up: `PgUp`/`PgDn` scroll it, and `Enter` or `Esc` closes it. If your settings weaken a required plugin's limits, a question shows what changed and how to keep the limit, with **Cancel** first: cancelling starts nothing and keeps the draft, and a yes counts for that start only. `r` asks the same way. The draft has no field for a first prompt, so the new agent goes `idle` once it has started. Send it a message with `m`. An agent created with a prompt (`mv2 spawn --task`) is `working` until it finishes that prompt, then `idle`.
 
@@ -91,7 +91,7 @@ Press `g` for a new subverse, type a name and press `Enter`. The subverse uses i
 
 ## Change an agent's model
 
-Press `e` on an agent to choose the model and effort it launches with next time, as `mv2 set-model` does. Its row turns into the new-agent picker for its harness, starting from the saved choice: `↑`/`↓` choose, `Tab` moves between Model and Effort, `Enter` saves and `Esc` discards. Only the models the harness's settings allow are offered. A saved model they no longer allow is named, and you choose another. A model with no efforts sends none, so a saved effort the model still takes is kept. A running agent's session keeps its current model until it's stopped and resumed, and nothing restarts. The Model column still shows what the session uses.
+Press `e` on an agent to choose the model and effort it launches with next time, as `mv2 set-model` does. Its row turns into the new-agent picker for its harness, starting from the saved choice: `↑`/`↓` choose, `Tab` moves between Model and Effort, `Enter` saves and `Esc` discards. The lists show what the harness's settings offer, and you can type another model or effort, as for a new agent. A saved choice they don't offer stays until you change it. A model with no efforts sends none, so a saved effort the model still takes is kept. A running agent's session keeps its current model until it's stopped and resumed, and nothing restarts. The Model column still shows what the session uses.
 
 ## Message, focus, kill and resume
 
@@ -102,7 +102,7 @@ Press `e` on an agent to choose the model and effort it launches with next time,
 - **`K`** asks for confirmation, then kills the agent. Its record and conversation are kept.
 - **`r`** resumes it, after the same [question about weaker limits](#create-agents-and-subverses) as a new agent.
 
-The bottom line shows each result, such as `worker has your message for its next turn.` [Messaging](../cli/messaging.md#read-the-result) explains each one.
+The bottom line shows each result, such as `worker has your message for its next turn.` When an agent starts with something other than what was saved, such as without its saved effort, the notice `mv2` prints follows the result of `n`, `r` or `m`. A notice too long for the line is also shown whole in a message over the dashboard. [Messaging](../cli/messaging.md#read-the-result) explains each one.
 
 **A damaged record.** An agent whose record file cannot be read shows as a row marked `⚠`, with `live` and `status` `unknown`. Its summary and the inspector name the file and the reason. The other agents are not affected, and the row recovers on the next refresh once the file is repaired or restored. Message, resume, move, delete and attach refuse such a row and say why. `K` does the same, except for an agent whose `runtime.json` is missing: `K` then asks for confirmation and finds the agent's tagged terminal to stop it. A folder with no agent record at all, only leftover files, shows as a leftover folder, and the inspector says what to do: `d` checks that no terminal is running for it, then moves the folder to the trash. For an agent whose `runtime.json` is missing, the inspector points to `K`. The [agents guide](../cli/agents.md#damaged-records) covers the same records from the CLI.
 
@@ -141,6 +141,7 @@ Each universe can style its folder and its portal in `views/default.json`:
   "title": "Review",
   "accent": "#cba6f7",
   "columns": ["name", "live", "status", "phase", "summary"],
+  "sort": ["status", "name"],
   "widgets": [
     {"type": "markdown", "title": "Scope", "text": "**Goal:** review the login change."},
     {"type": "table", "title": "Findings", "columns": ["ID", "Status"], "rows": [["F-1", "open"]]},
@@ -154,8 +155,25 @@ Each universe can style its folder and its portal in `views/default.json`:
 | `title` | The folder and portal title |
 | `accent` | A hex color, or `auto` to pick one from the universe's ID |
 | `columns` | Agent columns, in order. The top universe's choice applies to the whole tree. `unread` adds each agent's unread inbox count to its name, `blocked_on` what a blocked agent waits on to its summary, and `effort` an agent's effort to its Model cell, instead of a column each. Both bundled templates turn `blocked_on` on. `Silicon23` also turns on `unread` and `model`, in place of `harness`, and leaves `context` out; `base` leaves those off and shows `context` |
+| `sort` | What this universe's own agents are sorted by: a field, or a list of them, each breaking the ties of the one before. See [sort agents](#sort-agents). Both bundled templates set `name`. Without it, the oldest agent comes first |
 | `replace` | `false` keeps every core column core's own, even where a plugin's column would stand in for it. The default is `true` |
 | `widgets` | Optional panels in this universe's portal: `markdown` (`title`, `text`), `table` (`title`, `columns`, `rows`) and `artifacts` (`title`, `items` with `label`, `path`, optional `description`) |
+
+### Sort agents
+
+`sort` names one field, or several in order: `["status", "name"]` sorts by status, and agents with the same status by name. A `-` before a field reverses it, as in `"-name"`.
+
+| Field | Order |
+| --- | --- |
+| `name` | A to Z. Letter case doesn't count |
+| `status` | `waiting`, `working`, `idle`, `disconnected`, `unknown`, then stopped agents |
+| `phase` | `blocked`, `working`, `starting`, `done` |
+| `last_activity` | Working agents, then the latest status change first |
+| `created_at` | The newest first. Without `sort`, agents go by `-created_at`, the oldest first |
+
+An agent whose field has no place in the order, such as a retired agent's phase or a time that isn't known, comes after the others, reversed or not. Agents still tied are sorted by ID.
+
+Each universe sorts its own agents, and the order holds in every dashboard that shows them: a subverse without `sort` lists its oldest agent first, whatever its parent uses. Subverses stay under their parent. Sorting by `status`, `phase` or `last_activity` moves rows as agents work; the selection stays on its agent. A mistake in `sort` shows as an error among that universe's widgets, and its agents are listed as if it weren't set. `mv2 list` doesn't use this setting.
 
 Artifact paths are relative to the universe directory and must stay inside it. Text and Markdown files preview in the dashboard. Other files open in your system's viewer when you choose the link.
 

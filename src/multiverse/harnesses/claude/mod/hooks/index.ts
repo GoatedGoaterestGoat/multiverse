@@ -89,8 +89,17 @@ const idle = () => turnKnown && !turnRunning
 // After an interruption Claude refuses a plugin's prompt ("the session was stopped and nobody has sent input
 // since") until the person sends input, but not a peer prompt. Until the person types, a message stays in
 // Claude's queue and runs as the peer prompt, its wrapper stripped where it is stored. A reload forgets this;
-// Claude's next refusal sets it again.
+// Claude's next refusal sets it again. Not every interruption ends a turn: Esc on /compact only stops the compaction,
+// and Esc on a `!` command only stores Claude's note of it.
 let interrupted = false
+const INTERRUPTED_NOTE = "[Request interrupted by user"
+
+// Whether the person stopped the call a hook is in. Claude aborts its signal for that, and when the hook ran out of its
+// own time, which its budget tells. An error's text can't say: a timeout or a lost connection is "aborted" too.
+function stopped(next: { readonly signal?: { readonly aborted: boolean }; readonly budget?: { readonly ms: number; readonly remainingMs: number } }): boolean {
+  const budget = next.budget
+  return next.signal?.aborted === true && !(budget !== undefined && budget.ms > 0 && budget.remainingMs <= 0)
+}
 
 // The native session this process is on. A /clear moves the same process to a new one, which mv2 is told so
 // it rebinds the agent: messages, usage and resume then follow the new session.
@@ -1427,6 +1436,9 @@ export const register: Register = (on) => {
       failed = /aborted/i.test(String(error)) ? "interrupted" : "error"
       throw error
     } finally {
+      // Esc on /compact, whichever plugin compacts: Claude's own compaction fails, another's may end with a reason
+      // instead. An automatic one inside a turn ends that turn, and one nobody watches can be dropped by Claude itself.
+      if (e.trigger === "manual" && stopped(next)) interrupted = true
       const commandEnding = e.trigger === "manual" ? failed : undefined
       const place = storedQueue(sessionId, { scope: "file", ...(commandEnding ? { commandEnding } : {}) })
       if (place !== undefined) void prove($, place)
@@ -1444,6 +1456,7 @@ export const register: Register = (on) => {
     const ticket: Ticket | undefined = e.agentId === undefined ? storedAdmit(sessionId, input) : undefined
     try {
     const stored = text(e.message.content)
+    if (e.agentId === undefined && e.door === "note" && e.origin.kind === "engine" && stored.startsWith(INTERRUPTED_NOTE)) interrupted = true
     // A command mv2 ran: core joins the turn to its slash record by the run's id.
     const run = e.agentId === undefined && watching.length > 0 ? noteCommand(stored, e.origin) : undefined
     // Every main row is noted once stored, with the mv2 delivery attempt (or run) it was matched to.

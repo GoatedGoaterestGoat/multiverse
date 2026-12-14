@@ -48,6 +48,7 @@ class ManifestTest(PluginTestCase):
         cases = {
             "name": ({"name": "Hello_World"}, "name must be"),
             "reserved": ({"name": "launches"}, "reserved"),
+            "reserved normalized": ({"name": "normalized"}, "reserved"),
             "api": ({"api": 1}, "api must be"),
             "point": ({"extends": ["teleport"]}, "does not have: teleport"),
             "permission": ({"permissions": ["root"]}, "unknown permissions: root"),

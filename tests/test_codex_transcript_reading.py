@@ -2,13 +2,15 @@
 from dataclasses import replace
 import json
 import os
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from multiverse import harnesses
+from multiverse import harnesses, normalized_transcript as n
 from multiverse.harnesses.codex import transcripts as t
-from multiverse.harnesses.types import (SessionHandle, TranscriptRowsChanged, TurnEnded,
+from multiverse.harnesses.types import (NormalizedTurnSlice, NormalizeReadRequest, NormalizeWriteRequest,
+                                        SessionHandle, TargetProvenance, TranscriptRowsChanged, TurnEnded,
                                         TurnJoined, TurnProjection, TurnStarted)
 from multiverse.runtime import transcripts as core
 from multiverse.store import write
@@ -221,6 +223,193 @@ class CodexTranscriptReadingTest(BaseTest):
                 self.assertEqual(self.adapter.project_turn_event(self.session, view, start),
                                  TurnProjection(turn_position=view.rows[2].position))
 
+    def test_normalization_page_recovers_context_and_only_proven_deliveries(self):
+        """A page starting at the prompt omits the native start and context that belong to that prompt."""
+        self.write([
+            event('task_started', turn_id='t'),
+            {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna', 'cwd': '/root-a'}},
+            message('same'), event('item_completed', thread_id=self.native, turn_id='t',
+                                   item={'type': 'UserMessage', 'id': 'typed', 'content': [{'type': 'text', 'text': 'same'}]}),
+            message('same'), event('item_completed', thread_id=self.native, turn_id='t',
+                                   item={'type': 'UserMessage', 'id': 'steer', 'client_id': 'wire',
+                                         'content': [{'type': 'text', 'text': 'same'}]}),
+            event('task_complete', turn_id='t'),
+        ])
+        view = self.adapter.transcript_view(self.session)
+        groups = (NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(0, 1, 2)),
+                  NormalizedTurnSlice(id='public', kind='prompt', row_indexes=tuple(range(3, 8)),
+                                      cursors=('p', 'p-echo', 's', 's-echo', 'end')))
+        request = NormalizeReadRequest(session=self.session, view=view, turns=groups, max_bytes=1,
+                                       delivered_ids=frozenset({'wire'}))
+        first = self.adapter.to_normalized(request)
+        self.assertTrue(first.truncated_turns)
+        self.assertEqual([turn.id for turn in first.turns], ['preamble'])
+        last = self.adapter.to_normalized(replace(request, from_end=True))
+        self.assertTrue(last.truncated_turns)
+        turn, = last.turns
+        self.assertEqual((turn.id, turn.model, turn.end_state), ('public', 'gpt-6-luna', 'finished'))
+        self.assertEqual(turn.started_at, '2026-10-25T10:00:01Z')
+        prompt, steer = turn.entries
+        self.assertEqual((prompt.cursor, steer.cursor), ('p', 's'))
+        self.assertEqual(prompt.working_dir, '/root-a')
+        self.assertEqual((prompt.body.source, steer.body.source), ('person', 'mv2'))
+        self.assertTrue(prompt.body.started_turn)
+        self.assertFalse(steer.body.started_turn)
+        with self.assertRaises(TranscriptRowsChanged):
+            self.adapter.to_normalized(replace(request, session=replace(self.session, native_id=str(uuid4()))))
+
+    def test_normalized_runtime_round_trip_after_preamble(self):
+        """A cursor after the preamble must reopen the exact prompt and recover its settings on a cold read."""
+        from multiverse.runtime import normalization
+
+        agent = self.root / 'state' / 'agents' / str(uuid4())
+        write(agent / 'properties.json', {'id': agent.name, 'name': 'worker', 'harness': 'codex',
+              'workspace': str(self.work), 'native_session_id': self.native, 'native_session_home': str(self.home)})
+        write(agent / 'runtime.json', {'launch_id': str(uuid4()), 'state': 'running', 'status': 'idle'})
+        self.write([event('task_started', turn_id='t'),
+                    {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna'}},
+                    message('input'), event('user_message', message='input'),
+                    message('reply', role='assistant'), event('task_complete', turn_id='t')])
+        start = normalization.read_normalized(self.root, agent, limit=1)
+        self.assertEqual(start.remaining, 1)
+        t._indexes.clear()
+        page = normalization.read_normalized(self.root, agent, after=start.next)
+        turn, = page.transcript.turns
+        self.assertEqual(turn.model, 'gpt-6-luna')
+        self.assertTrue(turn.entries[0].cursor.startswith(core.CURSOR_PREFIX))
+        rebuilt = normalization.write_normalized(self.root, self.adapter, page.transcript, cwd=str(self.work),
+                                                 model='gpt-6-luna', settings={}, environment={})
+        self.assertNotEqual(rebuilt.native_id, self.native)
+        self.assertFalse(rebuilt.lost)
+        file, = rebuilt.files
+        content = [row['payload']['content'][0]['text'] for row in map(json.loads, file.content.splitlines())
+                   if row['type'] == 'response_item' and row['payload']['type'] == 'message']
+        self.assertEqual(content, ['input', 'reply'])
+
+    def test_normalization_client_ids_must_be_unique_outside_the_page(self):
+        """Paging cannot turn a duplicated client ID into evidence that mv2 delivered either prompt."""
+        rows = []
+        for i in ('one', 'two'):
+            rows.extend([event('task_started', turn_id=i), message(i),
+                         event('item_completed', thread_id=self.native, turn_id=i, item={
+                             'type': 'UserMessage', 'id': 'item-' + i, 'client_id': 'reused',
+                             'content': [{'type': 'text', 'text': i}]}),
+                         event('task_complete', turn_id=i)])
+        self.write(rows)
+        groups = (NormalizedTurnSlice(id='one', kind='prompt', row_indexes=(2, 3, 4, 5)),
+                  NormalizedTurnSlice(id='two', kind='prompt', row_indexes=(6, 7, 8)))
+        request = NormalizeReadRequest(session=self.session, turns=groups, delivered_ids=frozenset({'reused'}))
+        full = self.adapter.to_normalized(request)
+        self.assertEqual([t.source for t in full.turns], ['person', 'person'])
+        for backwards in (False, True):
+            page = self.adapter.to_normalized(replace(request, max_bytes=1, from_end=backwards))
+            self.assertEqual(page.turns, (full.turns[int(backwards)],))
+
+    def test_untimed_preamble_does_not_borrow_a_later_timestamp(self):
+        """A header with no timestamp cannot inherit the time of the first visible entry."""
+        self.segment([message('preface', role='developer')])
+        group = NormalizedTurnSlice(id='pre', kind='preamble', row_indexes=(0, 1))
+        pre, = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=(group,))).turns
+        self.assertIsNone(pre.started_at)
+        self.assertIsNotNone(pre.entries[0].at)
+
+    def test_normalization_uses_slice_kind_and_does_not_reopen_an_ended_turn(self):
+        """A renamed preamble and a missing next start must not duplicate the previous turn's accounting."""
+        self.write([event('task_started', turn_id='t'),
+                    {'type': 'turn_context', 'payload': {'turn_id': 't', 'model': 'gpt-6-luna',
+                                                         'cwd': '/inherited', 'effort': 'low'}},
+                    message('preface', role='developer'), message('first'), event('user_message', message='first'),
+                    {'type': 'token_usage_record', 'payload': {'turn_id': 't', 'turn_token_usage': {'total_tokens': 42}}},
+                    event('task_complete', turn_id='t'), message('second'), event('user_message', message='second')])
+        groups = (NormalizedTurnSlice(id='@pre', kind='preamble', row_indexes=(0, 1, 2, 3)),
+                  NormalizedTurnSlice(id='one', kind='prompt', row_indexes=(4, 5, 6, 7)),
+                  NormalizedTurnSlice(id='two', kind='prompt', row_indexes=(8, 9)))
+        request = NormalizeReadRequest(session=self.session, turns=groups)
+        pre, one, two = self.adapter.to_normalized(request).turns
+        self.assertTrue(pre.entries)
+        self.assertIsNone(pre.model)
+        self.assertEqual((one.end_state, one.effort, one.usage.total_tokens), ('finished', 'low', 42))
+        self.assertEqual(pre.started_at, '2026-10-25T09:59:00Z')
+        self.assertIsNone(two.started_at)
+        for turn in (pre, two):
+            self.assertEqual((turn.ended_at, turn.end_state, turn.effort, turn.usage, turn.native), (None,) * 5)
+        self.assertEqual((two.model, two.entries[0].working_dir), ('gpt-6-luna', '/inherited'))
+        self.assertEqual(self.adapter.to_normalized(replace(request, turns=groups[2:])).turns, (two,))
+
+    def test_invalid_normalization_slices_fail_before_paging(self):
+        """Malformed indexes or cursor arrays must be rejected even in a turn cut off by the byte budget."""
+        self.write([message('input')])
+        group = NormalizedTurnSlice(id='a', kind='preamble', row_indexes=(0,))
+        other = replace(group, id='b', row_indexes=(1,))
+        for invalid in (replace(other, row_indexes=(-1,)), replace(other, row_indexes=(2,)),
+                        replace(other, row_indexes=(0,)), replace(other, cursors=('x', 'y')), replace(other, id='a')):
+            request = NormalizeReadRequest(session=self.session, turns=(group, invalid), max_bytes=1)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.adapter.to_normalized(request)
+
+    def test_normalizer_in_memory_files_and_media(self):
+        """Writing must leave the home untouched and a media-free read must omit even nested media bytes."""
+        self.assertEqual(self.adapter.normalization_options(environment={}).write_schema_versions, (1,))
+        image = n.ImagePart(data=b'abc', mime_type='image/png')
+        prompt = n.Entry(body=n.Prompt(parts=(n.TextPart(text='hello'),)))
+        transcript = n.NormalizedTranscript(cwd='/work', turns=(n.Turn(entries=(prompt,), end_state='finished'),))
+        request = NormalizeWriteRequest(transcript=transcript, model='gpt-6-luna', native_id=self.native,
+                                        now='2026-10-25T10:00:00Z', settings={},
+                                        provenance=TargetProvenance(account='a', provider='openai'))
+        result = self.adapter.from_normalized(request)
+        file, = result.files
+        self.assertEqual(self.home / file.path, self.path)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(result.native_id, self.native)
+        rows = [json.loads(line) for line in file.content.splitlines()]
+        self.assertEqual(rows[0]['payload']['creator_account_id'], 'a')
+        foreign = self.adapter.from_normalized(replace(request, settings={'model_provider': 'other'}))
+        self.assertNotIn('creator_account_id', json.loads(foreign.files[0].content.splitlines()[0])['payload'])
+        (self.home / 'config.toml').write_text('model_provider = "explicit-home"\n')
+        explicit = self.adapter.from_normalized(replace(request, settings=None, home=str(self.home),
+                                                        environment={'CODEX_HOME': str(self.work)}))
+        header = json.loads(explicit.files[0].content.splitlines()[0])['payload']
+        self.assertEqual(header['model_provider'], 'explicit-home')
+        self.assertNotIn('creator_account_id', header)
+        kept = message('media', internal_chat_message_metadata_passthrough={
+            'content_item_metadata': [{'provenance': {'type': 'user'}}] * 2})['payload']
+        kept['content'].append({'type': 'input_image', 'image_url': 'data:image/png;base64,YWJj'})
+        rows.append({'type': 'compacted', 'payload': {'message': 'summary', 'replacement_history': [kept]}})
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        group = NormalizedTurnSlice(id='only', kind='prompt', row_indexes=tuple(range(len(rows))))
+        for include in (False, True):
+            page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=(group,),
+                                                                  include_media=include))
+            turn, = page.turns
+            part = turn.entries[-1].body.kept[0].body.parts[-1]
+            self.assertEqual(part.size_bytes, len(image.data))
+            self.assertEqual(part.data, image.data if include else None)
+
+    def test_candidate_delivery_uses_user_item_client_id_only(self):
+        """A client turn ID or a copied message prefix cannot establish delivery of a prompt or steer."""
+        opened = event('task_started', turn_id='turn', client_turn_id='wrong')
+        provenance = {'content_item_metadata': [{'provenance': {'type': 'user'}}]}
+        prompt = message('same', internal_chat_message_metadata_passthrough=provenance)
+
+        def echo(identity, attempt):
+            return event('item_completed', thread_id=self.native, turn_id='turn', item={
+                'type': 'UserMessage', 'id': identity, 'client_id': attempt,
+                'content': [{'type': 'text', 'text': 'same'}]})
+
+        def candidates(*later):
+            rows = [opened, prompt, echo('one', 'first'), prompt, *later]
+            self.write(rows)
+            view = self.adapter.transcript_view(self.session)
+            return t.delivery_candidates(view, dict(enumerate(rows, 1)))
+
+        first = TurnStarted(turn='turn', kind='prompt', ref='one', source='harness', attempt='first')
+        second = TurnJoined(turn='turn', ref='two', source='harness', attempt='second')
+        self.assertEqual(candidates(echo('two', 'second')), {2: first, 4: second})
+        self.assertEqual(candidates(echo('two', None)), {2: first})
+        self.assertEqual(candidates(echo('two', 'first')), {})
+        self.assertEqual(candidates(echo('one', 'second')), {})
+        self.assertEqual(candidates(event('task_complete', turn_id='turn'), echo('two', 'second')), {2: first})
+
     def test_turn_input_refs_require_one_unclaimed_row_before_the_echo(self):
         """Missing, mismatched or ambiguous input evidence cannot publish an echo or borrow a prior row."""
         turn = 'native-turn'
@@ -352,6 +541,27 @@ class CodexTranscriptReadingTest(BaseTest):
                 # Provenance is sufficient even before the UI echo is written.
                 self.path.write_bytes(b'\n'.join(raw.splitlines()[:13]) + b'\n')
                 self.assertEqual(self.adapter.transcript_view(self.session).rows[12].label, 'prompt')
+
+    def test_peer_trigger_belongs_only_to_its_adjacent_message(self):
+        """A split peer notification must anchor one turn and disappear with its message on rollback."""
+        def peer(ref):
+            return {'type': 'response_item', 'payload': {'type': 'agent_message', 'id': ref,
+                    'author': '/root/child', 'recipient': '/root',
+                    'content': [{'type': 'input_text', 'text': 'agent output'}]}}
+
+        def trigger(value):
+            return {'type': 'inter_agent_communication_metadata', 'payload': {'trigger_turn': value}}
+
+        rows = [event('task_started', turn_id='one'), trigger(True), peer('start'),
+                message('next'), event('user_message', message='next'),
+                trigger(False), peer('joined'), trigger(True), event('token_count'), peer('unpaired')]
+        self.write(rows)
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual([(view.rows[i].label, view.rows[i].source) for i in (3, 4, 7, 10)],
+                         [('prompt', 'peer'), ('mid_turn', None), ('mid_turn', 'peer'), ('response', None)])
+        self.write(rows[:7] + [event('thread_rolled_back', num_turns=1)])
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual(view.history, (0, 1, 2, 3, 4, 5, 8))
 
     def test_rollbacks_abandon_native_turns_and_restore_the_prior_context_boundary(self):
         """Native rollback counts every ordinary input, including steers, while uncertain old boundaries must never delete a proven prompt."""
@@ -595,6 +805,267 @@ class CodexTranscriptReadingTest(BaseTest):
                 self.assertEqual(damaged_view.source.state, 'supported')
                 self.assertEqual((damaged_view.rows[-1].kind, damaged_view.rows[-1].label), ('unreadable', 'meta'))
                 self.assertEqual(self.adapter.transcript_bodies(self.session, damaged_view, [3], max_bytes=1 << 20), [None])
+
+    def segment(self, rows, *, base=None, rollout=None):
+        path = self.path.with_stem(f'{self.path.stem}_{rollout}') if rollout else self.path
+        header = {'type': 'session_meta', 'payload': {'id': self.native, 'history_mode': 'paginated'}}
+        if base:
+            header['payload']['history_base'] = base
+        first = base['end_ordinal_exclusive'] if base else 0
+        lines = [json.dumps(dict(row, ordinal=i), ensure_ascii=False).encode() + b'\n'
+                 for i, row in enumerate([header, *rows], first)]
+        path.write_bytes(b''.join(lines))
+        return path, {'thread_id': rollout or self.native, 'end_ordinal_exclusive': first + len(lines),
+                      'end_byte_offset': path.stat().st_size}
+
+    def select_rollout(self, active, directory=None):
+        connection = sqlite3.connect((directory or self.home) / 'state_5.sqlite')
+        self.addCleanup(connection.close)
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)')
+        connection.execute('INSERT INTO threads VALUES (?, ?)', (self.native, str(active)))
+        connection.commit()
+        return connection
+
+    def test_revert_retains_exact_ancestor_ranges_and_positions(self):
+        """A second rewind can retain part of a previous replacement and leave newer discarded branches."""
+        from codex_compression import compress
+
+        def turn(key):
+            return [event('task_started', turn_id=key), message(key, id=key),
+                    event('user_message', message=key), event('task_complete', turn_id=key)]
+
+        _, first = self.segment(turn('α'))
+        self.segment(turn('α') + turn('discarded'))
+        before = t.view(self.session)
+        middle = str(uuid4())
+        path, second = self.segment(turn('kept'), base=first, rollout=middle)
+        self.segment(turn('kept') + turn('gone'), base=first, rollout=middle)
+        active, _ = self.segment(turn('last'), base=second, rollout=str(uuid4()))
+        unused, _ = self.segment(turn('unused'), base=first, rollout=str(uuid4()))
+        os.utime(active, (1, 1))
+        self.select_rollout(active)
+        for ancestor in (self.path, path):
+            ancestor.with_suffix('.jsonl.zst').write_bytes(compress(ancestor.read_bytes()))
+            ancestor.unlink()
+        view = self.adapter.transcript_view(self.session)
+        self.assertEqual(view.source.state, 'supported')
+        self.assertTrue(t.readable(self.session))
+        self.assertEqual(view.rows[:5], before.rows[:5])
+        self.assertEqual([row.preview for row in view.rows if row.label == 'prompt'], ['α', 'kept', 'last'])
+        self.assertEqual(view.source.size, first['end_byte_offset'] + second['end_byte_offset'] + active.stat().st_size)
+        indexes = [12, 2, 5, 7, 12]
+        rows = t.bodies(self.session, view, indexes, max_bytes=1 << 20)
+        self.assertEqual([row['ordinal'] for row in rows], indexes)
+        self.assertEqual(rows[2]['payload']['history_base'], first)
+        self.assertEqual(rows[1]['payload']['id'], 'α')
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, before, [7], max_bytes=1 << 20)
+        groups = tuple(NormalizedTurnSlice(id=str(i), kind='prompt', row_indexes=tuple(range(i, i + 5)))
+                       for i in (0, 5, 10))
+        page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=groups, view=view))
+        self.assertEqual([turn.entries[0].body.parts[0].text for turn in page.turns], ['α', 'kept', 'last'])
+        self.assertTrue(unused.exists())
+        self.assertFalse(path.exists())
+
+    def test_revert_reuses_only_the_verified_chain(self):
+        """Repeated body reads must not rebuild every position or reuse a changed ancestor."""
+        _, base = self.segment([message('old')])
+        self.segment([message('old'), message('discarded')])
+        path, _ = self.segment([message('child')], base=base, rollout=str(uuid4()))
+        self.select_rollout(path)
+        self.addCleanup(setattr, t, '_last_chain', None)
+        segments, first = t.snapshot(self.session, str(self.home))
+        fresh, second = t.snapshot(self.session, str(self.home))
+        self.assertIs(first, second)
+        self.assertIsNot(segments[0], fresh[0])
+        view = t.view(self.session)
+        self.assertEqual(view.rows[-1].position, first[-1].fact.position)
+        self.assertEqual(t.bodies(self.session, view, [3], max_bytes=4096)[0]['ordinal'], 3)
+
+        self.segment([message('new'), message('discarded')])
+        changed = t.view(self.session)
+        self.assertNotEqual(changed.rows[-1].position, first[-1].fact.position)
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, view, [3], max_bytes=4096)
+        with patch.object(t, 'MAX_ROWS', 3), patch.object(t, '_last_chain', None):
+            self.assertEqual(t.view(self.session).rows, changed.rows)
+            self.assertIsNone(t._last_chain)
+
+    def test_revert_requires_matching_ordinals_bytes_and_owner(self):
+        """Neither a malformed parent pointer nor a byte offset inside a row can authorize a prefix."""
+        _, base = self.segment([message('kept')])
+        child = str(uuid4())
+        path, _ = self.segment([], base=base, rollout=child)
+        self.assertEqual(t.view(self.session).source.state, 'error')  # No committed selection.
+        self.select_rollout(path)
+        for change in ({'end_byte_offset': base['end_byte_offset'] - 1}, {'end_byte_offset': True},
+                       {'end_ordinal_exclusive': 3}, {'end_ordinal_exclusive': False},
+                       {'thread_id': str(uuid4())}, {'thread_id': child}):
+            with self.subTest(change=change):
+                self.segment([], base={**base, **change}, rollout=child)
+                self.assertEqual(t.view(self.session).source.state, 'error')
+                self.assertIsNone(t.readable(self.session))
+        self.segment([], base=base, rollout=child)
+        original = self.path.read_bytes()
+        for source, target in ((b'"ordinal": 1', b'"ordinal": 8'), (self.native.encode(), str(uuid4()).encode())):
+            self.path.write_bytes(original.replace(source, target))
+            self.assertEqual(t.view(self.session).source.state, 'error')
+        self.path.write_bytes(original)
+        self.assertEqual(t.view(self.session).source.state, 'supported')
+        self.path.unlink()
+        self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_legacy_history_never_depends_on_unrelated_state(self):
+        """A legacy rollout cannot be reverted and remains readable even when the state DB is corrupt."""
+        (self.home / 'state_5.sqlite').write_bytes(b'not a database')
+        self.write([message('kept')])
+        implicit = self.path.read_bytes()
+        for data in (implicit, implicit.replace(b'"cli_version":', b'"history_mode":"legacy","cli_version":')):
+            self.path.write_bytes(data)
+            with patch.object(t.transcript_state, 'selected', side_effect=AssertionError('Unexpected SQLite read')):
+                view = t.view(self.session)
+                self.assertEqual(len(view.rows), 2)
+                self.assertEqual(t.bodies(self.session, view, [1], max_bytes=4096), [message('kept')])
+        self.segment([message('paginated')])
+        self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_revert_bounds_combined_database_and_wal_before_copy(self):
+        """A large state snapshot cannot exhaust disk or expose the original when selection fails."""
+        self.segment([message('discarded')])
+        db = self.home / 'state_5.sqlite'
+        wal = self.home / 'state_5.sqlite-wal'
+        with db.open('wb') as handle:
+            handle.truncate(4 << 30)
+        wal.write_bytes(b'x')
+        state = t.transcript_state
+        with patch.object(state, 'TemporaryDirectory', side_effect=AssertionError('Unexpected copy')):
+            self.assertEqual(t.view(self.session).source.state, 'error')
+            db.write_bytes(b'x' * 100)
+            with patch.object(state, 'MAX_STATE_BYTES', 100):
+                self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_revert_deadline_covers_copy_and_sql_query(self):
+        """Time limits must interrupt both private copies and unindexed lookups without a core reader."""
+        state = t.transcript_state
+        self.segment([message('discarded')])
+        writer = self.select_rollout(self.path)
+        copy = state._copy
+        with patch.object(state, 'time') as clock, patch.object(state, '_query') as query:
+            clock.monotonic.return_value = 0
+
+            def expire(*args):
+                clock.monotonic.return_value = state.MAX_STATE_SECONDS
+                return copy(*args)
+
+            with patch.object(state, '_copy', side_effect=expire):
+                self.assertEqual(t.view(self.session).source.state, 'error')
+            query.assert_not_called()
+
+        writer.execute('DROP TABLE threads')
+        writer.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT)')
+        writer.executemany('INSERT INTO threads VALUES (?, ?)', [('other', 'unused')] * 3000)
+        writer.commit()
+        writer.close()
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'interrupted'):
+            state._query(self.home / 'state_5.sqlite', self.native, lambda: None, 0, immutable=True)
+
+    def test_revert_missing_active_never_restores_discarded_tail(self):
+        """A surviving original can look complete even after the selected replacement disappeared."""
+        _, base = self.segment([message('kept')])
+        self.segment([message('kept'), message('discarded')])
+        original = t.view(self.session)
+        self.assertEqual(len(original.rows), 3)
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        db = self.select_rollout(child)
+        self.assertEqual(len(t.view(self.session).rows), 4)
+        child.unlink()
+        self.assertEqual(t.view(self.session).source.state, 'error')
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, original, [2], max_bytes=1 << 20)
+        db.execute('DELETE FROM threads')
+        db.commit()
+        self.assertEqual(t.view(self.session), original)
+
+    def test_revert_uses_selected_file_even_with_a_newer_archive(self):
+        """A newer mtime on an archive does not supersede a committed selection or excuse conflicting bytes."""
+        _, base = self.segment([message('kept')])
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        self.select_rollout(child)
+        archive = self.home / 'archived_sessions' / child.name
+        archive.parent.mkdir()
+        archive.write_bytes(child.read_bytes())
+        os.utime(child, (1, 1))
+        view = t.view(self.session)
+        self.assertEqual(len(view.rows), 4)
+        self.assertEqual(t.bodies(self.session, view, [3], max_bytes=4096)[0]['ordinal'], 3)
+        archive.write_bytes(child.read_bytes().replace(b'new', b'bad'))
+        self.assertEqual(t.view(self.session).source.state, 'error')
+
+    def test_revert_last_writer_can_close_before_sqlite_connect(self):
+        """SQLite can create WAL and SHM files on a read-only connection after the last writer exits."""
+        _, base = self.segment([message('kept')])
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        db = self.select_rollout(child)
+        connect = sqlite3.connect
+
+        def close_before_open(*args, **kwargs):
+            db.close()
+            return connect(*args, **kwargs)
+
+        with patch.object(sqlite3, 'connect', side_effect=close_before_open) as opened:
+            self.assertEqual(len(t.view(self.session).rows), 4)
+        self.assertTrue(opened.called)
+        self.assertEqual(list(self.home.glob('state_5.sqlite-*')), [])
+        self.assertEqual(len(t.view(self.session).rows), 4)
+
+    def test_revert_uses_recorded_state_and_only_verified_candidates(self):
+        """A service can keep SQLite elsewhere, but its pointer must never expand the reader's scope."""
+        from multiverse.harnesses.types import NativeEndpoint, NativeServiceHandle, ServiceIdentity
+        directory = self.work / 'state #1'
+        directory.mkdir()
+        service = NativeServiceHandle(ServiceIdentity('codex', {'CODEX_HOME': str(self.home),
+                                                                'CODEX_SQLITE_HOME': str(directory)}),
+                                      NativeEndpoint('unix-json', 'unused'))
+        session = replace(self.session, service=service)
+        _, base = self.segment([message('kept')])
+        child, _ = self.segment([message('new')], base=base, rollout=str(uuid4()))
+        self.select_rollout(self.path)
+        db = self.select_rollout(child, directory)
+        self.assertEqual(len(t.view(self.session).rows), 2)
+        self.assertEqual(len(t.view(session).rows), 4)
+        outside = directory / child.name
+        outside.write_bytes(child.read_bytes())
+        db.execute('UPDATE threads SET rollout_path = ?', (str(outside),))
+        db.commit()
+        self.assertEqual(t.view(session).source.state, 'error')
+
+    def test_revert_switch_and_ancestor_rewrite_invalidate_child_reads(self):
+        """The selected child bytes alone cannot prove which earlier conversation they follow."""
+        _, base = self.segment([message('first')])
+        child, _ = self.segment([message('last')], base=base, rollout=str(uuid4()))
+        empty, _ = self.segment([], rollout=str(uuid4()))
+        db = self.select_rollout(child)
+        view = t.view(self.session)
+        self.assertEqual(len(view.rows), 4)
+        original = self.path.read_bytes()
+        self.path.write_bytes(original.replace(b'first', b'other'))
+        with self.assertRaises(TranscriptRowsChanged):
+            t.bodies(self.session, view, [3], max_bytes=1 << 20)
+        self.path.write_bytes(original)
+        real = t.read_bodies
+
+        def switched(*args):
+            real(*args)
+            db.execute('UPDATE threads SET rollout_path = ?', (str(empty),))
+            db.commit()
+
+        with patch.object(t, 'read_bodies', side_effect=switched):
+            with self.assertRaises(TranscriptRowsChanged):
+                t.bodies(self.session, view, [3], max_bytes=1 << 20)
+        db.close()
+        self.assertEqual(len(t.view(self.session).rows), 1)
+        self.assertFalse((self.home / 'state_5.sqlite-wal').exists())
 
     def test_saved_rollout_index_proves_prefix_before_reusing_rows(self):
         """A new reader skips proven rows, but a rewrite followed by an append changes the saved cursor."""

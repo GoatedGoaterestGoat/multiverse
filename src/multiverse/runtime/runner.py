@@ -1242,6 +1242,17 @@ def main():
                     cleanup_errors.extend(f'launch file cleanup: {item}' for item in errors)
             except Exception as error:
                 cleanup_errors.append(f'launch file cleanup: {error}')
+        # Option A: capture exact sessions owned by THIS launch (final + switched-away via
+        # rebind_session/_rebind_session/native/navigation) while still holding the launch lock
+        # and before attachment cleanup, then catch up outside all locks when no host runs.
+        universe_env = (request.get('env') or {}).get('MV2_UNIVERSE')
+        launch_norm_sessions = ()
+        if universe_env:
+            try:
+                from multiverse.runtime import normalized_sync
+                launch_norm_sessions = normalized_sync.launch_sessions(agent_dir, launch.name)
+            except Exception:
+                launch_norm_sessions = ()
         if held:
             held.close()  # its lock, so that removing the file can take its own
         with suppress(KeyError, TypeError):  # a launch without a private file
@@ -1257,6 +1268,14 @@ def main():
                                ready=False, blocking=False)
         if remove_wrapper:
             schedule_wrapper_cleanup(launch)
+        if universe_env and launch_norm_sessions:
+            try:
+                from multiverse.runtime import normalized_sync
+                normalized_sync.catch_up_launch_if_no_host(
+                    Path(universe_env), agent_dir, launch_norm_sessions,
+                )
+            except Exception:
+                pass
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
         check_stop()

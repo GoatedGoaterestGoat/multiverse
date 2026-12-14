@@ -1,11 +1,15 @@
 """Adapter boundary: specifications and observations, never tmux or state writes."""
 from dataclasses import asdict, dataclass, field, replace
+from enum import Enum
 import json
 from pathlib import Path
-from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TypedDict
+from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TYPE_CHECKING, TypedDict
 
 from ..errors import LaunchRefused  # noqa: F401 - adapters and core import it from here
 from ..session_ids import normalize_session_id  # noqa: F401 - adapters and core import it from here
+
+if TYPE_CHECKING:
+    from ..normalized_transcript import NormalizedTranscript, Turn as NormalizedTurn
 
 
 Effect = Literal['observe', 'spend', 'act']
@@ -22,10 +26,11 @@ EFFECTS: Mapping[str, Effect] = {
         'startup_prompt_evidence', 'startup_prompt_evidence_reason',
         'accepted_message_evidence', 'message_id_evidence',
         'transcript_view', 'transcript_bodies', 'transcript_readable', 'transcript_index',
+        'normalization_options', 'normalization_view', 'to_normalized', 'normalize_incremental', 'from_normalized',
         'project_turn_event', 'turn_cursor_projection', 'stored_turn_rows',
-        'models', 'model_names', 'check_model', 'validate_launch', 'select_launch_options',
+        'models', 'model_names', 'check_model', 'check_offered_model', 'validate_launch', 'select_launch_options',
         'run_options', 'display_pane', 'slash_commands', 'slash_result',
-        'waiting_prompts', 'prompt_outcome', 'queued_prompts',
+        'waiting_prompts', 'prompt_outcome', 'queued_prompts', 'follow_up_steer',
     ), 'observe'),
     'ask': 'spend',
     'run_plan': 'spend',
@@ -434,6 +439,16 @@ class Message:
     delivery: DeliveryMode = 'steer'
     framed: str = ''
     sent_at: str | None = None  # Original aware ISO send time; never the retry or receipt time.
+    expected_turn_id: str | None = None  # A redirected follow-up can steer only this proved native turn.
+
+
+class FollowUpSteerOutcome(Enum):
+    TIMED_OUT = 'timed-out'
+
+
+class FollowUpSteering(Protocol):
+    """Optional read-only selection for a fresh follow-up about to be submitted."""
+    def follow_up_steer(self, session: SessionHandle, executor: 'Executor') -> str | FollowUpSteerOutcome | None: ...
 
 
 class Executor(Protocol):
@@ -747,6 +762,10 @@ class TranscriptSource:
     updated_at: str | None = None
     stable_rows: bool = True
     retry: bool = False  # a transient absence, such as a native transcript that has not been written yet
+    # After a rewind, a new row can take an earlier row's ref; stored rows stay in write order and
+    # discarded rows never return to history, so core can derive a diverged resume from stored order.
+    refs_reused: bool = False
+    native_absent: bool | None = None  # True: native file confirmed absent; False: present but refused (forbids store fallback)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -782,12 +801,39 @@ class TranscriptView:
     # When the history starts at the harness's own compaction summary because what came before was never stored:
     # that summary row's ref, then the only record of what came before. None otherwise.
     summary: str | None = None
+    # Alternate native position tokens this view can prove name the same stored rows.
+    position_aliases: tuple[tuple[str, int], ...] = ()
+    # Optional native row IDs (matching NormalizedRowRecord.native_row), one per row in `rows`.
+    # When non-empty, len(row_ids) == len(rows), non-None IDs are unique, and None marks rows that never emit entries.
+    row_ids: tuple[str | None, ...] = ()
+    # Stored row indexes on the history whose content a later summary replaced.
+    replaced: tuple[int, ...] = ()
 
 
 class TranscriptRowsChanged(ValueError):
     """Selected bytes no longer match the metadata view; never carry row content."""
     def __init__(self):
         super().__init__('Transcript rows changed after the metadata snapshot')
+
+
+class TranscriptUnavailable(ValueError):
+    """The harness cannot read or normalize this conversation's transcript; never carry raw content."""
+    def __init__(
+        self,
+        reason: str,
+        *,
+        state: Literal['unavailable', 'error'] = 'unavailable',
+        retry: bool = False,
+        native_absent: bool | None = None,
+    ):
+        if not isinstance(reason, str):
+            raise ValueError('TranscriptUnavailable reason must be a string')
+        if state not in ('unavailable', 'error'):
+            raise ValueError(f'Invalid TranscriptUnavailable state: {state!r}')
+        if native_absent is not None and type(native_absent) is not bool:
+            raise ValueError('TranscriptUnavailable native_absent must be bool or None')
+        self.reason, self.state, self.retry, self.native_absent = reason, state, bool(retry), native_absent
+        super().__init__(reason)
 
 
 class TranscriptReader(Protocol):
@@ -802,6 +848,298 @@ class TranscriptProvider(Protocol):
                           indexes: Sequence[int], *, max_bytes: int,
                           reader: TranscriptReader | None = None) -> list[dict | None]: ...
     def transcript_readable(self, session: SessionHandle, *, reader: TranscriptReader | None = None) -> bool | None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizationOptions:
+    """What transcript normalization an adapter supports, per direction (observe)."""
+    read_schema_versions: tuple[int, ...] = ()
+    read_catalog_versions: tuple[int, ...] = ()
+    write_schema_versions: tuple[int, ...] = ()
+    write_catalog_versions: tuple[int, ...] = ()
+    reason: str = ''
+
+
+@dataclass(frozen=True, kw_only=True)
+class TargetProvenance:
+    """Verified destination identity used to decide whether source opaque payloads may be restored."""
+    account: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedTurnSlice:
+    """One core-selected turn to normalize, in history order."""
+    id: str
+    kind: Literal['prompt', 'command', 'preamble']
+    row_indexes: tuple[int, ...] = ()
+    refs: tuple[str | None, ...] = ()
+    cursors: tuple[str, ...] = ()       # core public row cursors, in row_indexes order
+    in_context: bool = True
+    start: str = ''
+    end: str = ''
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeReadRequest:
+    """Bounded, whole-turn read request built by core for an adapter's to_normalized()."""
+    session: SessionHandle
+    view: TranscriptView | None = None
+    turns: tuple[NormalizedTurnSlice, ...] = ()
+    generation: str | None = None
+    tip: str | None = None  # the caller's explicit native boundary, even if it equals the view's latest ref
+    partial: bool = False
+    max_bytes: int = 1 << 20
+    from_end: bool = False  # True on backwards (`before`) reads: keep the newest fitting turns when cutting on max_bytes
+    include_media: bool = True
+    environment: Mapping[str, str | None] = field(default_factory=dict)
+    # Scoped mv2 delivery IDs proven delivered to this native conversation (e.g. Codex client_id join).
+    delivered_ids: frozenset[str] = field(default_factory=frozenset)
+    # Aware ISO launch timestamps recorded for this session (e.g. Claude wake-up clearing on restart).
+    launch_times: tuple[str, ...] = ()
+    # Optional adapter-owned opaque resume state (plain JSON-safe mapping so storage can persist it across processes).
+    state: Mapping[str, Any] | None = None
+    account: str | None = None
+    mcp_servers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeReadResult:
+    """Adapter output for one bounded to_normalized() read; core wraps it into the envelope and page.
+
+    On an incremental read (`request.state is not None`), `turns` may also include earlier turns
+    modified by newly stored rows (such as a late tool result); callers replace those turns by ID.
+    `state`, when returned, must be plain JSON-safe data so it can be persisted across processes.
+    """
+    turns: tuple['NormalizedTurn', ...] = ()
+    schema_version: int = 1
+    catalog_version: int = 1
+    cwd: str | None = None
+    title: str | None = None
+    system: str | None = None
+    lost: tuple[str, ...] = ()
+    truncated_turns: bool = False  # True when stopped early on max_bytes before exhausting request.turns
+    state: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedFile:
+    """One generated native session file, as a relative POSIX path under the target harness's home."""
+    path: str
+    content: bytes
+
+    def __post_init__(self):
+        if not isinstance(self.path, str) or not self.path or '\0' in self.path or '\\' in self.path:
+            raise ValueError('NormalizedFile.path must be a non-empty relative POSIX path')
+        parts = self.path.split('/')
+        if any(part in ('', '.', '..') for part in parts):
+            raise ValueError(f'NormalizedFile.path must stay inside the harness home: {self.path!r}')
+        if not isinstance(self.content, bytes):
+            raise TypeError('NormalizedFile.content must be bytes')
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeWriteRequest:
+    """Pure, no-disk-write request for an adapter's from_normalized()."""
+    transcript: 'NormalizedTranscript'
+    model: str | None = None
+    cwd: str | None = None
+    home: str | None = None             # explicit destination harness home when core overrides session_home(environment)
+    settings: Mapping[str, Any] | None = None
+    environment: Mapping[str, str | None] = field(default_factory=dict)
+    provenance: TargetProvenance | None = None
+    native_id: str | None = None
+    now: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class WrittenRowLink:
+    """Maps one native row written by from_normalized() back to its source stored entry/turn."""
+    native_row: str
+    turn_index: int | None = None         # 0-based index in request.transcript.turns (None for session metadata)
+    entry_index: int | None = None        # 0-based index in turn.entries (None for turn-level metadata)
+    kept_index: int | None = None         # 0-based index in Compaction.kept when inside a compaction
+    turn_id: str | None = None
+    entry_id: str | None = None
+    turn_ref: str | None = None           # the ID, in the new session, of the turn this row is in ('preamble' before first turn; None for session metadata)
+    turn_kind: str | None = None          # the kind, in the new session, of the turn this row is in ('prompt', 'command', or 'preamble')
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedWriteBoundary:
+    """Where a written native session's prefix ends, so the store skips normalizing it back and can rewind into it."""
+    through: str | None = None            # last native row ID written (None when empty)
+    rows: tuple[WrittenRowLink, ...] = () # written native rows in storage order, mapped to source entries
+    state: Mapping[str, Any] | None = None  # optional plain JSON-safe initial state for normalize_incremental
+    preamble_started_at: str | None = None  # timestamp for a metadata-only written preamble (turn_ref='preamble') when present
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeWriteResult:
+    """Resumable native session built in memory by from_normalized()."""
+    native_id: str
+    files: tuple[NormalizedFile, ...]
+    lost: tuple[str, ...] = ()
+    written: NormalizedWriteBoundary | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedRewind:
+    """One harness-recorded rewind applied BEFORE new rows/updates in the same incremental batch.
+
+    Driven strictly by the harness's own record (never by comparing histories):
+    - Cut-point mode (Codex history_base, Antigravity parent_references): set `cut_after_row`
+      (or `cut_before_first=True` for an empty reset) and `source_native_id` when cutting in an
+      earlier native session/rollout/trajectory; core marks entries after that row's recorded
+      position abandoned.
+    - Explicit-row mode (Claude's link walk): set `off_rows` and/or `on_rows` (native row IDs
+      that left or returned to the current history); core sets or clears `abandoned` on every
+      entry (including matching compaction `kept` entries) made from those rows.
+
+    A copy takes over a cut-point rewind (`cut_after_row` or `cut_before_first`) only if it names
+    `cut_by_row`, so a cut-point reader should always give it. Explicit-row rewinds (`off_rows`,
+    `on_rows`) are never inherited by copies; a reader that names rows must report a copy's own.
+    """
+    cut_after_row: str | None = None
+    cut_before_first: bool = False
+    source_native_id: str | None = None   # defaults to current session.native_id
+    cut_by_row: str | None = None         # triggering row ID / replacement rollout ID (for dedup & audit)
+    off_rows: tuple[str, ...] = ()        # native row IDs taken off the current history
+    on_rows: tuple[str, ...] = ()         # native row IDs returned to the current history
+    at: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedRowRecord:
+    """One processed native row (0, 1 or several entries) in native storage order.
+
+    Zero-entry rows (metadata, turn_duration, unchanged CONFIG, etc.) are still emitted with
+    `entries=()` so core records their position in case a later rewind names that row.
+    """
+    native_row: str                       # opaque stable row ID scoped to native_id
+    native_id: str | None = None          # defaults to request.session.native_id
+    turn_id: str | None = None            # turn this row's entries belong to (may name a written row ID)
+    entries: tuple[Any, ...] = ()         # tuple[NormalizedEntry, ...], ordered by part_index (0, 1, ...)
+    pending: tuple[int, ...] = ()         # part_indexes in `entries` that may still be updated by later rows
+    digest: str | None = None             # optional verification digest (e.g. Codex)
+    end_offset: int | None = None         # optional segment-local byte offset (e.g. Codex)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedEntryUpdate:
+    """Update, unanswered-only patch, or late insertion of an entry for an earlier native row.
+
+    `part_index=None` counts as 0. An update never changes an entry's `abandoned` mark.
+    Provide either `entry` (full replacement or late insertion at the row's original position)
+    or `entry=None` with `unanswered` set (to toggle `ToolCall.unanswered` on an existing stored
+    entry without overwriting original cross-harness fields).
+    When `caused_by_row` names the native row that contributed this revision or late insertion
+    (e.g. a later tool result clearing `unanswered` or completing a held script), a rewind cutting
+    `caused_by_row` automatically reverts it.
+    """
+    native_row: str
+    entry: Any = None                     # NormalizedEntry | None (None allowed with unanswered patch)
+    part_index: int | None = 0
+    native_id: str | None = None          # defaults to request.session.native_id
+    turn_id: str | None = None            # needed if inserting into a previously zero-entry row
+    unanswered: bool | None = None        # unanswered-only patch for an existing ToolCall entry
+    caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
+    pending: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedTurnMeta:
+    """Turn-level metadata declared when a turn starts or patched as facts settle (ended_at, end_state, usage, etc.).
+
+    `started_at` and `ended_at` fold independently so later updates never overwrite either.
+    `clear` names optional turn metadata fields to unset back to None (e.g. after an API error
+    whose reply continues, or a mid-turn rewind). `caused_by_row` ties a patch to its contributing
+    native row so a rewind cutting that row automatically reverts the patch. A turn detail that
+    settles later, such as `end_state`, needs `caused_by_row`, or a rewind can't take it back.
+    """
+    id: str                               # turn ID scoped to native_id (or a written native row ID)
+    native_id: str | None = None          # defaults to request.session.native_id
+    kind: str | None = None               # 'prompt' | 'command' | 'preamble'
+    source: str | None = None             # 'person' | 'mv2' | 'harness' | 'schedule' | 'task_notice' | 'agent'
+    source_harness: str | None = None
+    source_format: str | None = None
+    started_at: str | None = None
+    ended_at: str | None = None
+    in_context: bool | None = None
+    end_state: str | None = None          # 'finished' | 'interrupted' | 'error'
+    end_reason: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    usage: Any = None                     # TokenUsage | None
+    native: Any = None                    # OpaquePayload | None
+    clear: tuple[str, ...] = ()           # optional field names to unset back to None
+    caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeIncrementalRequest:
+    """Stateful incremental sync request built by core for IncrementalNormalizerProvider.normalize_incremental()."""
+    session: SessionHandle
+    view: TranscriptView | None = None    # optional; adapters reading another native store (e.g. .db) ignore it
+    generation: str | None = None
+    environment: Mapping[str, str | None] = field(default_factory=dict)
+    delivered_ids: frozenset[str] = field(default_factory=frozenset)
+    launch_times: tuple[str, ...] = ()
+    state: Mapping[str, Any] | None = None          # prior plain JSON-safe adapter resume state
+    written_through: str | None = None              # last native row ID produced by from_normalized, if any
+    known_rows: frozenset[str] = field(default_factory=frozenset)  # stored row IDs for matching copied conversations
+    account: str | None = None
+    mcp_servers: tuple[str, ...] = ()
+    max_rows: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizeIncrementalResult:
+    """One incremental sync batch returned by normalize_incremental().
+
+    Core applies `rewinds` first, then `rows` (in order), then `updates`, then `turns`,
+    and commits `state` atomically with the log and position record.
+    """
+    rewinds: tuple[NormalizedRewind, ...] = ()
+    rows: tuple[NormalizedRowRecord, ...] = ()
+    updates: tuple[NormalizedEntryUpdate, ...] = ()
+    turns: tuple[NormalizedTurnMeta, ...] = ()
+    matched_rows: tuple[str, ...] = ()    # copied row IDs matched against request.known_rows without re-normalizing
+    # Optional (alias_row_id, existing_row_id) pairs for in-place ID rotation (e.g. Antigravity double rewind).
+    row_aliases: tuple[tuple[str, str], ...] = ()
+    schema_version: int = 1
+    catalog_version: int = 1
+    cwd: str | None = None
+    title: str | None = None
+    system: str | None = None
+    gap: str | None = None                # fallback gap ref when the native transcript is later deleted
+    summary: str | None = None            # fallback compaction summary ref when the native transcript is deleted
+    lost: tuple[str, ...] = ()
+    state: Mapping[str, Any] | None = None  # plain JSON-safe adapter resume state
+    has_more: bool = False
+    unresolved: bool = False              # True when unrecorded cleanup left no unique watermark match (no rewind!)
+    written_matched: bool = False         # True when the adapter verified request.written_through in an existing native file
+
+
+class NormalizerProvider(Protocol):
+    """Optional: normalize native transcripts and build resumable native sessions in memory (observe)."""
+    def normalization_options(self, *, environment: Mapping[str, str | None]) -> NormalizationOptions: ...
+    def to_normalized(self, request: NormalizeReadRequest, *,
+                      reader: TranscriptReader | None = None) -> NormalizeReadResult: ...
+    def from_normalized(self, request: NormalizeWriteRequest) -> NormalizeWriteResult: ...
+
+
+class IncrementalNormalizerProvider(Protocol):
+    """Optional: row-by-row incremental normalization and rewind reporting for the stored transcript (observe)."""
+    def normalize_incremental(self, request: NormalizeIncrementalRequest, *,
+                              reader: TranscriptReader | None = None) -> NormalizeIncrementalResult: ...
+
+
+class NormalizationViewProvider(Protocol):
+    """Optional: supply a TranscriptView for normalized reads whose native source differs from transcript_view (observe)."""
+    def normalization_view(self, session: SessionHandle, *, tip: str | None = None,
+                           reader: TranscriptReader | None = None) -> TranscriptView: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -994,7 +1332,7 @@ class RunRow:
 
 @dataclass(frozen=True, kw_only=True)
 class RunRequest:
-    messages: tuple[RunRow | RunMessage, ...]
+    messages: tuple['RunRow | RunMessage | NormalizedTurn', ...]
     prompt: str
     system: str
     model: str
@@ -1010,6 +1348,8 @@ class RunOptions:
     images: bool = False
     formats: tuple[str, ...] = ()
     transport_retries: tuple[int, int] | None = None
+    normalized_schemas: tuple[int, ...] = ()  # normalized schema versions accepted in RunRequest.messages
+    normalized_media: bool = False            # whether normalized history in RunRequest.messages keeps media
 
 
 @dataclass(frozen=True, kw_only=True)

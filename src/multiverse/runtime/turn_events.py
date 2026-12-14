@@ -175,7 +175,7 @@ def attribution(directory, session, generation, edges, *, deadline):
     by_wire, carried_by_wire = {}, {}
     while True:
         try:
-            snapshot = (mailbox.delivery_observation_snapshot(directory)
+            snapshot = (mailbox.delivery_observation_snapshot(directory, growing=True)
                         if (directory / 'inbox.jsonl').is_file() else {})
         except BlockingIOError:
             remaining = deadline - time.monotonic()
