@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 9
+ROW_DERIVATION = 10
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1357,7 +1357,19 @@ def walk(entries, tip=None, labelled=None, check=None):
     seen |= {ref for ref, item in by_ref.items() if item.response in responses
              and (summary is None or position[ref] > position[summary] or ref in seen)}
     calls = {call for ref in seen for call in by_ref[ref].calls}
-    seen |= {ref for ref, item in by_ref.items() if item.kind == 'user' and set(item.answers) & calls}
+
+    def answers(item):
+        """Whether a result answers a call of these rows: the nearest one above it. A compaction that stores rows again
+        keeps their calls' IDs, so after a rewind to before it, its results have the ID of a call here but not the call."""
+        ids, link, passed = set(item.answers), item.parent, set()
+        if not ids & calls:
+            return False
+        while link in by_ref and link not in passed and not ids & set(by_ref[link].calls):
+            passed.add(link)
+            link = by_ref[link].parent
+        return link in seen or link not in by_ref
+
+    seen |= {ref for ref, item in by_ref.items() if item.kind == 'user' and item.answers and answers(item)}
     # A compaction's kept rows come right after its summary, or before it, as Claude delivers them: once every row is in
     # (a response's other blocks and parallel results join after the walk), and the newest compaction first, as the live
     # session holds a row kept twice after the later summary.

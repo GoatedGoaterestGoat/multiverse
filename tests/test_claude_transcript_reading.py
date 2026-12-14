@@ -1142,6 +1142,28 @@ class ClaudeTranscriptReadingTest(BaseTest):
                 index, analysis = self.read()
                 self.assertEqual([index.entries[i].ref for i in analysis.history.rows], refs)
                 self.assertEqual((analysis.history.gap, analysis.history.summary), (gap, named))
+        # A compaction that stores rows again, as GOAT's does, keeps their calls' IDs. Matched by the ID alone, its results
+        # joined the history after a rewind to before it, as second results of calls made there.
+        copy = {key: value for key, value in result('kr', 'k1', 'c1').items() if key != 'toolUseResult'}
+        talk = [person('p1', None), call('a1', 'p1', ['c1', 'c2'], 'm1'), result('r1', 'a1', 'c1'), result('r2', 'r1', 'c2')]
+        again = [*talk, keeps('b4', 'r2', []), user('k0', 'b4', 'What happened'), call('k1', 'k0', ['c1'], 'k'), copy]
+        for case, rows, tip, refs in [
+            ('a rewind to before the copies', [*again, person('new', 'r2')], None, ['p1', 'a1', 'r1', 'r2', 'new']),
+            ('a tip there', again, 'r2', ['p1', 'a1', 'r1', 'r2']),
+            ('with the copies, each has its own', again, None, ['p1', 'a1', 'r1', 'r2', 'b4', 'k0', 'k1', 'kr']),
+            ('a result under another result, as a few stored sessions have them', again, 'a1', ['p1', 'a1', 'r1', 'r2']),
+            ('a hook\'s row between a call and its result, on a branch beside the history',
+             [*talk[:3], attach('h1', 'a1', 'hook_success'), result('r2', 'h1', 'c2'), person('new', 'r1')], None,
+             ['p1', 'a1', 'r1', 'r2', 'new']),
+            ('a result whose own row above it was never stored',
+             [*talk[:2], result('r1', 'lost', 'c1'), person('new', 'a1')], None, ['p1', 'a1', 'r1', 'new']),
+            ('the same on an abandoned branch, for a call nobody on the history made',
+             [*talk, result('x', 'lost', 'c9'), person('new', 'r2')], None, ['p1', 'a1', 'r1', 'r2', 'new']),
+            ('a result that is its own parent', [*talk, result('x', 'x', 'c1'), person('new', 'r2')], None, ['p1', 'a1', 'r1', 'r2', 'new'])]:
+            with self.subTest(case):
+                self.write(rows)
+                index, analysis = self.read(tip=tip)
+                self.assertEqual([index.entries[i].ref for i in analysis.history.rows], refs)
         with self.subTest('right after a rewind to a kept prompt, the tip is the kept row before it'):
             self.write(upto)
             index, analysis = self.read(tip='a2')

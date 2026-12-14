@@ -231,6 +231,11 @@ since only it knows the harness's linking rules (Claude: `parentUuid`, and
 `logicalParentUuid` across a boundary; parallel tool results branch off their
 own call). A row off the history is **abandoned**.
 
+A compaction that stores rows again keeps the IDs of their calls. So a Claude
+result belongs to the nearest call above it with that ID, and is on the history
+only with that call, or by the ID alone when that call was never stored. The
+result of a copied call stays with the copy.
+
 - A history read (`history=True`) returns the history's rows in order and
   takes an optional **tip**, a row ref. Right after a rewind,
   before the next prompt, only the live session knows which branch is
