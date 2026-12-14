@@ -207,6 +207,21 @@ class ToolConversionTest(unittest.TestCase):
             step, lost = told(args, kind, 'complete')
             self.assertEqual((step.name, json.loads(step.result.content)['goal']['status'], lost), (args.tool_name, 'complete', ()))
 
+    def test_an_mcp_result_with_nothing_in_it_has_claudes_sentence_for_that(self):
+        """Claude never gives its model an empty result: it says that the tool had no output. In another harness the sentence would
+        name a tool of Claude's, so there it is an empty result again."""
+        said = '(mcp__notes__save completed with no output)'
+        args, ok = nt.McpCallArgs(server='notes', tool='save'), nt.McpCallDetail(outcome='ok')
+        for parts in ((), text(''), text('', ' \n')):
+            (step,), lost = write(args, ok, content=parts)
+            self.assertEqual((step.result.content, step.result.is_error, lost), (said, None, ()))
+        for stored in ('', [], [{'type': 'text', 'text': ''}]):  # what the server gave, for Claude's screen
+            _, result, _ = self.assert_kept('mcp__notes__save', {'a': 1}, Native(said, None, stored))
+            self.assertEqual((result.detail.outcome, result.content), ('ok', ()))
+        # One that is no success, or that holds something, says so itself.
+        self.assertEqual(write(args, nt.McpCallDetail(outcome='tool_error'))[0][0].result.content, '')
+        self.assertEqual(write(args, nt.McpCallDetail(outcome='ok', structured_content={'n': 0}))[0][0].result.content, '{"n":0}')
+
     def test_an_encrypted_item_of_an_mcp_result_says_that_it_is_lost(self):
         """Without the sentence the model is told that the tool gave nothing, or only a part without a sign that more was there."""
         sealed = nt.OpaquePayload(format='codex-mcp-content-v1', data=b'{"encrypted_content": "x"}', harness='codex')

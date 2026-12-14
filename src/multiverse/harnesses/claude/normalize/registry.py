@@ -213,7 +213,7 @@ def _left(call, result, record, native, ctx):
     other = {}
     for each in fields(record):
         stored, again = getattr(record, each.name), getattr(back, each.name)
-        if each.name == 'content' and _blocks(stored) == _blocks(again):  # a text, stored as one or as a list: see `listed`
+        if each.name == 'content' and again and _blocks(stored) == _blocks(again):  # a text, as one or as a list: see `listed`
             continue
         # An object's order counts: some of Claude's texts are JSON
         if each.name != 'marks' and (stored != again or _order(again, stored)):
