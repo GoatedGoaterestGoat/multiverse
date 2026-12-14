@@ -12,6 +12,7 @@ from multiverse.normalized_transcript import AudioPart, FilePart, ImagePart, Opa
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')
 JPEG = (b'\xff\xd8\xff\xc0\x00\x11\x08\x00\x01\x00\x01\x03' + bytes(9) + b'\xff\xd9')  # 1 by 1, as far as its header goes
 
+MOTION, DETAIL = 'the motion of an animated image', 'detail of an image that was changed to fit Claude'
 
 def inline(data, kind='image', media_type='image/png', **fields):
     return {'type': kind, 'source': {'type': 'base64', 'media_type': media_type, 'data': data}, **fields}
@@ -75,6 +76,27 @@ class ClaudeMediaTest(unittest.TestCase):
         self.assertEqual((shown.size, f'image/{shown.format.lower()}'), ((2000, 1000), block['source']['media_type']))
         self.assertLessEqual(len(block['source']['data']), media.LARGEST)
         self.assertEqual(len(ctx.losses()), 1)
+
+    def test_what_an_image_loses_is_named_also_when_it_keeps_its_size(self):
+        """The person is told only by `lost` that an animation became one picture, or that fine text in a screenshot blurred.
+        And a note for an image that lost nothing hides the ones that matter."""
+        def stored(image, kind, **more):
+            buffer = io.BytesIO()
+            image.save(buffer, kind, **more)
+            return buffer.getvalue()
+        red, blue, noise = Image.new('RGB', (8, 4), 'red'), Image.new('RGB', (8, 4), 'blue'), Image.effect_noise((1300, 1300), 90)
+        for name, data, size, losses in (
+                ('untouched', stored(red, 'JPEG'), (8, 4), []),
+                ('another type, pixel for pixel', stored(Image.new('RGBA', (8, 4), (255, 0, 0, 9)), 'TIFF'), (8, 4), []),
+                ('an animation', stored(red, 'GIF', save_all=True, append_images=[blue]), (8, 4), [MOTION]),
+                ('compressed', stored(Image.merge('RGB', [noise] * 2 + [noise.rotate(90)]), 'PNG'), (1300, 1300), [DETAIL]),
+                ('a type that Claude has only with loss', stored(red, 'BMP'), (8, 4), [DETAIL]),
+                ('smaller', stored(Image.new('RGB', (2400, 1200)), 'PNG'), (2000, 1000), [DETAIL])):
+            with self.subTest(name):
+                ctx = Context(harness='codex')
+                block, = media.to_content((ImagePart(mime_type='image/png', data=data),), ctx)
+                self.assertEqual(Image.open(io.BytesIO(base64.b64decode(block['source']['data']))).size, size)
+                self.assertEqual(list(ctx.losses()), losses)
 
     def test_an_assistants_message_holds_only_text(self):
         """The API refuses a conversation in which the assistant said an image."""

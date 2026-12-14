@@ -230,7 +230,7 @@ An interrupted tool call keeps its direct form so Codex can preserve the interru
 - **Each item is held once.**
 - **A Codex file ID** stands for media Codex keeps outside the transcript. The part holds the ID and no bytes.
 - **A file that is gone** is a part marked missing, with its path.
-- **A writer shrinks an image the way its harness does,** to that harness's own size limits, with `lost`.
+- **A writer shrinks an image the way its harness does,** to that harness's own size limits, with `lost`. A still picture from an animation is named there too. So is an image that only lost detail to compression, except on Codex.
 - **A type the target cannot take** is replaced in place by a short note with its path, with `lost`: audio on Claude, a PDF on Codex, video and office documents on both, and media in an assistant message on both.
 
 ## Reading Antigravity
