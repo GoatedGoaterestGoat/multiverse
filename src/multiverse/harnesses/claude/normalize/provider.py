@@ -14,7 +14,7 @@ from ...types import (NormalizationOptions, NormalizedFile, NormalizedWriteBound
                       NormalizeWriteResult, WrittenRowLink)
 from .. import transcripts
 from . import writer
-from .reader import FORMAT, walk
+from .reader import FORMAT, OPENING, walk
 from .rows import encode
 
 OPTIONS = NormalizationOptions(
@@ -34,6 +34,8 @@ def read(request, items, view, line, check=None):
     for each, turn in reversed(found) if request.from_end else found:
         if turn is None:  # rows that have no entry, such as a title's
             turn = nt.Turn(kind=each.kind, source_harness='claude', source_format=FORMAT)
+            if each.kind == 'preamble':
+                turn = replace(turn, **OPENING, started_at=items[each.row_indexes[0]].at)
         # In context when one of its entries is. Core's word is about the rows: those a compaction kept are, but here their
         # entries are not, since the compaction's own entry holds them.
         turn = replace(turn, id=each.id, in_context=turn.in_context if turn.entries else each.in_context)

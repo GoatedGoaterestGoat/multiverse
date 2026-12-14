@@ -25,7 +25,7 @@ from ...transcript_groups import turn_anchors
 from ...types import (NormalizedEntryUpdate, NormalizedRewind, NormalizedRowRecord, NormalizedTurnMeta,
                       NormalizeIncrementalResult)
 from .. import transcripts
-from .reader import FORMAT, STOPPED, Reader, _row, labelled
+from .reader import FORMAT, OPENING, STOPPED, Reader, _row, labelled
 
 LATEST = 32  # how many rows the state names, to find the place again in a file that Claude rewrote
 OPEN = 4  # at how many compactions it says which turns were open: a rewind can go back to before the latest
@@ -313,6 +313,7 @@ class _Run:
     def read(self, state, line, tick):
         if not self.run:
             return
+        self._opening()
         rows, reader = self.rows, Reader(apart=self.rows.apart, delivered=self.delivered, launches=self.launches)
         reader.cwd = state.get('cwd')
         if self.history.cut is not None:  # any later row can look into this table, also in a turn that began after the cut
@@ -356,6 +357,15 @@ class _Run:
         if reader.unpaired and i == len(rows.items) - 1:
             reader.ctx.lost('the result of a call that is not in the transcript')
         self.lost, self.cwd = reader.ctx.take(), reader.cwd
+
+    def _opening(self):
+        """Say with the first named row that the file begins with rows before any prompt. Mostly none of those has an entry or
+        a name, so no record of a row says it. Where one has an entry, what the reader says of the turn comes later and counts. The
+        writer tells of the block that mv2 wrote."""
+        items, rows = self.rows.items, self.history.rows
+        named = next((i for i in rows if items[i].ref), -1)
+        if named > self.written and named >= self.run[0] and self.history.anchor(rows[0]) is None:
+            self.turns.append(NormalizedTurnMeta(id='preamble', started_at=items[rows[0]].at, **OPENING))
 
     def _rewound_to(self, reader):
         """The turns that the run goes on from, if it doesn't go on from the row before it. They were read again in full. A

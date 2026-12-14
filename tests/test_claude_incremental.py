@@ -1,5 +1,6 @@
 """Claude's rows go into the stored normalized transcript as they come, and a written session goes on in the one it is from."""
 from dataclasses import replace
+from itertools import product
 import json
 from unittest.mock import patch
 from uuid import uuid4
@@ -162,6 +163,64 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         t._transcripts.clear()
         with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):  # no process of it runs
             return self.read().turns
+
+    def test_the_opening_block_is_the_same_in_every_read(self):
+        """Nearly every session of Claude begins with rows of its own that have no entry. A follower of turns sees another first
+        turn, and other numbers, if one kind of read leaves that block out or says something else of it."""
+        def listed(turns=None):
+            return [(each.id, each.kind, each.source, each.source_harness, each.source_format, each.started_at, each.in_context,
+                     len(each.entries)) for each in turns or self.read().turns]
+
+        def opened(compacted, **first):
+            source = Stored()
+            source.rows += [{**first, 'sessionId': 'old'}, {'type': 'permission-mode', 'permissionMode': 'plan', 'sessionId': 'old'}]
+            source.prompt('Go', **HUMAN)
+            source.rows[-1]['parentUuid'] = first.get('uuid')
+            source.say('m1', text('Yes'))
+            begins = len(source.rows)
+            if compacted:
+                source.compact()
+                source.hidden(entries.render_compaction(entries.Summary('So far', True)), isCompactSummary=True)
+                source.prompt('On', **HUMAN)
+                source.say('m2', text('Done'))
+            return source, begins
+        own = ({'type': 'mode', 'mode': 'normal'}, {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': at(0)},
+               {'type': 'system', 'subtype': 'informational', 'content': 'Hi', 'uuid': 'hi', 'timestamp': at(0)})
+        # The first time, Claude can have only just started.
+        for compacted, forked, steps, first in product((False, True), (False, True), ((), (1, 3)), own):
+            with self.subTest(compacted=compacted, forked=forked, steps=steps, first=first['type']):
+                self.renew()
+                source, begins = opened(compacted, **first)
+                if forked:  # all its named rows are stored already, for the session it was forked from
+                    self.stored(source)
+                    self.sync()
+                    self.native = str(uuid4())
+                    self.path = self.path.with_name(f'{self.native}.jsonl')
+                for count in (*steps, len(source.rows)):
+                    self.stored(source, end=count)
+                    self.sync()
+                with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+                    direct = listed()
+                self.assertEqual(direct[0], ('preamble', 'preamble', 'harness', 'claude', reader.FORMAT, first.get('timestamp'),
+                                             not compacted, 0))
+                self.assertEqual(listed(), direct)
+                if compacted:  # Claude's clean-up leaves what comes from the boundary on
+                    self.stored(source, begins)
+                    t._transcripts.clear()
+                    self.assertEqual(listed(), direct)
+                self.assertEqual(listed(self.without_the_file()), direct)
+
+    def test_a_written_session_has_no_second_opening_block(self):
+        """What mv2 wrote can begin with a row that only the screen shows. The writer has told of that block already, under the
+        name it has in the new session. Told again by the reader, it was listed twice once the file was gone."""
+        source, _ = self.written((
+            nt.Turn(id='x:0', kind='preamble', source_harness='codex', started_at=at(0), entries=(said(0, nt.Thinking(text='Hm')),)),
+            nt.Turn(id='x:1', kind='prompt', source_harness='codex', started_at=at(1), entries=(
+                said(1, nt.Prompt(parts=part('Go'), source='person', started_turn=True), 'user'), said(2, nt.Text(parts=part('Yes')))))))
+        self.stored(source)
+        kinds = [(each.kind, len(each.entries)) for each in self.read().turns]
+        self.assertEqual(kinds, [('preamble', 1), ('prompt', 2)])
+        self.assertEqual([(each.kind, len(each.entries)) for each in self.without_the_file()], kinds)
 
     def test_without_a_file_the_read_says_so_and_stores_nothing(self):
         """An agent that hasn't talked yet has no file, and an old session's can be deleted. Taken for "nothing new", an empty
