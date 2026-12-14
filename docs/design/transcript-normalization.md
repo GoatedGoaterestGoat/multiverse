@@ -364,7 +364,6 @@ Nothing in mv2 writes a session into another harness yet; a plugin can, through 
 
 Into Codex:
 
-- A standalone Codex web search loses its sources when it has a summary.
 - A task check is written as a Code Mode `wait` for a model that does not use Code Mode, and an Antigravity task state in capitals is not recognised.
 - Page images Claude took from a PDF are written as one viewed image.
 - A question that timed out or was followed up loses the answers given so far.

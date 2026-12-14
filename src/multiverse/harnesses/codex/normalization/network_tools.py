@@ -7,6 +7,7 @@ and their paginated or legacy display records.
 import base64
 import binascii
 import json
+import re
 
 from multiverse import normalized_transcript as n
 
@@ -180,6 +181,33 @@ def _extract_web_sources(results):
         title = entry.get('title')
         sources.append(n.WebSource(url=url, title=title if isinstance(title, str) else None))
     return tuple(sources) if sources else None
+
+
+def _url_present(url, text):
+    if not url or url not in text:
+        return False
+    return bool(re.search(
+        r'(?<![A-Za-z0-9_/%?#=&~+.-])' + re.escape(url) + r'(?![A-Za-z0-9_/%?#=&~+-]|\.[A-Za-z0-9_-])',
+        text,
+    ))
+
+
+def _format_missing_sources(sources, text):
+    if not sources:
+        return ''
+    deduped = {}
+    for source in sources:
+        url = source.url.strip() if isinstance(source.url, str) else ''
+        if not url or _url_present(url, text):
+            continue
+        title = ' '.join(source.title.split()) if isinstance(source.title, str) and source.title.strip() else None
+        if url not in deduped:
+            deduped[url] = title
+        elif deduped[url] is None and title is not None:
+            deduped[url] = title
+    if not deduped:
+        return ''
+    return '\n'.join(f'- {title}: {url}' if title else f'- {url}' for url, title in deduped.items())
 
 
 def _normalize_hosted_action(action):
@@ -751,12 +779,16 @@ def _write_web_search(call, result, *, ctx):
     direct = False
     if detail.outcome == 'missing':
         text = _LOST_SEARCH_RESULT
+        sources_text = _format_missing_sources(detail.sources, text)
+        if sources_text:
+            text = f'{text}\n\nSources:\n{sources_text}'
         ctx.lost.append('Hosted web search had no stored result')
         wire_output = [{'type': 'input_text', 'text': text}]
     elif detail.outcome == 'ok':
         text = _join_text(result.content)
-        if not text and detail.sources:
-            text = '\n'.join(f'- {s.title}: {s.url}' if s.title else f'- {s.url}' for s in detail.sources)
+        sources_text = _format_missing_sources(detail.sources, text)
+        if sources_text:
+            text = f'{text.rstrip()}\n\nSources:\n{sources_text}' if text.strip() else sources_text
         wire_output = [{'type': 'input_text', 'text': text}]
     elif detail.outcome == 'error':
         text = _join_text(result.content) or 'web search failed'

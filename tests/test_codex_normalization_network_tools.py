@@ -211,6 +211,72 @@ class WebToolsTest(unittest.TestCase):
                 self.assertIsNone(raw_web_native.nested)
                 self.assertEqual(raw_web_ctx.lost, [])
 
+    def test_web_run_preserves_cited_sources_with_summary_without_dupes(self):
+        """Writing web_search with both summary text and detail.sources must preserve cited URLs in wire and Code Mode outputs without duplicates."""
+        call = n.ToolCall(call_id='ws_src', arguments=n.WebSearchArgs(query='rust 1.85'))
+        sources = (
+            n.WebSource(url='https://already.example/page', title='Already Cited'),
+            n.WebSource(url='https://example.org/docs', title='Docs Root'),
+            n.WebSource(url='https://new.example/a'),
+            n.WebSource(url='https://new.example/a', title='Alpha\nNotes'),
+        )
+        summary = 'See https://already.example/page and https://example.org/docs/v2 for release notes.'
+        res = n.ToolResult(
+            call_id='ws_src',
+            detail=n.WebSearchDetail(outcome='ok', sources=sources),
+            content=(n.TextPart(text=summary),),
+        )
+
+        # Both direct and Code Mode carry summary + missing cited URLs, avoiding duplicates and prefix false-positives.
+        for mode in ('direct', 'code_mode'):
+            with self.subTest(mode=mode):
+                ctx = Context(cwd='/work', target=_make_target(tool_mode=mode, standalone_web=True))
+                native = network_tools.write(call, res, ctx=ctx)[0]
+                wire_text = native.output[0]['text']
+                self.assertTrue(wire_text.startswith(summary + '\n\nSources:\n'))
+                self.assertEqual(wire_text.count('https://already.example/page'), 1)
+                self.assertEqual(wire_text.count('https://example.org/docs/v2'), 1)
+                self.assertIn('- Docs Root: https://example.org/docs', wire_text)
+                self.assertEqual(wire_text.count('https://new.example/a'), 1)
+                self.assertIn('- Alpha Notes: https://new.example/a', wire_text)
+                if mode == 'code_mode':
+                    self.assertEqual(native.nested, wire_text)
+                    _, script_out = cells.one_call(native.call, native.nested)
+                    self.assertEqual(script_out['output'][1]['text'], wire_text)
+                else:
+                    self.assertIsNone(native.nested)
+
+                # Idempotence: reading the written web.run back and writing again adds no duplicates.
+                reread = network_tools.read(
+                    native.call, calls.tool_output(native.call, native.output), native.item,
+                    ctx=Context(cwd='/work'),
+                )
+                rewritten = network_tools.write(reread.call, reread.result, ctx=ctx)[0]
+                self.assertEqual(rewritten.output[0]['text'], wire_text)
+
+        # When every cited URL is already in the summary, the summary stays unchanged with no extra Sources block.
+        already_ctx = Context(cwd='/work', target=_make_target(tool_mode='direct', standalone_web=True))
+        already_res = n.ToolResult(
+            call_id='ws_src',
+            detail=n.WebSearchDetail(outcome='ok', sources=(n.WebSource(url='https://already.example/page'),)),
+            content=(n.TextPart(text='Details at [page](https://already.example/page).'),),
+        )
+        already_native = network_tools.write(call, already_res, ctx=already_ctx)[0]
+        self.assertEqual(already_native.output[0]['text'], 'Details at [page](https://already.example/page).')
+
+        # Empty summary with duplicate sources emits only the deduplicated bullet list.
+        only_ctx = Context(cwd='/work', target=_make_target(tool_mode='direct', standalone_web=True))
+        only_res = n.ToolResult(
+            call_id='ws_src',
+            detail=n.WebSearchDetail(outcome='ok', sources=(
+                n.WebSource(url='https://a.example', title='A'),
+                n.WebSource(url='https://a.example', title='A'),
+            )),
+            content=(),
+        )
+        only_native = network_tools.write(call, only_res, ctx=only_ctx)[0]
+        self.assertEqual(only_native.output[0]['text'], '- A: https://a.example')
+
 
 class ToolSearchTest(unittest.TestCase):
     def test_app_search_names_keep_app_and_tool_separate(self):
