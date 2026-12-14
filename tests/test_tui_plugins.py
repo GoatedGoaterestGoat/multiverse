@@ -14,15 +14,20 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+import textual._wait
+import textual.app
+import textual.pilot
 from textual.widgets import DataTable, OptionList, Static
 from multiverse import plugins
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.plugins.settings import DELETE
+from multiverse.ui import idle
 from multiverse.ui.app import MultiverseApp, inspect_delay
 from multiverse.ui.plugins_screen import PluginSettingsScreen, PluginsScreen, describe, follow_seconds, schema_fields
 from multiverse.ui.screens import ChoiceScreen, Details, Form
@@ -855,23 +860,30 @@ class InstallerTests(DashboardCase):
             await self.asked(pilot)
             dialog = self.app.screen
             about, choices = dialog.query_one("#dialog-about"), dialog.query_one("#choices")
+            text = dialog.query_one("#dialog-description")
             visible = dialog.region
             self.assertTrue(choices.region.height >= 2 and visible.contains_region(choices.region), choices.region)
             self.assertGreater(about.max_scroll_y, 0)
             def frame():  # what the terminal shows
                 return "\n".join(strip.text for strip in dialog._compositor.render_strips())
 
+            async def page():  # each page drawn before the next: two drawn as one would skip the lines between them
+                top = text.region.y
+                await pilot.press("pagedown")
+                await self.until(pilot, lambda: text.region.y != top or about.scroll_y >= about.max_scroll_y,
+                                 "the next page drawn")
+
             self.assertIn("Install it", frame())
             self.assertNotIn("asks for act", frame())  # below, in the scrolled part
             for _ in range(40):
-                await pilot.press("pagedown")
+                await page()
                 if "asks for act" in frame():
                     break
             self.assertIn("asks for act", frame())  # its permissions, reached (lines wrap at 60 columns)
             self.assertIn("Install it", frame())
             for _ in range(40):
-                await pilot.press("pagedown")
-            self.assertIn("its source.", frame())  # its last line
+                await page()
+            await self.until(pilot, lambda: "its source." in frame(), "its last line")
             self.assertIn("Cancel", frame())
             self.assertIs(self.app.focused, choices)
 
@@ -1623,7 +1635,12 @@ class FollowingTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         on its next tick, without being closed, and never while a chooser is open on top of it; fragile because the
         screen read plugins.json once, so it kept saying a level the plugin no longer has until it was reopened. The
         tick is a second, and the inspector's delay the product's, except under the suite's fast timings: every test
-        runs fast, so a short value leaking into normal use would go unnoticed."""
+        runs fast, so a short value leaking into normal use would go unnoticed. So would an idle check that a late
+        sleep runs to its end: the suite would still pass, only slower on a busy machine."""
+        def checks():  # where Textual's test driver looks for its idle check
+            return [textual.app.wait_for_idle, textual.pilot.wait_for_idle]
+
+        own = [textual._wait.wait_for_idle] * 2
         with self.subTest("normal use keeps the product's waits"):
             for value, short in ((None, False), ("real", False), ("fasts", False), ("fast", True)):
                 with mock.patch.dict(os.environ):
@@ -1632,11 +1649,27 @@ class FollowingTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                         os.environ["MV2_TEST_TIMINGS"] = value
                     self.assertEqual((follow_seconds(), inspect_delay()), (0.1, 0.01) if short else (1.0, 0.12),
                                      value)
+                    with idle.quick_idle():
+                        self.assertEqual(checks(), [idle.idle_soon] * 2 if short else own, value)
+                    self.assertEqual(checks(), own, value)
+        for what, cpu, slept in (("a sleep woken late is still idle", 0.0005, 1), ("busy ends at the cap", 0.01, 13)):
+            with self.subTest(what):
+                clock, used, sleeps = [0.0], [0.0], []
+
+                async def sleep(seconds):  # 20 ms for the 5 asked, as on a busy machine
+                    sleeps.append(seconds)
+                    clock[0], used[0] = clock[0] + 0.02, used[0] + cpu
+
+                with mock.patch.multiple(idle, monotonic=lambda: clock[0], process_time=lambda: used[0],
+                                         asyncio=SimpleNamespace(sleep=sleep)):
+                    await idle.idle_soon(0)
+                self.assertEqual(len(sleeps), slept)
         for name in ("watcher", "chooser"):
             self.write_plugin(name, {"module": "plugin", "api": "1.13", "access": {"request": "act", "minimum": "observe"}},
                               {"plugin.py": GRANTED})
         plugins.set_enabled(self.root, "watcher", True, grant="observe")
         async with self.dashboard() as d:
+            self.assertEqual(checks(), [idle.idle_soon] * 2)
             shown = await d.open_plugins()
 
             def details():

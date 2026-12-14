@@ -57,6 +57,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def settle(self, pilot):
         await pilot.pause()
         await self.app.workers.wait_for_complete()
+        while self.app.scanning:  # a dropped scan, or an action, ends by starting the next: not seen by the wait above
+            await self.app.workers.wait_for_complete()
         await pilot.pause()
 
     async def until(self, pilot, check, what, timeout=10.0):

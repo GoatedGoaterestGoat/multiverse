@@ -5,6 +5,7 @@ are mixins of MultiverseApp. Their key actions stay app actions, so bindings and
 check_action see them; Textual @on handlers must stay on this class.
 """
 import asyncio
+from contextlib import asynccontextmanager
 import copy
 import functools
 import gc
@@ -35,6 +36,7 @@ from .backend import LocalBackend, usage_identity, usage_key
 from .commands import AgentCommands
 from .editing import TreeEditing
 from .fleet import FleetView
+from .idle import quick_idle
 from .inspector import Inspector, attention, plugin_outcomes, retirement_fields
 from .panels import LocalView
 from .stale import CodeWatch
@@ -184,6 +186,13 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
 
     def get_default_screen(self):
         return MainScreen(id="_default")
+
+    @asynccontextmanager
+    async def run_test(self, **options):
+        """Textual's test driver, with a quicker idle check under the test suite's shorter waits."""
+        with quick_idle():
+            async with super().run_test(**options) as pilot:
+                yield pilot
 
     def get_css_variables(self):
         # app.tcss names colors as $mv-NAME; theme.py holds their values.
