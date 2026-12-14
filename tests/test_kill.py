@@ -522,7 +522,9 @@ runpy.run_path(runner, run_name='__main__')
                             signals and (not failures or case == 'persistent inspection failure')):
                         failures.append(True)
                         if case == 'replacement during inspection':
-                            write(directory / 'runtime.json', {**saved, 'launch_id': str(uuid4())})
+                            # Locked, as a real launch publishes it: the live runner's own update can't undo it.
+                            with lock(directory / '.runtime.lock'):
+                                write(directory / 'runtime.json', {**saved, 'launch_id': str(uuid4())})
                         return {'live': 'unknown', 'reason': 'Process inspection unavailable'}
                     return observe(properties, facts, *args, **kwargs)
                 elapsed = 0.
@@ -765,7 +767,8 @@ runpy.run_path(runner, run_name='__main__')
                         self.assertEqual(latest[key], expected)
                     self.assertEqual(latest.get('error'), saved.get('error'))
                 finally:
-                    write(directory / 'runtime.json', saved)
+                    with lock(directory / '.runtime.lock'):  # or the live runner's own update can bring `changes` back
+                        write(directory / 'runtime.json', saved)
         self.assertEqual(lifecycle.kill(self.root, launched['id'])['state'], 'dormant')
 
     def test_resume_race_never_tears_down_replacement_launch(self):
