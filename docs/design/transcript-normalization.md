@@ -354,6 +354,7 @@ A version check of a harness covers, for this design:
 - In a forked Claude conversation, when a prompt is typed while a tool runs and is then left by a rewind, a stored read can miss the tool's result or show its call as unanswered. In a fork stored at the same time as its original, the result can also be read twice or stand in another turn. Without a fork this needs rows of a shape Claude has not been seen to write, such as two results in one row.
 - A reader that reports copied rows and a cut in one first read can lose the rows a fork shares with its original. No reader of today does.
 - Thinking written back within Claude is kept whatever the model, as Claude's own sessions keep it across a switch between Haiku, Sonnet, Opus and Fable. Another account, Bedrock and Vertex are untested.
+- After Claude cleaned up a session's file, a turn that a rewind had removed can come back on the history before Claude's summary, if nothing was sent after the rewind and "Summarize from here" came next. The clean-up removes the rows that would show the rewind.
 
 ## Commands for later
 
