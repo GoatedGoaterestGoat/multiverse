@@ -2325,7 +2325,7 @@ class ClaudeAdapter(ConfiguredAdapter):
         view = TranscriptView(source=source, rows=facts, history=analysis.history.rows,
                               context_from=rows_source.context_from(entries, analysis.history), tip=analysis.history.tip,
                               gap=analysis.history.gap, summary=analysis.history.summary,
-                              history_version=analysis.version)
+                              history_version=analysis.version, replaced=analysis.history.replaced)
         if check is not None:
             check()  # last, right before the view is kept
         while len(index.views) >= VIEWS:

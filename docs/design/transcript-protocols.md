@@ -270,34 +270,61 @@ result of a copied call stays with the copy.
   follows the resume. A later compaction can show which of them were really
   left: "Summarize from here" names the earlier boundary and the kept rows still
   there, and a boundary that links to the earlier summary had none left before
-  it. The others were rewound or summarized, and are off the history. Where no
-  later compaction shows it, they stay. The rewind list's
-  "Summarize from here" keeps the rows *before* a prompt: its boundary is their
-  anchor (`anchorUuid`), so they come between the boundary and the summary, and
-  a rewind to one of them drops the summary too. The rows it summarized, from
-  that prompt on, are off the history, since the boundary's link passes them
-  by: only its summary holds them, and the read's `summary` doesn't name it.
+  it. The others were rewound, and are off the history, or replaced by that
+  later compaction, and then they stay as its replaced rows (below). Where no later
+  compaction shows it, they stay.
+- The rewind list's "Summarize from here" keeps the rows *before* a person's
+  message and replaces the rest: its boundary is the kept rows' anchor
+  (`anchorUuid`). The history then holds the boundary, the kept rows, the rows
+  the summary replaced, and the summary. Only a rewind takes rows off the
+  history. A compaction never does: what it replaced stays, out of context.
+  - The replaced rows start after the last kept row (`logicalParentUuid`), on
+    the history as it stood before the boundary. They end where that history
+    ended, or right before a person's message (a mid-turn one too): a rewind
+    with nothing sent after it isn't stored, so the last rows can be rewound
+    ones. The boundary's `messagesSummarized` counts the messages that were
+    live, so the end is the one whose live rows come closest to it. Claude also
+    counts progress messages, which it never stores, so the count can be a
+    little higher than the rows. Without a count, the rows up to the boundary
+    are taken. After a rewind to the first prompt an earlier compaction kept,
+    the count also tells whether the kept rows came back (a resume) or were
+    rewound; a tie means rewound.
+  - At the conversation's first message it keeps no row, so its boundary has
+    no link and no kept rows, only the count (2.1.346). The rows it replaced
+    then come before the boundary, as after any other compaction.
+  - A rewind to a kept row drops the summary, and the rows it replaced with it.
+    A row that hangs on the boundary itself follows a rewind to the first kept
+    prompt: a resume puts the kept rows back before it, as behind a summary.
+    A later compaction that leaves the summary out ("Summarize up to here" at an
+    earlier message does) leaves the replaced rows where they are.
 - A **gap** is a parent the history needs that Claude never stored (its writes
   failed for a while), or a link back into rows the history already holds, as
   when an automatic compaction's boundary links to a row Claude stored after
   its summary. It is reported on the read. When a Claude compaction lies
   between the tip and the gap, the history starts at Claude's summary instead,
   with the boundary's `preservedMessages` rows right after it in their order
-  (right before it after "Summarize from here"), as Claude itself resumes the
-  session, and no gap is reported. A compaction
+  (after "Summarize from here", before it and the rows it replaced), as Claude
+  itself resumes the session, and no gap is reported. A compaction
   here is a boundary with Claude's summary under it: directly, for a manual
   `/compact`, or under the attachment rows (the turn's instructions, session
   context and date) that a compaction run as a turn starts stores between
   them, never under a message row. The read names that summary instead
-  (`summary`, 1.14): it is then the only record of what came before.
+  (`summary`, 1.14): it is then the only record of what came before. After
+  "Summarize from here" that summary is named too, although the rows it
+  replaced are on the history: tree compaction then has them twice, where a
+  gap would stop it for the rest of the session.
 - The typed `/compact` row stays on the history, although the boundary's link
-  skips it.
+  skips it. It is the last one typed after the previous boundary in the file, so
+  one that an earlier compaction answered never comes back. The rewind list's
+  two options, the only ones that write a count, answer none.
 - A row without a ref (Claude's API request records, queue and title rows)
   belongs to the history with the nearest row before it that has one, and
   comes right after it, so it is abandoned exactly when that row is.
 
 A row is **in context** when the latest compaction on the history kept it:
-from the latest boundary on, or every row when there was none. The latest is
+from the latest boundary on, or every row when there was none, except the rows
+after it that a summary replaced. The adapter names those
+(`TranscriptView.replaced`) and core leaves them out. The latest boundary is
 the one stored last: after Claude's "Summarize from here", an older boundary
 that it kept follows it in the history. The model may
 still receive less (Claude's server-side context editing, thinking a model

@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 10
+ROW_DERIVATION = 11
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1006,6 +1006,7 @@ class Entry:
     has_session: bool = False       # whether the row has a sessionId at all (null included)
     mark: str = ''                  # which marker head starts with, all labelling reads (_mark): kept without the text
     kept_first: bool = False        # a boundary whose preserved rows come before Claude's summary, not after it
+    summarized: int | None = None   # a boundary from the rewind list: how many messages Claude says it summarized
 
 
 # The saved row index's sections: every field but head, which it keeps no text of (ROW_STORE).
@@ -1052,7 +1053,8 @@ def _fields(offset, line, digest, chain, row):
     content = message.get('content', row.get('content'))
     blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
     usage = message.get('usage') if row.get('type') == 'assistant' and isinstance(message.get('usage'), dict) else None
-    keeps = _map(_map(row.get('compactMetadata')).get('preservedMessages'))
+    compacted = _map(row.get('compactMetadata'))
+    keeps, summarized = _map(compacted.get('preservedMessages')), compacted.get('messagesSummarized')
     preserved = keeps.get('uuids')
     string = lambda value: value if isinstance(value, str) and value else None
     head = _head(row, content, attachment)
@@ -1074,7 +1076,8 @@ def _fields(offset, line, digest, chain, row):
         # Claude reads a turn's effort as perTurnEffort when the row has the key (null: none), else effort.
         string(row['perTurnEffort'] if 'perTurnEffort' in row else row.get('effort')) if row.get('type') == 'assistant' else None,
         string(row.get('sessionId')), 'sessionId' in row, _mark(head),
-        string(row.get('uuid')) is not None and keeps.get('anchorUuid') == row['uuid'])
+        string(row.get('uuid')) is not None and keeps.get('anchorUuid') == row['uuid'],
+        summarized if type(summarized) is int else None)
 
 
 def _head(row, content, attachment):
@@ -1248,11 +1251,13 @@ class History:
     compaction a gap doesn't matter, and the history starts at Claude's summary. The rows a compaction keeps
     (`preservedMessages`) come right after its summary, as Claude rebuilds the session, though on disk they keep their
     old parents before the boundary. `tip` is the ref asked for, else the newest leaf the walk started from.
+    `replaced` are the rows that "Summarize from here" replaced: after the rows it kept, and not in context.
     """
     rows: tuple
     tip: str | None
     gap: str | None = None
     summary: str | None = None
+    replaced: tuple = ()
 
 
 def _summaries(by_ref, order):
@@ -1270,11 +1275,12 @@ def _summaries(by_ref, order):
     return found
 
 
-def walk(entries, tip=None, labelled=None, check=None):
+def walk(entries, tip=None, labelled=None, check=None, summarized=None):
     """The history: from `tip` when stored, else the newest leaf of the parent graph (the last stored: a batch of
     rows, such as a compaction's install, can carry older timestamps than a row before it), back through parent links and across a boundary by its logical parent, plus every block of each response it
     passes and every result answering one of their calls (parallel tool results branch off their own call), and
-    the typed /compact row a boundary answers (the boundary's logical parent is the row before it)."""
+    the typed /compact row a boundary answers (the boundary's logical parent is the row before it). `summarized` is
+    for its own walks of the histories before a "Summarize from here"."""
     labelled = labelled if labelled is not None else labels(entries, check)
     tick = ticker(check)
     by_ref, order = {}, {}
@@ -1298,7 +1304,7 @@ def walk(entries, tip=None, labelled=None, check=None):
     for ref in summaries:
         for row in by_ref[ref].preserved:
             keepers.setdefault(row, []).append(by_ref[ref])
-    leading = {note: by_ref[ref] for ref, note in summaries.items() if not by_ref[ref].kept_first}  # before the kept rows
+    anchors = {ref if by_ref[ref].kept_first else note: by_ref[ref] for ref, note in summaries.items()}  # before the kept rows
     held, dropped = {}, set()  # boundary ref: the rows it kept that the live session still holds; those it doesn't
 
     def hold(boundary, count):
@@ -1318,6 +1324,28 @@ def walk(entries, tip=None, labelled=None, check=None):
         hold(keeping, keeping.preserved.index(ref) + 1)
         return keeping.ref if keeping.kept_first else summaries[keeping.ref]
 
+    summarized = {} if summarized is None else summarized  # one walk for each boundary, however many are nested
+
+    def summarized_by(boundary):
+        """The rows that "Summarize from here" replaced: those of the history before it that come after the rows it kept.
+        The file doesn't show a rewind that no message followed, so they end where the live ones come closest to Claude's
+        count: at the end, or right before a message of the person's. The count is too high where Claude had shown a
+        call's progress, which it counts and never stores. Without one, they are all taken. Where they begin right after
+        an earlier compaction's anchor and a message hangs on that, a rewind may have left the rows it kept: the count tells."""
+        if boundary.ref not in summarized:
+            before = walk(entries[:order[boundary.ref]], None, labelled, check, summarized)
+            live, kept = in_context(entries, before), set(boundary.preserved)
+            rows = [index for index in before.rows if entries[index].ref]
+            rows = rows[max((place for place, index in enumerate(rows, 1) if entries[index].ref in kept), default=0):]
+            said = [place for place, index in enumerate(rows) if labelled[index][0] in ('prompt', 'mid_turn', 'command')]
+            start = next((place for place in said if boundary.logical in anchors and entries[rows[place]].parent == boundary.logical), 0)
+            spans = [*((start, place) for place in said if place > start), (start, len(rows)), (0, len(rows))]
+            counts = {span: sum(index in live for index in rows[slice(*span)]) for span in spans}
+            wanted = counts[0, len(rows)] if boundary.summarized is None else boundary.summarized
+            start, end = min(spans, key=lambda span: (abs(counts[span] - wanted), -span[0], -span[1]))
+            summarized[boundary.ref] = [entries[index].ref for index in rows[start:end]]
+        return summarized[boundary.ref]
+
     # A tip a later compaction kept (its kept reply, right after an idle or automatic compaction), or a rewind to a
     # kept prompt: the next row hangs on the kept row before it.
     current = (moved(tip) if tip in by_ref else None) or current
@@ -1331,15 +1359,17 @@ def walk(entries, tip=None, labelled=None, check=None):
             boundaries.append(item)
             if summaries.get(item.ref) in seen:
                 claude = (len(walked), item)
-                if item.ref not in held:
-                    hold(item, len(item.preserved))
+            if item.ref not in held and (summaries.get(item.ref) in seen or item.ref in anchors):
+                hold(item, len(item.preserved))
             # What this compaction found left of an earlier one's kept rows: only those it names, where it kept that
-            # one's boundary too, and none where it links to the summary they follow. The others were rewound or summarized.
+            # one's boundary too, and none where it links to the row they follow. The others were rewound or summarized.
             for earlier in (by_ref[row] for row in held.get(item.ref, ()) if row in summaries):
                 dropped.update(set(earlier.preserved) - set(item.preserved))
-            if item.logical in leading:
-                hold(leading[item.logical], 0)
+            if item.logical in anchors:
+                hold(anchors[item.logical], 0)
         link = item.logical if item.kind == 'system/compact_boundary' else item.parent
+        if not link and item.summarized is not None:  # "from here" at the first message: it kept no row to link to
+            link = next(reversed(summarized_by(item)), None)
         current = link and moved(link, item.ref) or link
     gap = current or None  # never stored, or already walked: the walk can't go on either way
     position = {ref: float(index) for ref, index in order.items()}
@@ -1380,11 +1410,30 @@ def walk(entries, tip=None, labelled=None, check=None):
         for index, ref in enumerate(kept, 1):
             position[ref] = before + index / (len(kept) + 1)
         placed.update(kept)
-    for boundary in boundaries:  # the typed /compact row the boundary answers stays: the person typed it
-        if boundary.ref not in seen:
+    # A compaction takes nothing off the history: the rows that "Summarize from here" replaced come back after those it kept,
+    # before its summary. They stay where "Summarize up to here" at a kept prompt left that summary out, since its own covers
+    # it. Only a rewind to a kept row takes them off, with the summary.
+    live, replaced = set(seen), set()
+    for boundary in boundaries:
+        ends = [ref for ref in boundary.preserved if ref in by_ref and not by_ref[ref].summary]
+        left_out = any(ends and ends[-1] in held.get(later.ref, ()) for later in boundaries if order[later.ref] > order[boundary.ref])
+        if not boundary.kept_first or boundary.ref not in live or summaries.get(boundary.ref) not in live and not left_out:
+            continue
+        back = summarized_by(boundary)
+        last = max(position[ref] for ref in (boundary.ref, *boundary.preserved) if ref in live)
+        following = min((position[ref] for ref in seen if position[ref] > last), default=last + 1)
+        for index, ref in enumerate(back, 1):
+            position[ref] = last + (following - last) * index / (len(back) + 1)
+        seen.update(back)
+        replaced.update(back)
+    # The typed /compact row the boundary answers stays: the person typed it. One before an earlier boundary is that one's, and
+    # the rewind list's two options answer none.
+    marks = [order[ref] for ref, item in by_ref.items() if item.kind == 'system/compact_boundary']
+    for boundary in boundaries:
+        if boundary.ref not in seen or boundary.summarized is not None:
             continue
         before = order[boundary.ref]
-        after = order.get(boundary.logical, -1)
+        after = max([order.get(boundary.logical, -1), *(mark for mark in marks if mark < before)])
         typed = [index for index in range(after + 1, before) if labelled[index][0] == 'command'
                  and entries[index].mark == 'compact' and entries[index].ref]
         if typed:
@@ -1394,6 +1443,7 @@ def walk(entries, tip=None, labelled=None, check=None):
     if check is not None:
         check()  # the passes above are one each over the rows, about 0.1 s for a large transcript
     keys, owner = {order[ref]: (position[ref], 0, order[ref]) for ref in seen if ref in order}, None
+    gone = {order[ref] for ref in replaced}
     for index, item in enumerate(entries):
         if tick is not None:
             tick()
@@ -1401,8 +1451,10 @@ def walk(entries, tip=None, labelled=None, check=None):
             owner = item.ref
         elif not item.ref and not item.sidechain and (owner is None or owner in seen):
             keys[index] = (position[owner] if owner else -1.0, 1, index)
+            if owner in replaced:
+                gone.add(index)
     rows = tuple(sorted(keys, key=keys.get))
-    return History(rows, start, gap, summary)
+    return History(rows, start, gap, summary, tuple(sorted(gone, key=keys.get)))
 
 
 def _latest_boundary(entries, history):
@@ -1414,8 +1466,8 @@ def _latest_boundary(entries, history):
 
 def in_context(entries, history):
     """Indexes of the history's rows from its latest compaction on (Claude's summary, or a boundary and what a
-    hook stored after it); every history row when the session never compacted."""
-    return set(history.rows[_latest_boundary(entries, history):])
+    hook stored after it), except those a later summary replaced; every history row when the session never compacted."""
+    return set(history.rows[_latest_boundary(entries, history):]).difference(history.replaced)
 
 
 def context_from(entries, history):
