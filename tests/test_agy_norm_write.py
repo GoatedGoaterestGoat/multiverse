@@ -26,6 +26,7 @@ AT = '2026-12-12T10:00:00.123456789Z'
 DONE, CANCELED, ERROR, INTERRUPTED = fmt.DONE, fmt.CANCELED, fmt.ERROR, fmt.INTERRUPTED
 USER, PLANNER, CHECKPOINT, SYSTEM, TOOL = 14, 15, 23, 101, 132
 SILENT = 'Command exited with code 0.\n\nNo output from the command.'
+MOVED = 'the place of a message between a tool call and its result, which it now follows'
 
 
 def text(*texts):
@@ -239,7 +240,7 @@ class SessionTests(unittest.TestCase):
                          for step in written.of(TOOL)}
                 self.assertEqual([found.get(each) for each in written.call_ids()],
                                  [each and ran(each) for each in answers])
-                self.assertEqual(written.lost, ())
+                self.assertEqual(written.lost, (MOVED,) if name in ('marked, and the newest', 'a late result') else ())
         self.assertIn('a tool result whose call is not in the transcript', Written([call(read), result('b')]).lost)
 
     def test_a_turn_that_was_cut_short_stays_so(self):
@@ -330,13 +331,14 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(written.links(), [(USER, [(0, 0, None), (0, 1, None)])])
 
     def test_what_a_compaction_kept_is_linked_through_it(self):
-        """What was kept can be the very entry of an earlier turn, and something rewound since must not come back with it."""
+        """What was kept can be the very entry of an earlier turn, keeps its order, and drops rewound entries."""
         asked, rewound = prompt('build it'), replace(prompt('never mind'), abandoned=True)
         body = nt.Compaction(summary='Built.', kept=(rewound, said('kept reply'), asked))
         written = Written([asked, nt.Entry(body=body, role='harness')], [asked])
         self.assertEqual(written.links(), [
-            (USER, [(0, 0, None)]), (CHECKPOINT, [(0, 1, None), (0, 1, 2)]), (PLANNER, [(0, 1, 1)]), (USER, [(1, 0, None)])])
-        self.assertEqual(written.of(CHECKPOINT)[0].get('checkpoint').get('user_requests'), ('build it',))
+            (USER, [(0, 0, None)]), (CHECKPOINT, [(0, 1, None)]), (PLANNER, [(0, 1, 1)]),
+            (USER, [(0, 1, 2)]), (USER, [(1, 0, None)])])
+        self.assertEqual(written.of(CHECKPOINT)[0].get('checkpoint').get('user_requests'), ())
 
 
 class EntryTests(unittest.TestCase):
@@ -429,14 +431,87 @@ class EntryTests(unittest.TestCase):
         compact = nt.Compaction(trigger='person', summary='We built it.', kept=(prompt('build it'), said('kept reply')))
         lost = nt.Compaction(opaque=nt.OpaquePayload(format='codex-compaction', data=b'sealed', harness='codex'))
         written = Written([prompt('build it'), said('built'), nt.Entry(body=compact), prompt('next'), nt.Entry(body=lost)])
-        self.assertEqual(written.kinds(), [USER, PLANNER, CHECKPOINT, PLANNER, USER, CHECKPOINT])
+        self.assertEqual(written.kinds(), [USER, PLANNER, CHECKPOINT, USER, PLANNER, USER, CHECKPOINT])
         first, second = (step.get('checkpoint') for step in written.of(CHECKPOINT))
-        self.assertEqual((first.get('session_summary'), first.get('user_requests')), ('We built it.', ('build it',)))
+        self.assertEqual((first.get('session_summary'), first.get('user_requests')), ('We built it.', ()))
         self.assertEqual((first.get('included_step_index_start'), first.get('included_step_index_end')), (None, 2))
-        self.assertEqual((second.get('included_step_index_start'), second.get('included_step_index_end')), (2, 5))
+        self.assertEqual((second.get('included_step_index_start'), second.get('included_step_index_end')), (2, 6))
         self.assertIn('unavailable', second.get('session_summary'))
         self.assertTrue(first.get('render_latest_checkpoint') and second.get('render_latest_checkpoint'))
         self.assertIn('a compaction summary that could not be read', written.lost)
+
+    def test_a_result_stays_with_its_call(self):
+        """Antigravity's serializer pairs a call only with results right behind it. With a note in between, as a writer that
+        kept the exact order would leave it, the model sees neither the call nor the result."""
+        def note(words):
+            return nt.Entry(body=nt.HarnessNote(topic='context', content=text(words)), role='harness', at=AT)
+        call, result = pair(nt.ShellArgs(command='ls'), nt.ShellDetail(state='completed'))
+        entries = (prompt('go'), call, note('meanwhile'), result, note('later'))
+        steps = [(USER, 0), (PLANNER, 1), (TOOL, 3), (SYSTEM, 2), (SYSTEM, 4)]
+        turn, kept = Written(entries), Written([nt.Entry(body=nt.Compaction(kept=entries), role='harness')])
+        self.assertEqual(turn.links(), [(kind, [(0, at, None)]) for kind, at in steps])
+        self.assertEqual(kept.links(), [(CHECKPOINT, [(0, 0, None)]), *((kind, [(0, 0, at)]) for kind, at in steps)])
+        self.assertEqual((turn.lost, kept.lost), ((MOVED,), (MOVED,)))
+        self.assertEqual(Written((prompt('go'), call, result, note('later'))).lost, ())
+        asked, other = replace(call, group_id='first'), said('and?', group_id='second')
+        for entries in ((prompt('go'), asked, other, result), (prompt('go'), call, other, result)):  # another reply
+            between = Written([nt.Entry(body=nt.Compaction(kept=entries), role='harness')])
+            self.assertEqual([places[0][2] for _, places in between.links()], [None, 0, 1, 3, 2])
+            self.assertEqual(between.lost, (MOVED,))
+        self.assertEqual(Written((asked, replace(other, group_id='first'), result, said('done'))).lost, ())
+        self.assertEqual(Written((prompt('go'), call), (prompt('next'), result, note('later'))).lost, (MOVED,))
+
+    def test_parallel_results_take_the_order_of_their_calls(self):
+        """Antigravity's serializer goes through the calls once. With the results in the order they came in, the model would
+        not see the calls that finished late, nor their results."""
+        (first, one), (second, two), (third, three) = (
+            pair(nt.ShellArgs(command=name), nt.ShellDetail(state='completed'), call_id=name) for name in ('a', 'b', 'c'))
+        swapped = 'the order of parallel tool results, which is now that of their calls'
+        for entries, order, lost in (((first, second, third, one, two, three), (3, 4, 5), ()),
+                                     ((first, second, third, two, three, one), (5, 3, 4), (swapped,))):
+            kept = Written([nt.Entry(body=nt.Compaction(kept=entries), role='harness')])
+            for written, at in ((Written(entries), 1), (kept, 2)):
+                with self.subTest(order=order, kept=written is kept):
+                    self.assertEqual([places[0][at] for kind, places in written.links() if kind == TOOL], list(order))
+                    self.assertEqual((written.call_ids(), written.lost), (['a', 'b', 'c'], lost))
+
+    def test_plugin_and_summarize_from_here_compactions_preserve_order_without_false_loss(self):
+        """Compactions without a summary of their own emit kept entries in order with no lost note or placeholder."""
+        plugin_compaction = nt.Compaction(
+            trigger='plugin', summary=None,
+            kept=(prompt('kept question'), said('kept answer'), prompt('second question')),
+        )
+        written_plugin = Written([prompt('old'), said('old reply'), nt.Entry(body=plugin_compaction, role='harness')])
+        self.assertEqual(written_plugin.lost, ())
+        self.assertEqual(written_plugin.kinds(), [USER, PLANNER, CHECKPOINT, USER, PLANNER, USER])
+        cp_plugin = written_plugin.of(CHECKPOINT)[0].get('checkpoint')
+        self.assertIsNone(cp_plugin.get('session_summary'))
+        self.assertEqual(cp_plugin.get('user_requests'), ())
+        self.assertEqual(
+            [step.get('user_input').get('user_response') for step in written_plugin.of(USER)[1:]],
+            ['kept question', 'second question'],
+        )
+
+        summary_note = nt.Entry(body=nt.HarnessNote(content=text('Summary of later turns.'), topic='summary'),
+                                role='harness')
+        from_here = nt.Compaction(
+            trigger='person', summary=None,
+            kept=(prompt('kept prompt'), said('kept reply'), summary_note),
+        )
+        written_from_here = Written([prompt('earlier'), nt.Entry(body=from_here, role='harness')])
+        self.assertEqual(written_from_here.lost, ())
+        self.assertEqual(written_from_here.kinds(), [USER, CHECKPOINT, USER, PLANNER, SYSTEM])
+        cp_from_here = written_from_here.of(CHECKPOINT)[0].get('checkpoint')
+        self.assertIsNone(cp_from_here.get('session_summary'))
+        self.assertEqual(cp_from_here.get('user_requests'), ())
+        self.assertEqual(written_from_here.of(SYSTEM)[0].get('system_message').get('message'),
+                         'Summary of later turns.')
+
+        # Empty compaction with neither summary nor kept still records the loss and unavailable summary.
+        empty = nt.Compaction(trigger='harness', summary=None, kept=())
+        written_empty = Written([prompt('old'), nt.Entry(body=empty, role='harness')])
+        self.assertIn('a compaction summary that could not be read', written_empty.lost)
+        self.assertIn('unavailable', written_empty.of(CHECKPOINT)[0].get('checkpoint').get('session_summary'))
 
 
 class ToolTests(unittest.TestCase):

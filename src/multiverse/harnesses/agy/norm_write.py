@@ -441,6 +441,7 @@ class _Writer:
         self.execution = ''
         self.turn = 0  # the index of the turn being written
         self.sources: Sequence[nt.Entry] = ()  # the entries the next step is made of
+        self.ahead: set[int] = set()  # the `id` of each result written before its own place was reached
         self.places: dict[int, dict[str, Any]] = {}  # where each entry is, by the entry's `id`
         for number in range(len(self.transcript.turns)):  # a result can be in a later turn than its call
             self._locate(number)
@@ -546,7 +547,12 @@ class _Writer:
             workspace_uris=[Path(cwd).absolute().as_uri()] if cwd else ()).to_bytes()
 
     def entries(self, entries: Sequence[nt.Entry]) -> None:
-        """Write entries in order. A reply's entries are one step, and its results follow it wherever they are stored."""
+        """Write entries in order, a reply's as one step.
+
+        A result goes right behind the reply that asked for it, also when something else was stored first. Antigravity pairs
+        a call only with the results right behind its reply (`removeUnpairedToolCallsAndResults` in its serializer): with
+        a message in between, its model sees neither the call nor the result.
+        """
         live = [entry for entry in entries if not entry.abandoned]
         groups: dict[str, list[nt.Entry]] = defaultdict(list)
         for entry in live:
@@ -555,9 +561,15 @@ class _Writer:
         done: set[str] = set()
         pending: list[nt.Entry] = []
 
+        def put(write: Callable[[tuple[nt.Entry, ...]], None], members: Iterable[nt.Entry]) -> None:
+            before, late = len(self.rows), bool(self.ahead)
+            write(tuple(members))
+            if late and len(self.rows) > before:
+                self.lose('the place of a message between a tool call and its result, which it now follows')
+
         def flush():
             if pending:
-                self._reply(tuple(pending))
+                put(self._reply, pending)
                 pending.clear()
 
         index = 0
@@ -568,18 +580,19 @@ class _Writer:
                 if entry.group_id not in done:
                     flush()
                     done.add(entry.group_id)
-                    self._reply(tuple(groups[entry.group_id]))
+                    put(self._reply, groups[entry.group_id])
             elif _is_reply(entry):
                 pending.append(entry)
             else:
                 flush()
+                self.ahead.discard(id(entry))
                 # One Antigravity prompt can be several entries: a command, its text and the state it was typed in.
                 together = [entry]
                 while (self.same and entry.ref and index < len(live) and live[index].ref == entry.ref
                        and not _is_reply(live[index]) and not isinstance(live[index].body, nt.ToolResult)):
                     together.append(live[index])
                     index += 1
-                self._other(tuple(together))
+                put(self._other, together)
         flush()
 
     def _ending(self, turn: nt.Turn, rows: Sequence[db.StepRow]) -> None:
@@ -682,6 +695,9 @@ class _Writer:
                         chat_call = chat_call.replace(thought_signature=None, thinking_signature=None)
                     calls.append((chat_call, native, result, unchanged, result or entry))
                     self.next_result += native.answered
+        came_back = [self._place(result) for _, _, result, *_ in calls if result]
+        if came_back != sorted(came_back):
+            self.lose('the order of parallel tool results, which is now that of their calls')
         texts, media = [], []
         for entry in members:
             if isinstance(entry.body, nt.Text):
@@ -711,9 +727,16 @@ class _Writer:
                 self._result(call, native, result or first, unchanged)
         for _, native, result, _, source in calls:
             self.sources = (source,)
+            if result:
+                self.ahead.add(id(result))
             for notice in native.notices:
                 self._system(notice.message, 'task_notification', at=(result or first).at, sender=notice.sender,
                              content=notice.content, media=notice.media)
+
+    def _place(self, entry: nt.Entry) -> tuple[int, int, int]:
+        """Where an entry is in the transcript, to sort by."""
+        place = self.places[id(entry)]
+        return place['turn_index'], place['entry_index'], place.get('kept_index', 0)
 
     def _thinking(self, members: Sequence[nt.Entry], original: proto.Message | None,
                   response: dict[str, Any], content_id: str, signed_for_target: bool) -> proto.Message:
@@ -1086,17 +1109,15 @@ class _Writer:
         else:
             base = None
             summary = body.summary
-            if not summary:
+            if not summary and (body.opaque is not None or not kept):
                 self.lose('a compaction summary that could not be read')
                 summary = _SUMMARY_LOST
             if body.instructions:
                 self.lose('compaction: instructions')
-            # What people asked goes in the checkpoint's own list, and anything else that was kept follows it.
-            inside = [item for item in kept if isinstance(item.body, nt.Prompt) and item.body.source != 'harness'
-                      and item.body.parts and all(isinstance(part, nt.TextPart) for part in item.body.parts)]
-            kept = [item for item in kept if item not in inside]
-            checkpoint = dict(**span, session_summary=summary, render_latest_checkpoint=True,
-                              user_requests=[self._prompt(item.body.parts)[0] for item in inside])
+            # Write kept entries as ordinary steps after the checkpoint so plugin compactions,
+            # Summarize-from-here summaries, and interleaved prompts preserve their exact order.
+            inside = ()
+            checkpoint = dict(**span, session_summary=summary, render_latest_checkpoint=True)
         self.sources = (entry, *inside)
         self.add(StepType.CHECKPOINT, Status.DONE, at=entry.at, source=Source.SYSTEM, base=base, ref=entry.ref,
                  content_id=content_id, checkpoint=checkpoint)
