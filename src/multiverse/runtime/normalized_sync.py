@@ -432,6 +432,7 @@ def _sync_agent_once(scope: Path, directory: Path, *, slice_seconds: float | Non
     budget = _default_slice_seconds(directory) if slice_seconds is None else slice_seconds
     session = SessionHandle.from_records(props, facts, directory)
     deadline_reader = normalized_store._DeadlineReader(time.monotonic() + budget)
+    current_code = 'd'
     try:
         _, changed, has_more = normalized_store.sync_session_slice(
             scope,
@@ -448,11 +449,16 @@ def _sync_agent_once(scope: Path, directory: Path, *, slice_seconds: float | Non
     except transcripts._ReadDeadline:
         return 'e:TimeoutError'
     except transcripts.Unavailable as error:
-        if error.retry:
+        if error.native_absent is True:
+            # A stopped agent writes no new file. Starting it again changes the sync key, and it's tried then.
+            current_code = 'b' if error.retry and facts.get('state') != 'stopped' else 'd'
+            changed = has_more = False
+        elif error.retry:
             return 'b'
-        if error.state in ('unavailable', 'unsupported'):
+        elif error.state in ('unavailable', 'unsupported'):
             return 'd'
-        return f'e:{type(error).__name__}'
+        else:
+            return f'e:{type(error).__name__}'
     except (AgentGone, FileNotFoundError):
         return 'd'
     except Exception as error:
@@ -461,8 +467,9 @@ def _sync_agent_once(scope: Path, directory: Path, *, slice_seconds: float | Non
     if has_more and changed:
         return 'm'
 
-    # If the agent recently switched sessions, make one best-effort slice for the immediately
-    # preceding native session of the same harness so its last rows do not wait for a read.
+    # If the agent recently switched sessions (including right after /clear before the new session
+    # has a native file yet), make one best-effort slice for the immediately preceding native session
+    # of the same harness so its last rows do not wait for a read.
     try:
         lineage = sessions.journal(directory)
     except (OSError, ValueError, KeyError):
@@ -499,7 +506,7 @@ def _sync_agent_once(scope: Path, directory: Path, *, slice_seconds: float | Non
                 return 'b'
             except Exception:
                 pass
-    return 'd'
+    return current_code
 
 
 def run_worker(root: str | Path) -> int:
