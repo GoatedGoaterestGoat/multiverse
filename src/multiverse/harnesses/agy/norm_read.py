@@ -585,6 +585,8 @@ class _Pair:
     backgrounded: bool = False
     recovered: bool = False
     target_idx: int | None = None
+    resolved_call: nt.ToolCall | None = None
+    base_call: nt.ToolCall | None = None
 
     @property
     def abandoned(self) -> bool:
@@ -595,13 +597,14 @@ def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = (), *,
                 competing_result: Callable[[_Pair], bool] | None = None,
                 cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
                 following_tools: Callable[[int], Sequence[_ToolTarget]] | None = None,
+                allocated_ids: set[str] | None = None,
                 ) -> tuple[dict[int, list[_Pair]], dict[int, _Pair]]:
     calls: dict[int, list[_Pair]] = defaultdict(list)
     results: dict[int, _Pair] = {}
     pending: dict[tuple[str, bool], deque[_Pair]] = defaultdict(deque)
     targeted: dict[int, _Pair] = {}
     cleared_results: list[tuple[_Step, tuple[str, ...], set[str]]] = []
-    used: set[str] = set()
+    used = allocated_ids if allocated_ids is not None else set()
     for pair in prior:
         used.add(pair.call_id)
         if pair.result_step is None:
@@ -1885,7 +1888,8 @@ class _Reader:
                  checkpoint_indices: Callable[[int, int], Iterable[int]] | None = None,
                  cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
                  competing_result: Callable[[_Pair], bool] | None = None,
-                 following_tools: Callable[[int], Sequence[_ToolTarget]] | None = None):
+                 following_tools: Callable[[int], Sequence[_ToolTarget]] | None = None,
+                 allocated_ids: set[str] | None = None):
         self.steps = steps
         self.media = media
         self.cwd = cwd
@@ -1895,7 +1899,8 @@ class _Reader:
         self.turns: list[_Turn] = []
         self.current: _Turn | None = None
         self.calls, self.results = _pair_steps(steps, prior, competing_result=competing_result,
-                                               cleared_log=cleared_log, following_tools=following_tools)
+                                               cleared_log=cleared_log, following_tools=following_tools,
+                                               allocated_ids=allocated_ids)
         self.checkpoint = -1
         self.checkpoint_indices = checkpoint_indices
         self.cleared_log = cleared_log or {}
@@ -2029,6 +2034,7 @@ class _Reader:
                 continue
             call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers,
                                               logged=self._cleared_log(pair.result_step))
+            pair.resolved_call = call
             pair.turn = turn
             pair.part = len(bodies)
             bodies.append((call, 'assistant'))
@@ -2062,6 +2068,7 @@ class _Reader:
         if pair.result is None:
             call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers,
                                               logged=self._cleared_log(step))
+            pair.resolved_call = call
             # A legacy step can hold both sides of the exchange. A modern
             # result without its planner call only survives as a history row.
             if step.kind != StepType.GENERIC:
