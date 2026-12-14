@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import re
 
 from ..... import normalized_transcript as nt
+from ..context import Task
 from ..results import Native, parse_tool_error, render_tool_error, text_of
 from ..wording import Wording, first
 
@@ -55,6 +56,13 @@ class ExitResult:
     def _count(self, pattern):
         match = re.search(pattern, self.discarded or '')
         return int(match[1]) if match else 0
+
+
+@dataclass(frozen=True)
+class Worktree(Task):
+    """The worktree a call entered, which `ctx.tasks` has under that call: when Claude refuses to remove it, it doesn't name it."""
+    worktree_path: str | None = None
+    branch: str | None = None
 
 
 def _names(result):
@@ -122,24 +130,36 @@ def _enter_record(args, detail, parts, ctx):
 
 def _exit_detail(args, record, ctx):
     refused = record.outcome == 'refused'
-    counts = {} if record.outcome == 'keep' else {'discarded_files': record.discarded_files,
-                                                  'discarded_commits': record.discarded_commits}
-    # Why it was refused, or why a worktree to remove was kept, is in Claude's sentence alone.
+    entered = (each for each in reversed(ctx.tasks.values()) if isinstance(each, Worktree))
+    named = next(entered, record) if refused else record
+    # After a refusal nothing is gone, so the numbers of what would be are in Claude's sentence only.
+    counts = {} if refused or record.outcome == 'keep' else {'discarded_files': record.discarded_files,
+                                                             'discarded_commits': record.discarded_commits}
+    # Why it was refused, or why a worktree to remove was kept, is there alone too. For another harness both are a removal that
+    # failed. `original_dir` tells the second, where the session has left the worktree.
     said = record.discarded if refused else record.why
     return nt.ExitWorktreeDetail(
-        outcome='refused' if refused else 'exited', original_dir=record.original_dir, worktree_path=record.worktree_path,
-        branch=record.branch, **counts), (nt.TextPart(text=said),) if said else ()
+        outcome='refused' if refused or record.outcome == 'not removed' else 'exited', original_dir=record.original_dir,
+        worktree_path=named.worktree_path, branch=named.branch, **counts), (nt.TextPart(text=said),) if said else ()
 
 
 def _exit_record(args, detail, parts, ctx):
     said = text_of(parts)
-    if detail.outcome == 'refused':
+    if detail.outcome == 'refused' and detail.original_dir is None:
         return ExitResult('refused', discarded=said or 'uncommitted files')
     lost = [f'{count} {name}{"s" if count > 1 else ""}' for count, name in (
         (detail.discarded_commits, 'commit'), (detail.discarded_files, 'uncommitted file')) if count]
-    outcome = 'keep' if args.action == 'keep' else 'not removed' if said else 'remove'
+    outcome = 'keep' if args.action == 'keep' else 'not removed' if detail.outcome == 'refused' else 'remove'
     return ExitResult(outcome, detail.worktree_path or '', detail.original_dir or '', detail.branch if outcome != 'remove' else None,
-                      discarded=' and '.join(lost) or None if outcome == 'remove' else None, why=said)
+                      discarded=' and '.join(lost) or None if outcome == 'remove' else None,
+                      why=said or 'could not remove it' if outcome == 'not removed' else None)
+
+
+def _track(call, result, ctx):
+    detail = result and result.detail
+    if detail is not None and detail.outcome == 'entered' and detail.worktree_path:
+        ctx.tasks[f'worktree {call.call_id}'] = Worktree(
+            call.call_id, worktree_path=detail.worktree_path, branch=detail.branch)
 
 
 ARGS = {'EnterWorktree': lambda given, ctx: nt.EnterWorktreeArgs(name=given.get('name'), path=given.get('path')),
@@ -148,3 +168,4 @@ ARGS = {'EnterWorktree': lambda given, ctx: nt.EnterWorktreeArgs(name=given.get(
 CALLS = {'enter_worktree': lambda args, ctx: ('EnterWorktree', _given(args, 'name', 'path')),
          'exit_worktree': lambda args, ctx: ('ExitWorktree', _given(args, 'action', 'discard_changes'))}
 DETAILS = {'enter_worktree': (_enter_detail, _enter_record), 'exit_worktree': (_exit_detail, _exit_record)}
+TRACK = {'enter_worktree': _track}

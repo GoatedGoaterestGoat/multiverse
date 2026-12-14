@@ -372,7 +372,6 @@ Into Claude:
 From Claude:
 
 - A stop of an agent that already finished reads as raw text, not as `not_running`.
-- A worktree removal Claude tried and could not do reads as an exit, and a refused exit names no worktree or branch. Codex and Antigravity then write a `git worktree remove` that succeeds.
 
 Into Codex:
 

@@ -246,14 +246,27 @@ class ReadingTest(unittest.TestCase):
                  {'outcome': 'exited', 'discarded_files': 2, 'discarded_commits': 1, **where}),
                 ('remove', Native(f'Exited and removed worktree at “/r/w”.{back}'),
                  {'outcome': 'exited', 'discarded_files': 0, 'discarded_commits': 0, **where}),
-                ('remove', Native(f'Exited worktree but could not remove it. It is kept at “/r/w” on branch “b”.{back}'),
-                 {'outcome': 'exited', 'branch': 'b', 'discarded_files': 0, 'discarded_commits': 0, **where}),
+                ('remove', Native('Exited worktree but did not remove it, since the directory to go back to has changed. It is kept at '
+                                  f'“/r/w” on branch “b”.{back}'),
+                 {'outcome': 'refused', 'branch': 'b', 'discarded_files': 0, 'discarded_commits': 0, **where}),
                 ('keep', Native(f'Exited worktree. Your work is preserved at “/r/w” on branch “b”.{back}'),
                  {'outcome': 'exited', 'branch': 'b', **where}),
                 ('remove', Native(f'<tool_use_error>{refused}</tool_use_error>', True, f'Error: {refused}'),
-                 {'outcome': 'refused', 'discarded_files': 1, 'discarded_commits': 0})):
+                 {'outcome': 'refused'})):  # nothing was discarded: a count would make it a forced removal elsewhere
             with self.subTest(native.content):
                 self.check_plain('ExitWorktree', {'action': action}, native, **expected)
+
+        ctx, gone = Context(), Native(f'Exited and removed worktree at “/r/w”.{back}')
+        for path, branch in (('/r/old', 'old'), ('/r/w', 'b')):
+            read('EnterWorktree', {'name': 'w'}, Native(f'Created worktree at “{path}” on branch “{branch}”.{stay}'), ctx=ctx,
+                 id=f'enter {branch}')
+        ctx.tasks['b1'] = Task('c0', 'shell', 'make')  # started since
+        for native, expected in (  # Claude names neither when it refuses. It may keep a branch, so it isn't named as removed
+                (Native(f'<tool_use_error>{refused}</tool_use_error>', True, f'Error: {refused}'),
+                 {'outcome': 'refused', 'worktree_path': '/r/w', 'branch': 'b'}),
+                (gone, {'outcome': 'exited', 'discarded_files': 0, 'discarded_commits': 0, **where})):
+            with self.subTest('after entering', text=native.content):
+                self.check('ExitWorktree', {'action': 'remove'}, native, ctx=ctx, **expected)
 
 
 class WritingTest(unittest.TestCase):
