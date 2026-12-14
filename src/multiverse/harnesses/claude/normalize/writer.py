@@ -160,7 +160,7 @@ class _Writer:
             return
         if body.text:
             self.session.aside(body.text, at=entry.at)
-        else:
+        if opaque is not None or not body.text:
             self.ctx.lost('reasoning that only its own harness can read')
 
     def _tool_call(self, entry, body, native, place):

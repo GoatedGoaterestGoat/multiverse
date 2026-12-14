@@ -438,6 +438,24 @@ class ClaudeSessionTest(unittest.TestCase):
             self.assertIn(f'<agent-message from="{sender}">\ndone\n</agent-message>',
                           built[-1]['message']['content'] if body.started_turn else built[-1]['attachment']['prompt'])
 
+    def test_sealed_thinking_goes_back_only_into_its_own_harness(self):
+        """Claude keeps its thinking when the person switches the model, and the API leaves out what doesn't fit. So it goes back
+        whatever the model. Another harness's payload would go to Anthropic as a signature it never gave."""
+        def sealed(harness, **more):
+            return nt.Entry(at=at(1), body=nt.Thinking(
+                **more, opaque=nt.OpaquePayload(format='x', data=b'c2ln', harness=harness, model='some-other-model')))
+        for harness, entry, kept, lost in (
+                ('claude', sealed('claude', text='Hm'), [{'type': 'thinking', 'thinking': 'Hm', 'signature': 'c2ln'}], 0),
+                ('claude', sealed('claude', redacted=True), [{'type': 'redacted_thinking', 'data': 'c2ln'}], 0),
+                ('codex', sealed('codex', redacted=True), [], 1), ('codex', sealed('codex', text='Hm'), [], 1)):
+            turn = nt.Turn(id='x:0', source_harness=harness, kind='prompt', entries=(
+                nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True), at=at(0)), entry,
+                nt.Entry(body=nt.Text(parts=(nt.TextPart(text='Done'),)), at=at(2))))
+            built, missing = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new', model='claude-haiku-5-5')
+            blocks = [block for row in built if row['type'] == 'assistant' for block in row['message']['content']]
+            self.assertEqual((blocks, len(missing)), ([*kept, text('Done')], lost))
+            self.assertEqual('c2ln' in json.dumps(built), bool(kept))
+
     def test_a_marker_is_one_only_where_its_image_is(self):
         """A person can type "[Image #9]", or attach a PDF beside a picture. The real markers must still place their pictures,
         or another harness's model reads them as words, and Claude's own prompt must come back as it was."""
