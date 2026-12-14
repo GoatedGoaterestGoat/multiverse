@@ -367,8 +367,8 @@ def render_listing(call_input, result):
 UNSANDBOXED = 'require_escalated'  # `sandbox_mode` of a command that asks to run outside the sandbox
 _PREVIEW = 2048  # what Claude's 'first 2KB' reads as
 # What a call from another harness can say and Claude's can't.
-_NO_PLACE = ('login', 'wait_ms_before_async', 'notification_timeout_s', 'daemon', 'environment_id', 'max_output_tokens',
-             'justification', 'prefix_rule', 'additional_permissions')
+_NO_PLACE = ('login', 'wait_ms_before_async', 'notification_timeout_s', 'environment_id', 'max_output_tokens', 'justification',
+             'prefix_rule', 'additional_permissions')
 
 
 def _args(given, ctx, shell=None):
@@ -403,8 +403,9 @@ def _call(args, ctx):
     for name in _NO_PLACE:
         if getattr(args, name) is not None:
             ctx.lost('shell', name)
-    if args.tty:
-        ctx.lost('shell', 'tty')
+    for name in ('tty', 'daemon'):  # False is how every command of Claude's runs
+        if getattr(args, name):
+            ctx.lost('shell', name)
     program = (args.shell or '').replace('\\', '/').rpartition('/')[2].removesuffix('.exe')
     powershell = program in ('powershell', 'pwsh')
     if program and not powershell:
