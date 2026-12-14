@@ -439,11 +439,11 @@ def _record_of(args, detail, parts, ctx):
     for name in ('signal', 'original_token_count', 'chunk_id'):
         if getattr(detail, name) is not None:
             ctx.lost('shell', name)
+    if detail.state == 'running':  # a picture would leave no room for the sentence that names the task
+        output = '\n'.join(filter(None, media.to_texts(parts, ctx, 'the result of a command in the background')))
+        return ShellResult(output, cwd_reset_to=detail.cwd_reset_to, background=_background(args, detail, bool(output), ctx))
     image, texts = _blocks(parts, ctx)
     facts = {'image': image, 'cwd_reset_to': detail.cwd_reset_to, 'exit_code': detail.exit_code}
-    if detail.state == 'running':
-        output = '\n'.join(texts)
-        return ShellResult(output, **{**facts, 'exit_code': None}, background=_background(args, detail, bool(output), ctx))
     if detail.output_file_path is not None:
         if detail.truncated and detail.original_size_bytes and texts:
             shown = _PREVIEW if ctx.harness == 'claude' else len(texts[0].encode())
