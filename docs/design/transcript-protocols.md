@@ -85,7 +85,12 @@ When history changed under a cursor, the read raises
 A turn-page cursor can also diverge when its row stays on the history but the
 turn it named is gone. Going forwards, resume before the first turn that
 contains that row or a later one. Going backwards, resume just after the
-surviving row, so you read every turn that started by that point.
+surviving row, so you read every turn that started by that point. If the row
+itself leaves the history, a forward turn read goes on before the first turn
+that holds the named turn's opening row or a later one. If the opening row went
+too, it goes on after what both histories share up to there. Without proof there
+is no resume cursor. The resume cursor names a turn, as a page's own cursors do,
+so a second rewind before you use it is handled the same way.
 
 A place to resume is proved or not given. With none, read again from the
 start: the cursor's place is gone, and a guess could skip new rows without a

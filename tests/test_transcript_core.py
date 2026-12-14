@@ -464,6 +464,53 @@ class TranscriptCoreTest(BaseTest):
             with self.subTest(bad), self.assertRaises(ValueError):
                 t.rows(self.root, self.directory, after=bad)
 
+    def test_forward_turn_cursor_recovers_before_unseen_prompts_and_a_second_rewind(self):
+        """A late command output must not make two unseen prompt turns count as read after a rewind."""
+        self.set_rows(['prompt', 'command', 'prompt', 'response', 'prompt', 'response', 'command_output', 'response'])
+        view = self.provider.views[self.native_id]
+        old = replace(view, history=(0, 1, 2, 3, 4, 5, 6), tip='r6')
+        self.provider.views[self.native_id] = old
+        self.provider.views[(self.native_id, 'r6')] = old
+        first = t.turns(self.root, self.directory, limit=2)
+        self.assertEqual([turn.id for turn in first.turns], ['r0', 'r1'])
+
+        self.provider.views[self.native_id] = replace(view, history=(0, 1, 2, 3, 4, 5, 7), history_version=1)
+        with self.assertRaises(t.Changed) as lost:
+            t.turns(self.root, self.directory, after=first.next)
+        self.assertEqual(lost.exception.reason, 'diverged')
+        saved = t._unpack(lost.exception.resume, t.CURSOR_PREFIX)
+        self.assertEqual((saved['t'], saved['e']), ('r1', 'before'))
+        restarted = t.turns(self.root, self.directory, after=lost.exception.resume)
+        self.assertEqual([turn.id for turn in restarted.turns], ['r1', 'r2', 'r4'])
+
+        with self.assertRaises(t.Changed) as row:
+            t.rows(self.root, self.directory, after=first.next, history=True, bodies=False)
+        self.assertEqual(row.exception.reason, 'diverged')
+        self.assertIsNotNone(row.exception.resume)
+
+        # Rewind again before the follower uses its turn-page resume.
+        self.provider.views[(self.native_id, 'r1')] = replace(view, history=(0, 1), tip='r1')
+        self.provider.views[self.native_id] = replace(view, history=(0, 2, 3, 4, 5, 7), history_version=2)
+        with self.assertRaises(t.Changed) as again:
+            t.turns(self.root, self.directory, after=lost.exception.resume)
+        self.assertEqual(again.exception.reason, 'diverged')
+        resumed = t.turns(self.root, self.directory, after=again.exception.resume)
+        self.assertEqual([turn.id for turn in resumed.turns], ['r2', 'r4'])
+
+        # Reusing the discarded output's ref for a new row cannot hide either intervening prompt.
+        reused = replace(old, source=replace(old.source, refs_reused=True))
+        self.provider.views[self.native_id] = reused
+        first_reused = t.turns(self.root, self.directory, limit=2)
+        rows = (*reused.rows[:6], replace(reused.rows[6], ref=None), replace(reused.rows[7], ref='r6'))
+        self.provider.views[self.native_id] = replace(
+            reused, rows=rows, history=(0, 1, 2, 3, 4, 5, 7), history_version=3)
+        with self.assertRaises(t.Changed) as changed_reused:
+            t.turns(self.root, self.directory, after=first_reused.next)
+        self.assertEqual(changed_reused.exception.reason, 'diverged')
+        self.assertIsNotNone(changed_reused.exception.resume)
+        resumed = t.turns(self.root, self.directory, after=changed_reused.exception.resume)
+        self.assertEqual([turn.id for turn in resumed.turns], ['r1', 'r2', 'r4'])
+
     def test_turn_cursor_diverges_when_its_row_survives_in_another_turn(self):
         """A follower must see the reshaped turn when the saved turn's opener drops out of history."""
         self.set_rows(['prompt', 'response', 'prompt', 'command', 'command_output', 'response', 'prompt', 'response'])

@@ -1283,8 +1283,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertEqual([e.ref for e in pw2.transcript.turns[0].entries], ['r-call'])
             self.assertTrue(pw2.transcript.turns[0].entries[0].body.unanswered)
 
-    def test_normalized_turn_cursor_diverges_when_only_its_opening_row_leaves_history(self):
-        """A combined store and view page must resume before the turn now holding the cursor's live row."""
+    def test_normalized_turn_cursor_recovers_across_reconstructed_turns(self):
+        """Resume must include a reconstructed turn whose later rows overlap a turn-page cursor."""
         from dataclasses import replace
         from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
 
@@ -1305,7 +1305,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             rows=facts, history=tuple(range(len(facts))), context_from=0,
             tip='p3', gap=None, history_version=0,
         )
-        adapter.transcript_view = lambda *args, **kwargs: view
+        branches = {}
+        adapter.transcript_view = lambda *args, tip=None, **kwargs: branches.get(tip, view)
         adapter.queue(native_id, NormalizeIncrementalResult(
             turns=tuple(NormalizedTurnMeta(id=ref, kind=label)
                         for ref, label, _ in layout if label in ('prompt', 'command')),
@@ -1318,8 +1319,22 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         with patch('multiverse.harnesses.load', return_value=adapter):
             first = normalization.read_normalized(self.root, directory, limit=3)
             self.assertEqual([turn.id for turn in first.transcript.turns], ['p0', 'p1', 'p2'])
+            command_page = normalization.read_normalized(self.root, directory, limit=4)
+            self.assertEqual(command_page.transcript.turns[-1].id, 'c2')
+            # The native preamble is the tail of a reconstructed turn in the stored page.
+            view = replace(view, rows=facts[3:], history=(0,), tip='a1', history_version=1)
+            branches['p2'] = replace(view, history=(0, 1), tip='p2')
+            with self.assertRaises(transcripts.Changed) as tail:
+                normalization.read_normalized(self.root, directory, after=first.next)
+            self.assertEqual(tail.exception.reason, 'diverged')
+            saved = transcripts._unpack(tail.exception.resume, normalized_store.NORM_CURSOR_PREFIX)
+            self.assertEqual((saved['t'], saved['e']), ('p1', 'after'))
+            self.assertEqual(
+                normalization.read_normalized(self.root, directory, after=tail.exception.resume).transcript.turns, ())
+            branches.clear()
+
             # Cleanup reconstructs p1 from its stored opener and the surviving a1 and a2.
-            view = replace(view, rows=facts[3:], history=(0, 2, 3, 4, 5), history_version=1)
+            view = replace(view, rows=facts[3:], history=(0, 2, 3, 4, 5), tip='p3', history_version=2)
             for direction, expected in (('after', ['p1', 'c2', 'p3']), ('before', ['p0', 'p1', 'c2'])):
                 with self.assertRaises(transcripts.Changed) as caught:
                     normalization.read_normalized(self.root, directory, **{direction: first.next})
@@ -1329,6 +1344,57 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 self.assertEqual([turn.id for turn in resumed.transcript.turns], expected)
                 retained = next(turn for turn in resumed.transcript.turns if turn.id == 'p1')
                 self.assertEqual([entry.ref for entry in retained.entries], ['p1', 'a1', 'a2'])
+
+            # A late command output leaves history, but its opener still proves where to resume.
+            # An older reconstructed prompt contains a row after that opener.
+            view = replace(view, history=(0, 2, 4, 5), history_version=3)
+            with self.assertRaises(transcripts.Changed) as lost:
+                normalization.read_normalized(self.root, directory, after=command_page.next)
+            self.assertEqual(lost.exception.reason, 'diverged')
+            resumed = normalization.read_normalized(self.root, directory, after=lost.exception.resume)
+            self.assertEqual([turn.id for turn in resumed.transcript.turns], ['p1', 'c2', 'p3'])
+
+            # The same proof applies if cleanup removes the discarded row from native storage.
+            view = replace(view, rows=(*facts[3:6], *facts[7:]), history=(0, 2, 3, 4), history_version=4)
+            adapter.queue(native_id, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(off_rows=('o2',)),), state={'stored': True}))
+            with self.assertRaises(transcripts.Changed) as cleaned:
+                normalization.read_normalized(self.root, directory, after=command_page.next)
+            self.assertEqual(cleaned.exception.reason, 'diverged')
+            self.assertIsNotNone(cleaned.exception.resume)
+            resumed = normalization.read_normalized(self.root, directory, after=cleaned.exception.resume)
+            self.assertEqual([turn.id for turn in resumed.transcript.turns], ['p1', 'c2', 'p3'])
+
+            # If cleanup also takes the opener, the store still knows its place.
+            view = replace(view, rows=(*facts[3:5], *facts[7:]), history=(0, 2, 3), history_version=5)
+            adapter.queue(native_id, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(off_rows=('c2', 'o2')),), state={'stored': True}))
+            with self.assertRaises(transcripts.Changed) as no_opener:
+                normalization.read_normalized(self.root, directory, after=command_page.next)
+            self.assertEqual(no_opener.exception.reason, 'diverged')
+            self.assertIsNotNone(no_opener.exception.resume)
+            resumed = normalization.read_normalized(self.root, directory, after=no_opener.exception.resume)
+            self.assertEqual([turn.id for turn in resumed.transcript.turns], ['p1', 'p3'])
+
+            # An earlier turn restored after the cursor was minted also needs to be read.
+            view = replace(view, rows=facts, history=(0, 1, 2, 3, 5, 6, 8), history_version=6)
+            adapter.queue(native_id, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(off_rows=('a2',), on_rows=('c2', 'o2')),),
+                state={'stored': True},
+            ))
+            hidden = normalization.read_normalized(self.root, directory, limit=3)
+            self.assertEqual([turn.id for turn in hidden.transcript.turns], ['p0', 'p1', 'c2'])
+            view = replace(view, rows=(*facts[:5], facts[8]), history=tuple(range(6)), history_version=7)
+            adapter.queue(native_id, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(off_rows=('c2', 'o2'), on_rows=('p2',)),),
+                state={'stored': True},
+            ))
+            with self.assertRaises(transcripts.Changed) as restored:
+                normalization.read_normalized(self.root, directory, after=hidden.next)
+            self.assertEqual(restored.exception.reason, 'diverged')
+            self.assertIsNotNone(restored.exception.resume)
+            resumed = normalization.read_normalized(self.root, directory, after=restored.exception.resume)
+            self.assertEqual([turn.id for turn in resumed.transcript.turns], ['p2', 'p3'])
 
     def test_view_backed_history_cursors_diverged_tips_gap_summary_compaction_and_aliases(self):
         """View-backed stored reads inherit bidirectional cursors, diverged resume, tip/gap/summary, stored-order compaction in_context, sync-vs-view retry and double-rewind row_aliases."""
@@ -1392,6 +1458,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         adapter.view_gap = 'missing-parent'
         adapter.view_summary = 'b4'
         adapter.branch_histories['a2'] = ((0, 1, 4, 2, 3), 2, 'a2')
+        adapter.branch_histories['p3'] = ((0, 1, 4, 2, 3, 5), 2, 'p3')
         adapter.branch_histories['a3'] = ((0, 1, 4, 2, 3, 5, 6), 2, 'a3')
 
         adapter.queue(

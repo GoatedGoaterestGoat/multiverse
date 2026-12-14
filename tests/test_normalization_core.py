@@ -491,13 +491,16 @@ class NormalizationCoreTests(BaseTest):
                             source=r.source, at=r.at, size=r.size, ends_turn=r.ends_turn)
                     for i, r in enumerate(self.rows)
                 )
-                hist = tuple(range(len(db_rows))) if tip == 'r5' or not self.rewound else (0, 1)
+                if tip == 'r4':
+                    hist = tuple(range(5))
+                else:
+                    hist = tuple(range(len(db_rows))) if tip == 'r5' or not self.rewound else (0, 1)
                 return TranscriptView(
                     source=TranscriptSource(state='supported', home=self.home, format='rich-db', version='1'),
                     rows=db_rows,
                     history=hist,
                     context_from=0,
-                    tip='r5' if hist == tuple(range(len(db_rows))) else 'r1',
+                    tip=db_rows[hist[-1]].ref,
                     gap=None,
                     history_version=1,
                     position_aliases=tuple((r.position, i) for i, r in enumerate(self.rows)),
@@ -514,6 +517,8 @@ class NormalizationCoreTests(BaseTest):
                 normalization.read_normalized(self.root, agent_dir, after=p_full.next)
             self.assertEqual(div.exception.reason, 'diverged')
             self.assertIsNotNone(div.exception.resume)
+            resumed = normalization.read_normalized(self.root, agent_dir, after=div.exception.resume)
+            self.assertEqual(resumed.transcript.turns, ())
             adapter.rewound = False
 
             # 2. Stateless read refuses current conversation during an active turn (in_turn=True),

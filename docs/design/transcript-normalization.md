@@ -351,7 +351,6 @@ A version check of a harness covers, for this design:
 - Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
 - A memory call that passes through Claude comes back as a regular file call.
 - After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.
-- A plugin that follows a conversation by a row's cursor can skip a row when a rewind removes that very row: the place it is told to resume from can lie past a row it never read. Ordinary and normalized reads share this. A cursor whose row stays is resumed correctly.
 
 ## Commands for later
 

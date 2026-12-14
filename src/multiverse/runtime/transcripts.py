@@ -632,7 +632,57 @@ def _reused_diverged_resume(loaded, index):
     return _cursor(loaded, last_kept, history=True)
 
 
-def _resolve(loaded, value, *, history=False):
+def _turn_cursor(loaded, item, indexes, edge):
+    index = indexes[0] if edge == 'before' else indexes[-1]
+    return _cursor(loaded, index, history=True, side=edge, turn=item.id, edge=edge)
+
+
+def _before_turn(loaded, groups, place):
+    """Name the turn before its opening row, or name the last turn after its end."""
+    if not groups:
+        return None
+    if place < len(groups):
+        return _turn_cursor(loaded, *groups[place], 'before')
+    return _turn_cursor(loaded, *groups[-1], 'after')
+
+
+def _first_turn_from(loaded, groups, place):
+    return next((n for n, (_, indexes) in enumerate(groups) if loaded.history_places[indexes[-1]] >= place), len(groups))
+
+
+def _lost_turn_resume(loaded, turn, index):
+    """Recover up to the turn's opening row. A late row can follow turns the old page never gave."""
+    opener, groups = loaded.refs.get(turn), _groups(loaded)
+    if loaded.view.source.refs_reused:
+        if index is None:
+            return None
+        if opener not in loaded.analysis.history_set or opener >= index:
+            resume = _reused_diverged_resume(loaded, index)
+            return None if resume is None else _before_turn(loaded, groups, _turn_boundary(loaded, groups, resume))
+    if opener is None:
+        return None
+    if opener in loaded.analysis.history_set:
+        place = loaded.history_places[opener]
+    else:
+        old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=turn)
+        _validate_view(old)
+        opening = loaded.view.rows[opener].position
+        positions = set()
+        for i in old.history:
+            position = old.rows[i].position
+            if position == opening:
+                break
+            positions.add(position)
+        else:
+            return None
+        shared = next((i for i in reversed(loaded.view.history) if loaded.view.rows[i].position in positions), None)
+        if shared is None:
+            return None
+        place = loaded.history_places[shared] + 1
+    return _before_turn(loaded, groups, _first_turn_from(loaded, groups, place))
+
+
+def _resolve(loaded, value, *, history=False, forward_turn=False):
     """Return a stored-row index, with None denoting the start boundary."""
     if not isinstance(value, str):
         raise ValueError('A transcript position must be a cursor or row ref')
@@ -668,6 +718,8 @@ def _resolve(loaded, value, *, history=False):
     discarded_end = bool(saved and saved.get('b') == 'end' and not saved.get('d'))
     if (history and index not in loaded.analysis.history_set
             and (not (saved and saved.get('b')) or (discarded_end and loaded.view.source.refs_reused))):
+        if forward_turn and saved and 't' in saved:
+            raise Changed('diverged', _lost_turn_resume(loaded, saved['t'], index), loaded.generation)
         if loaded.view.source.refs_reused:
             resume = _reused_diverged_resume(loaded, index)
         else:
@@ -1148,7 +1200,7 @@ def _turn_boundary(loaded, groups, anchor, *, before=False):
     if anchor in ids:
         return ids[anchor] + (0 if before else 1)
     saved = _turn_anchor(anchor)
-    index = _resolve(loaded, anchor, history=True)
+    index = _resolve(loaded, anchor, history=True, forward_turn=not before)
     if saved is not None and 't' in saved:
         if saved['t'] not in ids:
             resume = None
@@ -1156,10 +1208,7 @@ def _turn_boundary(loaded, groups, anchor, *, before=False):
                 if before:
                     resume = _cursor(loaded, index, history=True)
                 else:
-                    place = loaded.history_places[index]
-                    first = next(indexes[0] for _, indexes in groups
-                                 if loaded.history_places[indexes[-1]] >= place)
-                    resume = _cursor(loaded, first, history=True, side='before')
+                    resume = _before_turn(loaded, groups, _first_turn_from(loaded, groups, loaded.history_places[index]))
             raise Changed('diverged', resume, loaded.generation)
         return ids[saved['t']] + (saved['e'] == 'after')
     if index is None:
