@@ -187,6 +187,26 @@ class ToolConversionTest(unittest.TestCase):
         (step,), _ = write(nt.GenerateImageArgs(prompt='A cat'), nt.GenerateImageDetail(outcome='ok'))
         self.assertEqual(step.result.content, 'ok')
 
+    def test_a_goal_status_claude_lacks_is_told_as_lost_and_a_finished_goal_is_not_called_paused(self):
+        """Claude's goals are active or paused. Its words for a paused one say that the goal goes on with the next message, and
+        nothing would show that a goal was finished, or had stopped for another reason."""
+        def told(args, kind, status):
+            goal = nt.GoalRecord(objective='Tests pass', status=status)
+            (step,), lost = write(args, kind(outcome='ok', goal=goal))
+            return step, lost
+        for status in ('active', 'paused'):
+            self.assertEqual(told(nt.GetGoalArgs(), nt.GetGoalDetail, status)[1], ())
+        for status in ('blocked', 'usageLimited', 'budgetLimited'):
+            for args, kind in ((nt.GetGoalArgs(), nt.GetGoalDetail), (nt.UpdateGoalArgs(status='paused'), nt.UpdateGoalDetail),
+                               (nt.UpdateGoalArgs(status='blocked'), nt.UpdateGoalDetail)):
+                with self.subTest(status=status, args=args):
+                    step, lost = told(args, kind, status)
+                    self.assertIn('paused', step.result.content)
+                    self.assertEqual(lost, (f'{args.tool_name}: status is left out',))  # once, also when the call has it
+        for args, kind in ((nt.GetGoalArgs(), nt.GetGoalDetail), (nt.UpdateGoalArgs(status='complete'), nt.UpdateGoalDetail)):
+            step, lost = told(args, kind, 'complete')
+            self.assertEqual((step.name, json.loads(step.result.content)['goal']['status'], lost), (args.tool_name, 'complete', ()))
+
     def test_an_encrypted_item_of_an_mcp_result_says_that_it_is_lost(self):
         """Without the sentence the model is told that the tool gave nothing, or only a part without a sign that more was there."""
         sealed = nt.OpaquePayload(format='codex-mcp-content-v1', data=b'{"encrypted_content": "x"}', harness='codex')

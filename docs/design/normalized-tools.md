@@ -192,7 +192,7 @@ Cover Claude `SetGoal`, `GetGoal` and `PauseGoal`, and Codex `create_goal`, `get
 - **`get_goal`:** no arguments. Result `outcome` (ok), `goal`, `last_reason` (Claude), `remaining_tokens` (Codex).
 - **`update_goal`:** arguments `status` (required: paused, blocked, complete), `reason` (Claude). Result `outcome` (ok, no_goal), `goal`, `remaining_tokens`, `completion_report`.
 - **`goal`** holds `objective`, `status` (as the source spelled it), `token_budget`, `tokens_used`, `time_used_seconds`, `created_at`, `updated_at`.
-- Values the other harness lacks are dropped with `lost`. A Codex status Claude lacks is written as paused or active. A Codex `complete` is a foreign pair on Claude, whose model cannot complete a goal.
+- Values the other harness lacks are dropped with `lost`. A Codex status Claude lacks is written as paused, with `lost`. A Codex `complete` is a foreign pair on Claude, as the new status and in a result: Claude's model cannot complete a goal, and its result would call a finished one paused.
 
 ## Subagents and messaging
 
