@@ -58,7 +58,7 @@ def until(predicate, seconds=15):
         result = predicate()
         if result:
             return result
-        time.sleep(0.1)
+        time.sleep(0.02)
     raise AssertionError("Timed out waiting for condition")
 
 

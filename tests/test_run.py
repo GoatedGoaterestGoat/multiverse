@@ -240,9 +240,9 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines()[-1], f"OK (skipped={3 - len(ran)})")
 
     def test_a_failure_an_error_or_a_hang_fails_the_run_and_shows_the_tests_own_lines(self):
-        """A failing test, an error, an import error or a hang fails the run, and the report shows each failing test's
-        own file and line; a run that exits 0, or a report that loses the line (as the runner's own wrapper once made
-        it, 3c77b76), hides or misplaces failures."""
+        """A failing test, an error, an import error or a hang fails the run, also a hang that ignores the stop, and
+        the report shows each failing test's own file and line; a run that exits 0, or a report that loses the line
+        (as the runner's own wrapper once made it, 3c77b76), hides or misplaces failures."""
         failing = """
             import unittest
             class Fails(unittest.TestCase):
@@ -269,13 +269,21 @@ class RunnerTest(unittest.TestCase):
                     self.addCleanup(Path({str(cleaned)!r}).write_text, "cleaned")
                     time.sleep(600)
             """)
+        self.module("test_stubborn", """
+            import signal, time, unittest
+            class Stubborn(unittest.TestCase):
+                def test_ignores_the_runner(self):
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    time.sleep(600)
+            """)
         self.module("test_fine", """
             import unittest
             class Fine(unittest.TestCase):
                 def test_fine(self): pass
             """)
         start = time.monotonic()
-        result = self.run_tests("--timeout", "10")  # far past any start-up, however loaded the machine
+        # Far past any start-up and cleanup, however loaded the machine; both hangs wait at once.
+        result = self.run_tests("--timeout", "10", "--grace", "5")
         self.assertLess(time.monotonic() - start, 60)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         shown, lines = str(self.tests / "test_fails.py"), textwrap.dedent(failing).splitlines()
@@ -289,10 +297,11 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("stopped after 10 s", result.stdout)
         self.assertIn("Stopped: stopped by tests/run.py", result.stdout)
         self.assertTrue(cleaned.exists())  # the hung test still ran its cleanups
+        self.assertIn("killed after 10 s, its cleanups not done in 5 s", result.stdout)
         fine = [line for line in result.stdout.splitlines() if "] test_fine: 1 tests in" in line]
         self.assertEqual(len(fine), 1, result.stdout)
         self.assertNotIn("FAILED", fine[0])
-        self.assertEqual(result.stdout.splitlines()[-1], "FAILED (failures=1, errors=4)")
+        self.assertEqual(result.stdout.splitlines()[-1], "FAILED (failures=1, errors=4, units without a result=1)")
 
     def test_a_test_that_patches_what_the_runner_uses_sees_only_its_own_calls(self):
         """The runner's threads, which share a process with the tests, never sleep, read a clock, start a process,
@@ -614,8 +623,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_a_stop_reaches_the_test_and_never_cuts_a_cleanup_short(self):
         """A stop interrupts the test even through a broad `except` and in an async test, never a cleanup already
-        running, and a test that ignores it is killed after the grace; otherwise a stop either leaks what the test
-        started or kills a cleanup half done."""
+        running; otherwise a stop either leaks what the test started or kills a cleanup half done."""
         with self.subTest("a broad except"):
             started, cleaned = self.fresh("swallows") / "started", self.row / "cleaned"
             self.module("test_swallows", f"""
@@ -664,21 +672,6 @@ class RunnerTest(unittest.TestCase):
             code, output = self.stopped_once(cleaning)
             self.assertEqual(code, 130, output)
             self.assertTrue(cleaned.exists(), output)  # the stop waited for the cleanup instead of cutting it short
-        with self.subTest("ignored past the grace"):
-            self.fresh("stubborn")
-            self.module("test_stubborn", """
-                import signal, time, unittest
-                class Stubborn(unittest.TestCase):
-                    def test_ignores_the_runner(self):
-                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                        time.sleep(600)
-                """)
-            start = time.monotonic()
-            result = self.run_tests("--timeout", "10", "--grace", "1")
-            self.assertLess(time.monotonic() - start, 40)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn("killed after 10 s, its cleanups not done in 1 s", result.stdout)
-            self.assertEqual(result.stdout.splitlines()[-1], "FAILED (units without a result=1)")
 
     def orphaned(self, body, cleanup):
         """Start a run whose test tracks a detached helper, registers `cleanup` and runs `body`, and kill the runner
