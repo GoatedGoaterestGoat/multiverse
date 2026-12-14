@@ -260,6 +260,46 @@ class NormalizationCoreTests(BaseTest):
         with self.assertRaises(transcripts.Unavailable):
             normalization.write_normalized(self.root, ok_adapter, wrong_schema)
 
+    def test_options_and_write_translate_adapter_transcript_unavailable(self):
+        """options() and write_normalized() must translate types.TranscriptUnavailable before ValueError/Exception so callers see Unavailable/Retry instead of raw ValueError or generic error."""
+        from multiverse.harnesses.types import TranscriptUnavailable as AdapterUnavailable
+
+        adapter = FakeNormalizerAdapter(self.work / 'store')
+        with patch.object(adapter, 'normalization_options',
+                          side_effect=AdapterUnavailable('probe missing', state='unavailable', retry=False, native_absent=True)):
+            with self.assertRaises(transcripts.Unavailable) as err:
+                normalization.options(adapter)
+            self.assertNotIsInstance(err.exception, transcripts.Retry)
+            self.assertEqual(str(err.exception), 'probe missing')
+            self.assertEqual(err.exception.state, 'unavailable')
+            self.assertIs(err.exception.native_absent, True)
+
+        with patch.object(adapter, 'normalization_options',
+                          side_effect=AdapterUnavailable('probe busy', state='unavailable', retry=True)):
+            with self.assertRaises(transcripts.Retry) as err:
+                normalization.options(adapter)
+            self.assertEqual(str(err.exception), 'probe busy')
+
+        transcript = nt.NormalizedTranscript(cwd='/src/project')
+        with patch.object(adapter, 'from_normalized',
+                          side_effect=AdapterUnavailable('target home unavailable', state='unavailable', retry=False)):
+            with self.assertRaises(transcripts.Unavailable) as err:
+                normalization.write_normalized(self.root, adapter, transcript)
+            self.assertNotIsInstance(err.exception, transcripts.Retry)
+            self.assertEqual(str(err.exception), 'target home unavailable')
+            self.assertEqual(err.exception.state, 'unavailable')
+
+        with patch.object(adapter, 'from_normalized',
+                          side_effect=AdapterUnavailable('target db locked', state='unavailable', retry=True)):
+            with self.assertRaises(transcripts.Retry) as err:
+                normalization.write_normalized(self.root, adapter, transcript)
+            self.assertEqual(str(err.exception), 'target db locked')
+
+        with patch.object(adapter, 'from_normalized', side_effect=ValueError('bad model arg')):
+            with self.assertRaises(ValueError) as err:
+                normalization.write_normalized(self.root, adapter, transcript)
+            self.assertNotIsInstance(err.exception, transcripts.Unavailable)
+
     def test_write_normalized_resolves_target_defaults_and_scrubs_environment(self):
         """write_normalized must preserve model=None when unconfigured so adapter config/profile wins, overlay storage_env from home, default cwd from transcript and scrub MV2_* env."""
         adapter = FakeNormalizerAdapter(self.work / 'store')

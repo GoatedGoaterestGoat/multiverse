@@ -79,6 +79,13 @@ def _valid_versions(values) -> bool:
             and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in values))
 
 
+def _translate_unavailable(error: TranscriptUnavailable) -> transcripts.Unavailable:
+    if error.retry and error.state == 'unavailable':
+        return transcripts.Retry(error.reason, native_absent=error.native_absent)
+    return transcripts.Unavailable(error.reason, retry=error.retry, state=error.state,
+                                   native_absent=error.native_absent)
+
+
 def options(adapter, *, environment=None) -> NormalizationOptions:
     """Read an adapter's normalization capabilities and supported versions (observe)."""
     effects.require('normalization_options', getattr(adapter, 'name', 'harness'))
@@ -90,6 +97,8 @@ def options(adapter, *, environment=None) -> NormalizationOptions:
         value = effects.call(adapter, 'normalization_options', environment=env)
     except (Denied, transcripts.Unavailable):
         raise
+    except TranscriptUnavailable as error:
+        raise _translate_unavailable(error) from None
     except Exception:
         raise transcripts.Unavailable('The harness could not describe its transcript normalization support',
                                       state='error') from None
@@ -473,10 +482,7 @@ def _read_direct(
     except (Denied, AgentGone, transcripts.Unavailable):
         raise
     except TranscriptUnavailable as error:
-        if error.retry and error.state == 'unavailable':
-            raise transcripts.Retry(error.reason, native_absent=error.native_absent) from None
-        raise transcripts.Unavailable(error.reason, retry=error.retry, state=error.state,
-                                      native_absent=error.native_absent) from None
+        raise _translate_unavailable(error) from None
     except Exception:
         raise transcripts.Unavailable('The harness could not normalize its transcript', state='error') from None
     loaded.snapshot.reader.check()
@@ -642,7 +648,11 @@ def write_normalized(
 
     try:
         result = effects.call(adapter, 'from_normalized', request)
-    except (Denied, transcripts.Unavailable, ValueError):
+    except (Denied, transcripts.Unavailable):
+        raise
+    except TranscriptUnavailable as error:
+        raise _translate_unavailable(error) from None
+    except ValueError:
         raise
     except Exception:
         raise transcripts.Unavailable('The harness could not write the normalized transcript', state='error') from None
