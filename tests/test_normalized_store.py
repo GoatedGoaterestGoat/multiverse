@@ -2405,8 +2405,9 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             RowFact(position='1', ref='r_end', kind='system', label='meta'),
             RowFact(position='2', ref='c1', kind='system', label='compaction'),
             RowFact(position='3', ref='t2', kind='user', label='prompt'),
+            RowFact(position='4', ref='c2', kind='system', label='compaction'),
         )
-        ad.context_from[nid_a] = 2
+        ad.context_from[nid_a] = 4
         ad.queue(nid_a, NormalizeIncrementalResult(
             turns=(
                 NormalizedTurnMeta(id='t1', kind='prompt', source='person', started_at='2026-12-14T00:00:00Z'),
@@ -2420,6 +2421,11 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     nt.Entry(body=nt.Compaction(trigger='harness', summary='mid'), role='harness', ref='c1'),
                 )),
                 NormalizedRowRecord(native_row='t2', turn_id='t2', entries=(_prompt_entry('two', ref='t2'),)),
+                # Post-cut compaction c2 comes AFTER cut_after_row='c1' and must NOT be inherited onto B
+                # (otherwise c1 would flip to in_context=False when B's file is gone).
+                NormalizedRowRecord(native_row='c2', turn_id='t2', entries=(
+                    nt.Entry(body=nt.Compaction(trigger='harness', summary='after-cut'), role='harness', ref='c2'),
+                )),
             ),
             state={'a': 1},
         ))
@@ -2449,6 +2455,10 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                              [('t1', '2026-12-14T00:00:05Z', 'finished'), ('b_new', None, None)])
             self.assertEqual([(e.ref, e.in_context) for e in b_store.transcript.turns[0].entries],
                              [('t1', False), ('c1', True)])
+            self.assertTrue(b_store.transcript.turns[1].in_context)
+            pos_path = next((ag / 'normalized').glob('*/position.json'))
+            b_pos = read_json(pos_path)['sessions'][f'claude:{nid_b}']
+            self.assertEqual([c['native_row'] for c in b_pos['compactions']], ['c1'])
 
         # Written parent: cross-session cut must also preserve a turnless causing row that answered a written ToolCall (k='w' src_seq).
         ag_w, nid_src = self._make_agent()
@@ -4493,19 +4503,60 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             state={'m': 1},
         ))
         with patch('multiverse.harnesses.load', return_value=ad):
-            normalization.read_normalized(self.root, ag)
-            # (1) Middle turn m2 is removed from the view while first_row (m1) and m3 survive -> m2 stays visible.
-            ad.views[nid_m] = (full_m[0], full_m[1], full_m[3])
-            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
-            # (1b) Same middle cleanup with an unseen off-history row keeping len(all_view_row_ids) == row_count:
-            #      m2 must STILL be recovered (no cardinality shortcut).
-            ad.view_override[nid_m] = TranscriptView(
-                source=TranscriptSource(state='supported', home=ad.home, format='v', version='1'),
-                rows=(full_m[0], full_m[1], RowFact(position='2', ref='off-history', kind='user', label='prompt'), full_m[3]),
-                history=(0, 1, 3), context_from=0, tip='m3', gap=None, summary=None, history_version=5,
-            )
-            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
-            del ad.view_override[nid_m]
+            # (0) Paging an intact session pays _find_vanished_turn_specs once and serves page 2+ from the bounded cache.
+            orig_find = normalized_store._find_vanished_turn_specs
+            scan_calls = 0
+
+            def _counting_find(*args, **kwargs):
+                nonlocal scan_calls
+                scan_calls += 1
+                return orig_find(*args, **kwargs)
+
+            with patch.object(normalized_store, '_find_vanished_turn_specs', side_effect=_counting_find):
+                p1 = normalization.read_normalized(self.root, ag, limit=1)
+                p2 = normalization.read_normalized(self.root, ag, after=p1.next, limit=1)
+                p3 = normalization.read_normalized(self.root, ag, after=p2.next, limit=1)
+                self.assertEqual([t.id for p in (p1, p2, p3) for t in p.transcript.turns], ['m1', 'm2', 'm3'])
+                self.assertEqual(scan_calls, 1)
+                # (1) Middle turn m2 is removed from the view while first_row (m1) and m3 survive -> cache misses and recovers m2.
+                ad.views[nid_m] = (full_m[0], full_m[1], full_m[3])
+                self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+                self.assertEqual(scan_calls, 2)
+                # (1b) Same middle cleanup with an unseen off-history row keeping len(all_view_row_ids) == row_count:
+                #      cache misses on digest change and m2 is STILL recovered.
+                ad.view_override[nid_m] = TranscriptView(
+                    source=TranscriptSource(state='supported', home=ad.home, format='v', version='1'),
+                    rows=(full_m[0], full_m[1], RowFact(position='2', ref='off-history', kind='user', label='prompt'), full_m[3]),
+                    history=(0, 1, 3), context_from=0, tip='m3', gap=None, summary=None, history_version=5,
+                )
+                self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+                self.assertEqual(scan_calls, 3)
+                del ad.view_override[nid_m]
+                # (1c) Memory bound: intact scan retains only fixed digest overhead (<= 512 B, no view sets),
+                #      an oversized cleaned-up result is skipped instead of retained, and total cache bytes stay <= cap.
+                normalized_store._clear_vanished_cache()
+                ad.views[nid_m] = full_m
+                normalization.read_normalized(self.root, ag)
+                self.assertLessEqual(normalized_store._VANISHED_CACHE_BYTES, 512)
+                ad.views[nid_m] = (full_m[0], full_m[1], full_m[3])
+                with patch.object(normalized_store, '_VANISHED_CACHE_MAX_BYTES', 300):
+                    before_oversized = scan_calls
+                    self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+                    self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+                    self.assertEqual(scan_calls, before_oversized + 2)
+                    self.assertLessEqual(normalized_store._VANISHED_CACHE_BYTES, 300)
+                # Shared partial spec is counted once and bails out early past the cap; unpaired surrogates never break reads.
+                shared_spec = ('t', tuple(f'r{i}' for i in range(10_000)), 1)
+                self.assertIsNone(normalized_store._estimate_vanished_cache_bytes(
+                    (), tuple((f'p{i}', shared_spec) for i in range(10_000)), limit=1024 * 1024,
+                ))
+                ad.view_override[nid_m] = TranscriptView(
+                    source=TranscriptSource(state='supported', home=ad.home, format='v', version='1'),
+                    rows=(full_m[0], full_m[1], RowFact(position='2', ref='bad-\ud800-ref', kind='user', label='prompt'), full_m[3]),
+                    history=(0, 1, 3), context_from=0, tip='m3', gap=None, summary=None, history_version=6,
+                )
+                self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+                del ad.view_override[nid_m]
             # (2) Tail row m1_a of turn m1 is removed while m1 survives -> entry order stays [m1, m1_a], never [m1_a, m1].
             ad.views[nid_m] = (full_m[0], full_m[2], full_m[3])
             p_tail = normalization.read_normalized(self.root, ag)
@@ -8036,6 +8087,13 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     # AND assert exact turn counts and in_context parity with and without the file!
                     write_json(ag / 'properties.json', {**base_props, 'native_session_id': child_nid})
                     view_page = normalization.read_normalized(self.root, ag)
+                    normalized_store._clear_vanished_cache()
+                    uncached_view_page = normalization.read_normalized(self.root, ag)
+                    self.assertEqual(
+                        [(t.id, t.kind, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in view_page.transcript.turns],
+                        [(t.id, t.kind, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in uncached_view_page.transcript.turns],
+                        msg=(seed, hop, 'cached-vs-uncached'),
+                    )
                     self.assertEqual(len(view_page.transcript.turns), len(child_items), msg=(seed, hop, 'view-count'))
                     view_by_ref = _snap_by_ref(view_page)
                     self.assertEqual(

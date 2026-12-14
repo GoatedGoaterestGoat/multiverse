@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import base64
 from bisect import bisect_left
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from itertools import accumulate
@@ -34,6 +35,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import threading
 import time
 from typing import Any
 
@@ -4330,6 +4332,136 @@ def _find_vanished_turn_specs(
     return vanished, partial_by_view_row
 
 
+_VANISHED_CACHE_LOCK = threading.Lock()
+_VANISHED_CACHE: OrderedDict[
+    tuple[int, int, str, str, str],
+    tuple[
+        tuple[int, int, int, int, int, bool, bytes, bytes],
+        int,
+        tuple[tuple[int, str, tuple[str, ...]], ...],
+        tuple[tuple[str, tuple[str, tuple[str, ...], int]], ...],
+    ],
+] = OrderedDict()
+_VANISHED_CACHE_BYTES = 0
+_VANISHED_CACHE_MAX = 8
+_VANISHED_CACHE_MAX_BYTES = 1 * 1024 * 1024  # 1 MiB retained cap across all cached vanished/partial specs
+
+
+def _clear_vanished_cache() -> None:
+    global _VANISHED_CACHE_BYTES
+    with _VANISHED_CACHE_LOCK:
+        _VANISHED_CACHE.clear()
+        _VANISHED_CACHE_BYTES = 0
+
+
+def _row_ids_digest(row_ids: Sequence[str]) -> bytes:
+    """256-bit collision-resistant BLAKE2b digest over unambiguously length-prefixed row IDs."""
+    payload = '\x00'.join(f'{len(rid)}:{rid}' for rid in row_ids).encode('utf-8', errors='surrogatepass')
+    return hashlib.blake2b(payload, digest_size=32).digest()
+
+
+def _estimate_vanished_cache_bytes(
+    vanished: Sequence[tuple[int, str, tuple[str, ...]]],
+    partial_items: Sequence[tuple[str, tuple[str, tuple[str, ...], int]]],
+    *,
+    limit: int,
+) -> int | None:
+    """Estimate retained bytes, counting each shared partial spec once and bailing out immediately past `limit`."""
+    total = 256  # fixed overhead for key, digests, and tuple containers
+    if total > limit:
+        return None
+    for _, tid, rows in vanished:
+        total += 64 + len(tid)
+        if total > limit:
+            return None
+        for r in rows:
+            total += 64 + len(r)
+            if total > limit:
+                return None
+    seen_specs: set[int] = set()
+    for prow, spec in partial_items:
+        total += 128 + len(prow)
+        if total > limit:
+            return None
+        spec_id = id(spec)
+        if spec_id not in seen_specs:
+            seen_specs.add(spec_id)
+            ptid, rows, _ = spec
+            total += 64 + len(ptid)
+            if total > limit:
+                return None
+            for r in rows:
+                total += 64 + len(r)
+                if total > limit:
+                    return None
+    return total
+
+
+def _find_vanished_turn_specs_cached(
+    conv_fd: int,
+    position: Mapping[str, Any],
+    conv_id: str,
+    harness: str,
+    idx: normalized_index.HashIndex,
+    sess_pos: Mapping[str, Any],
+    native_id: str,
+    all_view_row_seq: Sequence[str],
+    history_row_seq: Sequence[str],
+    all_view_row_ids: set[str],
+    history_row_ids: set[str],
+    rewinds: list[dict[str, Any]],
+    is_cause_active,
+    *,
+    has_rotate: bool = True,
+    reader=None,
+) -> tuple[list[tuple[int, str, tuple[str, ...]]], dict[str, tuple[str, tuple[str, ...], int]]]:
+    """Bounded exact cache around `_find_vanished_turn_specs` so paging a large view pays the scan once."""
+    global _VANISHED_CACHE_BYTES
+    if reader is not None:
+        reader.check()
+    if sess_pos.get('turn_count', 0) == 0:
+        return [], {}
+    st = os.fstat(conv_fd)
+    dir_key = (st.st_dev, st.st_ino, conv_id, harness, native_id)
+    all_digest = _row_ids_digest(all_view_row_seq)
+    hist_digest = all_digest if history_row_seq == all_view_row_seq else _row_ids_digest(history_row_seq)
+    store_sig = (
+        position['log_gen'],
+        position['log_offset'],
+        sess_pos.get('turn_count', 0),
+        sess_pos.get('row_count', 0),
+        len(rewinds),
+        bool(has_rotate),
+        all_digest,
+        hist_digest,
+    )
+    with _VANISHED_CACHE_LOCK:
+        cached = _VANISHED_CACHE.get(dir_key)
+        if cached is not None and cached[0] == store_sig:
+            _VANISHED_CACHE.move_to_end(dir_key)
+            return list(cached[2]), dict(cached[3])
+    vanished, partial_by_view_row = _find_vanished_turn_specs(
+        idx, sess_pos, native_id, all_view_row_ids, history_row_ids,
+        rewinds, is_cause_active, has_rotate=has_rotate, reader=reader,
+    )
+    van_tuple = tuple(vanished)
+    part_tuple = tuple(partial_by_view_row.items())
+    entry_bytes = _estimate_vanished_cache_bytes(van_tuple, part_tuple, limit=_VANISHED_CACHE_MAX_BYTES)
+    with _VANISHED_CACHE_LOCK:
+        prev = _VANISHED_CACHE.pop(dir_key, None)
+        if prev is not None:
+            _VANISHED_CACHE_BYTES = max(0, _VANISHED_CACHE_BYTES - prev[1])
+        if entry_bytes is not None:
+            _VANISHED_CACHE[dir_key] = (store_sig, entry_bytes, van_tuple, part_tuple)
+            _VANISHED_CACHE_BYTES += entry_bytes
+            _VANISHED_CACHE.move_to_end(dir_key)
+            while (len(_VANISHED_CACHE) > _VANISHED_CACHE_MAX
+                   or _VANISHED_CACHE_BYTES > _VANISHED_CACHE_MAX_BYTES):
+                _, evicted = _VANISHED_CACHE.popitem(last=False)
+                _VANISHED_CACHE_BYTES = max(0, _VANISHED_CACHE_BYTES - evicted[1])
+    return vanished, partial_by_view_row
+
+
 def _group_min_row_seq(
     idx: normalized_index.HashIndex,
     native_id: str,
@@ -4863,14 +4995,16 @@ def _read_view_backed(
     cursor_arg = before if before is not None else after
     is_norm_cursor = _is_stored_cursor(cursor_arg)
 
-    history_row_ids = {
+    history_row_seq = [
         rid for i in loaded.view.history
         if (rid := _view_row_id(loaded.view, i)) is not None
-    }
-    all_view_row_ids = {
+    ]
+    all_view_row_seq = [
         rid for i in range(len(loaded.view.rows))
         if (rid := _view_row_id(loaded.view, i)) is not None
-    }
+    ]
+    history_row_ids = set(history_row_seq)
+    all_view_row_ids = set(all_view_row_seq)
 
     # Close the race between sync and view: every selected non-None view row and the view's
     # newest row must be known to the store before serving the page.
@@ -4922,8 +5056,10 @@ def _read_view_backed(
                         cause_cache[cache_key] = active
                         return active
 
-                    vanished_specs, partial_by_view_row = _find_vanished_turn_specs(
-                        idx, sess_pos, native_id, all_view_row_ids, history_row_ids,
+                    vanished_specs, partial_by_view_row = _find_vanished_turn_specs_cached(
+                        conv_fd, position, conv_id, harness,
+                        idx, sess_pos, native_id,
+                        all_view_row_seq, history_row_seq, all_view_row_ids, history_row_ids,
                         rewinds, _is_cause_active, has_rotate=has_rotate, reader=snapshot.reader,
                     )
                     use_combined = bool(vanished_specs or partial_by_view_row or is_norm_cursor)

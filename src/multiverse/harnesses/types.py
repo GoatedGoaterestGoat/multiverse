@@ -997,7 +997,9 @@ class NormalizedRewind:
       that left or returned to the current history); core sets or clears `abandoned` on every
       entry (including matching compaction `kept` entries) made from those rows.
 
-    A copy takes over a rewind only if it names `cut_by_row`, so a reader should always give it.
+    A copy takes over a cut-point rewind (`cut_after_row` or `cut_before_first`) only if it names
+    `cut_by_row`, so a cut-point reader should always give it. Explicit-row rewinds (`off_rows`,
+    `on_rows`) are never inherited by copies; a reader that names rows must report a copy's own.
     """
     cut_after_row: str | None = None
     cut_before_first: bool = False
