@@ -46,7 +46,16 @@ class ClaudeTranscriptReadingTest(BaseTest):
                              session_file=str(agent / 'session.jsonl'))
 
     def write(self, rows, path=None):
-        (path or self.path).write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.store(''.join(json.dumps(row) + '\n' for row in rows).encode(), path or self.path)
+
+    def store(self, data, path):
+        """Write a transcript so that it is later than the one it replaces. A file system's clock can tick as slowly as
+        every 4 ms (Linux before 6.13), and a rewrite of the same size within a tick would look unchanged."""
+        before = path.stat().st_mtime_ns if path.exists() else 0
+        path.write_bytes(data)
+        status = path.stat()
+        if status.st_mtime_ns <= before:
+            os.utime(path, ns=(status.st_atime_ns, before + 1_000_000))
 
     def read(self, tip=None):
         index = t.newest_copy(self.native, self.environment, (str(self.work),))
@@ -254,8 +263,7 @@ class ClaudeTranscriptReadingTest(BaseTest):
             before = file.read_bytes()
             text = self.path.read_bytes()
             self.assertIn(b'fresh', text)
-            self.path.write_bytes(text.replace(b'fresh', b'FRESH', 1))  # the same length, an earlier row's bytes
-            os.utime(self.path, ns=(self.path.stat().st_atime_ns, self.path.stat().st_mtime_ns + 1_000_000))
+            self.store(text.replace(b'fresh', b'FRESH', 1), self.path)  # the same length, an earlier row's bytes
             self.assertTrue(adapter.transcript_index(self.session()))  # the same process: its earlier save covers other bytes
             self.assertNotEqual(file.read_bytes(), before)
 
@@ -371,9 +379,7 @@ class ClaudeTranscriptReadingTest(BaseTest):
         def rewrite(old, new):  # the same length, so only the bytes say it changed
             data = self.path.read_bytes()
             self.assertIn(old, data)
-            self.path.write_bytes(data.replace(old, new, 1))
-            status = self.path.stat()
-            os.utime(self.path, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000))
+            self.store(data.replace(old, new, 1), self.path)
 
         with self.subTest('a save a rewrite overtook never replaces what the newer save published'):
             t._transcripts.clear()
