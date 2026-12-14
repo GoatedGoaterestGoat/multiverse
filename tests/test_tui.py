@@ -157,7 +157,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             fits = len(line) + 2  # the line has a cell of padding on each side
             answer = lambda *args, **options: {**(real(self.backend, *args, **options) or {}), "notices": notices}
             for width in ((fits, fits - 1) if notices else (60,)):
+                # A toast goes after 5 seconds, and a busy machine can take that long to draw it: keep it a minute.
                 with self.subTest(operation=operation, notices=len(notices), width=width), \
+                        patch.object(MultiverseApp, "NOTIFICATION_TIMEOUT", 60), \
                         patch.object(self.backend, operation, answer):
                     agent["live"] = "stopped" if operation == "resume" else "alive"
                     self.app = MultiverseApp(self.backend.root, self.backend, refresh_interval=0)

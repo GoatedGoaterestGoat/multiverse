@@ -293,7 +293,7 @@ class ModelPickerTests(PickerCase):
                     await pilot.press(*presses)
                     await self.until(pilot, lambda: not self.app.draft.reading() and self.menu(), "the menu")
 
-                    def shown():  # what the toast draws; read while it shows, since it goes after 5 seconds
+                    def shown():  # what the toast draws
                         found = self.app.screen.query("Toast")
                         if not found:
                             return ""
@@ -306,7 +306,9 @@ class ModelPickerTests(PickerCase):
                         return " ".join(" ".join(strip.text for strip in
                                                  self.app.screen._compositor.render_strips()).split())
 
+                    # A toast goes after 5 seconds, and a busy machine can take that long to draw it: keep it a minute.
                     with patch.object(self.backend, "spawn", side_effect=OSError(reason)), \
+                            patch.object(MultiverseApp, "NOTIFICATION_TIMEOUT", 60), \
                             patch.object(self.app, "notify", wraps=self.app.notify) as notify:
                         await pilot.press("enter")
                         if reopen == "dialog":
