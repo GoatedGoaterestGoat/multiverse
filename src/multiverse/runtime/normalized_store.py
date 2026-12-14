@@ -1430,6 +1430,7 @@ def _ensure_session_turn_ord(
     known_turns_in_batch: set[str],
     *,
     allocate_rseq: bool = False,
+    fixed_rseq: int | None = None,
 ) -> int | None:
     if turn_id in known_turns_in_batch:
         return None
@@ -1440,10 +1441,13 @@ def _ensure_session_turn_ord(
     ord_idx = sess_pos['turn_count']
     sess_pos['turn_count'] = ord_idx + 1
     known_turns_in_batch.add(turn_id)
-    declared_rseq = position['next_row_seq']
-    if allocate_rseq:
-        position['next_row_seq'] = declared_rseq + 1
-        position['last_row_seq'] = declared_rseq
+    if fixed_rseq is not None:
+        declared_rseq = fixed_rseq
+    else:
+        declared_rseq = position['next_row_seq']
+        if allocate_rseq:
+            position['next_row_seq'] = declared_rseq + 1
+            position['last_row_seq'] = declared_rseq
     rec = {'op': 'turn_ord', 'native_id': native_id, 'ord': ord_idx, 'turn_id': turn_id, 'rs': declared_rseq}
     log_items.append(rec)
     lookup.add_pending(normalized_index.turn_ord_key(native_id, ord_idx), {'k': 'to', 't': turn_id, 'rs': declared_rseq})
@@ -1718,6 +1722,33 @@ def _apply_batch(
                         entry['min_rseq'] = row_seq
             else:
                 copied_unassigned_rows.setdefault(src_nid, set()).add(row_id)
+
+        # Pre-allocate turn ordinal 0 with row_seq 0 for an opening preamble declared in result.turns
+        # BEFORE 0a (matched_rows) and 3 (rows), so both originals and single-sync forks order their
+        # own opening block first and strictly before any copied or native rows/compactions (row_seq >= 1).
+        preallocated_rseq: dict[str, int] = {}
+        if sess_pos['turn_count'] == 0 and sess_pos.get('written_from_session') is None:
+            for tmeta in result.turns:
+                if isinstance(tmeta, NormalizedTurnMeta) and tmeta.id == 'preamble':
+                    copies_written_preamble = False
+                    for r_id in result.matched_rows:
+                        if not isinstance(r_id, str) or not r_id:
+                            continue
+                        own = _owner_in_conv(r_id)
+                        if matched_owners is not None and own is None:
+                            continue
+                        fnd = lookup.find_row_anywhere(position, own or native_id, r_id)
+                        if fnd is not None and fnd[1].get('written_ord') is not None and fnd[1].get('turn_id') == 'preamble':
+                            copies_written_preamble = True
+                            break
+                    if not copies_written_preamble:
+                        prseq = _ensure_session_turn_ord(
+                            lookup, position, sess_pos, native_id, 'preamble',
+                            log_items, known_turns_in_batch, fixed_rseq=0,
+                        )
+                        if prseq is not None:
+                            preallocated_rseq['preamble'] = prseq
+                    break
 
         # 0a. Alias matched copied rows (from /branch, --fork-session, etc.) scoped strictly to `native_id`.
         for row_id in result.matched_rows:
@@ -2257,6 +2288,8 @@ def _apply_batch(
             tid = _resolve_tid(tmeta.id) or tmeta.id
             declared_rseq = _ensure_session_turn_ord(
                 lookup, position, sess_pos, native_id, tid, log_items, known_turns_in_batch, allocate_rseq=True)
+            if declared_rseq is None:
+                declared_rseq = preallocated_rseq.get(tid)
             rows_key = normalized_index.turn_rows_key(native_id, tid)
             mine = [r['rs'] for r in lookup.pending.get(rows_key, ())] or [r['rs'] for r in lookup.idx.get_all(rows_key)[-1:]]
             meta_rseq = min(mine) if mine else (declared_rseq if declared_rseq is not None else position['last_row_seq'])
@@ -4272,6 +4305,7 @@ def _find_vanished_turn_specs(
     is_cause_active,
     *,
     has_rotate: bool = True,
+    view_has_idless_preamble: bool = False,
     reader=None,
 ) -> tuple[list[tuple[int, str, tuple[str, ...]]], dict[str, tuple[str, tuple[str, ...], int]]]:
     """Rule 2(b): collect vanished turns and vanished prefixes of partially-vanished turns without reading log.jsonl."""
@@ -4287,6 +4321,15 @@ def _find_vanished_turn_specs(
             continue
         tid = to_recs[-1]['t']
         tr_recs = idx.get_all(normalized_index.turn_rows_key(native_id, tid))
+        if not tr_recs:
+            if tid == 'preamble' and not view_has_idless_preamble:
+                tm_recs = idx.get_all(normalized_index.turn_meta_key(native_id, tid))
+                if tm_recs:
+                    drseq = to_recs[-1].get('rs')
+                    meta_rseq = tm_recs[0].get('rs', drseq)
+                    if meta_rseq is not None and not _is_row_abandoned('', meta_rseq, None, False, rewinds):
+                        vanished.append((meta_rseq, tid, ()))
+            continue
         missing_rows: list[str] = []
         present_history_rows: list[str] = []
         for tr in tr_recs:
@@ -4297,6 +4340,9 @@ def _find_vanished_turn_specs(
                 present_history_rows.append(rname)
         if not missing_rows:
             continue
+        own_preamble_meta = (
+            tid == 'preamble' and bool(idx.get_all(normalized_index.turn_meta_key(native_id, tid)))
+        )
         deduped_rows: list[str] = []
         seen_rows: set[str] = set()
         min_rseq: int | None = None
@@ -4327,6 +4373,8 @@ def _find_vanished_turn_specs(
                 elif k == 'row':
                     rseq = r.get('rs', 0)
                     if not _is_row_abandoned(rname, rseq, None, False, rewinds):
+                        if own_preamble_meta:
+                            has_active = True
                         min_rseq = rseq if min_rseq is None else min(min_rseq, rseq)
         if not has_active or min_rseq is None:
             continue
@@ -4349,7 +4397,7 @@ _VANISHED_CACHE_LOCK = threading.Lock()
 _VANISHED_CACHE: OrderedDict[
     tuple[int, int, str, str, str],
     tuple[
-        tuple[int, int, int, int, int, bool, bytes, bytes],
+        tuple[int, int, int, int, int, bool, bool, bytes, bytes],
         int,
         tuple[tuple[int, str, tuple[str, ...]], ...],
         tuple[tuple[str, tuple[str, tuple[str, ...], int]], ...],
@@ -4426,6 +4474,7 @@ def _find_vanished_turn_specs_cached(
     is_cause_active,
     *,
     has_rotate: bool = True,
+    view_has_idless_preamble: bool = False,
     reader=None,
 ) -> tuple[list[tuple[int, str, tuple[str, ...]]], dict[str, tuple[str, tuple[str, ...], int]]]:
     """Bounded exact cache around `_find_vanished_turn_specs` so paging a large view pays the scan once."""
@@ -4445,6 +4494,7 @@ def _find_vanished_turn_specs_cached(
         sess_pos.get('row_count', 0),
         len(rewinds),
         bool(has_rotate),
+        bool(view_has_idless_preamble),
         all_digest,
         hist_digest,
     )
@@ -4455,7 +4505,8 @@ def _find_vanished_turn_specs_cached(
             return list(cached[2]), dict(cached[3])
     vanished, partial_by_view_row = _find_vanished_turn_specs(
         idx, sess_pos, native_id, all_view_row_ids, history_row_ids,
-        rewinds, is_cause_active, has_rotate=has_rotate, reader=reader,
+        rewinds, is_cause_active, has_rotate=has_rotate,
+        view_has_idless_preamble=view_has_idless_preamble, reader=reader,
     )
     van_tuple = tuple(vanished)
     part_tuple = tuple(partial_by_view_row.items())
@@ -5118,8 +5169,36 @@ def _read_view_backed(
                         conv_fd, position, conv_id, harness,
                         idx, sess_pos, native_id,
                         all_view_row_seq, history_row_seq, all_view_row_ids, history_row_ids,
-                        rewinds, _is_cause_active, has_rotate=has_rotate, reader=snapshot.reader,
+                        rewinds, _is_cause_active, has_rotate=has_rotate,
+                        view_has_idless_preamble=False, reader=snapshot.reader,
                     )
+                    # Suppress a rowless vanished 'preamble' only when the view's opening 'preamble' group
+                    # survives _build_combined_view_turns (untouched by partial_by_view_row, or retaining a
+                    # named row not owned by a non-preamble stored turn); anonymous-only remainders on a
+                    # touched group ([mode, cp1] or [cp1, mode]) are discarded there, so the stored preamble returns.
+                    if (groups and groups[0][0].id == 'preamble'
+                            and any(vtid == 'preamble' and not vrows for _, vtid, vrows in vanished_specs)):
+                        touched = False
+                        rem_named: list[str] = []
+                        for i in groups[0][1]:
+                            rid = _view_row_id(loaded.view, i)
+                            if rid is None:
+                                continue
+                            if rid in partial_by_view_row:
+                                touched = True
+                            else:
+                                rem_named.append(rid)
+                        if not touched or any(
+                            not any(
+                                r.get('t') not in (None, 'preamble')
+                                for r in idx.get_all(normalized_index.row_key(native_id, rid))
+                            )
+                            for rid in rem_named
+                        ):
+                            vanished_specs = [
+                                spec for spec in vanished_specs
+                                if not (spec[1] == 'preamble' and not spec[2])
+                            ]
                     use_combined = bool(vanished_specs or partial_by_view_row or is_norm_cursor)
                     if not use_combined:
                         try:
@@ -5461,17 +5540,40 @@ def _assemble_view_page(
                                 tr['row'], tr.get('rs', 0), None, False, rewinds, written_ord=tr.get('wo'))
                         ]
                     keep_written_empty = bool(active_vanished_written)
-                    if not ventries and not keep_written_empty:
+                    keep_own_empty_preamble = (
+                        not ventries
+                        and vtid == 'preamble'
+                        and bool(vmeta)
+                        and (
+                            not vrows
+                            or any(
+                                r.get('k') in ('row', 'a') and r.get('wo') is None
+                                and not _is_row_abandoned(rname, r.get('rs', 0), None, False, rewinds)
+                                for rname in vrows
+                                for r in idx.get_all(normalized_index.row_key(native_id, rname))
+                            )
+                        )
+                    )
+                    if not ventries and not keep_written_empty and not keep_own_empty_preamble:
                         chosen_positions.append(pos)
                         continue
                     vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness)
-                    vanished_empty_in_context = (
-                        not view_ctx_all_out
-                        and (view_ctx_rseq is None or view_ctx_wo is not None)
-                        and any(tr['wo'] >= max(vanished_written_ord or 0, view_ctx_wo or 0) for tr in active_vanished_written)
-                        if keep_written_empty
-                        else None
-                    )
+                    if keep_written_empty:
+                        vanished_empty_in_context = (
+                            not view_ctx_all_out
+                            and (view_ctx_rseq is None or view_ctx_wo is not None)
+                            and any(tr['wo'] >= max(vanished_written_ord or 0, view_ctx_wo or 0) for tr in active_vanished_written)
+                        )
+                    elif keep_own_empty_preamble:
+                        vanished_empty_in_context = (
+                            loaded.view.context_from == 0
+                            and not view_ctx_all_out
+                            and vanished_ctx_boundary is None
+                            and vanished_written_ord is None
+                            and not any(rn in vanished_covered_refs for rn in vrows)
+                        )
+                    else:
+                        vanished_empty_in_context = None
                     turn_obj, actual_bytes = _materialize_loaded_turn(
                         vtid,
                         ventries,
@@ -5480,7 +5582,7 @@ def _assemble_view_page(
                         include_media=include_media,
                         rewinds=rewinds,
                         entry_in_context=[_vanished_entry_in_context(le) for le in ventries],
-                        default_kind='prompt' if keep_written_empty else None,
+                        default_kind='preamble' if keep_own_empty_preamble else ('prompt' if keep_written_empty else None),
                         default_in_context=vanished_empty_in_context,
                         cursor_scope=(snapshot.universe_id, session.agent_id, loaded.generation),
                         view_history_row_ids=history_row_ids,
@@ -6040,20 +6142,55 @@ def _read_store_only(
                                     )
                                 ]
                             keep_written_empty = bool(active_written_trs)
-                            if not turn_entries and tr_recs and not keep_written_empty:
+                            active_own_preamble_trs = [
+                                tr for tr in tr_recs
+                                if tr.get('wo') is None
+                                and (
+                                    branch_filter(tr['row'], tr.get('rs', 0), None, False, None)
+                                    if branch_filter is not None
+                                    else (
+                                        (tip_row_seq is None or tr.get('rs', 0) <= tip_row_seq)
+                                        and not _is_row_abandoned(tr['row'], tr.get('rs', 0), None, False, rewinds)
+                                    )
+                                )
+                            ] if (not turn_entries and tid == 'preamble' and meta and tr_recs) else []
+                            keep_own_empty_preamble = (
+                                not turn_entries and tid == 'preamble' and bool(meta)
+                                and (not tr_recs or bool(active_own_preamble_trs))
+                            )
+                            if not turn_entries and tr_recs and not keep_written_empty and not keep_own_empty_preamble:
                                 chosen_ords.append(o)
                                 chosen_tid_by_ord[o] = tid
                                 continue
                             meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness)
-                            empty_in_context = (
-                                any(tr['wo'] >= (context_written_ord or 0) for tr in active_written_trs)
-                                if keep_written_empty
-                                else None
-                            )
+                            if keep_written_empty:
+                                empty_in_context = any(
+                                    tr['wo'] >= (context_written_ord or 0) for tr in active_written_trs
+                                )
+                            elif keep_own_empty_preamble:
+                                if active_own_preamble_trs:
+                                    empty_in_context = any(
+                                        (context_boundary_row_seq is None or tr.get('rs', 0) >= context_boundary_row_seq)
+                                        and (not covered_refs or tr['row'] not in covered_refs)
+                                        for tr in active_own_preamble_trs
+                                    )
+                                else:
+                                    _, drseq = _turn_ord_info(o)
+                                    empty_in_context = (
+                                        context_boundary_row_seq is None
+                                        or (drseq is not None and drseq >= context_boundary_row_seq)
+                                    )
+                                if context_written_ord == sys.maxsize:
+                                    empty_in_context = False
+                            else:
+                                empty_in_context = None
                             turn_obj, actual_bytes = _materialize_loaded_turn(
                                 tid, turn_entries, meta, media_fd,
                                 include_media=include_media, rewinds=rewinds,
-                                default_kind=('preamble' if tid == 'preamble' else 'prompt') if keep_written_empty else None,
+                                default_kind=(
+                                    'preamble' if keep_own_empty_preamble
+                                    else (('preamble' if tid == 'preamble' else 'prompt') if keep_written_empty else None)
+                                ),
                                 default_in_context=empty_in_context,
                                 context_boundary_row_seq=context_boundary_row_seq,
                                 context_written_ord=context_written_ord,

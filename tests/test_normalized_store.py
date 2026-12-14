@@ -10855,6 +10855,169 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             page_legacy = normalization.read_normalized(self.root, ag2)
             self.assertEqual([e.ref for t in page_legacy.transcript.turns for e in t.entries], ['sp1', 'sc'])
 
+    def test_own_empty_preamble_preserved_first_across_view_cleanup_and_file_loss(self):
+        """A session's own declared preamble (rowless or with named zero-entry rows) must stay listed first with matching in_context across intact view, clean-up, and file loss, while sessions without a preamble record never invent one."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _PreambleAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.context_from: dict[str, int] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=self.context_from.get(session.native_id, 0),
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        def _sig(page):
+            return [(t.id, t.kind, t.source, t.started_at, t.in_context, len(t.entries)) for t in page.transcript.turns]
+
+        for named_preamble in (False, True):
+            for compacted in (False, True):
+                with self.subTest(named_preamble=named_preamble, compacted=compacted):
+                    ag, nid = self._make_agent()
+                    ad = _PreambleAdapter(self.work / 'native-home')
+                    lead_fact = RowFact(
+                        position='0', ref='pre0' if named_preamble else None,
+                        kind='system', label='meta', at='2026-12-14T00:00:00Z',
+                    )
+                    base_facts = [
+                        lead_fact,
+                        RowFact(position='1', ref='p1', kind='user', label='prompt', at='2026-12-14T00:01:00Z'),
+                        RowFact(position='2', ref='r1', kind='assistant', label='reply', at='2026-12-14T00:01:05Z'),
+                    ]
+                    rows_in = [
+                        *(
+                            [NormalizedRowRecord(native_row='pre0', turn_id='preamble', entries=())]
+                            if named_preamble else []
+                        ),
+                        NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('go', ref='p1'),)),
+                        NormalizedRowRecord(native_row='r1', turn_id='p1', entries=(_text_entry('yes', ref='r1'),)),
+                    ]
+                    turns_in = [
+                        NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                           source_harness='claude', started_at='2026-12-14T00:00:00Z'),
+                        NormalizedTurnMeta(id='p1', kind='prompt', source='person',
+                                           source_harness='claude', started_at='2026-12-14T00:01:00Z'),
+                    ]
+                    if compacted:
+                        base_facts.extend([
+                            RowFact(position='3', ref='cp1', kind='system', label='compaction', at='2026-12-14T00:02:00Z'),
+                            # Trailing ID-less row after compaction (Claude 'mode' row) before the next prompt:
+                            # after clean-up leaves from cp1 on, groups[0] is [cp1, mode(None)] (owned by p1),
+                            # so the stored opening preamble must STILL be recovered!
+                            RowFact(position='3b', ref=None, kind='system', label='meta'),
+                            RowFact(position='4', ref='p2', kind='user', label='prompt', at='2026-12-14T00:03:00Z'),
+                        ])
+                        rows_in.extend([
+                            NormalizedRowRecord(native_row='cp1', turn_id='p1', entries=(
+                                nt.Entry(body=nt.Compaction(trigger='harness', summary='so far'), role='harness', ref='cp1'),
+                            )),
+                            NormalizedRowRecord(native_row='p2', turn_id='p2', entries=(_prompt_entry('on', ref='p2'),)),
+                        ])
+                        turns_in.append(NormalizedTurnMeta(id='p2', kind='prompt', source='person',
+                                                           source_harness='claude', started_at='2026-12-14T00:03:00Z'))
+                    ad.views[nid] = tuple(base_facts)
+                    ad.context_from[nid] = 3 if compacted else 0
+                    ad.queue(nid, NormalizeIncrementalResult(turns=tuple(turns_in), rows=tuple(rows_in), state={'s': 1}))
+                    with patch('multiverse.harnesses.load', return_value=ad):
+                        expected = [
+                            ('preamble', 'preamble', 'harness', '2026-12-14T00:00:00Z', not compacted, 0),
+                            ('p1', 'prompt', 'person', '2026-12-14T00:01:00Z', True, 3 if compacted else 2),
+                            *([('p2', 'prompt', 'person', '2026-12-14T00:03:00Z', True, 1)] if compacted else []),
+                        ]
+                        self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                        # Clean-up removes opening block (and for compacted, leaves from cp1 on).
+                        ad.views[nid] = tuple(base_facts[3:] if compacted else base_facts[1:])
+                        ad.context_from[nid] = 0
+                        self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                        if compacted:
+                            # Clean-up leaving a leading anonymous row ahead of cp1 ([mode(None), cp1, ...]):
+                            # _build_combined_view_turns claims cp1 into p1 and drops the anonymous prefix,
+                            # so the stored opening preamble must still be recovered first.
+                            ad.views[nid] = (RowFact(position='2b', ref=None, kind='system', label='meta'), *base_facts[3:])
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                            ad.views[nid] = tuple(base_facts[3:])
+                        # Native file gone: store-only read matches order, started_at, and in_context.
+                        ad.absent.add(nid)
+                        self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+
+                        # Single-sync fork whose named rows are all matched_rows (no new rows) and declares its
+                        # own opening preamble must also place 'preamble' first with matching in_context.
+                        if not named_preamble:
+                            ad.absent.discard(nid)
+                            nid_fork = str(uuid4())
+                            props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
+                            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_fork})
+                            ad.views[nid_fork] = tuple(base_facts)
+                            ad.context_from[nid_fork] = 3 if compacted else 0
+                            matched_ids = tuple(f.ref for f in base_facts if f.ref is not None)
+                            ad.queue(nid_fork, NormalizeIncrementalResult(
+                                matched_rows=matched_ids,
+                                turns=(NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                                          source_harness='claude', started_at='2026-12-14T00:00:00Z'),),
+                                state={'f': 1},
+                            ))
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                            ad.views[nid_fork] = tuple(base_facts[3:] if compacted else base_facts[1:])
+                            ad.context_from[nid_fork] = 0
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                            ad.absent.add(nid_fork)
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+
+        # A view whose opening group is already 'preamble' with named rows (Codex rollout shape:
+        # session_meta row has turn_id=None, later row belongs to t1, and stored preamble metadata
+        # has no started_at and no turn_id='preamble' rows) must NOT treat the rowless stored
+        # preamble as vanished and lose the view preamble's started_at.
+        ag_cx, nid_cx = self._make_agent()
+        ad_cx = _PreambleAdapter(self.work / 'native-home')
+        ad_cx.views[nid_cx] = (
+            RowFact(position='0', ref='m0', kind='system', label='meta', at='2026-10-26T00:03:42.611Z'),
+            RowFact(position='1', ref='r1', kind='other', label='context'),
+        )
+        ad_cx.queue(nid_cx, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                      source_harness='codex', source_format='codex-jsonl'),),
+            rows=(
+                NormalizedRowRecord(native_row='m0', turn_id=None, entries=()),
+                NormalizedRowRecord(native_row='r1', turn_id='t1', entries=(_text_entry('ctx', ref='r1'),)),
+            ),
+            state={'cx': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_cx):
+            cx_page = normalization.read_normalized(self.root, ag_cx)
+            self.assertEqual(_sig(cx_page), [('preamble', 'preamble', 'harness', '2026-10-26T00:03:42.611Z', True, 1)])
+
+        # A session with NO declared preamble record must never invent one.
+        ag_none, nid_none = self._make_agent()
+        ad_none = _PreambleAdapter(self.work / 'native-home')
+        ad_none.views[nid_none] = (RowFact(position='0', ref='p1', kind='user', label='prompt'),)
+        ad_none.queue(nid_none, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('only', ref='p1'),)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_none):
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag_none).transcript.turns], ['p1'])
+            ad_none.absent.add(nid_none)
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag_none).transcript.turns], ['p1'])
+
 
 if __name__ == '__main__':
     unittest.main()
