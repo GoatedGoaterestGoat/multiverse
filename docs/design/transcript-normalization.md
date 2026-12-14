@@ -360,10 +360,6 @@ A version check of a harness covers, for this design:
 
 Nothing in mv2 writes a session into another harness yet; a plugin can, through `harness.from_normalized`. These faults are known in what the writers produce.
 
-Into Claude:
-
-
-From Claude:
 
 
 Into Codex:
