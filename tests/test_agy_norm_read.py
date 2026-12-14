@@ -115,6 +115,16 @@ class ToolTests(unittest.TestCase):
         _, cut = body_pair('run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('killed', 'partial')),
                            status=STATUS.INTERRUPTED)
         self.assertEqual(cut.detail.outcome, 'interrupted')
+        canceled_call, canceled = body_pair('run_command', {'CommandLine': 'sleep 2'},
+                                            fmt.build_shell(fmt.Shell('killed', 'partial')), status=STATUS.CANCELED)
+        self.assertEqual((canceled_call.tool, canceled.tool), ('pause', 'pause'))
+        self.assertEqual((canceled_call.arguments.duration_ms, canceled.detail, canceled.interruption.kind),
+                         (2000, None, 'cancelled'))
+        self.assertEqual(body_text(canceled), 'partial')
+        user_cut_call, user_cut = body_pair('run_command', {'CommandLine': 'sleep 2'}, 'partial',
+                                            status=STATUS.CANCELED, error='Command canceled by user')
+        self.assertEqual((user_cut_call.tool, user_cut.tool, user_cut.interruption.kind), ('pause', 'pause', 'cancelled'))
+        self.assertEqual((user_cut_call.arguments.duration_ms, user_cut.detail), (2000, None))
         background_call, background_result = body_pair(
             'run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('completed', exit_code=0)),
             task_details={'id': 'background-task'},
@@ -293,7 +303,12 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([part.kind for part in reply.content], ['text', 'file', 'text'])
         self.assertEqual(reply.content[1].data, b'%PDF')
         tool, reply = body_pair('call_mcp_tool', {'ServerName': 'docs', 'ToolName': 'list', 'Arguments': '{"n": 1}'}, 'ok')
-        self.assertEqual((tool.arguments.arguments, tool.arguments.indirect), ({'n': 1}, True))
+        self.assertEqual((tool.arguments.arguments, tool.arguments.raw_arguments, tool.arguments.indirect),
+                         ({'n': 1}, None, True))
+        bad_tool, _ = body_pair('call_mcp_tool', {'ServerName': 'docs', 'ToolName': 'list', 'Arguments': '{bad'}, 'ok')
+        self.assertEqual((bad_tool.arguments.arguments, bad_tool.arguments.raw_arguments), (None, '{bad'))
+        list_tool, _ = body_pair('call_mcp_tool', {'ServerName': 'docs', 'ToolName': 'list', 'Arguments': '[1, 2]'}, 'ok')
+        self.assertEqual((list_tool.arguments.arguments, list_tool.arguments.raw_arguments), (None, '[1, 2]'))
         _, listing = body_pair('list_resources', {'ServerName': 'docs'},
                                fmt.build_resources('docs', (fmt.Resource('docs://page', 'Page'),)))
         self.assertEqual(listing.detail.resources[0].uri, 'docs://page')

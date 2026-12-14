@@ -799,7 +799,7 @@ def _shell(tool: _Tool) -> _MappedTool | None:
             return _MappedTool(tools.CurrentTimeArgs(), tools.CurrentTimeDetail(outcome='ok', time=at))
     if foreground and tool.name == 'run_command' and (duration := fmt.parse_sleep(command)) is not None:
         completed = tool.text and shell and shell.state == 'completed' and shell.exit_code == 0 and not tool.interruption
-        interrupted = (shell and shell.state == 'killed') or tool.status == Status.INTERRUPTED
+        interrupted = (shell and shell.state == 'killed') or tool.status in (Status.INTERRUPTED, Status.CANCELED)
         if completed or interrupted:
             return _MappedTool(tools.PauseArgs(duration_ms=duration), tools.PauseDetail(
                 outcome='completed' if completed else 'interrupted', duration_ms=duration if completed else None),
@@ -1185,8 +1185,9 @@ def _mcp(tool: _Tool) -> _MappedTool:
     raw = arguments if isinstance(arguments, str) else None
     if isinstance(arguments, str):
         arguments = _json(arguments)
+    parsed_dict = arguments if isinstance(arguments, dict) else None
     normalized = tools.McpCallArgs(server=server, tool=name, environment_id=env, indirect=indirect,
-                                    arguments=arguments if isinstance(arguments, dict) else None, raw_arguments=raw)
+                                    arguments=parsed_dict, raw_arguments=None if parsed_dict is not None else raw)
     parsed = fmt.parse_mcp(tool.text, tool.error)
     return _MappedTool(normalized, tools.McpCallDetail(
         outcome=parsed.outcome, truncated=True if parsed.cut else None, saved_path=parsed.saved_uri,
