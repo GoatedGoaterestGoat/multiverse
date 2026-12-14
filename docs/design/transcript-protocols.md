@@ -80,13 +80,15 @@ When history changed under a cursor, the read raises
 | --- | --- | --- |
 | `replaced` | The cursor's generation is no longer the agent's | The current generation's start |
 | `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none. None where the harness reuses refs |
-| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or none where the harness reuses refs |
+| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or before its turn when the rewind cut into that turn |
 
 A place to resume is proved or not given. With none, read again from the
 start: the cursor's place is gone, and a guess could skip new rows without a
 sign. A harness that can give a new row an old row's ref sets
 `TranscriptSource.refs_reused`, and core then never looks a cursor's place up
-by ref.
+by ref. If the cursor's row is still stored, the resume is after the last row on
+the history that was stored before it, or before that row's turn when the turn
+goes on or lost rows. Otherwise there is none.
 
 ## Copies
 
@@ -222,6 +224,7 @@ Antigravity reads `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` un
 - `SYSTEM_MESSAGE` rows carrying Antigravity's `Stop hook blocked termination:` envelope (follow-ups from mv2 releases before hook injection) are `prompt` (`source="plugin"`). Rows carrying `[Message] ... content=` with `sender=system` and `priority=MESSAGE_PRIORITY_HIGH`, `priority=MESSAGE_PRIORITY_NORMAL` or no priority field (excluding server-restart notices and mv2's fixed wake ping, which is `injected`) are `agentapi` deliveries: `mid_turn` while a turn is open and `prompt` when idle (`source="plugin"`). Rows with `sender=<conversation>/task-<n>` (background-task notifications) use `source="task-notification"` (`mid_turn` while a turn is open, `prompt` when idle). Low-priority system notices (such as Antigravity's `priority=MESSAGE_PRIORITY_LOW` server-restart notice), other `[Message]` senders and all other system messages are `injected`.
 - `CHECKPOINT` rows are `compaction` and advance `context_from` so earlier rows read as out of context.
 - A rewind deletes the later steps from `conversations/<uuid>.db`, and the next steps take their numbers. `transcript_full.jsonl` isn't rewritten: it stays as it was until the next prompt, and the new steps are then appended under the same numbers (checked live on 1.5.30). So a `step-<n>` ref or turn ID can name another row after a rewind, and the source sets `refs_reused`.
+- On the JSONL path, a line whose step number an earlier line already has starts a new branch: every earlier line from that number on is discarded. Until the next prompt, the database shows the cut, and lines past its last step are discarded. Discarded lines stay in the stored rows with their positions, but they are off the history and have no ref, so `step-<n>` always names the current step. Database facts, the context start and turn events use only the lines on the history. Parallel tools can log their steps out of order. That repeats no number, so it isn't a rewind.
 
 ## History and context
 

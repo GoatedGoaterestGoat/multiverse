@@ -505,19 +505,25 @@ def _build_view_from_entries(
     signature: tuple[int, int, int, int, int] | None = None,
     db_stamp: agy_db.SnapshotStamp | None = None,
     reason: str = '',
+    base_history: tuple[int, ...] | None = None,
+    history_version: int = 0,
 ) -> AgyView:
     facts = tuple(entry.fact for entry in entries)
-    cutoff = len(facts)
+    history = tuple(range(len(facts))) if base_history is None else base_history
     if tip is not None:
-        matches = [idx for idx, fact in enumerate(facts) if fact.ref == tip]
+        matches = [place for place, idx in enumerate(history) if facts[idx].ref == tip]
         if len(matches) == 1:
             cutoff = matches[0] + 1
-            while cutoff < len(facts) and facts[cutoff].ref is None and facts[cutoff].label != 'compaction':
+            while (cutoff < len(history)
+                   and facts[history[cutoff]].ref is None
+                   and facts[history[cutoff]].label != 'compaction'):
                 cutoff += 1
-    history = tuple(range(cutoff))
+            history = history[:cutoff]
     context_from = max((place for place, idx in enumerate(history) if facts[idx].label == 'compaction'), default=0)
     latest_tip = next((facts[idx].ref for idx in reversed(history) if facts[idx].ref is not None), None)
-    updated_at = next((fact.at for fact in reversed(facts) if fact.at is not None), None)
+    updated_at = next((facts[idx].at for idx in reversed(history) if facts[idx].at is not None), None)
+    if updated_at is None:
+        updated_at = next((fact.at for fact in reversed(facts) if fact.at is not None), None)
     if updated_at is None and fallback_mtime_ns:
         updated_at = datetime.fromtimestamp(fallback_mtime_ns / 1e9, tz=timezone.utc).isoformat()
     return AgyView(
@@ -540,7 +546,7 @@ def _build_view_from_entries(
         context_from=context_from,
         tip=latest_tip,
         gap=None,
-        history_version=0,
+        history_version=history_version,
     )
 
 
@@ -564,6 +570,14 @@ class _TurnTracker:
         self.last_step_index: int | None = None
         self.last_was_tool_call = False
         self.last_was_canceled_tool = False
+
+    def copy(self) -> '_TurnTracker':
+        cloned = _TurnTracker()
+        cloned.turn_open = self.turn_open
+        cloned.last_step_index = self.last_step_index
+        cloned.last_was_tool_call = self.last_was_tool_call
+        cloned.last_was_canceled_tool = self.last_was_canceled_tool
+        return cloned
 
     def classify(
         self,
@@ -678,6 +692,59 @@ def _compact_jsonl_row(parsed: dict) -> tuple[
     )
 
 
+def _surviving_jsonl_indices(
+    raw_records: list[tuple[int, int, str, tuple | None]],
+    *,
+    db_has_rewinds: bool = False,
+    db_max_idx: int | None = None,
+) -> tuple[tuple[int, ...], int]:
+    """Return `(surviving_row_indices, history_version)` for an append-only Antigravity JSONL log.
+
+    A line whose `step_index` already appears on the active branch starts a new branch and discards every earlier
+    active line from that step number on (plus any step-less line after the first discarded entry). Out-of-order
+    steps without a repeated `step_index` (such as parallel tools logging 301 then 300) are not a rewind. When the
+    database records a rewind (`db_has_rewinds`), active lines past `db_max_idx` are also discarded.
+    """
+    active: list[tuple[int, int | None]] = []
+    seen_steps: set[int] = set()
+    rewinds = 0
+    for row_idx, (_, _, _, compact) in enumerate(raw_records):
+        step_index = compact[0] if compact is not None else None
+        if step_index is not None and step_index in seen_steps:
+            rewinds += 1
+            cut = next(pos for pos, (_, si) in enumerate(active) if si is not None and si >= step_index)
+            kept: list[tuple[int, int | None]] = []
+            seen_steps.clear()
+            for pos, item in enumerate(active):
+                _, si = item
+                if si is not None:
+                    if si < step_index:
+                        kept.append(item)
+                        seen_steps.add(si)
+                elif pos < cut:
+                    kept.append(item)
+            active = kept
+        if step_index is not None:
+            seen_steps.add(step_index)
+        active.append((row_idx, step_index))
+
+    db_trimmed = False
+    if db_has_rewinds:
+        if db_max_idx is None:
+            if active:
+                active = []
+                db_trimmed = True
+        else:
+            first_past = next((pos for pos, (_, si) in enumerate(active) if si is not None and si > db_max_idx), None)
+            if first_past is not None:
+                db_trimmed = True
+                active = [
+                    item for pos, item in enumerate(active)
+                    if (item[1] is not None and item[1] <= db_max_idx) or (item[1] is None and pos < first_past)
+                ]
+    return tuple(row_idx for row_idx, _ in active), rewinds + (1 if db_trimmed else 0)
+
+
 def _view_from_jsonl(
     name: str,
     handle,
@@ -690,7 +757,6 @@ def _view_from_jsonl(
     reader=None,
 ) -> AgyView:
     raw_records: list[tuple[int, int, str, tuple | None]] = []
-    generic_indices: set[int] = set()
     offset = 0
     before_sig = _signature(info)
     with handle:
@@ -733,8 +799,6 @@ def _view_from_jsonl(
                         compact = _compact_jsonl_row(value)
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     compact = None
-            if compact is not None and compact[1] == 'GENERIC' and compact[0] is not None:
-                generic_indices.add(compact[0])
             raw_records.append((offset, size, digest, compact))
             offset += size
         after_sig = _signature(os.fstat(handle.fileno()))
@@ -745,13 +809,28 @@ def _view_from_jsonl(
     overlay_revs: dict[int, agy_db.StepRevision] = {}
     db_stamp: agy_db.SnapshotStamp | None = None
     db_reason = ''
+    surviving_indices: tuple[int, ...] = ()
+    history_version = 0
     if enrich_from_db:
         try:
             with agy_db.open_database(home, canonical, reader=reader) as snapshot:
+                db_has_rewinds = snapshot is not None and next(snapshot.parent_references(), None) is not None
+                db_max_idx = snapshot.stamp.max_idx if db_has_rewinds and snapshot is not None else None
+                surviving_indices, history_version = _surviving_jsonl_indices(
+                    raw_records, db_has_rewinds=db_has_rewinds, db_max_idx=db_max_idx,
+                )
+                generic_indices = {
+                    raw_records[idx][3][0]
+                    for idx in surviving_indices
+                    if raw_records[idx][3] is not None
+                    and raw_records[idx][3][1] == 'GENERIC'
+                    and raw_records[idx][3][0] is not None
+                }
                 if snapshot is not None and generic_indices:
                     db_headers = {h.idx: h for h in snapshot.step_headers(generic_indices, reader=reader)}
                     overlay_indices: set[int] = set()
-                    for _, _, _, compact in raw_records:
+                    for idx in surviving_indices:
+                        compact = raw_records[idx][3]
                         if compact is not None and compact[1] == 'GENERIC' and compact[0] is not None:
                             hdr = db_headers.get(compact[0])
                             if hdr is not None and _needs_generic_overlay(compact[2], hdr):
@@ -764,12 +843,18 @@ def _view_from_jsonl(
             overlay_revs = {}
             db_stamp = None
             db_reason = str(error)
+            surviving_indices, history_version = _surviving_jsonl_indices(raw_records)
+    else:
+        surviving_indices, history_version = _surviving_jsonl_indices(raw_records)
 
+    surviving_set = frozenset(surviving_indices)
     entries: list[_RowEntry] = []
     tracker = _TurnTracker()
+    abandoned_tracker = _TurnTracker()
     chain = ''
-    for row_offset, size, digest, compact in raw_records:
+    for row_idx, (row_offset, size, digest, compact) in enumerate(raw_records):
         _deadline(reader)
+        in_history = row_idx in surviving_set
         if compact is None:
             chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
             position = f'{row_offset + size}:{chain}'
@@ -786,7 +871,11 @@ def _view_from_jsonl(
             step_index, raw_type, raw_status, raw_source, created_at,
             has_tools, text_present, user_preview, sys_doc, jsonl_call_id,
         ) = compact
-        hdr = db_headers.get(step_index) if (raw_type == 'GENERIC' and step_index is not None) else None
+        hdr = (
+            db_headers.get(step_index)
+            if (in_history and raw_type == 'GENERIC' and step_index is not None)
+            else None
+        )
         overlay_generic = (
             hdr is not None and step_index is not None
             and step_index in overlay_revs and _needs_generic_overlay(raw_status, hdr)
@@ -799,7 +888,7 @@ def _view_from_jsonl(
             chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
         position = f'{row_offset + size}:{chain}'
 
-        ref = f'step-{step_index}' if step_index is not None else None
+        ref = f'step-{step_index}' if (in_history and step_index is not None) else None
         at = created_at if storage.moment(created_at) is not None else None
         effective_status = (
             agy_db.STEP_STATUS_NAMES.get(hdr.status, raw_status)
@@ -813,9 +902,15 @@ def _view_from_jsonl(
             'tool_calls': [{}] if has_tools else [],
             'content': 'x' if (raw_type == 'PLANNER_RESPONSE' and text_present) else '',
         }
-        kind, label, source, stop, ends_turn, preview, pre_logged = tracker.classify(
-            classify_doc, step_index, user_preview=user_preview,
-        )
+        if in_history:
+            kind, label, source, stop, ends_turn, preview, pre_logged = tracker.classify(
+                classify_doc, step_index, user_preview=user_preview,
+            )
+            abandoned_tracker = tracker.copy()
+        else:
+            kind, label, source, stop, ends_turn, preview, pre_logged = abandoned_tracker.classify(
+                classify_doc, step_index, user_preview=user_preview,
+            )
 
         call_id = None
         if kind == 'GENERIC' and label == 'tool_result':
@@ -840,6 +935,7 @@ def _view_from_jsonl(
         canonical, home, name, 'agy-jsonl', entries,
         tip=tip, size=offset, fallback_mtime_ns=info.st_mtime_ns,
         signature=before_sig, db_stamp=db_stamp, reason=db_reason,
+        base_history=surviving_indices, history_version=history_version,
     )
 
 
@@ -1178,8 +1274,9 @@ def project_turn_event(session, selected_view: TranscriptView, transition, *, re
         return TurnProjection()
     if selected_view.native_id != canonical:
         return TurnProjection()
-    rows = selected_view.rows
-    entries = selected_view._entries
+    hist = selected_view.history
+    rows = tuple(selected_view.rows[idx] for idx in hist)
+    entries = tuple(selected_view._entries[idx] for idx in hist)
     by_ref: dict[str, int | None] = {}
     by_pos: dict[str, int] = {}
     max_step = -1

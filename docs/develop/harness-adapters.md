@@ -648,7 +648,10 @@ launch proven stopped and a watermark from reading its own native file (stopped
 alone is not enough).
 Set `TranscriptSource.refs_reused` when a new row can take an old row's ref,
 as after an Antigravity rewind. Core then gives no place to resume when a cursor's
-row is gone, in every view the adapter returns for that transcript.
+row is gone, in every view the adapter returns for that transcript. Such an
+adapter lists stored rows in the order they were written, and never puts a
+discarded row back on the history: core relies on both to find a safe place when
+the row is still stored.
 A turn edge with a reported row can retry that read within the existing event
 deadline. The working status can publish while the row is still being proved.
 

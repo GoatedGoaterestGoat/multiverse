@@ -762,7 +762,9 @@ class TranscriptSource:
     updated_at: str | None = None
     stable_rows: bool = True
     retry: bool = False  # a transient absence, such as a native transcript that has not been written yet
-    refs_reused: bool = False  # after a rewind, a new row can take an earlier row's ref
+    # After a rewind, a new row can take an earlier row's ref; stored rows stay in write order and
+    # discarded rows never return to history, so core can derive a diverged resume from stored order.
+    refs_reused: bool = False
     native_absent: bool | None = None  # True: native file confirmed absent; False: present but refused (forbids store fallback)
 
 

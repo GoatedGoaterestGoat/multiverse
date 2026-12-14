@@ -3485,6 +3485,269 @@ class AgyAdapterUnitTest(BaseTest):
             with self.assertRaises(_Cancelled):
                 adapter.transcript_view(session, reader=_ExpiredReader())
 
+    def test_append_only_rewind_discards_old_branch_from_history_enrichment_and_turns(self):
+        """Real Antigravity /rewind leaves transcript_full.jsonl untouched and appends reused step numbers on the next
+        prompt; without filtering discarded lines off history and clearing their refs, transcript_turns keeps discarded
+        turns or skips new ones, turn events collide, and parallel tools logged out of order must never be mistaken
+        for a rewind."""
+        import sqlite3
+        from multiverse.harnesses.agy import db as agy_db, proto as agy_proto
+        from multiverse.harnesses.types import TurnEnded, TurnStarted
+        from multiverse.runtime import transcripts as core_transcripts
+
+        STEP = agy_proto.CortexStepType
+        STATUS = agy_proto.CortexStepStatus
+        SOURCE = agy_proto.CortexStepSource
+
+        def mk_step(idx, step_type, payload_entry, *, status=STATUS.DONE, source=SOURCE.MODEL,
+                    ts=1763812800, tool_call=None, task_details=None):
+            meta = {'source': int(source), 'created_at': {'seconds': ts + idx, 'nanos': 0}}
+            if tool_call is not None:
+                meta['tool_call'] = tool_call
+            body = {'type': int(step_type), 'status': int(status), 'metadata': meta, payload_entry[0]: payload_entry[1]}
+            if task_details is not None:
+                body['task_details'] = task_details
+            return agy_db.StepRow.from_step(idx, agy_proto.CortexStep.build(**body))
+
+        def urow(idx, text, sec):
+            return {'step_index': idx, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                    'created_at': f'2026-12-13T00:00:{sec:02d}Z', 'content': f'<USER_REQUEST>\n{text}\n</USER_REQUEST>'}
+
+        def prow(idx, text, sec, *, tool_calls=None):
+            doc = {'step_index': idx, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                   'created_at': f'2026-12-13T00:00:{sec:02d}Z', 'content': text}
+            if tool_calls is not None:
+                doc['tool_calls'] = tool_calls
+            return doc
+
+        agent_id, launch_id, conv = str(uuid4()), str(uuid4()), str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        agent_dir.mkdir(parents=True)
+        home = agy_storage.agy_home()
+        real_home = os.path.realpath(home)
+        db_path = home / 'conversations' / f'{conv}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        logs = home / 'brain' / conv / '.system_generated' / 'logs'
+        logs.mkdir(parents=True, exist_ok=True)
+        full_path = logs / 'transcript_full.jsonl'
+
+        write(agent_dir / 'properties.json', {
+            'id': agent_id, 'name': 'rewinder', 'harness': 'agy', 'workspace': str(self.work),
+            'universe_id': read(self.root / 'universe.json')['id'], 'native_session_provider': 'agy',
+            'native_session_id': conv, 'native_session_home': real_home,
+        })
+        write(agent_dir / 'runtime.json', {'launch_id': launch_id, 'state': 'running', 'status': 'idle'})
+        adapter = AgyAdapter.configured('agy', {})
+        session = SessionHandle.from_records(read(agent_dir / 'properties.json'), read(agent_dir / 'runtime.json'), agent_dir)
+        meta = agy_db.TrajectoryMeta(f'traj-{conv}', conv)
+
+        # 1. Six lines (3 turns), save cursors at old end (step-5); rewind to step-1 in .db BEFORE next prompt,
+        #    then append three new prompts reusing step-2..step-7.
+        initial = [
+            urow(0, 'keep-0', 0), prow(1, 'r0', 1),
+            urow(2, 'old-1', 2), prow(3, 'old-r1', 3),
+            urow(4, 'old-2', 4), prow(5, 'old-r2', 5),
+        ]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in initial))
+        db_path.write_bytes(agy_db.write_database(meta, [
+            mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'keep-0'}), source=SOURCE.USER_EXPLICIT),
+            mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r0'})),
+            mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'old-1'}), source=SOURCE.USER_EXPLICIT),
+            mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'old-r1'})),
+            mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'old-2'}), source=SOURCE.USER_EXPLICIT),
+            mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'old-r2'})),
+        ]))
+        old_view = adapter.transcript_view(session)
+        old_turns_cur = core_transcripts.turns(self.root, agent_dir).next
+        old_rows_cur = core_transcripts.rows(self.root, agent_dir, history=True).next
+        old_end_cur = core_transcripts.info(self.root, agent_dir).end
+        self.assertEqual(old_view.history_version, 0)
+
+        # Immediately after /rewind (before the next prompt): JSONL is unchanged; .db holds the cut and parent_references.
+        parent_ref = [agy_db.IndexedBlob(0, b'\x10\x01')]
+        db_path.write_bytes(agy_db.write_database(
+            agy_db.TrajectoryMeta(f'traj-rw1-{conv}', conv),
+            [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'keep-0'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r0'})),
+            ],
+            parent_references=parent_ref,
+        ))
+        cut_view = adapter.transcript_view(session)
+        self.assertEqual((cut_view.history, cut_view.history_version), ((0, 1), 1))
+        self.assertEqual([r.ref for r in cut_view.rows], ['step-0', 'step-1', None, None, None, None])
+        self.assertEqual([r.position for r in cut_view.rows], [r.position for r in old_view.rows])
+        self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir).turns], ['step-0'])
+        # A fresh info().end minted right after the idle rewind (raw tail already off history) does not diverge
+        # on the unchanged view, and advances cleanly onto the three new turns once appended.
+        fresh_cut_end = core_transcripts.info(self.root, agent_dir).end
+        self.assertEqual(core_transcripts.turns(self.root, agent_dir, after=fresh_cut_end).turns, ())
+        self.assertEqual(core_transcripts.rows(self.root, agent_dir, after=fresh_cut_end, history=True).rows, ())
+        self.assertEqual(core_transcripts.rows(self.root, agent_dir, after=fresh_cut_end, history=False).rows, ())
+
+        # Append three new prompts (reusing step-2..step-7) to the same JSONL file.
+        replacement = [
+            urow(2, 'new-1', 10), prow(3, 'new-r1', 11),
+            urow(4, 'new-2', 12), prow(5, 'new-r2', 13),
+            urow(6, 'new-3', 14), prow(7, 'new-r3', 15),
+        ]
+        with full_path.open('a') as handle:
+            for row in replacement:
+                handle.write(json.dumps(row) + '\n')
+        db_path.write_bytes(agy_db.write_database(
+            agy_db.TrajectoryMeta(f'traj-rw1-{conv}', conv),
+            [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'keep-0'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r0'})),
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'new-1'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r1'})),
+                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'new-2'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r2'})),
+                mk_step(6, STEP.USER_INPUT, ('user_input', {'user_response': 'new-3'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(7, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r3'})),
+            ],
+            parent_references=parent_ref,
+        ))
+        before_conv_files = {p.name: p.read_bytes() for p in (home / 'conversations').iterdir()}
+        after_view = adapter.transcript_view(session)
+        self.assertEqual((after_view.history, after_view.history_version), ((0, 1, 6, 7, 8, 9, 10, 11), 1))
+        self.assertEqual([r.position for r in after_view.rows[:6]], [r.position for r in old_view.rows])
+        self.assertEqual([r.ref for r in after_view.rows[:6]], ['step-0', 'step-1', None, None, None, None])
+        self.assertEqual([r.ref for r in after_view.rows[6:]], ['step-2', 'step-3', 'step-4', 'step-5', 'step-6', 'step-7'])
+        all_turns = core_transcripts.turns(self.root, agent_dir).turns
+        self.assertEqual([(t.id, t.preview) for t in all_turns],
+                         [('step-0', 'keep-0'), ('step-2', 'new-1'), ('step-4', 'new-2'), ('step-6', 'new-3')])
+        raw_page = core_transcripts.rows(self.root, agent_dir, history=False)
+        self.assertEqual([r.abandoned for r in raw_page.rows], [False, False, True, True, True, True] + [False] * 6)
+        for cursor in (old_turns_cur, old_rows_cur, old_end_cur):
+            with self.assertRaises(core_transcripts.Changed) as div:
+                core_transcripts.turns(self.root, agent_dir, after=cursor)
+            self.assertEqual(div.exception.reason, 'diverged')
+            resumed_turns = core_transcripts.turns(self.root, agent_dir, after=div.exception.resume).turns
+            self.assertEqual([(t.id, t.preview) for t in resumed_turns],
+                             [('step-2', 'new-1'), ('step-4', 'new-2'), ('step-6', 'new-3')])
+            resumed_rows = core_transcripts.rows(self.root, agent_dir, after=div.exception.resume, history=True).rows
+            self.assertEqual([r.ref for r in resumed_rows], ['step-2', 'step-3', 'step-4', 'step-5', 'step-6', 'step-7'])
+        self.assertEqual([(t.id, t.preview) for t in core_transcripts.turns(self.root, agent_dir, after=fresh_cut_end).turns],
+                         [('step-2', 'new-1'), ('step-4', 'new-2'), ('step-6', 'new-3')])
+        self.assertEqual([r.ref for r in core_transcripts.rows(self.root, agent_dir, after=fresh_cut_end, history=False).rows],
+                         ['step-2', 'step-3', 'step-4', 'step-5', 'step-6', 'step-7'])
+        # Second rewind bumps history_version to 2 and still works when .db has an unknown user_version.
+        with full_path.open('a') as handle:
+            handle.write(json.dumps(urow(4, 'newer-2', 20)) + '\n' + json.dumps(prow(5, 'newer-r2', 21)) + '\n')
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute('PRAGMA user_version = 2')
+            conn.commit()
+        finally:
+            conn.close()
+        rw2_view = adapter.transcript_view(session)
+        self.assertEqual((rw2_view.history, rw2_view.history_version), ((0, 1, 6, 7, 12, 13), 2))
+        self.assertEqual([t.preview for t in core_transcripts.turns(self.root, agent_dir).turns],
+                         ['keep-0', 'new-1', 'newer-2'])
+
+        # 2. DB enrichment, context_from, turn events, and mid-turn continuation use only history rows.
+        mt_rows = [
+            urow(0, 'work', 0),
+            prow(1, '', 1, tool_calls=[{'name': 'run_command', 'args': {}}]),
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-12-13T00:00:02Z', 'content': 'old-bg-placeholder'},
+            {'step_index': 3, 'source': 'SYSTEM', 'type': 'CHECKPOINT', 'status': 'DONE',
+             'created_at': '2026-12-13T00:00:03Z', 'content': 'discarded checkpoint'},
+        ]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in mt_rows))
+        db_path.write_bytes(agy_db.write_database(meta, [
+            mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'work'}), source=SOURCE.USER_EXPLICIT),
+            mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'tool_calls': [{'id': 'c-old', 'name': 'run_command'}]})),
+            mk_step(2, STEP.GENERIC, ('generic', {'result': {'result': 'still running'}}), status=STATUS.RUNNING,
+                    tool_call={'id': 'c-old', 'name': 'run_command'}, task_details={'id': f'{conv}/task-old'}),
+            mk_step(3, STEP.CHECKPOINT, ('checkpoint', {'session_summary': 'discarded checkpoint'}), source=SOURCE.SYSTEM),
+        ]))
+        mt_cur = core_transcripts.turns(self.root, agent_dir).next
+        mt_end = core_transcripts.info(self.root, agent_dir).end
+        with full_path.open('a') as handle:
+            handle.write(json.dumps({
+                'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+                'created_at': '2026-12-13T00:00:10Z', 'content': 'new-bg-placeholder',
+            }) + '\n')
+            handle.write(json.dumps(prow(3, 'finished now', 11)) + '\n')
+        db_path.write_bytes(agy_db.write_database(
+            agy_db.TrajectoryMeta(f'traj-mt-{conv}', conv),
+            [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'work'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'tool_calls': [{'id': 'c-new', 'name': 'run_command'}]})),
+                mk_step(2, STEP.GENERIC, ('generic', {'result': {'result': 'NEW_FINAL_OUTPUT'}}), status=STATUS.DONE,
+                        tool_call={'id': 'c-new', 'name': 'run_command'}, task_details={'id': f'{conv}/task-new'}),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'finished now'})),
+            ],
+            parent_references=parent_ref,
+        ))
+        mt_view = adapter.transcript_view(session)
+        self.assertEqual((mt_view.history, mt_view.context_from, mt_view.history_version), ((0, 1, 4, 5), 0, 1))
+        self.assertIsNone(mt_view.rows[2].call_id)
+        self.assertIsNone(mt_view.rows[2].ref)
+        self.assertEqual((mt_view.rows[4].ref, mt_view.rows[4].call_id), ('step-2', 'c-new'))
+        mt_bodies = adapter.transcript_bodies(session, mt_view, [2, 4], max_bytes=1 << 20)
+        self.assertEqual((mt_bodies[0]['status'], mt_bodies[0]['content']), ('RUNNING', 'old-bg-placeholder'))
+        self.assertNotIn('call_id', mt_bodies[0])
+        self.assertEqual((mt_bodies[1]['status'], mt_bodies[1]['content'], mt_bodies[1]['call_id']),
+                         ('DONE', 'NEW_FINAL_OUTPUT', 'c-new'))
+        proj_start = adapter.project_turn_event(session, mt_view, TurnStarted(turn='step-0', ref='step-0', kind='prompt', source='person'))
+        proj_end = adapter.project_turn_event(session, mt_view, TurnEnded(turn='step-0', ref='end:1', kind='prompt', state='finished'))
+        self.assertEqual((proj_start.row_position, proj_end.row_position), (mt_view.rows[0].position, mt_view.rows[5].position))
+        for cursor in (mt_cur, mt_end):
+            with self.assertRaises(core_transcripts.Changed) as mt_div:
+                core_transcripts.turns(self.root, agent_dir, after=cursor)
+            self.assertEqual(mt_div.exception.reason, 'diverged')
+            self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir, after=mt_div.exception.resume).turns],
+                             ['step-0'])
+            self.assertEqual([r.ref for r in core_transcripts.rows(self.root, agent_dir, after=mt_div.exception.resume, history=True).rows],
+                             ['step-0', 'step-1', 'step-2', 'step-3'])
+
+        # 3. Parallel tools logged out of order (step 301 then step 300, no repeated step_index) are NOT a rewind.
+        par_rows = [
+            prow(299, '', 0, tool_calls=[{'name': 'read_file', 'args': {}}, {'name': 'read_file', 'args': {}}]),
+            {'step_index': 301, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'INVALID',
+             'created_at': '2026-12-13T00:00:02Z', 'content': 'bad'},
+            {'step_index': 300, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+             'created_at': '2026-12-13T00:00:01Z', 'content': 'ok'},
+            prow(302, 'done', 3),
+        ]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in par_rows))
+        db_path.write_bytes(agy_db.write_database(meta, [
+            mk_step(299, STEP.PLANNER_RESPONSE, ('planner_response', {'tool_calls': [{'id': 'c300', 'name': 'read_file'}, {'id': 'c301', 'name': 'read_file'}]})),
+            mk_step(300, STEP.GENERIC, ('generic', {'result': {'result': 'ok'}}), status=STATUS.DONE, tool_call={'id': 'c300', 'name': 'read_file'}),
+            mk_step(301, STEP.GENERIC, ('generic', {'result': {'result': 'bad'}}), status=STATUS.INVALID, tool_call={'id': 'c301', 'name': 'read_file'}),
+            mk_step(302, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'done'})),
+        ]))
+        par_before = {p.name: p.read_bytes() for p in (home / 'conversations').iterdir()}
+        par_view = adapter.transcript_view(session)
+        self.assertEqual((par_view.history, par_view.history_version), ((0, 1, 2, 3), 0))
+        self.assertEqual([r.ref for r in par_view.rows], ['step-299', 'step-301', 'step-300', 'step-302'])
+        self.assertEqual((par_view.rows[1].call_id, par_view.rows[2].call_id), ('c301', 'c300'))
+        self.assertEqual({p.name: p.read_bytes() for p in (home / 'conversations').iterdir()}, par_before)
+        self.assertIn(f'{conv}.db', before_conv_files)
+
+        # 4. A discarded turn left open at the rewind cut must not leak turn_open into surviving rows after it.
+        open_cut_rows = [
+            urow(0, 'closed-0', 0),
+            prow(1, 'reply-0', 1),
+            urow(2, 'discarded-open-turn', 2),
+            {'step_index': 2, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-13T00:00:10Z', 'content': '<USER_REQUEST>\ninjected-new\n</USER_REQUEST>'},
+            prow(3, 'reply-new', 11),
+        ]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in open_cut_rows))
+        db_path.write_bytes(agy_db.write_database(meta, [
+            mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'closed-0'}), source=SOURCE.USER_EXPLICIT),
+            mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply-0'})),
+            mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'injected-new'}), source=SOURCE.SYSTEM_SDK),
+            mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply-new'})),
+        ], parent_references=parent_ref))
+        open_cut_view = adapter.transcript_view(session)
+        self.assertEqual((open_cut_view.rows[3].label, open_cut_view.rows[3].source), ('prompt', 'plugin'))
+        self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir).turns], ['step-0', 'step-2'])
+
     def test_a_repeated_pre_invocation_names_its_injected_rows_after_the_first_calls(self):
         """agy repeats PreInvocation(0) at the same initialNumSteps while a woken turn is open (as when it attaches a
         server-restart notice); a steer the second call injects must name its own row, since a wrong one is never

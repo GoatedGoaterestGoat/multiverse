@@ -588,6 +588,9 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
     value = {'u': loaded.snapshot.universe_id, 'a': loaded.session.agent_id, 'g': loaded.generation,
              'p': row.position if row else None, 'r': nearest,
              'h': history, 's': side, 'b': boundary or ('start' if index is None else None)}
+    if (boundary == 'end' and loaded.view.source.refs_reused
+            and index is not None and index not in loaded.analysis.history_set):
+        value['d'] = True
     if turn is not None:
         value.update(t=turn, e=edge)
     return _pack(CURSOR_PREFIX, value)
@@ -596,6 +599,30 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
 def _rewrite(loaded, nearest):
     index = None if loaded.view.source.refs_reused else loaded.refs.get(nearest)
     return Changed('rewritten', _cursor(loaded, index) if index is not None else None, loaded.generation)
+
+
+def _reused_diverged_resume(loaded, index):
+    """Proved resume cursor when a refs_reused source discarded `index` while keeping it stored."""
+    hist = loaded.view.history
+    if any(a >= b for a, b in zip(hist, hist[1:])):
+        return None
+    earlier = [i for i in hist if i < index]
+    if not earlier:
+        return None
+    last_kept = earlier[-1]
+    groups = _groups(loaded)
+    containing = next(((item, indexes) for item, indexes in groups if last_kept in indexes), None)
+    if containing is None:
+        return None
+    item, indexes = containing
+    if any(other is not indexes and other[0] < index
+           and (other[-1] > last_kept or (other_item.kind == 'prompt' and other_item.finished is False))
+           for other_item, other in groups):
+        return None
+    if (indexes[-1] > last_kept or item.finished is False
+            or loaded.view.rows[last_kept + 1].label not in ('prompt', 'command')):
+        return _cursor(loaded, indexes[0], history=True, side='before')
+    return _cursor(loaded, last_kept, history=True)
 
 
 def _resolve(loaded, value, *, history=False):
@@ -609,11 +636,12 @@ def _resolve(loaded, value, *, history=False):
         saved = None
     else:
         saved = _unpack(value, CURSOR_PREFIX)
-        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b'}
+        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd'}
                 or not {'u', 'a', 'g', 'p', 'r', 'h'} <= saved.keys()
                 or not isinstance(saved['g'], str) or type(saved['h']) is not bool
                 or saved.get('s') not in ('before', 'after')
                 or saved.get('b') not in (None, 'start', 'end', 'context')
+                or ('d' in saved and saved['d'] is not True)
                 or (saved['p'] is not None and not isinstance(saved['p'], str))
                 or (saved['r'] is not None and not isinstance(saved['r'], str))):
             raise ValueError('Invalid transcript cursor')
@@ -628,18 +656,25 @@ def _resolve(loaded, value, *, history=False):
         index = loaded.positions.get(saved['p'])
         if index is None:
             raise _rewrite(loaded, saved['r'])
-    if history and index not in loaded.analysis.history_set and not (saved and saved.get('b')):
-        resume = None
-        nearest = saved['r'] if saved else loaded.view.rows[index].ref
-        if nearest is not None and not loaded.view.source.refs_reused:
-            old_view = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=nearest)
-            _validate_view(old_view)
-            # The provider can reconstruct the old branch, including preserved
-            # rows whose history order differs from their storage order.
-            old_positions = {old_view.rows[i].position for i in old_view.history}
-            common = [i for i in loaded.view.history if loaded.view.rows[i].position in old_positions]
-            if common:
-                resume = _cursor(loaded, common[-1], history=True)
+    # An end cursor minted on a history row carries no d flag; if a rewind later discards it under refs_reused,
+    # treat it as diverged, whereas a fresh end cursor minted while the raw tail is already off history has d=True.
+    discarded_end = bool(saved and saved.get('b') == 'end' and not saved.get('d'))
+    if (history and index not in loaded.analysis.history_set
+            and (not (saved and saved.get('b')) or (discarded_end and loaded.view.source.refs_reused))):
+        if loaded.view.source.refs_reused:
+            resume = _reused_diverged_resume(loaded, index)
+        else:
+            resume = None
+            nearest = saved['r'] if saved else loaded.view.rows[index].ref
+            if nearest is not None:
+                old_view = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=nearest)
+                _validate_view(old_view)
+                # The provider can reconstruct the old branch, including preserved
+                # rows whose history order differs from their storage order.
+                old_positions = {old_view.rows[i].position for i in old_view.history}
+                common = [i for i in loaded.view.history if loaded.view.rows[i].position in old_positions]
+                if common:
+                    resume = _cursor(loaded, common[-1], history=True)
         raise Changed('diverged', resume, loaded.generation)
     return index
 
