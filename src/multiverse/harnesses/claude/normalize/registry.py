@@ -106,7 +106,23 @@ def _call(args, name, given, caller, wire, ctx):
         own['input'] = delta
     if wire is not None:
         own['wire'] = _delta(given, wire)
-    return nt.ToolCall(call_id=ctx.call_id, arguments=args, native=keep(CALL, own))
+    return _with_own(nt.ToolCall(call_id=ctx.call_id, arguments=args), keep(CALL, own))
+
+
+def _with_own(body, payload):
+    """A call or a result with Claude's payload. A tool that nobody knows has a place for it in its own arguments and detail,
+    where the other harnesses look for theirs. The result of a call that was cut short has no detail."""
+    name = 'arguments' if isinstance(body, nt.ToolCall) else 'detail'
+    record = getattr(body, name)
+    if body.tool == 'other_tool' and record is not None:
+        return replace(body, **{name: replace(record, native=payload)})
+    return replace(body, native=payload)
+
+
+def _own(body):
+    """The values of the payload that `_with_own` gave a call or a result."""
+    record = body.arguments if isinstance(body, nt.ToolCall) else body.detail
+    return kept(record.native if body.tool == 'other_tool' and record is not None else body.native)
 
 
 def _delta(made, stored):
@@ -158,14 +174,14 @@ def read_result(call, native, rows, ctx):
         call = _call(args, name, given, *_beside(call, given), quiet)
     try:
         result = _normalized(call, record, quiet)
-        result = replace(result, native=keep(RESULT, _left(call, result, record, native, ctx)))
+        result = _with_own(result, keep(RESULT, _left(call, result, record, native, ctx)))
         nt.to_data(result)
     except MISFIT:  # a record the schema can't hold is kept as a text, like one nobody knows
         if rows:
             ctx.lost(call.tool, 'a hidden row after its result')
         record = results.Raw(native.content)
         result = _normalized(call, record, quiet)
-        result = replace(result, native=keep(RESULT, _left(call, result, record, native, ctx)))
+        result = _with_own(result, keep(RESULT, _left(call, result, record, native, ctx)))
     _track(call, result, ctx)
     return call, result
 
@@ -300,7 +316,7 @@ def _steps(call, result, ctx):
 
 def _claude_call(call, ctx):
     """`(name, input)` of the Claude call for a normalized one, or None when Claude has none for it."""
-    args, own = call.arguments, kept(call.native)
+    args, own = call.arguments, _own(call)
     if call.tool == 'other_tool':
         return (args.name, foreign.tool_input(args.arguments)) if ctx.harness == 'claude' else None
     made = CALLS[call.tool](args, _Quiet(ctx, call.call_id) if ctx.harness == 'claude' else ctx) if call.tool in CALLS else None
@@ -309,13 +325,13 @@ def _claude_call(call, ctx):
 
 def _beside(call, given):
     """Claude's `caller` and the input as the model wrote it, for a call with the input `given`."""
-    own = kept(call.native)
+    own = _own(call)
     return own.get('caller'), _applied(given, own['wire']) if 'wire' in own else None
 
 
 def _restored(call, result, ctx):
     """Claude's result for a normalized one, with what `_left` found put back, and the hidden rows after it."""
-    left = kept(result.native)
+    left = _own(result)
     record = _record(call, result, _Quiet(ctx, call.call_id) if left else ctx)
     try:
         record = replace(record, **{name: _unpack(value) for name, value in left.get('fields', {}).items()})

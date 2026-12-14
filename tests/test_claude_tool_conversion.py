@@ -69,6 +69,20 @@ class ToolConversionTest(unittest.TestCase):
             with self.subTest(native=native):
                 self.assert_kept('TaskUpdate', {'taskId': '3', 'status': 'completed', 'new': 1}, native)
 
+    def test_the_payload_of_a_tool_nobody_knows_is_where_every_harness_looks_for_it(self):
+        """The catalog has a place for it in the tool's own records. Anywhere else, only Claude's own writer would find it."""
+        native, caller = Native('2 symbols', None, {'resultCount': 2}), {'type': 'direct'}
+        call, result = read('LSP', {'operation': 'hover'}, native, caller=caller)
+        self.assertEqual((call.tool, call.native, result.native), ('other_tool', None, None))
+        self.assertEqual(call.arguments.native.to_json(), {'caller': caller})
+        self.assertEqual(result.detail.native.to_json(), {'record': {'whole': {'resultCount': 2}}})
+        step, = registry.write(call, result, Context())
+        self.assertEqual((step.name, step.input, step.caller, step.result), ('LSP', {'operation': 'hover'}, caller, native))
+        # A call that was cut short has no detail, so its result keeps the payload itself.
+        said = '[Request interrupted by user for tool use]'
+        call, result, _ = self.assert_kept('LSP', {'operation': 'hover'}, Native(said, True, MISSING, {'toolDenialKind': 'interrupted'}))
+        self.assertEqual((result.detail, result.native.to_json()['bare']), (None, True))
+
     def test_one_odd_field_does_not_keep_its_neighbours(self):
         """A record's fields can hold a whole file or picture, which the normalized content already has."""
         native = Native('Task #3 created successfully: Fix', None, {'task': {
