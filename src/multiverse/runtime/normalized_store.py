@@ -1769,11 +1769,13 @@ def _apply_batch(
                             if not any(c.get('seq') == comp.get('seq') for c in sess_pos['compactions']):
                                 sess_pos['compactions'].append(dict(comp))
 
-        # Inherit any prior rewinds whose cut_by_row was copied into this session.
+        # Inherit any prior cut-based rewinds whose cut_by_row was copied into this session.
+        # Never inherit mode='rows' rewinds (e.g. Claude link walks): each session's normalizer
+        # reports its own off_rows/on_rows from its own history walk and state['off'].
         copied = {r for r in result.matched_rows if isinstance(r, str)}
         for rw in list(position['rewinds']) if copied else ():
             cut = rw.get('cut_by_row')
-            if (cut in copied and rw.get('session_native_id') != native_id
+            if (rw.get('mode') != 'rows' and cut in copied and rw.get('session_native_id') != native_id
                     and not _cut_already_applied(position['applied_cuts'], native_id, cut)):
                 taken = {**rw, 'session_native_id': native_id}
                 log_items.append({'op': 'rewind', **taken})

@@ -4617,6 +4617,91 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag4, after=u5_solo.cursor).transcript.turns], ['u11'])
             self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag4, after=u8_solo.cursor).transcript.turns], ['u11'])
 
+    def test_copied_session_does_not_inherit_mode_rows_rewind_via_cut_by_row(self):
+        """A copied session whose own branch continues past rows abandoned on its parent must never inherit a parent mode='rows' rewind via cut_by_row."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _RowsRewindAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        ag, nid_s1 = self._make_agent()
+        nid_s2 = str(uuid4())
+        props = read_json(ag / 'properties.json')
+        ad = _RowsRewindAdapter(self.work / 'native-home')
+        ad.views[nid_s1] = (
+            RowFact(position='0', ref='r1', kind='user', label='prompt'),
+            RowFact(position='1', ref='r2', kind='user', label='prompt'),
+            RowFact(position='2', ref='r3', kind='user', label='prompt'),
+        )
+        ad.queue(nid_s1, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='r1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='r2', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='r3', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('1', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r2', entries=(_prompt_entry('2', ref='r2'),)),
+                NormalizedRowRecord(native_row='r3', turn_id='r3', entries=(_prompt_entry('3', ref='r3'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            # S1 rewinds to r1->r4 with mode='rows' off_rows=(r2, r3) cut_by_row='r4'.
+            ad.views[nid_s1] = (
+                RowFact(position='0', ref='r1', kind='user', label='prompt'),
+                RowFact(position='3', ref='r4', kind='user', label='prompt'),
+            )
+            ad.queue(nid_s1, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(off_rows=('r2', 'r3'), cut_by_row='r4'),),
+                turns=(NormalizedTurnMeta(id='r4', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='r4', turn_id='r4', entries=(_prompt_entry('4', ref='r4'),)),),
+                state={'s': 2},
+            ))
+            normalization.read_normalized(self.root, ag)
+
+            # Fork S2 copies r1..r4, appends r5 on the r1->r2->r3 branch, and reports only off_rows=('r4',).
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_s2})
+            ad.views[nid_s2] = (
+                RowFact(position='0', ref='r1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r2', kind='user', label='prompt'),
+                RowFact(position='2', ref='r3', kind='user', label='prompt'),
+                RowFact(position='4', ref='r5', kind='user', label='prompt'),
+            )
+            ad.queue(nid_s2, NormalizeIncrementalResult(
+                matched_rows=('r1', 'r2', 'r3', 'r4'),
+                rewinds=(NormalizedRewind(off_rows=('r4',), cut_by_row='r5'),),
+                turns=(NormalizedTurnMeta(id='r5', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='r5', turn_id='r5', entries=(_prompt_entry('5', ref='r5'),)),),
+                state={'f': 1},
+            ))
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['r1', 'r2', 'r3', 'r5'])
+            ad.absent.add(nid_s2)
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['r1', 'r2', 'r3', 'r5'])
+
     def test_fork_made_while_tool_running_isolates_entry_updates_both_directions(self):
         """Tool results arriving in one fork do not mark shared calls answered in its sibling fork (view or store)."""
         from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
