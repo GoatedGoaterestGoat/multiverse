@@ -3198,7 +3198,7 @@ class AgyAdapterUnitTest(BaseTest):
         full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
         compact_path.write_text(json.dumps({**jsonl_rows[0], 'content': 'TRUNCATED_COMPACT'}) + '\n')
 
-        with self.subTest('running background step keeps positions and bodies stable until terminal'):
+        with self.subTest('running and finishing background steps keep log positions and cursors stable'):
             running_steps = list(db_steps)
             running_steps[5] = mk_step(
                 5, STEP.GENERIC, ('generic', {'result': {'result': 'stream line 1'}}),
@@ -3212,8 +3212,10 @@ class AgyAdapterUnitTest(BaseTest):
             )
             db_path.write_bytes(agy_db.write_database(meta, running_steps))
             run_view1 = adapter.transcript_view(session)
+            self.assertFalse(run_view1.source.stable_rows)
             self.assertEqual(run_view1.rows[5].call_id, 'call-bg-done')
             run_page = core_transcripts.rows(self.root, agent_dir)
+            run_turns = core_transcripts.turns(self.root, agent_dir)
             self.assertEqual(
                 (run_page.rows[5].data['status'], run_page.rows[5].data['content'], run_page.rows[5].data['call_id']),
                 ('RUNNING', 'Tool is running as a background task...', 'call-bg-done'),
@@ -3230,6 +3232,28 @@ class AgyAdapterUnitTest(BaseTest):
             self.assertEqual(
                 adapter.transcript_bodies(session, run_view1, [5, 9], max_bytes=1 << 20)[0]['status'], 'RUNNING',
             )
+            # Finishing step 5 in .db overlays its DONE output without moving any JSONL position or breaking cursors.
+            finished_steps = list(running_steps)
+            finished_steps[5] = db_steps[5]
+            db_path.write_bytes(agy_db.write_database(meta, finished_steps))
+            fin_view = adapter.transcript_view(session)
+            self.assertEqual([r.position for r in fin_view.rows], [r.position for r in run_view1.rows])
+            self.assertEqual(core_transcripts.rows(self.root, agent_dir, after=run_page.next).rows, ())
+            self.assertEqual(core_transcripts.turns(self.root, agent_dir, after=run_turns.next).turns, ())
+            self.assertEqual(core_transcripts.rows(self.root, agent_dir).rows[5].data['content'], final_output)
+            # Appending a new turn after step 5 finishes is read cleanly from the earlier cursors.
+            appended_row = {
+                'step_index': 11, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                'created_at': '2025-11-22T12:00:11Z', 'content': '<USER_REQUEST>\nnext turn\n</USER_REQUEST>',
+            }
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in [*jsonl_rows, appended_row]))
+            self.assertEqual(
+                [r.ref for r in core_transcripts.rows(self.root, agent_dir, after=run_page.next).rows], ['step-11'],
+            )
+            self.assertEqual(
+                [t.id for t in core_transcripts.turns(self.root, agent_dir, after=run_turns.next).turns], ['step-11'],
+            )
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in jsonl_rows))
             db_path.write_bytes(agy_db.write_database(meta, db_steps))
 
         with self.subTest('gaps 1 and 2: call_id, CLEARED preservation, overlays, caps, and position/trajectory guards'):
@@ -3259,7 +3283,7 @@ class AgyAdapterUnitTest(BaseTest):
             with self.assertRaises(TranscriptRowsChanged):
                 adapter.transcript_bodies(session, view, [5], max_bytes=1 << 20)
             db_path.write_bytes(agy_db.write_database(meta, db_steps))
-            # Mutating the overlaid DB row changes positions, raises Changed(rewritten) on cursors, and fails bodies().
+            # Mutating the overlaid DB row keeps JSONL positions and cursors intact while still failing stale bodies().
             page_before = core_transcripts.rows(self.root, agent_dir)
             updated_steps = list(db_steps)
             updated_steps[5] = mk_step(
@@ -3269,11 +3293,10 @@ class AgyAdapterUnitTest(BaseTest):
             )
             db_path.write_bytes(agy_db.write_database(meta, updated_steps))
             view_after = adapter.transcript_view(session)
-            self.assertNotEqual(view_after.rows[5].position, view.rows[5].position)
-            self.assertNotEqual(view_after.rows[9].position, view.rows[9].position)
-            with self.assertRaises(core_transcripts.Changed) as changed:
-                core_transcripts.rows(self.root, agent_dir, after=page_before.next)
-            self.assertEqual(changed.exception.reason, 'rewritten')
+            self.assertEqual(view_after.rows[5].position, view.rows[5].position)
+            self.assertEqual(view_after.rows[9].position, view.rows[9].position)
+            self.assertEqual(core_transcripts.rows(self.root, agent_dir, after=page_before.next).rows, ())
+            self.assertEqual(core_transcripts.rows(self.root, agent_dir).rows[5].data['content'], 'CHANGED_AFTER_VIEW')
             with self.assertRaises(TranscriptRowsChanged):
                 adapter.transcript_bodies(session, view, [5], max_bytes=1 << 20)
             db_path.write_bytes(agy_db.write_database(meta, db_steps))
@@ -3484,6 +3507,199 @@ class AgyAdapterUnitTest(BaseTest):
                     raise _Cancelled('expired')
             with self.assertRaises(_Cancelled):
                 adapter.transcript_view(session, reader=_ExpiredReader())
+
+        with self.subTest('task_notification, agent_message, and PLANNER_RESPONSE ERROR/INVALID with retry match normalization_view'):
+            from multiverse.harnesses.agy import norm_provider as agy_norm_provider
+
+            peer_uuid = str(uuid4())
+            parity_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'start'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {
+                    'tool_calls': [{'id': 'call-err', 'name': 'read_file', 'arguments_json': '{}'}],
+                }), status=STATUS.ERROR),
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'after error'}), source=SOURCE.SYSTEM_SDK),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': ''}), status=STATUS.INVALID),
+                mk_step(4, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'task_notification',
+                    'message': '[Message] timestamp=2025-11-22T12:00:04Z sender=bc3 priority=MESSAGE_PRIORITY_HIGH content=Task id "bc3" completed.',
+                    'agent_message': {'sender': 'bc3', 'content': 'Task id "bc3" completed.', 'priority': 3},
+                }), source=SOURCE.SYSTEM),
+                mk_step(5, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'task_notification',
+                    'message': '[Message] timestamp=2025-11-22T12:00:05Z sender=bc4 priority=MESSAGE_PRIORITY_HIGH content=Task id "bc4" completed.',
+                }), source=SOURCE.SYSTEM),
+                mk_step(6, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'all done'}), status=STATUS.DONE),
+                mk_step(7, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'task_notification',
+                    'message': (
+                        '[Message] timestamp=2025-11-22T12:00:07Z sender=system priority=MESSAGE_PRIORITY_LOW '
+                        'content=[Notice] All your subagents and background tasks have been stopped due to server restart.'
+                    ),
+                }), source=SOURCE.SYSTEM),
+                mk_step(8, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'task_notification',
+                    'agent_message': {'sender': 'sched-1', 'content': 'check status', 'priority': 3},
+                }), source=SOURCE.SYSTEM),
+                mk_step(9, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'checked'}), status=STATUS.DONE),
+                mk_step(10, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'agent_message',
+                    'message': '[Message] timestamp=2025-11-22T12:00:10Z sender=lead priority=MESSAGE_PRIORITY_HIGH content=please review',
+                    'agent_message': {'sender': 'lead', 'content': 'please review', 'priority': 3},
+                }), source=SOURCE.SYSTEM),
+                mk_step(11, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'agent_message',
+                    'message': f'[Message] timestamp=2025-11-22T12:00:11Z sender={peer_uuid} priority=MESSAGE_PRIORITY_HIGH content=mid-turn note',
+                }), source=SOURCE.SYSTEM),
+                mk_step(12, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reviewed'}), status=STATUS.DONE),
+                mk_step(13, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'agent_message',
+                    'message': (
+                        '[Message] timestamp=2025-11-22T12:00:13Z sender=system priority=MESSAGE_PRIORITY_LOW '
+                        'content=[Notice] All your subagents and background tasks have been stopped due to server restart.'
+                    ),
+                }), source=SOURCE.SYSTEM),
+            ]
+            full_path.unlink(missing_ok=True)
+            db_path.write_bytes(agy_db.write_database(agy_db.TrajectoryMeta(f'traj-parity-{conv}', conv), parity_steps))
+            pview = adapter.transcript_view(session)
+            self.assertFalse(pview.source.stable_rows)
+            self.assertEqual(
+                [(r.label, r.source, r.stop, r.ends_turn) for r in pview.rows],
+                [
+                    ('prompt', 'human', None, False),
+                    ('response', None, 'error', False),
+                    ('prompt', 'plugin', None, False),
+                    ('response', None, 'error', False),
+                    ('prompt', 'task-notification', None, False),
+                    ('mid_turn', 'task-notification', None, False),
+                    ('response', None, 'end_turn', True),
+                    ('injected', None, None, False),
+                    ('prompt', 'task-notification', None, False),
+                    ('response', None, 'end_turn', True),
+                    ('prompt', 'peer', None, False),
+                    ('mid_turn', 'peer', None, False),
+                    ('response', None, 'end_turn', True),
+                    ('injected', None, None, False),
+                ],
+            )
+            ord_turns = [t.id for t in core_transcripts.turns(self.root, agent_dir).turns]
+            norm_view = agy_norm_provider.view(session)
+            norm_turns = [norm_view.rows[i].ref for i in norm_view.history if norm_view.rows[i].label in ('prompt', 'command')]
+            self.assertEqual(ord_turns, ['step-0', 'step-2', 'step-4', 'step-8', 'step-10'])
+            self.assertEqual(ord_turns, norm_turns)
+
+            # An explicit unrecognized event_type never falls back to _TASK_SENDER or _AGENT_SENDER.
+            non_task_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'start'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'done'}), status=STATUS.DONE),
+                mk_step(2, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'custom_notice',
+                    'message': f'[Message] timestamp=2025-11-22T12:00:02Z sender={conv}/task-9 priority=MESSAGE_PRIORITY_HIGH content=hi',
+                }), source=SOURCE.SYSTEM),
+                mk_step(3, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'event_type': 'custom_notice',
+                    'message': f'[Message] timestamp=2025-11-22T12:00:03Z sender={peer_uuid} priority=MESSAGE_PRIORITY_HIGH content=hi',
+                }), source=SOURCE.SYSTEM),
+            ]
+            db_path.write_bytes(agy_db.write_database(agy_db.TrajectoryMeta(f'traj-custom-{conv}', conv), non_task_steps))
+            cview = adapter.transcript_view(session)
+            self.assertEqual([(cview.rows[2].label, cview.rows[2].source), (cview.rows[3].label, cview.rows[3].source)],
+                             [('injected', None), ('injected', None)])
+
+            # Auto-retry after PLANNER_RESPONSE ERROR keeps the turn open and matches normalization_view, both cut
+            # right after the retried tool call and at the end (and across an injected wake ping).
+            retry_call = {'response': 'On it', 'tool_calls': [{'id': 'c1', 'name': 'run_command', 'arguments_json': '{}'}]}
+            retry_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'build'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': ''}), status=STATUS.ERROR),
+                mk_step(2, STEP.ERROR_MESSAGE, None, source=SOURCE.SYSTEM),
+                mk_step(3, STEP.SYSTEM_MESSAGE, ('system_message', {
+                    'message': f'[Message] timestamp=2025-11-22T12:00:03Z sender=system priority=MESSAGE_PRIORITY_HIGH content={agy_storage.WAKE_PING}',
+                }), source=SOURCE.SYSTEM),
+                mk_step(4, STEP.PLANNER_RESPONSE, ('planner_response', retry_call), status=STATUS.DONE),
+                mk_step(5, STEP.USER_INPUT, ('user_input', {'user_response': 'also test'}), source=SOURCE.SYSTEM_SDK),
+                mk_step(6, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'All done'}), status=STATUS.DONE),
+            ]
+            retry_jsonl = [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:00Z', 'content': '<USER_REQUEST>\nbuild\n</USER_REQUEST>'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'ERROR',
+                 'created_at': '2025-11-22T12:00:01Z'},
+                {'step_index': 2, 'source': 'SYSTEM', 'type': 'ERROR_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:02Z', 'content': 'overloaded'},
+                {'step_index': 3, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:03Z',
+                 'content': f'[Message] timestamp=2025-11-22T12:00:03Z sender=system priority=MESSAGE_PRIORITY_HIGH content={agy_storage.WAKE_PING}'},
+                {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:04Z', 'content': 'On it',
+                 'tool_calls': [{'name': 'run_command', 'args': {}}]},
+                {'step_index': 5, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:05Z', 'content': '<USER_REQUEST>\nalso test\n</USER_REQUEST>'},
+                {'step_index': 6, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:06Z', 'content': 'All done'},
+            ]
+            for cut, want_finished in ((5, False), (7, True)):
+                full_path.unlink(missing_ok=True)
+                db_path.write_bytes(agy_db.write_database(agy_db.TrajectoryMeta(f'traj-retry-{cut}-{conv}', conv), retry_steps[:cut]))
+                db_turns = core_transcripts.turns(self.root, agent_dir).turns
+                rnv = agy_norm_provider.view(session)
+                self.assertEqual([(t.id, t.rows, t.finished) for t in db_turns], [('step-0', cut, want_finished)], ('db', cut))
+                self.assertEqual(
+                    [rnv.rows[i].ref for i in rnv.history if rnv.rows[i].label in ('prompt', 'command')], ['step-0'], ('norm', cut),
+                )
+                if cut == 7:
+                    self.assertEqual((adapter.transcript_view(session).rows[5].label, adapter.transcript_view(session).rows[5].source),
+                                     ('mid_turn', 'plugin'))
+                db_path.unlink()
+                full_path.write_text(''.join(json.dumps(r) + '\n' for r in retry_jsonl[:cut]))
+                log_turns = core_transcripts.turns(self.root, agent_dir).turns
+                self.assertEqual([(t.id, t.rows, t.finished) for t in log_turns], [('step-0', cut, want_finished)], ('jsonl', cut))
+                if cut == 7:
+                    self.assertEqual((adapter.transcript_view(session).rows[5].label, adapter.transcript_view(session).rows[5].source),
+                                     ('mid_turn', 'plugin'))
+
+            # JSONL path: step-0 plain-UUID agent_message starts turn step-0 (no preamble), mid-turn plain-UUID joins,
+            # non-UUID sender stays injected, and PLANNER_RESPONSE ERROR/INVALID close before SYSTEM_SDK (even after wake ping).
+            peer_jsonl = [
+                {'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:00Z',
+                 'content': f'[Message] timestamp=2025-11-22T12:00:00Z sender={peer_uuid} priority=MESSAGE_PRIORITY_HIGH content=subagent task'},
+                {'step_index': 1, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:01Z',
+                 'content': f'[Message] timestamp=2025-11-22T12:00:01Z sender={peer_uuid} priority=MESSAGE_PRIORITY_HIGH content=extra note'},
+                {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'ERROR',
+                 'created_at': '2025-11-22T12:00:02Z', 'tool_calls': [{'name': 'read_file', 'args': {}}]},
+                {'step_index': 3, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:03Z',
+                 'content': f'[Message] timestamp=2025-11-22T12:00:03Z sender=system priority=MESSAGE_PRIORITY_HIGH content={agy_storage.WAKE_PING}'},
+                {'step_index': 4, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:04Z', 'content': '<USER_REQUEST>\nafter error\n</USER_REQUEST>'},
+                {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'INVALID',
+                 'created_at': '2025-11-22T12:00:05Z', 'content': ''},
+                {'step_index': 6, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:06Z',
+                 'content': f'[Message] timestamp=2025-11-22T12:00:06Z sender={peer_uuid} priority=MESSAGE_PRIORITY_HIGH content=follow up from peer'},
+                {'step_index': 7, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:07Z',
+                 'content': '[Message] timestamp=2025-11-22T12:00:07Z sender=other-agent priority=MESSAGE_PRIORITY_HIGH content=not a uuid'},
+            ]
+            db_path.unlink(missing_ok=True)
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in peer_jsonl))
+            jview = adapter.transcript_view(session)
+            self.assertEqual(
+                [(r.label, r.source, r.stop, r.ends_turn) for r in jview.rows],
+                [
+                    ('prompt', 'peer', None, False),
+                    ('mid_turn', 'peer', None, False),
+                    ('response', None, 'error', False),
+                    ('injected', None, None, False),
+                    ('prompt', 'plugin', None, False),
+                    ('response', None, 'error', False),
+                    ('prompt', 'peer', None, False),
+                    ('injected', None, None, False),
+                ],
+            )
+            self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir).turns], ['step-0', 'step-4', 'step-6'])
 
     def test_append_only_rewind_discards_old_branch_from_history_enrichment_and_turns(self):
         """Real Antigravity /rewind leaves transcript_full.jsonl untouched and appends reused step numbers on the next

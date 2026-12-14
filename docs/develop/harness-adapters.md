@@ -627,7 +627,10 @@ native transport or process controls.
 indexes in conversation order, the context boundary, tip, gap and `summary`, the ref of the harness's own
 compaction summary row the history starts at when what came before was never stored. Facts carry
 labels and positions, never bodies. A position changes if preceding bytes change
-and stays valid when rows are appended. `transcript_bodies` reads only requested
+and stays valid when rows are appended. Where the harness itself fills in or empties
+old rows in place, build it from what stays, such as a row's number and creation
+time, and set `TranscriptSource.stable_rows` to false: a position says where a row
+is, not what it holds. `transcript_bodies` reads only requested
 indexes and raises the content-free `TranscriptRowsChanged` if their bytes no
 longer match the view. `transcript_readable` checks a recorded earlier generation.
 Bodies are fresh dictionaries on every read; core hands them to the caller without

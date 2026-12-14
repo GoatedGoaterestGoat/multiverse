@@ -32,6 +32,7 @@ PREVIEW_LIMIT = 160
 NO_STORAGE = "mv2 has no record of this agent's Antigravity storage; resume it once"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _TASK_SENDER = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/task-\d+$', re.IGNORECASE)
+_AGENT_SENDER = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.IGNORECASE)
 _NONTERMINAL_STATUSES = frozenset(('', 'UNSPECIFIED', 'PENDING', 'RUNNING', 'GENERATING', 'WAITING', 'QUEUED'))
 _MESSAGE_PRIORITIES = {
     0: 'MESSAGE_PRIORITY_UNSPECIFIED',
@@ -191,6 +192,8 @@ def _classify_row(row: dict, *, turn_open: bool) -> tuple[str, str, str | None, 
         if status in ('CANCELED', 'CANCELLED', 'INTERRUPTED'):
             stop = 'interrupted'
             ends_turn = True
+        elif status in ('ERROR', 'INVALID'):
+            stop = 'error'  # Antigravity may try again by itself: the tracker closes the turn when nothing of the model follows
         elif not has_tools and status == 'DONE':
             text_present = any(
                 isinstance(row.get(key), str) and row.get(key).strip()
@@ -220,14 +223,29 @@ def _classify_row(row: dict, *, turn_open: bool) -> tuple[str, str, str | None, 
                 label = 'mid_turn' if turn_open else 'prompt'
                 preview = _preview(system_bodies[0]) if label == 'prompt' else ''
                 return kind, label, 'plugin', None, False, preview, True, False
+            event_type = row.get('event_type') if isinstance(row.get('event_type'), str) else ''
             task_bodies = [
                 body for sender, _priority, body in envelopes
-                if isinstance(sender, str) and _TASK_SENDER.match(sender)
+                if isinstance(sender, str) and (
+                    (event_type == 'task_notification' and sender != 'system')
+                    if event_type else _TASK_SENDER.match(sender)
+                )
             ]
             if task_bodies:
                 label = 'mid_turn' if turn_open else 'prompt'
                 preview = _preview(task_bodies[0]) if label == 'prompt' else ''
                 return kind, label, 'task-notification', None, False, preview, True, False
+            peer_bodies = [
+                body for sender, _priority, body in envelopes
+                if isinstance(sender, str) and (
+                    (event_type == 'agent_message' and sender != 'system')
+                    if event_type else _AGENT_SENDER.match(sender)
+                )
+            ]
+            if peer_bodies:
+                label = 'mid_turn' if turn_open else 'prompt'
+                preview = _preview(peer_bodies[0]) if label == 'prompt' else ''
+                return kind, label, 'peer', None, False, preview, True, False
             return kind, 'injected', None, None, False, '', turn_open, False
         return kind, 'injected', None, None, False, '', turn_open, False
 
@@ -486,9 +504,13 @@ def _db_row_classification_dict(row: agy_db.StepRow) -> tuple[dict, str | None]:
                     if calls:
                         doc['tool_calls'] = [{'name': tc.get('name') or ''} for tc in calls]
             elif row.step_type == agy_proto.CortexStepType.SYSTEM_MESSAGE:
-                text = _system_message_text(payload.get('system_message'))
+                sys_msg = payload.get('system_message')
+                text = _system_message_text(sys_msg)
                 if text:
                     doc['content'] = text
+                event_type = sys_msg.get('event_type') if sys_msg is not None else None
+                if isinstance(event_type, str) and event_type:
+                    doc['event_type'] = event_type
     return doc, call_id
 
 
@@ -540,6 +562,7 @@ def _build_view_from_entries(
             size=size,
             updated_at=updated_at,
             refs_reused=True,
+            stable_rows=False,
         ),
         rows=facts,
         history=history,
@@ -588,17 +611,23 @@ class _TurnTracker:
     ) -> tuple[str, str, str | None, str | None, bool, str, bool]:
         raw_type = doc.get('type')
         raw_source = doc.get('source')
-        if (self.turn_open and (
+        prev_open = self.turn_open
+        closed_for_prev = (
+            self.turn_open and (
                 raw_type == 'SYSTEM_MESSAGE'
                 or (raw_type == 'USER_INPUT' and raw_source == 'SYSTEM_SDK')
-        ) and (self.last_was_canceled_tool or (
+            ) and (self.last_was_canceled_tool or (
                 self.last_was_tool_call
                 and step_index is not None and self.last_step_index is not None
-                and step_index > self.last_step_index + 1))):
+                and step_index > self.last_step_index + 1))
+        )
+        if closed_for_prev:
             self.turn_open = False
         kind, label, source, stop, ends_turn, preview, self.turn_open, pre_logged = _classify_row(
             doc, turn_open=self.turn_open,
         )
+        if closed_for_prev and label == 'injected':
+            self.turn_open = prev_open
         if user_preview is not None and kind == 'USER_INPUT' and label == 'prompt':
             preview = user_preview
         if step_index is not None:
@@ -606,7 +635,8 @@ class _TurnTracker:
         tools = doc.get('tool_calls')
         self.last_was_tool_call = (kind == 'PLANNER_RESPONSE' and isinstance(tools, list) and len(tools) > 0)
         row_status = str(doc.get('status') or '').upper()
-        if kind == 'GENERIC' and row_status in ('CANCELED', 'CANCELLED', 'INTERRUPTED'):
+        if (kind == 'GENERIC' and row_status in ('CANCELED', 'CANCELLED', 'INTERRUPTED')
+                or kind == 'PLANNER_RESPONSE' and row_status in ('ERROR', 'INVALID')):
             self.last_was_canceled_tool = True
         elif kind in ('PLANNER_RESPONSE', 'GENERIC') or label in ('prompt', 'command', 'compaction'):
             self.last_was_canceled_tool = False
@@ -881,11 +911,7 @@ def _view_from_jsonl(
             and step_index in overlay_revs and _needs_generic_overlay(raw_status, hdr)
         )
         db_rev = overlay_revs[step_index] if overlay_generic else None
-        if overlay_generic and db_rev is not None and db_stamp is not None:
-            rev_tag = f'{db_stamp.trajectory_id}:{db_rev.status}:{db_rev.body_digest.hex()}'
-            chain = hashlib.sha256(f'{chain}:{digest}:{rev_tag}'.encode('ascii')).hexdigest()
-        else:
-            chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
+        chain = hashlib.sha256(f'{chain}:{digest}'.encode('ascii')).hexdigest()
         position = f'{row_offset + size}:{chain}'
 
         ref = f'step-{step_index}' if (in_history and step_index is not None) else None
