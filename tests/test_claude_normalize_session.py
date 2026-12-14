@@ -491,6 +491,18 @@ class ClaudeSessionTest(unittest.TestCase):
         self.assertEqual({row['message']['model'] for row in built if row['type'] == 'assistant'}, {'claude-haiku-5-5'})
         self.assertEqual(len(lost), 2, whole)
 
+    def test_the_instructions_of_a_command_are_written_also_when_nobody_says_the_model_saw_them(self):
+        """`model_saw` can be left open. Taken for "no", the command became a line on the screen, and what it told the model
+        was gone, with nothing in `lost`."""
+        for saw, kinds in ((None, ['user', 'user']), (True, ['user', 'user']), (False, ['system'])):
+            turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(nt.Entry(at=at(0), body=nt.UserCommand(
+                name='review', args='1', expansion='Review PR 1', model_saw=saw)),))
+            built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+            self.assertEqual([row['type'] for row in built], kinds)
+            if saw is not False:
+                self.assertIn('<command-name>/review</command-name>', built[0]['message']['content'])
+                self.assertEqual((built[1]['message']['content'], built[1]['isMeta']), ('Review PR 1', True))
+
     def test_a_command_the_model_never_saw_stays_on_the_screen(self):
         """Claude sends the `local_command` rows of its own commands. One for another harness's `/fast` would tell the
         model of something it was never told."""

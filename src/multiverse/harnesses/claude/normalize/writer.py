@@ -356,7 +356,8 @@ class _Writer:
 
     def _user_command(self, entry, body, native, place):
         session, at = self.session, entry.at
-        if not body.model_saw:  # Claude would send a `local_command` row, also one from when it didn't yet
+        # Claude would send a `local_command` row, also one from when it didn't yet. What a command expanded into was sent.
+        if not body.model_saw and (body.expansion is None or body.model_saw is False):
             said = f'/{body.name} {body.args or ""}'.rstrip()
             session.system('informational', at=at, marks={
                 'content': said if body.output is None else f'{said}\n{body.output}', 'level': 'notice'})
