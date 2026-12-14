@@ -823,6 +823,20 @@ def _write_pause(call, result, *, ctx):
     return (Native(call=native_call, output=_content_text(result.content)),)
 
 
+def _utc_time(value):
+    """Clock timestamps without an offset are already UTC."""
+    stamp = value.strip().removesuffix(' UTC')
+    if not re.match(r'[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}', stamp):
+        return value
+    try:
+        instant = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        if instant.tzinfo is not None:
+            instant = instant.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return value
+    return instant.strftime('%Y-%m-%d %H:%M:%S UTC')
+
+
 def _read_curr_time(call_id, args, output, *, ctx):
     if args:
         return None
@@ -840,7 +854,8 @@ def _read_curr_time(call_id, args, output, *, ctx):
     if isinstance(data, dict) and isinstance(data.get('current_time'), str):
         return n.ScriptAction(
             call=tool_call,
-            result=n.ToolResult(call_id=call_id, detail=n.CurrentTimeDetail(outcome='ok', time=data['current_time'])),
+            result=n.ToolResult(call_id=call_id, detail=n.CurrentTimeDetail(
+                outcome='ok', time=_utc_time(data['current_time']))),
         )
     if isinstance(text, str) and text.startswith(_CLOCK_ERRORS):
         return n.ScriptAction(
@@ -862,8 +877,8 @@ def _write_current_time(call, result, *, ctx):
     detail = result.detail
     if detail.outcome == 'ok':
         if detail.time is not None:
-            return (Native(call=native_call, output=f'It is {detail.time}.',
-                           nested={'current_time': detail.time}),)
+            value = _utc_time(detail.time)
+            return (Native(call=native_call, output=f'It is {value}.', nested={'current_time': value}),)
         text = _content_text(result.content)
         return (Native(call=native_call, output=text, nested={'current_time': text}),)
     return (Native(call=native_call, output=_content_text(result.content)),)

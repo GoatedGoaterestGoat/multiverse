@@ -280,6 +280,20 @@ class ChecklistGoalClockTest(unittest.TestCase):
         )
         self.assertTrue(any('reason' in msg for msg in fctx.lost))
 
+    def test_bare_clock_time_recovers_utc_suffix(self):
+        """A missing or doubled UTC suffix prevents a clock result from being recognized on replay."""
+        stamp = '2026-12-12 23:45:00 UTC'
+        call = n.ToolCall(call_id='t', arguments=n.CurrentTimeArgs())
+        for value in (stamp[:-4], stamp, '2026-12-12T23:45:00Z', '2026-12-13T01:45:00+02:00'):
+            with self.subTest(value=value):
+                result = n.ToolResult(call_id='t', detail=n.CurrentTimeDetail(outcome='ok', time=value))
+                (native,) = agent_tools.write(call, result, ctx=_write_ctx())
+                self.assertEqual(native.output, f'It is {stamp}.')
+                self.assertEqual(native.nested, {'current_time': stamp})
+                for text in (native.output, json.dumps({'current_time': value})):
+                    read = agent_tools.read(native.call, _fn_output('t', text), None, ctx=_read_ctx())
+                    self.assertEqual(read.result.detail, n.CurrentTimeDetail(outcome='ok', time=stamp))
+
     def test_clock_sleep_and_curr_time(self):
         """Sleep emits its Extension display item and curr_time separates text output from JS JSON."""
         sleep_call = calls.tool_call('sleep', {'duration_ms': 2500}, 's1', namespace='clock')
