@@ -3701,6 +3701,328 @@ class AgyAdapterUnitTest(BaseTest):
             )
             self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir).turns], ['step-0', 'step-4', 'step-6'])
 
+        with self.subTest('late log after written DB prepends DB prefix, flows turns, aliases DB positions, handles rewinds and missing-DB gap'):
+            from multiverse.harnesses.agy import norm_provider as agy_norm_provider
+            from multiverse.runtime import normalization as core_norm
+
+            # Steps 0..7: turn 0 (0..1), turn 2 (2..5, left open across DB/log boundary by tool call at 3 so
+            # SYSTEM_SDK steer at log step 4 stays mid_turn inside turn 2), turn 6 (6..7).
+            written_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'ask 0'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply 0'}), status=STATUS.DONE),
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'ask 1'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {
+                    'response': 'checking', 'tool_calls': [{'id': 'c-w3', 'name': 'read_file', 'arguments_json': '{}'}],
+                }), status=STATUS.DONE),
+                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'steer across boundary'}), source=SOURCE.SYSTEM_SDK),
+                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply 1'}), status=STATUS.DONE),
+                mk_step(6, STEP.USER_INPUT, ('user_input', {'user_response': 'ask 2'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(7, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply 2'}), status=STATUS.DONE),
+            ]
+            all_log = [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:00Z', 'content': '<USER_REQUEST>\nask 0\n</USER_REQUEST>'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:01Z', 'content': 'reply 0'},
+                {'step_index': 2, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:02Z', 'content': '<USER_REQUEST>\nask 1\n</USER_REQUEST>'},
+                {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:03Z', 'content': 'checking',
+                 'tool_calls': [{'name': 'read_file', 'args': {}}]},
+                {'step_index': 4, 'source': 'SYSTEM_SDK', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:04Z', 'content': '<USER_REQUEST>\nsteer across boundary\n</USER_REQUEST>'},
+                {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:05Z', 'content': 'reply 1'},
+                {'step_index': 6, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:06Z', 'content': '<USER_REQUEST>\nask 2\n</USER_REQUEST>'},
+                {'step_index': 7, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:07Z', 'content': 'reply 2'},
+            ]
+            orig_meta = agy_db.TrajectoryMeta(f'traj-late-{conv}', conv)
+
+            # 1. Cursor taken before any log existed continues seamlessly when either a late log or a whole log appears.
+            full_path.unlink(missing_ok=True)
+            db_path.write_bytes(agy_db.write_database(orig_meta, written_steps[:4]))
+            before_row_cursor = core_transcripts.rows(self.root, agent_dir, limit=2).next
+            before_turn_cursor = core_transcripts.turns(self.root, agent_dir, limit=1).next
+
+            db_path.write_bytes(agy_db.write_database(orig_meta, written_steps))
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in all_log[4:]))
+            late_view = adapter.transcript_view(session)
+            self.assertIsNone(late_view.gap)
+            self.assertEqual((late_view.rows[4].label, late_view.rows[4].source), ('mid_turn', 'plugin'))
+            late_turns = core_transcripts.turns(self.root, agent_dir)
+            norm_view = agy_norm_provider.view(session)
+            self.assertEqual([t.id for t in late_turns.turns], ['step-0', 'step-2', 'step-6'])
+            self.assertEqual(
+                [t.id for t in late_turns.turns],
+                [norm_view.rows[i].ref for i in norm_view.history if norm_view.rows[i].label in ('prompt', 'command')],
+            )
+            self.assertEqual(
+                [r.ref for r in core_transcripts.rows(self.root, agent_dir, after=before_row_cursor).rows],
+                ['step-2', 'step-3', 'step-4', 'step-5', 'step-6', 'step-7'],
+            )
+            self.assertEqual(
+                [t.id for t in core_transcripts.turns(self.root, agent_dir, after=before_turn_cursor).turns],
+                ['step-2', 'step-6'],
+            )
+            # Mixed bodies() across DB-prefix and log rows works, survives log growth, and rejects stale DB prefix.
+            mixed = adapter.transcript_bodies(session, late_view, [0, 3, 4, 6], max_bytes=1 << 20)
+            self.assertEqual(
+                [mixed[0]['content'], mixed[1]['tool_calls'][0]['id'], mixed[2]['step_index'], mixed[3]['step_index']],
+                ['ask 0', 'c-w3', 4, 6],
+            )
+            extra_row = {'step_index': 8, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                         'created_at': '2025-11-22T12:00:08Z', 'content': '<USER_REQUEST>\nappended\n</USER_REQUEST>'}
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in [*all_log[4:], extra_row]))
+            self.assertEqual(adapter.transcript_bodies(session, late_view, [0, 6], max_bytes=1 << 20)[0]['content'], 'ask 0')
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in all_log[4:]))
+            edited_prefix = [mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'tampered'}), source=SOURCE.USER_EXPLICIT), *written_steps[1:]]
+            db_path.write_bytes(agy_db.write_database(orig_meta, edited_prefix))
+            with self.assertRaises(TranscriptRowsChanged):
+                adapter.transcript_bodies(session, late_view, [0, 6], max_bytes=1 << 20)
+            db_path.write_bytes(agy_db.write_database(orig_meta, written_steps))
+
+            # 2. position_aliases: normalized_transcript -> transcript_turns works on both late log and whole log,
+            #    and a DB-only cursor stays valid when a whole log appears.
+            for label_mode, log_slice in (('late', all_log[4:]), ('whole', all_log)):
+                full_path.write_text(''.join(json.dumps(r) + '\n' for r in log_slice))
+                norm_page = core_norm.read_normalized(self.root, agent_dir, limit=1, max_bytes=1 << 20)
+                self.assertEqual(
+                    [t.id for t in core_transcripts.turns(self.root, agent_dir, after=norm_page.next).turns],
+                    ['step-2', 'step-6'],
+                    label_mode,
+                )
+            self.assertEqual(
+                [t.id for t in core_transcripts.turns(self.root, agent_dir, after=before_turn_cursor).turns],
+                ['step-2', 'step-6'],
+            )
+
+            # 3. Rewind into the written part: idle rewind drops log lines off history and serves DB prefix;
+            #    appending a new turn shrinks the DB prefix and keeps old cursors working or diverging with resume.
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in all_log[4:]))
+            before_rw_turn = core_transcripts.turns(self.root, agent_dir, limit=1).next  # at step-1 (traj orig)
+            old_end_cursor = core_transcripts.turns(self.root, agent_dir).next           # at log step-7
+            parent_ref = agy_proto.CortexTrajectoryReference.build(
+                trajectory_id=orig_meta.trajectory_id, step_index=1,
+                reference_type=int(agy_proto.CortexTrajectoryReferenceType.PRUNE),
+                conversation_id=conv,
+            ).to_bytes()
+            rw_meta = agy_db.TrajectoryMeta(f'traj-late-rw-{conv}', conv)
+            db_path.write_bytes(agy_db.write_database(rw_meta, written_steps[:2], parent_references=[agy_db.IndexedBlob(0, parent_ref)]))
+            idle_rw_turns = core_transcripts.turns(self.root, agent_dir)
+            self.assertEqual([t.id for t in idle_rw_turns.turns], ['step-0'])
+            self.assertEqual(core_transcripts.turns(self.root, agent_dir, after=before_rw_turn).turns, ())
+
+            # Lagging log past a rewind discards replaced lines whose DB type/time changed and does not alias them.
+            lag_steps = [
+                *written_steps[:2],
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'new 2'}), source=SOURCE.USER_EXPLICIT, ts=1763812818),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new 3'}), status=STATUS.DONE, ts=1763812818),
+            ]
+            db_path.write_bytes(agy_db.write_database(rw_meta, lag_steps, parent_references=[agy_db.IndexedBlob(0, parent_ref)]))
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in all_log[:4]))
+            lag_view = adapter.transcript_view(session)
+            lag_norm = agy_norm_provider.view(session)
+            lag_alias_set = {pos for pos, _ in lag_view.position_aliases}
+            self.assertIn(lag_norm.rows[1].position, lag_alias_set)
+            self.assertNotIn(lag_norm.rows[2].position, lag_alias_set)
+            self.assertEqual([r.ref for r in lag_view.rows], ['step-0', 'step-1', None, None])
+
+            # Lagging late log after rewinding into the written part (log 2, 3, 0 while DB has new 0, 1, 2, 3):
+            # old log lines 2 and 3 are discarded by type/time mismatch, so only new step-0 survives with no duplicate.
+            full_rw_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'fresh 0'}), source=SOURCE.USER_EXPLICIT, ts=1763812830),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'fresh 1'}), status=STATUS.DONE, ts=1763812830),
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'fresh 2'}), source=SOURCE.USER_EXPLICIT, ts=1763812830),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'fresh 3'}), status=STATUS.DONE, ts=1763812830),
+            ]
+            db_path.write_bytes(agy_db.write_database(
+                agy_db.TrajectoryMeta(f'traj-full-rw-{conv}', conv), full_rw_steps,
+                parent_references=[agy_db.IndexedBlob(0, parent_ref)],
+            ))
+            lag_back_log = [
+                all_log[2],
+                all_log[3],
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:30Z', 'content': '<USER_REQUEST>\nfresh 0\n</USER_REQUEST>'},
+            ]
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in lag_back_log))
+            lag_back_view = adapter.transcript_view(session)
+            self.assertEqual([r.ref for r in lag_back_view.rows], [None, None, 'step-0'])
+            self.assertEqual(lag_back_view.history, (2,))
+            self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir).turns], ['step-0'])
+            # Rewind into the written part followed by parallel tool results logged out of order (3 then 2):
+            # step 0 < log's lowest (2) starts a new branch immediately so the later step 2 does not discard step 3.
+            par_rw_steps = [
+                mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'fresh 0'}), source=SOURCE.USER_EXPLICIT, ts=1763812830),
+                mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {
+                    'tool_calls': [{'id': 'c2', 'name': 'read_file'}, {'id': 'c3', 'name': 'read_file'}],
+                }), status=STATUS.DONE, ts=1763812830),
+                mk_step(2, STEP.GENERIC, ('generic', {'result': {'result': 'r2'}}), status=STATUS.DONE,
+                        ts=1763812830, tool_call={'id': 'c2', 'name': 'read_file'}),
+                mk_step(3, STEP.GENERIC, ('generic', {'result': {'result': 'r3'}}), status=STATUS.DONE,
+                        ts=1763812830, tool_call={'id': 'c3', 'name': 'read_file'}),
+            ]
+            par_rw_log = [
+                all_log[2],
+                all_log[3],
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:30Z', 'content': '<USER_REQUEST>\nfresh 0\n</USER_REQUEST>'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:31Z', 'tool_calls': [{'name': 'read_file', 'args': {}}, {'name': 'read_file', 'args': {}}]},
+                {'step_index': 3, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:33Z', 'content': 'r3'},
+                {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:32Z', 'content': 'r2'},
+            ]
+            db_path.write_bytes(agy_db.write_database(
+                agy_db.TrajectoryMeta(f'traj-par-rw-{conv}', conv), par_rw_steps,
+                parent_references=[agy_db.IndexedBlob(0, parent_ref)],
+            ))
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in par_rw_log))
+            par_rw_view = adapter.transcript_view(session)
+            self.assertEqual([r.ref for r in par_rw_view.rows], [None, None, 'step-0', 'step-1', 'step-3', 'step-2'])
+            self.assertEqual(par_rw_view.history, (2, 3, 4, 5))
+
+            # DB-only (no log) pre-rewind cursor stays valid after rewinding via _view_from_db's parent aliases.
+            full_path.unlink(missing_ok=True)
+            db_path.write_bytes(agy_db.write_database(orig_meta, written_steps[:4]))
+            db_only_pre_rw = core_transcripts.turns(self.root, agent_dir, limit=1).next
+            db_path.write_bytes(agy_db.write_database(rw_meta, lag_steps, parent_references=[agy_db.IndexedBlob(0, parent_ref)]))
+            self.assertEqual(
+                [t.id for t in core_transcripts.turns(self.root, agent_dir, after=db_only_pre_rw).turns],
+                ['step-2'],
+            )
+
+            # One unparseable parent_references protobuf degrades cleanly on JSONL while failing closed on .db-only.
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in all_log[:2]))
+            db_path.write_bytes(agy_db.write_database(
+                orig_meta, written_steps[:2], parent_references=[agy_db.IndexedBlob(0, b'\x0b\x01')],
+            ))
+            badref_view = adapter.transcript_view(session)
+            self.assertEqual((badref_view.source.state, badref_view.source.format), ('supported', 'agy-jsonl'))
+            self.assertTrue(badref_view.source.reason)
+            self.assertEqual([t.id for t in core_transcripts.turns(self.root, agent_dir).turns], ['step-0'])
+            full_path.unlink()
+            self.assertEqual(adapter.transcript_view(session).source.state, 'error')
+
+            # Lagging log after rewind into the late-log part (single rewind and two rewinds in a row before the log
+            # catches up): DB steps past the earliest rewind's cut go AFTER discarded log lines so a follower at a
+            # discarded line never misses replacement turns, and suffix bodies() survives concurrent DB growth.
+            late_u7_log = [
+                {'step_index': 4, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:04Z', 'content': '<USER_REQUEST>\nu7\n</USER_REQUEST>'},
+                {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:05Z', 'content': 'r7'},
+            ]
+            u7_steps = [
+                *written_steps[:3],
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r3'}), status=STATUS.DONE),
+                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'u7'}), source=SOURCE.USER_EXPLICIT),
+                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r7'}), status=STATUS.DONE),
+            ]
+            db_path.write_bytes(agy_db.write_database(orig_meta, u7_steps))
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in late_u7_log))
+            u7_cursor = core_transcripts.turns(self.root, agent_dir).next
+            parent_cut3 = agy_proto.CortexTrajectoryReference.build(
+                trajectory_id=orig_meta.trajectory_id, step_index=3,
+                reference_type=int(agy_proto.CortexTrajectoryReferenceType.PRUNE),
+                conversation_id=conv,
+            ).to_bytes()
+            u11_steps = [
+                *u7_steps[:4],
+                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'u11'}), source=SOURCE.USER_EXPLICIT, ts=1763812836),
+                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r11'}), status=STATUS.DONE, ts=1763812836),
+            ]
+            u11_meta = agy_db.TrajectoryMeta(f'traj-u11-{conv}', conv)
+            db_path.write_bytes(agy_db.write_database(u11_meta, u11_steps, parent_references=[agy_db.IndexedBlob(0, parent_cut3)]))
+            u11_view = adapter.transcript_view(session)
+            self.assertEqual([r.ref for r in u11_view.rows], ['step-0', 'step-1', 'step-2', 'step-3', None, None, 'step-4', 'step-5'])
+            self.assertEqual(u11_view.history, (0, 1, 2, 3, 6, 7))
+            with self.assertRaises(core_transcripts.Changed) as u11_div:
+                core_transcripts.turns(self.root, agent_dir, after=u7_cursor)
+            self.assertEqual(u11_div.exception.reason, 'diverged')
+            self.assertIsNotNone(u11_div.exception.resume)
+            self.assertEqual(
+                [(t.id, t.preview) for t in core_transcripts.turns(self.root, agent_dir, after=u11_div.exception.resume).turns],
+                [('step-4', 'u11')],
+            )
+            # Suffix bodies() still works after concurrent DB growth (skipping middle discarded log rows).
+            u11_grown = [*u11_steps, mk_step(6, STEP.USER_INPUT, ('user_input', {'user_response': 'u13'}), source=SOURCE.USER_EXPLICIT, ts=1763812836)]
+            db_path.write_bytes(agy_db.write_database(u11_meta, u11_grown, parent_references=[agy_db.IndexedBlob(0, parent_cut3)]))
+            self.assertEqual(adapter.transcript_bodies(session, u11_view, [6], max_bytes=1 << 20)[0]['content'], 'u11')
+            # Two rewinds in a row before the log catches up (cut 1 then cut 3): the earliest rewind's cut (1)
+            # puts both replacement turns (step-2 and step-4) after the stale log lines so u7_cursor gets both.
+            parent_cut3_mid = agy_proto.CortexTrajectoryReference.build(
+                trajectory_id=f'traj-mid-{conv}', step_index=3,
+                reference_type=int(agy_proto.CortexTrajectoryReferenceType.PRUNE),
+                conversation_id=conv,
+            ).to_bytes()
+            two_rw_steps = [
+                *u7_steps[:2],
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'deep 2'}), source=SOURCE.USER_EXPLICIT, ts=1763812848),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'deep 3'}), status=STATUS.DONE, ts=1763812848),
+                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'u15'}), source=SOURCE.USER_EXPLICIT, ts=1763812856),
+                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r15'}), status=STATUS.DONE, ts=1763812856),
+            ]
+            db_path.write_bytes(agy_db.write_database(
+                agy_db.TrajectoryMeta(f'traj-two-rw-{conv}', conv), two_rw_steps,
+                parent_references=[agy_db.IndexedBlob(0, parent_ref), agy_db.IndexedBlob(1, parent_cut3_mid)],
+            ))
+            two_rw_view = adapter.transcript_view(session)
+            self.assertEqual([r.ref for r in two_rw_view.rows], ['step-0', 'step-1', None, None, 'step-2', 'step-3', 'step-4', 'step-5'])
+            self.assertEqual(two_rw_view.history, (0, 1, 4, 5, 6, 7))
+            with self.assertRaises(core_transcripts.Changed) as two_rw_div:
+                core_transcripts.turns(self.root, agent_dir, after=u7_cursor)
+            self.assertEqual(two_rw_div.exception.reason, 'diverged')
+            self.assertIsNotNone(two_rw_div.exception.resume)
+            self.assertEqual(
+                [(t.id, t.preview) for t in core_transcripts.turns(self.root, agent_dir, after=two_rw_div.exception.resume).turns],
+                [('step-2', 'deep 2'), ('step-4', 'u15')],
+            )
+            # Restore rw_meta / lag_steps for the post-rewind append check below.
+            db_path.write_bytes(agy_db.write_database(rw_meta, lag_steps, parent_references=[agy_db.IndexedBlob(0, parent_ref)]))
+
+            # New turn appended to the late log shrinks DB prefix to 0..1 and diverges old_end_cursor cleanly to step-2.
+            new_log = [
+                {'step_index': 2, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:20Z', 'content': '<USER_REQUEST>\nnew 2\n</USER_REQUEST>'},
+                {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2025-11-22T12:00:21Z', 'content': 'new 3'},
+            ]
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in [*all_log[4:], *new_log]))
+            after_rw_turns = core_transcripts.turns(self.root, agent_dir)
+            self.assertEqual([t.id for t in after_rw_turns.turns], ['step-0', 'step-2'])
+            self.assertEqual(
+                [t.id for t in core_transcripts.turns(self.root, agent_dir, after=before_rw_turn).turns],
+                ['step-2'],
+            )
+            with self.assertRaises(core_transcripts.Changed) as diverged:
+                core_transcripts.turns(self.root, agent_dir, after=old_end_cursor)
+            self.assertEqual(diverged.exception.reason, 'diverged')
+            self.assertIsNotNone(diverged.exception.resume)
+            self.assertEqual(
+                [t.id for t in core_transcripts.turns(self.root, agent_dir, after=diverged.exception.resume).turns],
+                ['step-2'],
+            )
+
+            # 4. Without a readable .db, the view starts at the log's first line and gap names the step before it.
+            full_path.write_text(''.join(json.dumps(r) + '\n' for r in all_log[4:]))
+            db_path.unlink(missing_ok=True)
+            gap_turns = core_transcripts.turns(self.root, agent_dir)
+            self.assertEqual((gap_turns.gap, [t.id for t in gap_turns.turns]), ('step-3', ['step-4', 'step-6']))
+            db_path.write_bytes(agy_db.write_database(orig_meta, written_steps))
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute('PRAGMA user_version = 2')
+                conn.commit()
+            finally:
+                conn.close()
+            degraded_turns = core_transcripts.turns(self.root, agent_dir)
+            self.assertEqual((degraded_turns.gap, [t.id for t in degraded_turns.turns]), ('step-3', ['step-4', 'step-6']))
+            self.assertTrue(adapter.transcript_view(session).source.reason)
+
     def test_append_only_rewind_discards_old_branch_from_history_enrichment_and_turns(self):
         """Real Antigravity /rewind leaves transcript_full.jsonl untouched and appends reused step numbers on the next
         prompt; without filtering discarded lines off history and clearing their refs, transcript_turns keeps discarded
@@ -3716,8 +4038,8 @@ class AgyAdapterUnitTest(BaseTest):
         SOURCE = agy_proto.CortexStepSource
 
         def mk_step(idx, step_type, payload_entry, *, status=STATUS.DONE, source=SOURCE.MODEL,
-                    ts=1763812800, tool_call=None, task_details=None):
-            meta = {'source': int(source), 'created_at': {'seconds': ts + idx, 'nanos': 0}}
+                    sec=None, tool_call=None, task_details=None):
+            meta = {'source': int(source), 'created_at': {'seconds': 1797120000 + (idx if sec is None else sec), 'nanos': 0}}
             if tool_call is not None:
                 meta['tool_call'] = tool_call
             body = {'type': int(step_type), 'status': int(status), 'metadata': meta, payload_entry[0]: payload_entry[1]}
@@ -3815,12 +4137,12 @@ class AgyAdapterUnitTest(BaseTest):
             [
                 mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'keep-0'}), source=SOURCE.USER_EXPLICIT),
                 mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'r0'})),
-                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'new-1'}), source=SOURCE.USER_EXPLICIT),
-                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r1'})),
-                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'new-2'}), source=SOURCE.USER_EXPLICIT),
-                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r2'})),
-                mk_step(6, STEP.USER_INPUT, ('user_input', {'user_response': 'new-3'}), source=SOURCE.USER_EXPLICIT),
-                mk_step(7, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r3'})),
+                mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'new-1'}), source=SOURCE.USER_EXPLICIT, sec=10),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r1'}), sec=11),
+                mk_step(4, STEP.USER_INPUT, ('user_input', {'user_response': 'new-2'}), source=SOURCE.USER_EXPLICIT, sec=12),
+                mk_step(5, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r2'}), sec=13),
+                mk_step(6, STEP.USER_INPUT, ('user_input', {'user_response': 'new-3'}), source=SOURCE.USER_EXPLICIT, sec=14),
+                mk_step(7, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'new-r3'}), sec=15),
             ],
             parent_references=parent_ref,
         ))
@@ -3893,8 +4215,8 @@ class AgyAdapterUnitTest(BaseTest):
                 mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'work'}), source=SOURCE.USER_EXPLICIT),
                 mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'tool_calls': [{'id': 'c-new', 'name': 'run_command'}]})),
                 mk_step(2, STEP.GENERIC, ('generic', {'result': {'result': 'NEW_FINAL_OUTPUT'}}), status=STATUS.DONE,
-                        tool_call={'id': 'c-new', 'name': 'run_command'}, task_details={'id': f'{conv}/task-new'}),
-                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'finished now'})),
+                        sec=10, tool_call={'id': 'c-new', 'name': 'run_command'}, task_details={'id': f'{conv}/task-new'}),
+                mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'finished now'}), sec=11),
             ],
             parent_references=parent_ref,
         ))
@@ -3957,8 +4279,8 @@ class AgyAdapterUnitTest(BaseTest):
         db_path.write_bytes(agy_db.write_database(meta, [
             mk_step(0, STEP.USER_INPUT, ('user_input', {'user_response': 'closed-0'}), source=SOURCE.USER_EXPLICIT),
             mk_step(1, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply-0'})),
-            mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'injected-new'}), source=SOURCE.SYSTEM_SDK),
-            mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply-new'})),
+            mk_step(2, STEP.USER_INPUT, ('user_input', {'user_response': 'injected-new'}), source=SOURCE.SYSTEM_SDK, sec=10),
+            mk_step(3, STEP.PLANNER_RESPONSE, ('planner_response', {'response': 'reply-new'}), sec=11),
         ], parent_references=parent_ref))
         open_cut_view = adapter.transcript_view(session)
         self.assertEqual((open_cut_view.rows[3].label, open_cut_view.rows[3].source), ('prompt', 'plugin'))

@@ -40,6 +40,11 @@ _MESSAGE_PRIORITIES = {
     3: 'MESSAGE_PRIORITY_HIGH',
 }
 _DB_FORMAT = 'agy-db-v1'
+_REWIND_REFERENCE_TYPES = (
+    agy_proto.CortexTrajectoryReferenceType.UNSPECIFIED,
+    agy_proto.CortexTrajectoryReferenceType.PRUNE,
+    agy_proto.CortexTrajectoryReferenceType.FORK,
+)
 
 
 class Unreadable(ValueError):
@@ -57,6 +62,7 @@ class _RowEntry:
     step_idx: int | None = None
     db_revision: agy_db.StepRevision | None = None
     overlay_generic: bool = False
+    from_db: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -528,6 +534,8 @@ def _build_view_from_entries(
     reason: str = '',
     base_history: tuple[int, ...] | None = None,
     history_version: int = 0,
+    gap: str | None = None,
+    position_aliases: tuple[tuple[str, int], ...] = (),
 ) -> AgyView:
     facts = tuple(entry.fact for entry in entries)
     history = tuple(range(len(facts))) if base_history is None else base_history
@@ -567,8 +575,9 @@ def _build_view_from_entries(
         history=history,
         context_from=context_from,
         tip=latest_tip,
-        gap=None,
+        gap=gap,
         history_version=history_version,
+        position_aliases=position_aliases,
     )
 
 
@@ -642,6 +651,43 @@ class _TurnTracker:
         return kind, label, source, stop, ends_turn, preview, pre_logged
 
 
+def _db_row_entry(row: agy_db.StepRow, position: str, tracker: _TurnTracker) -> _RowEntry:
+    rev = agy_db.step_revision(row)
+    chain_hex = position.split(':', 1)[1]
+    doc, call_id = _db_row_classification_dict(row)
+    step_index = row.idx
+    created_at = doc.get('created_at')
+    at = created_at if storage.moment(created_at) is not None else None
+    kind, label, source, stop, ends_turn, preview, pre_logged = tracker.classify(doc, step_index)
+    row_size = _db_step_row_size(row)
+    fact = RowFact(
+        position=position, ref=f'step-{step_index}', kind=kind, label=label,
+        source=source, call_id=call_id if label == 'tool_result' else None,
+        stop=stop, ends_turn=ends_turn, at=at, size=row_size, preview=preview,
+    )
+    return _RowEntry(
+        fact=fact, offset=0, size=row_size, digest=rev.body_digest.hex(),
+        chain=chain_hex, pre_logged=pre_logged, step_idx=step_index, db_revision=rev,
+        from_db=True,
+    )
+
+
+def _db_parent_refs(parent_rows: tuple[agy_db.IndexedBlob, ...], canonical: str) -> tuple[tuple[str, int, bool], ...]:
+    parents = []
+    for row in parent_rows:
+        if row.data is None:
+            continue
+        ref = agy_proto.CortexTrajectoryReference.parse(row.data)
+        traj = ref.get('trajectory_id')
+        if not traj:
+            continue
+        conv_id = ref.get('conversation_id')
+        same_conv = not conv_id or conv_id == canonical
+        is_rewind = same_conv and ref.get('reference_type', 0) in _REWIND_REFERENCE_TYPES
+        parents.append((traj, ref.get('step_index', 0), is_rewind))
+    return tuple(parents)
+
+
 def _view_from_db(
     snapshot: agy_db.Database,
     home: str,
@@ -652,6 +698,7 @@ def _view_from_db(
 ) -> AgyView:
     stamp = snapshot.stamp
     entries: list[_RowEntry] = []
+    step_keys: list[tuple[int, int, str | None]] = []
     tracker = _TurnTracker()
     chain_hasher = agy_db.position_hasher(stamp.trajectory_id)
 
@@ -659,27 +706,23 @@ def _view_from_db(
         _deadline(reader)
         if len(entries) >= MAX_ROWS:
             raise Unreadable('Antigravity transcript exceeds the indexed row limit')
-        rev = agy_db.step_revision(row)
-        position = agy_db.step_position(chain_hasher, row.idx, row.step_type, agy_db.step_created_at(row))
-        chain_hex = position.split(':', 1)[1]
-
-        doc, call_id = _db_row_classification_dict(row)
-        step_index = row.idx
-        created_at = doc.get('created_at')
-        at = created_at if storage.moment(created_at) is not None else None
-        kind, label, source, stop, ends_turn, preview, pre_logged = tracker.classify(doc, step_index)
-        row_size = _db_step_row_size(row)
-        fact = RowFact(
-            position=position, ref=f'step-{step_index}', kind=kind, label=label,
-            source=source, call_id=call_id if label == 'tool_result' else None,
-            stop=stop, ends_turn=ends_turn, at=at, size=row_size, preview=preview,
-        )
-        entries.append(_RowEntry(
-            fact=fact, offset=0, size=row_size, digest=rev.body_digest.hex(),
-            chain=chain_hex, pre_logged=pre_logged, step_idx=step_index, db_revision=rev,
-        ))
+        step_at = agy_db.step_created_at(row)
+        step_keys.append((row.idx, row.step_type, step_at))
+        position = agy_db.step_position(chain_hasher, row.idx, row.step_type, step_at)
+        entries.append(_db_row_entry(row, position, tracker))
 
     _check(reader)
+    known_positions = {entry.fact.position for entry in entries}
+    by_step = {entry.step_idx: idx for idx, entry in enumerate(entries) if entry.step_idx is not None}
+    aliases: list[tuple[str, int]] = []
+    for traj, through, _ in _db_parent_refs(tuple(snapshot.parent_references()), canonical):
+        inherited = agy_db.database_positions(traj, step_keys, reader=reader, through=through)
+        for step_idx, pos in inherited.items():
+            entry_idx = by_step.get(step_idx)
+            if entry_idx is not None and pos not in known_positions:
+                aliases.append((pos, entry_idx))
+                known_positions.add(pos)
+
     db_bytes = (stamp.db_signature[2] if stamp.db_signature else 0) + (
         stamp.wal_signature[2] if stamp.wal_signature else 0
     )
@@ -687,9 +730,12 @@ def _view_from_db(
         stamp.db_signature[3] if stamp.db_signature else 0,
         stamp.wal_signature[3] if stamp.wal_signature else 0,
     )
+    first_idx = entries[0].step_idx if entries else None
+    gap = f'step-{first_idx - 1}' if first_idx is not None and first_idx > 0 else None
     return _build_view_from_entries(
         canonical, home, 'db', _DB_FORMAT, entries,
         tip=tip, size=db_bytes, fallback_mtime_ns=mtime_ns, db_stamp=stamp,
+        gap=gap, position_aliases=tuple(aliases),
     )
 
 
@@ -724,20 +770,32 @@ def _surviving_jsonl_indices(
     *,
     db_has_rewinds: bool = False,
     db_max_idx: int | None = None,
+    db_headers: dict[int, agy_db.StepHeader] | None = None,
 ) -> tuple[tuple[int, ...], int]:
     """Return `(surviving_row_indices, history_version)` for an append-only Antigravity JSONL log.
 
     A line whose `step_index` already appears on the active branch starts a new branch and discards every earlier
     active line from that step number on (plus any step-less line after the first discarded entry). Out-of-order
     steps without a repeated `step_index` (such as parallel tools logging 301 then 300) are not a rewind. When the
-    database records a rewind (`db_has_rewinds`), active lines past `db_max_idx` are also discarded.
+    database records a rewind (`db_has_rewinds`), active lines past `db_max_idx` are also discarded, and so is a line
+    whose step the database has with another type or creation time: the rewind replaced it, and the log is behind.
     """
+    def replaced(row_idx: int, step_index: int) -> bool:
+        header, compact = (db_headers or {}).get(step_index), raw_records[row_idx][3]
+        if header is None:
+            return False
+        logged, stored = storage.moment(compact[4]), storage.moment(header.created_at)
+        return (compact[1] != agy_db.STEP_TYPE_NAMES.get(header.step_type)
+                or logged is not None and stored is not None and int(logged.timestamp()) != int(stored.timestamp()))
+
     active: list[tuple[int, int | None]] = []
     seen_steps: set[int] = set()
+    lowest: int | None = None
     rewinds = 0
     for row_idx, (_, _, _, compact) in enumerate(raw_records):
         step_index = compact[0] if compact is not None else None
-        if step_index is not None and step_index in seen_steps:
+        # Below the log's first step: a rewind into steps it never had.
+        if step_index is not None and (step_index in seen_steps or lowest is not None and step_index < lowest):
             rewinds += 1
             cut = next(pos for pos, (_, si) in enumerate(active) if si is not None and si >= step_index)
             kept: list[tuple[int, int | None]] = []
@@ -753,6 +811,7 @@ def _surviving_jsonl_indices(
             active = kept
         if step_index is not None:
             seen_steps.add(step_index)
+            lowest = step_index if lowest is None else min(lowest, step_index)
         active.append((row_idx, step_index))
 
     db_trimmed = False
@@ -762,12 +821,13 @@ def _surviving_jsonl_indices(
                 active = []
                 db_trimmed = True
         else:
-            first_past = next((pos for pos, (_, si) in enumerate(active) if si is not None and si > db_max_idx), None)
+            stale = {row_idx for row_idx, si in active if si is not None and (si > db_max_idx or replaced(row_idx, si))}
+            first_past = next((pos for pos, (row_idx, _) in enumerate(active) if row_idx in stale), None)
             if first_past is not None:
                 db_trimmed = True
                 active = [
                     item for pos, item in enumerate(active)
-                    if (item[1] is not None and item[1] <= db_max_idx) or (item[1] is None and pos < first_past)
+                    if (item[1] is not None and item[0] not in stale) or (item[1] is None and pos < first_past)
                 ]
     return tuple(row_idx for row_idx, _ in active), rewinds + (1 if db_trimmed else 0)
 
@@ -833,28 +893,59 @@ def _view_from_jsonl(
             raise Unreadable('Antigravity transcript changed while reading')
 
     db_headers: dict[int, agy_db.StepHeader] = {}
+    db_positions: dict[int, str] = {}
+    parent_positions: list[dict[int, str]] = []
+    prefix_steps: list[agy_db.StepRow] = []
+    suffix_steps: list[agy_db.StepRow] = []
     overlay_revs: dict[int, agy_db.StepRevision] = {}
     db_stamp: agy_db.SnapshotStamp | None = None
     db_reason = ''
     surviving_indices: tuple[int, ...] = ()
     history_version = 0
+    first_logged: int | None = None
     if enrich_from_db:
         try:
             with agy_db.open_database(home, canonical, reader=reader) as snapshot:
-                db_has_rewinds = snapshot is not None and next(snapshot.parent_references(), None) is not None
+                parent_rows = tuple(snapshot.parent_references()) if snapshot is not None else ()
+                db_has_rewinds = bool(parent_rows)
+                parents = _db_parent_refs(parent_rows, canonical) if parent_rows else ()
                 db_max_idx = snapshot.stamp.max_idx if db_has_rewinds and snapshot is not None else None
+                all_headers = (tuple(snapshot.step_headers(reader=reader))
+                               if snapshot is not None and 0 < snapshot.stamp.step_count <= MAX_ROWS else ())
                 surviving_indices, history_version = _surviving_jsonl_indices(
                     raw_records, db_has_rewinds=db_has_rewinds, db_max_idx=db_max_idx,
+                    db_headers={h.idx: h for h in all_headers} if db_has_rewinds else None,
                 )
-                generic_indices = {
-                    raw_records[idx][3][0]
-                    for idx in surviving_indices
-                    if raw_records[idx][3] is not None
-                    and raw_records[idx][3][1] == 'GENERIC'
-                    and raw_records[idx][3][0] is not None
-                }
-                if snapshot is not None and generic_indices:
-                    db_headers = {h.idx: h for h in snapshot.step_headers(generic_indices, reader=reader)}
+                first_logged = next(
+                    (raw_records[i][3][0] for i in surviving_indices
+                     if raw_records[i][3] is not None and raw_records[i][3][0] is not None),
+                    None,
+                )
+                if snapshot is not None and snapshot.stamp.step_count > 0:
+                    if snapshot.stamp.step_count > MAX_ROWS:
+                        raise Unreadable('Antigravity transcript exceeds the indexed row limit')
+                    db_stamp = snapshot.stamp
+                    db_headers = {h.idx: h for h in all_headers}
+                    step_keys = tuple((h.idx, h.step_type, h.created_at) for h in all_headers)
+                    db_positions = agy_db.database_positions(snapshot.stamp.trajectory_id, step_keys, reader=reader)
+                    for traj, through, _ in parents:
+                        parent_positions.append(
+                            agy_db.database_positions(traj, step_keys, reader=reader, through=through)
+                        )
+                    need_prefix = (first_logged is not None and first_logged > 0) or not surviving_indices
+                    if need_prefix:
+                        if first_logged is not None:
+                            prefix_steps = [
+                                row for row in snapshot.steps(start_idx=0, limit=first_logged, reader=reader)
+                                if row.idx < first_logged
+                            ]
+                        else:
+                            # The steps taken since the earliest rewind may have replaced the discarded lines, so they come after them.
+                            cut = min((through for _, through, is_rewind in parents if is_rewind), default=-1)
+                            for row in snapshot.steps(reader=reader):
+                                (prefix_steps if row.idx <= cut or not raw_records else suffix_steps).append(row)
+                        if len(prefix_steps) + len(suffix_steps) + len(raw_records) > MAX_ROWS:
+                            raise Unreadable('Antigravity transcript exceeds the indexed row limit')
                     overlay_indices: set[int] = set()
                     for idx in surviving_indices:
                         compact = raw_records[idx][3]
@@ -864,20 +955,37 @@ def _view_from_jsonl(
                                 overlay_indices.add(compact[0])
                     if overlay_indices:
                         overlay_revs = snapshot.step_revisions(overlay_indices, reader=reader)
-                        db_stamp = snapshot.stamp
-        except (agy_db.UnsupportedSchema, agy_db.SnapshotTooLarge) as error:
+        except (agy_db.UnsupportedSchema, agy_db.SnapshotTooLarge, agy_proto.InvalidProto) as error:
             db_headers = {}
+            db_positions = {}
+            parent_positions = []
+            prefix_steps = []
+            suffix_steps = []
             overlay_revs = {}
             db_stamp = None
             db_reason = str(error)
             surviving_indices, history_version = _surviving_jsonl_indices(raw_records)
+            first_logged = next(
+                (raw_records[i][3][0] for i in surviving_indices
+                 if raw_records[i][3] is not None and raw_records[i][3][0] is not None),
+                None,
+            )
     else:
         surviving_indices, history_version = _surviving_jsonl_indices(raw_records)
+        first_logged = next(
+            (raw_records[i][3][0] for i in surviving_indices
+             if raw_records[i][3] is not None and raw_records[i][3][0] is not None),
+            None,
+        )
 
     surviving_set = frozenset(surviving_indices)
     entries: list[_RowEntry] = []
     tracker = _TurnTracker()
-    abandoned_tracker = _TurnTracker()
+    for row in prefix_steps:
+        _deadline(reader)
+        entries.append(_db_row_entry(row, db_positions[row.idx], tracker))
+    prefix_count = len(entries)
+    abandoned_tracker = tracker.copy()
     chain = ''
     for row_idx, (row_offset, size, digest, compact) in enumerate(raw_records):
         _deadline(reader)
@@ -954,11 +1062,48 @@ def _view_from_jsonl(
         ))
 
     _check(reader)
+    suffix_start = len(entries)
+    for row in suffix_steps:
+        _deadline(reader)
+        entries.append(_db_row_entry(row, db_positions[row.idx], tracker))
+    surviving_history = (tuple(range(prefix_count)) + tuple(prefix_count + i for i in surviving_indices)
+                         + tuple(range(suffix_start, len(entries))))
+    first_present = entries[0].step_idx if prefix_count else suffix_steps[0].idx if suffix_steps else first_logged
+    gap = f'step-{first_present - 1}' if first_present is not None and first_present > 0 else None
+
+    aliases: list[tuple[str, int]] = []
+    if db_positions:
+        known_positions = {entry.fact.position for entry in entries}
+        surviving_by_step: dict[int, int] = {}
+        for entry_idx in surviving_history:
+            entry = entries[entry_idx]
+            si = entry.step_idx
+            if si is None:
+                continue
+            if entry.from_db:
+                surviving_by_step[si] = entry_idx
+                continue
+            hdr = db_headers.get(si)
+            db_pos = db_positions.get(si)
+            if hdr is not None and db_pos is not None and agy_db.STEP_TYPE_NAMES.get(hdr.step_type) == entry.fact.kind:
+                surviving_by_step[si] = entry_idx
+                if db_pos not in known_positions:
+                    aliases.append((db_pos, entry_idx))
+                    known_positions.add(db_pos)
+        for inherited in parent_positions:
+            for si, pos in inherited.items():
+                entry_idx = surviving_by_step.get(si)
+                if entry_idx is not None and pos not in known_positions:
+                    aliases.append((pos, entry_idx))
+                    known_positions.add(pos)
+
+    total_size = offset + sum(entry.size for entry in entries if entry.from_db)
     return _build_view_from_entries(
         canonical, home, name, 'agy-jsonl', entries,
-        tip=tip, size=offset, fallback_mtime_ns=info.st_mtime_ns,
+        tip=tip, size=total_size, fallback_mtime_ns=info.st_mtime_ns,
         signature=before_sig, db_stamp=db_stamp, reason=db_reason,
-        base_history=surviving_indices, history_version=history_version,
+        base_history=surviving_history, history_version=history_version,
+        gap=gap, position_aliases=tuple(aliases),
     )
 
 
@@ -987,7 +1132,7 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
         name, handle, info = _open_transcript_file(home, canonical, preferred_name='transcript.jsonl')
         if handle is not None and info is not None and name is not None:
             return _view_from_jsonl(name, handle, info, home, canonical, tip=tip, enrich_from_db=False, reader=reader)
-    except (Unreadable, agy_db.Unreadable) as error:
+    except (Unreadable, agy_db.Unreadable, agy_proto.InvalidProto) as error:
         return _empty('error', str(error), home=home, native_id=canonical)
     except OSError as error:
         return _empty('error', f"Antigravity transcript can't be read ({error})", home=home, native_id=canonical)
@@ -1019,6 +1164,8 @@ def _prove_prefix(handle, entries: tuple[_RowEntry, ...], last_index: int, reade
     handle.seek(0)
     for idx in range(last_index + 1):
         entry = entries[idx]
+        if entry.from_db:
+            continue
         hasher = hashlib.sha256()
         remaining = entry.size
         while remaining:
@@ -1093,7 +1240,7 @@ def _bodies_from_db(
                     if row is None or agy_db.step_revision(row) != entry.db_revision:
                         raise TranscriptRowsChanged()
             else:
-                expected = entries[:last + 1]
+                expected = [entry for entry in entries[:last + 1] if entry.from_db]
                 seen = 0
                 for row in snapshot.steps(reader=reader):
                     _deadline(reader)
@@ -1123,7 +1270,7 @@ def _bodies_from_db(
                 projected = _db_step_to_dict(row)
                 out.append(projected if _fits_cap(projected, cap) else None)
             return out
-    except (Unreadable, agy_db.Unreadable, OSError):
+    except (Unreadable, agy_db.Unreadable, agy_proto.InvalidProto, OSError):
         raise TranscriptRowsChanged() from None
 
 
@@ -1145,7 +1292,16 @@ def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, r
     if selected_view.transcript_name == 'db':
         return _bodies_from_db(home, selected_view, indexes, cap=cap, reader=reader)
 
-    last = max(indexes)
+    db_slots = [pos for pos, number in enumerate(indexes) if entries[number].from_db]
+    jsonl_slots = [pos for pos, number in enumerate(indexes) if not entries[number].from_db]
+    if db_slots and not jsonl_slots:
+        return _bodies_from_db(home, selected_view, indexes, cap=cap, reader=reader)
+    db_out = (
+        _bodies_from_db(home, selected_view, [indexes[pos] for pos in db_slots], cap=cap, reader=reader)
+        if db_slots else []
+    )
+    jsonl_indexes = [indexes[pos] for pos in jsonl_slots]
+    last = max(jsonl_indexes)
     try:
         _, handle, info = _open_transcript_file(home, selected_view.native_id, preferred_name=selected_view.transcript_name)
     except Unreadable:
@@ -1159,14 +1315,14 @@ def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, r
                 raise TranscriptRowsChanged()
             if stamp != selected_view._signature:
                 _prove_prefix(handle, entries, last, reader)
-            out: list[dict | None] = []
-            for number in indexes:
+            jsonl_out: list[dict | None] = []
+            for number in jsonl_indexes:
                 _check(reader)
                 entry = entries[number]
                 if entry.fact.kind == 'unreadable' or entry.size > cap:
                     if _hash_span(handle, entry.offset, entry.size, reader) != entry.digest:
                         raise TranscriptRowsChanged()
-                    out.append(None)
+                    jsonl_out.append(None)
                     continue
                 handle.seek(entry.offset)
                 raw = handle.read(entry.size)
@@ -1181,9 +1337,9 @@ def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, r
                         parsed['call_id'] = entry.fact.call_id
                         if not _fits_cap(parsed, cap):
                             parsed = None
-                    out.append(parsed)
+                    jsonl_out.append(parsed)
                 else:
-                    out.append(None)
+                    jsonl_out.append(None)
             after = _signature(os.fstat(handle.fileno()))
             if after != stamp:
                 _prove_prefix(handle, entries, last, reader)
@@ -1192,32 +1348,39 @@ def bodies(session, selected_view: TranscriptView, indexes, *, max_bytes: int, r
     except OSError:
         raise TranscriptRowsChanged() from None
 
-    prefix_overlaid = [entry for entry in entries[:last + 1] if entry.overlay_generic]
-    if not prefix_overlaid:
-        return out
-    if selected_view._db_stamp is None:
-        raise TranscriptRowsChanged()
-    overlay_steps = {entry.step_idx for entry in prefix_overlaid if entry.step_idx is not None}
-    try:
-        with agy_db.open_database(home, selected_view.native_id, reader=reader) as snapshot:
-            if snapshot is None or snapshot.stamp.trajectory_id != selected_view._db_stamp.trajectory_id:
-                raise TranscriptRowsChanged()
-            db_rows = snapshot.steps_by_index(overlay_steps, reader=reader)
-            for entry in prefix_overlaid:
-                row = db_rows.get(entry.step_idx)
-                if row is None or agy_db.step_revision(row) != entry.db_revision:
+    prefix_overlaid = [entry for entry in entries[:last + 1] if not entry.from_db and entry.overlay_generic]
+    if prefix_overlaid:
+        if selected_view._db_stamp is None:
+            raise TranscriptRowsChanged()
+        overlay_steps = {entry.step_idx for entry in prefix_overlaid if entry.step_idx is not None}
+        try:
+            with agy_db.open_database(home, selected_view.native_id, reader=reader) as snapshot:
+                if snapshot is None or snapshot.stamp.trajectory_id != selected_view._db_stamp.trajectory_id:
                     raise TranscriptRowsChanged()
-            for pos, number in enumerate(indexes):
-                entry = entries[number]
-                if not entry.overlay_generic or out[pos] is None:
-                    continue
-                row = db_rows.get(entry.step_idx)
-                if row is None:
-                    raise TranscriptRowsChanged()
-                out[pos] = _overlay_generic_body(out[pos], row, cap)
-            return out
-    except (Unreadable, agy_db.Unreadable, OSError):
-        raise TranscriptRowsChanged() from None
+                db_rows = snapshot.steps_by_index(overlay_steps, reader=reader)
+                for entry in prefix_overlaid:
+                    row = db_rows.get(entry.step_idx)
+                    if row is None or agy_db.step_revision(row) != entry.db_revision:
+                        raise TranscriptRowsChanged()
+                for pos, number in enumerate(jsonl_indexes):
+                    entry = entries[number]
+                    if not entry.overlay_generic or jsonl_out[pos] is None:
+                        continue
+                    row = db_rows.get(entry.step_idx)
+                    if row is None:
+                        raise TranscriptRowsChanged()
+                    jsonl_out[pos] = _overlay_generic_body(jsonl_out[pos], row, cap)
+        except (Unreadable, agy_db.Unreadable, agy_proto.InvalidProto, OSError):
+            raise TranscriptRowsChanged() from None
+
+    if not db_slots:
+        return jsonl_out
+    combined: list[dict | None] = [None] * len(indexes)
+    for pos, body in zip(db_slots, db_out):
+        combined[pos] = body
+    for pos, body in zip(jsonl_slots, jsonl_out):
+        combined[pos] = body
+    return combined
 
 
 def readable(session, *, reader=None) -> bool | None:
