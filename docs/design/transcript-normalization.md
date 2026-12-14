@@ -356,12 +356,6 @@ A version check of a harness covers, for this design:
 - A reader that reports copied rows and a cut in one first read can lose the rows a fork shares with its original. No reader of today does.
 - Thinking written back within Claude was checked live only from Haiku as the source model, not from Opus, another account, Bedrock or Vertex.
 
-### Writing a conversation for another harness
-
-Nothing in mv2 writes a session into another harness yet; a plugin can, through `harness.from_normalized`. These faults are known in what the writers produce.
-
-
-
 ## Commands for later
 
 A foreign pair can later become an `mv2` command the agent runs, with no change to the schema.
