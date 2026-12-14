@@ -100,6 +100,7 @@ Cover Claude `EnterWorktree` and `ExitWorktree`.
 
 - **`enter_worktree`:** arguments `name`, `path`; result `outcome` (entered), `created`, `worktree_path`, `branch`.
 - **`exit_worktree`:** arguments `action` (keep, remove), `discard_changes`; result `outcome` (exited, refused), `original_dir`, `worktree_path`, `branch`, `discarded_files`, `discarded_commits`.
+- **`refused`** also covers a removal the harness tried and could not do. `discarded_files` and `discarded_commits` count only what was really discarded. A refused exit still names its `worktree_path` and `branch`, so another harness can write the failing command.
 - **Into Codex and Antigravity:** creating a worktree is a shell `git worktree add <worktree_path> -b <branch>`. Removing one is `git worktree remove <worktree_path>` (with `--force` when changes were discarded) and `git branch -D <branch>`. A refused removal is the same command failing.
 - Entering an existing worktree, and leaving with `keep`, change nothing on disk. They are foreign pairs.
 - A `git worktree` command in a Codex or Antigravity transcript stays `shell`.
