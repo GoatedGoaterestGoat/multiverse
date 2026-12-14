@@ -539,13 +539,28 @@ def _read_assistant_message(payload, metadata, *, ctx, ref, at):
     ),)
 
 
-def _build_injected_entry(blocks, annotations, *, ctx, role, label, ref, at, metadata=None, part_index=None):
+def _classify_injected_part(block, kind, prov, *, role, previous_key=None):
+    is_text = isinstance(block, dict) and isinstance(block.get('text'), str)
+    if not is_text and kind == 'unknown' and previous_key is not None:
+        return previous_key
+    text = block['text'] if is_text else ''
+    classified = _classify_harness_note(kind, prov, text, role=role)
+    if classified is not None:
+        return ('note', classified[0], classified[1])
+    return ('context', _session_context_kind(kind, text))
+
+
+def _build_injected_entry(blocks, annotations, *, ctx, role, label, ref, at, metadata=None, part_index=None,
+                          classification=None):
     texts = [b['text'] for b in blocks if isinstance(b, dict) and isinstance(b.get('text'), str)]
     joined = '\n'.join(texts)
-    first_kind, first_prov = annotations[0]
-    classified = _classify_harness_note(first_kind, first_prov, joined, role=role)
-    if classified is not None:
-        event, topic = classified
+    if classification is None:
+        first_kind, first_prov = annotations[0]
+        classified = _classify_harness_note(first_kind, first_prov, joined, role=role)
+        classification = ('note', classified[0], classified[1]) if classified is not None else (
+            'context', _session_context_kind(first_kind, joined))
+    if classification[0] == 'note':
+        _, event, topic = classification
         parts = media.read_parts(blocks, ctx=ctx)
         if not parts:
             return None
@@ -565,7 +580,7 @@ def _build_injected_entry(blocks, annotations, *, ctx, role, label, ref, at, met
             at=at,
             native=ctx.opaque(MESSAGE_NATIVE_FORMAT, native_data),
         )
-    ctx_kind = _session_context_kind(first_kind, joined)
+    ctx_kind = classification[1]
     opaque_data = {
         'role': role,
         'annotations': [[k, p] for k, p in annotations],
@@ -584,6 +599,33 @@ def _build_injected_entry(blocks, annotations, *, ctx, role, label, ref, at, met
         part_index=part_index,
         at=at,
     )
+
+
+def _emit_injected_entries(blocks, annotations, *, ctx, role, label, ref, at, metadata=None, base_index=None):
+    runs = []
+    previous_key = None
+    for block, (kind, prov) in zip(blocks, annotations):
+        key = _classify_injected_part(block, kind, prov, role=role, previous_key=previous_key)
+        previous_key = key
+        if runs and runs[-1][0] == key:
+            runs[-1][1].append(block)
+            runs[-1][2].append((kind, prov))
+        else:
+            runs.append((key, [block], [(kind, prov)]))
+    multi = base_index is not None or len(runs) > 1
+    next_index = 0 if base_index is None else base_index
+    emitted = []
+    for key, run_blocks, run_anns in runs:
+        entry = _build_injected_entry(
+            run_blocks, run_anns,
+            ctx=ctx, role=role, label=label, ref=ref, at=at, metadata=metadata,
+            part_index=next_index if multi else None,
+            classification=key,
+        )
+        if entry is not None:
+            emitted.append(entry)
+            next_index += 1
+    return tuple(emitted)
 
 
 def _prompt_source(source):
@@ -837,11 +879,10 @@ def _read_user_message(payload, metadata, *, ctx, label, source, ref, at):
 
     # Pure non-user injected user-role message (or unauthenticated legacy contextual fragment).
     if not has_user:
-        entry = _build_injected_entry(
+        return _emit_injected_entries(
             content, [(k, s) for _, k, s in annotated],
             ctx=ctx, role='user', label=label, ref=ref, at=at, metadata=metadata or None,
         )
-        return (entry,) if entry is not None else ()
 
     # User-attributed or mixed-provenance message: split contiguous user vs injected runs.
     runs = []
@@ -868,11 +909,9 @@ def _read_user_message(payload, metadata, *, ctx, label, source, ref, at):
                 blocks, ctx=ctx, label=label, source=source, ref=ref, at=at, base_index=len(emitted),
             ))
         else:
-            entry = _build_injected_entry(
-                blocks, anns, ctx=ctx, role='user', label=label, ref=ref, at=at, part_index=len(emitted),
-            )
-            if entry is not None:
-                emitted.append(entry)
+            emitted.extend(_emit_injected_entries(
+                blocks, anns, ctx=ctx, role='user', label=label, ref=ref, at=at, base_index=len(emitted),
+            ))
     return tuple(emitted)
 
 
@@ -883,11 +922,10 @@ def _read_developer_or_system_message(payload, metadata, *, ctx, role, label, re
     if not isinstance(content, list) or not content:
         return ()
     annotated = list(messages.annotated_parts(payload))
-    entry = _build_injected_entry(
+    return _emit_injected_entries(
         content, [(k, s) for _, k, s in annotated],
         ctx=ctx, role=role, label=label, ref=ref, at=at, metadata=metadata or None,
     )
-    return (entry,) if entry is not None else ()
 
 
 def _read_structural_context(payload, metadata, *, ctx, kind, ref, at):

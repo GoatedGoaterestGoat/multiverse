@@ -566,3 +566,97 @@ class ConversationAgentTaskAndScheduleTests(unittest.TestCase):
             n.ImagePart(mime_type='image/png', data=png, path='/work/paste.png', size_bytes=len(png)),
             n.TextPart(text=' here'),
         ))
+
+    def test_multi_part_injected_messages_split_by_per_part_annotation(self):
+        """Multi-part injected messages classify each part independently instead of inheriting annotations[0]."""
+        # Developer message mixing SessionContext and HarnessNote in both orders.
+        dev_ctx_then_hook = messages.message(
+            'developer',
+            [
+                {'type': 'input_text', 'text': '<permissions instructions>read-only</permissions instructions>'},
+                {'type': 'input_text', 'text': 'Hook reminder'},
+            ],
+            annotations=[
+                ('permissions.instructions', {'type': 'harness', 'hook': False}),
+                ('hooks.additional_context', {'type': 'harness', 'hook': True}),
+            ],
+        )
+        entries = conversation.read(_row('response_item', dev_ctx_then_hook), ctx=_read_ctx(), label='injected', source=None)
+        self.assertEqual([(e.kind, e.part_index) for e in entries], [('session_context', 0), ('harness_note', 1)])
+        self.assertEqual(entries[0].body.kind, 'permissions')
+        self.assertEqual((entries[1].body.event, entries[1].body.topic), ('hook', 'hook'))
+
+        dev_hook_then_ctx = messages.message(
+            'developer',
+            [
+                {'type': 'input_text', 'text': 'Hook reminder'},
+                {'type': 'input_text', 'text': '<permissions instructions>read-only</permissions instructions>'},
+            ],
+            annotations=[
+                ('hooks.additional_context', {'type': 'harness', 'hook': True}),
+                ('permissions.instructions', {'type': 'harness', 'hook': False}),
+            ],
+        )
+        rev = conversation.read(_row('response_item', dev_hook_then_ctx), ctx=_read_ctx(), label='injected', source=None)
+        self.assertEqual([(e.kind, e.part_index) for e in rev], [('harness_note', 0), ('session_context', 1)])
+        self.assertEqual((rev[0].body.event, rev[0].body.topic), ('hook', 'hook'))
+        self.assertEqual(rev[1].body.kind, 'permissions')
+
+        # Pure non-user role='user' message mixing context and two distinct harness notes.
+        mixed_inj = messages.message(
+            'user',
+            [
+                {'type': 'input_text', 'text': '<environment_context><cwd>/work</cwd></environment_context>'},
+                {'type': 'input_text', 'text': '<codex_internal_context source="goal">\nContinue working toward the active thread goal.\n</codex_internal_context>'},
+                {'type': 'input_text', 'text': '<image_resize_notice>resized</image_resize_notice>'},
+            ],
+            annotations=[
+                ('environment_context', {'type': 'harness', 'hook': False}),
+                ('goal.internal_context', {'type': 'harness', 'hook': False}),
+                ('images.resize_notice', {'type': 'harness', 'hook': False}),
+            ],
+        )
+        split = conversation.read(_row('response_item', mixed_inj), ctx=_read_ctx(), label='injected', source=None)
+        self.assertEqual([(e.kind, e.part_index) for e in split],
+                         [('session_context', 0), ('harness_note', 1), ('harness_note', 2)])
+        self.assertEqual(split[0].body.kind, 'environment')
+        self.assertEqual((split[1].body.event, split[1].body.topic), ('goal_continue', 'goal'))
+        self.assertEqual((split[2].body.event, split[2].body.topic), ('image_resized', 'media'))
+
+        # Mixed user + injected message splits distinct injected parts before the user prompt.
+        mixed_user = messages.message(
+            'user',
+            [
+                {'type': 'input_text', 'text': '<environment_context><cwd>/work</cwd></environment_context>'},
+                {'type': 'input_text', 'text': 'Hook note before prompt'},
+                {'type': 'input_text', 'text': 'real user prompt'},
+            ],
+            annotations=[
+                ('environment_context', {'type': 'harness', 'hook': False}),
+                ('hooks.additional_context', {'type': 'harness', 'hook': True}),
+                ('user.text', {'type': 'user'}),
+            ],
+        )
+        user_entries = conversation.read(_row('response_item', mixed_user), ctx=_read_ctx(), label='prompt', source='person')
+        self.assertEqual([(e.kind, e.part_index) for e in user_entries],
+                         [('session_context', 0), ('harness_note', 1), ('prompt', 2)])
+        self.assertEqual(user_entries[1].body.topic, 'hook')
+        self.assertEqual(user_entries[2].body.parts[0].text, 'real user prompt')
+
+        # Homogeneous multi-part harness note stays one entry with part_index=None.
+        png = _tiny_png()
+        same_note = messages.message(
+            'developer',
+            [
+                {'type': 'input_text', 'text': 'Hook part 1'},
+                media.inline_part('image/png', png),
+            ],
+            annotations=[
+                ('hooks.additional_context', {'type': 'harness', 'hook': True}),
+                ('unknown', {'type': 'unknown'}),
+            ],
+        )
+        grouped = conversation.read(_row('response_item', same_note), ctx=_read_ctx(), label='injected', source=None)
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual((grouped[0].kind, grouped[0].part_index), ('harness_note', None))
+        self.assertEqual(len(grouped[0].body.content), 2)
