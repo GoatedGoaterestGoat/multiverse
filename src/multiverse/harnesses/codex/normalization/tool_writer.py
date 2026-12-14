@@ -267,7 +267,15 @@ def _completion_notice(launch, result):
     return n.Entry(body=notice, role='harness')
 
 
-def project(entries, ctx, handlers):
+def _pair_ctx(ctx, sources, call_index, result_index):
+    if sources is None:
+        return ctx
+    call_source = sources[call_index]
+    pair_source = call_source if result_index == call_index or call_source == sources[result_index] else None
+    return replace(ctx, source_harness=pair_source)
+
+
+def project(entries, ctx, handlers, *, sources=None):
     """Pair parallel calls without collecting all their results at the call site."""
     pending, positions, rows = {}, defaultdict(list), defaultdict(list)
     for i, entry in enumerate(entries):
@@ -290,11 +298,12 @@ def project(entries, ctx, handlers):
                     and final.detail.outcome != 'running' and not final.interruption):
                 # Direct models see the recorded actions and their real outputs.
                 # Never parse or run the script to manufacture missing actions.
+                action_ctx = _pair_ctx(ctx, sources, i, targets[-1])
                 for action in final.detail.actions:
                     pair = [n.Entry(body=action.call)]
                     if action.result:
                         pair.append(n.Entry(body=action.result))
-                    direct = project(pair, ctx, handlers)
+                    direct = project(pair, action_ctx, handlers)
                     rows[i].extend(direct.get(0, ()))
                     rows[targets[-1]].extend(direct.get(1, ()))
                 ctx.lost.append('Recorded actions replaced the script source and printed output in direct mode')
@@ -313,10 +322,11 @@ def project(entries, ctx, handlers):
                     continue
                 ctx.question_ids[old] = async_questions.question_id(call.call_id, index)
         for seq, position in enumerate(targets or [i]):
+            pair_ctx = _pair_ctx(ctx, sources, i, position)
             result = entries[position].body if position != i else None
             if result:
                 result = replace(result, call_id=call.call_id)
-            converted, routable = _convert(call, result, ctx, handlers)
+            converted, routable = _convert(call, result, pair_ctx, handlers)
             for part, native in enumerate(converted):
                 if len(converted) > 1:
                     suffix = f'_{part}'
@@ -324,10 +334,10 @@ def project(entries, ctx, handlers):
                     identity = base + suffix
                     native = replace(native, call=dict(native.call, call_id=identity),
                                      item=dict(native.item, id=identity) if native.item else None)
-                wrapped = _wrap(native, call, result, ctx, routable)
+                wrapped = _wrap(native, call, result, pair_ctx, routable)
                 if seq == 0:
                     rows[i].append(('response_item', wrapped.call))
-                _rows_for_result(rows[position], wrapped, result, ctx, handlers)
+                _rows_for_result(rows[position], wrapped, result, pair_ctx, handlers)
                 if (result and not result.interruption and isinstance(result.detail, n.SpawnAgentDetail)
                         and result.detail.outcome == 'completed'):
                     rows[position].append(('notice', _completion_notice(native, result)))

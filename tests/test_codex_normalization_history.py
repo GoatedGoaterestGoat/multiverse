@@ -396,3 +396,52 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertNotIn('<environment_context>', blob)
         self.assertNotIn('AGENTS.md instructions', blob)
         self.assertNotIn('inherited copy', blob)
+
+    def test_foreign_media_file_id_blocked_across_messages_compactions_and_tools(self):
+        """Foreign file_id handles must not escape into Codex messages, compactions or tool outputs while Codex handles stay."""
+        def entries_for(tag):
+            img = n.ImagePart(file_id=f'{tag}_img', mime_type='image/png', path=f'/work/{tag}.png')
+            aud = n.AudioPart(file_id=f'{tag}_aud', mime_type='audio/wav', path=f'/work/{tag}.wav')
+            view_call = n.ToolCall(call_id=f'{tag}_v', arguments=n.ReadFileArgs(path=f'/work/{tag}.png'))
+            view_res = n.ToolResult(call_id=f'{tag}_v', detail=n.ReadFileDetail(outcome='ok'), content=(img,))
+            gen_call = n.ToolCall(call_id=f'{tag}_g', arguments=n.GenerateImageArgs(prompt='draw'))
+            gen_res = n.ToolResult(call_id=f'{tag}_g', detail=n.GenerateImageDetail(outcome='ok'), content=(img,))
+            other_call = n.ToolCall(call_id=f'{tag}_o', arguments=n.OtherToolArgs(name='custom_tool'))
+            other_res = n.ToolResult(call_id=f'{tag}_o', detail=n.OtherToolDetail(outcome='ok'), content=(img, aud))
+            kept_call = n.ToolCall(call_id=f'{tag}_kv', arguments=n.ReadFileArgs(path=f'/work/{tag}_kept.png'))
+            kept_res = n.ToolResult(call_id=f'{tag}_kv', detail=n.ReadFileDetail(outcome='ok'),
+                                    content=(n.ImagePart(file_id=f'{tag}_kept_img', mime_type='image/png'),))
+            comp = n.Compaction(summary='summary', kept=(
+                n.Entry(role='user', body=n.Prompt(parts=(n.ImagePart(file_id=f'{tag}_comp_img', mime_type='image/png'),))),
+                n.Entry(role='assistant', body=kept_call),
+                n.Entry(role='harness', body=kept_res),
+            ))
+            return (
+                n.Entry(role='user', body=n.Prompt(parts=(n.TextPart(text=tag), img, aud))),
+                n.Entry(role='assistant', body=view_call), n.Entry(role='harness', body=view_res),
+                n.Entry(role='assistant', body=gen_call), n.Entry(role='harness', body=gen_res),
+                n.Entry(role='assistant', body=other_call), n.Entry(role='harness', body=other_res),
+                n.Entry(role='harness', body=comp),
+            )
+
+        # Also check a cross-harness split where a Codex call's result arrives in a foreign turn.
+        split_call = n.ToolCall(call_id='split_v', arguments=n.ReadFileArgs(path='/work/split.png'))
+        split_res = n.ToolResult(call_id='split_v', detail=n.ReadFileDetail(outcome='ok'),
+                                 content=(n.ImagePart(file_id='split_foreign_img', mime_type='image/png'),))
+        transcript = n.NormalizedTranscript(turns=(
+            n.Turn(source_harness='codex', entries=(*entries_for('cdx'), n.Entry(role='assistant', body=split_call))),
+            n.Turn(source_harness='agy', entries=(*entries_for('agy'), n.Entry(role='harness', body=split_res))),
+            n.Turn(source_harness=None, entries=(
+                n.Entry(role='user', body=n.Prompt(parts=(n.ImagePart(file_id='unknown_img', mime_type='image/png'),))),
+            )),
+        ))
+        history, lost = normalization.write(transcript, cwd='/work', model='gpt-6.3-astra', settings={})
+        rendered = history.content().decode('utf-8')
+        # Valid Codex file_ids survive across prompts, tools and compactions.
+        for expected in ('cdx_img', 'cdx_aud', 'cdx_comp_img', 'cdx_kept_img'):
+            self.assertIn(expected, rendered)
+        # Foreign (agy) and unknown-provenance file_ids never escape anywhere (including ImageGeneration.fileId).
+        for forbidden in ('agy_img', 'agy_aud', 'agy_comp_img', 'agy_kept_img', 'split_foreign_img', 'unknown_img'):
+            self.assertNotIn(forbidden, rendered)
+        self.assertTrue(any('foreign image reference' in line for line in lost))
+        self.assertTrue(any('foreign audio reference' in line for line in lost))

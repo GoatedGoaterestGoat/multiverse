@@ -18,6 +18,7 @@ class Context:
     thread_id: str | None = None
     turn_id: str | None = None
     target: Target | None = None
+    source_harness: str | None = None
     lost: list[str] = field(default_factory=list)
     question_ids: dict[str, str] = field(default_factory=dict)
     mcp_names: dict[mcp.Tool, tuple[str, str]] = field(default_factory=dict)
@@ -31,6 +32,9 @@ class Context:
         return bool(payload and payload.harness == 'codex' and self.account and self.provider
                     and self.account == payload.account and self.provider == payload.provider
                     and (not model or self.model and self.model == payload.model))
+
+    def allows_file_id(self):
+        return self.source_harness == 'codex'
 
     def new_id(self):
         return str(uuid4())

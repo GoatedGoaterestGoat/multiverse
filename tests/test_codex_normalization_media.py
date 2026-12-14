@@ -42,9 +42,10 @@ def _minimal_webp_vp8x(width, height):
     return b'RIFF' + struct.pack('<I', len(riff_body)) + riff_body
 
 
-def _write_ctx(model='gpt-6.3-astra', *, account='acct-1', provider='openai'):
+def _write_ctx(model='gpt-6.3-astra', *, account='acct-1', provider='openai', source_harness='codex'):
     resolved = target.resolve(model=model)
-    return Context(cwd='/work', model=model, account=account, provider=provider, target=resolved)
+    return Context(cwd='/work', model=model, account=account, provider=provider, target=resolved,
+                   source_harness=source_harness)
 
 
 class MediaTests(unittest.TestCase):
@@ -298,3 +299,27 @@ class MediaTests(unittest.TestCase):
             n.ImagePart(mime_type='image/png', data=png2, path='/work/b.png', size_bytes=len(png2)),
             n.TextPart(text=' and [Image #3]'),
         ))
+
+    def test_foreign_media_file_id_omitted_while_codex_retained(self):
+        """Non-Codex or unknown-provenance file_id handles must never be emitted as Codex file_ids."""
+        parts = (
+            n.ImagePart(file_id='media-img-42', mime_type='image/png', path='/work/a.png'),
+            n.AudioPart(file_id='media-aud-99', mime_type='audio/wav', path='/work/b.wav'),
+        )
+        for harness in ('agy', 'claude', None):
+            with self.subTest(source_harness=harness):
+                ctx = _write_ctx('gpt-6.3-astra', source_harness=harness)
+                blocks = media.write_parts(parts, ctx=ctx)
+                self.assertEqual([b['type'] for b in blocks], ['input_text', 'input_text'])
+                self.assertNotIn('media-img-42', str(blocks))
+                self.assertNotIn('media-aud-99', str(blocks))
+                self.assertIn('/work/a.png', blocks[0]['text'])
+                self.assertIn('/work/b.wav', blocks[1]['text'])
+                self.assertEqual(len(ctx.lost), 2)
+        codex_ctx = _write_ctx('gpt-6.3-astra', source_harness='codex')
+        codex_blocks = media.write_parts(parts, ctx=codex_ctx)
+        self.assertEqual(codex_ctx.lost, [])
+        self.assertEqual(codex_blocks, [
+            {'type': 'input_image', 'file_id': 'media-img-42'},
+            {'type': 'input_audio', 'file_id': 'media-aud-99'},
+        ])

@@ -151,14 +151,16 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
     totals = {}
     # A background tool may finish after a later prompt has started.
     entries = [entry for turn in transcript.turns for entry in turn.entries]
+    sources = [turn.source_harness for turn in transcript.turns for _ in turn.entries]
     base.mcp_names = tool_writer.mcp_names(entries, destination)
-    plan = tool_writer.project(entries, base, handlers)
+    plan = tool_writer.project(entries, base, handlers, sources=sources)
     offset = 0
     for turn_index, turn in enumerate(transcript.turns):
         start = offset
         offset += len(turn.entries)
         same = turn.source_harness == 'codex'
-        ctx = base if turn.kind == 'preamble' else replace(base, turn_id=base.new_id())
+        ctx = (replace(base, source_harness=turn.source_harness) if turn.kind == 'preamble'
+               else replace(base, turn_id=base.new_id(), source_harness=turn.source_harness))
         rendered = list(_entries(turn.entries, ctx, conversation, plan, offset=start, handlers=handlers))
         if not rendered:
             continue

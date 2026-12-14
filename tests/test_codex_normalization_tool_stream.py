@@ -20,7 +20,8 @@ def command(item_id):
 
 class ToolStreamTest(unittest.TestCase):
     def setUp(self):
-        self.ctx = Context(cwd='/work', target=target.resolve(model='gpt-6.1-terra', settings={}))
+        self.ctx = Context(cwd='/work', target=target.resolve(model='gpt-6.1-terra', settings={}),
+                           source_harness='codex')
 
     def test_parallel_and_unanswered(self):
         """A result belongs to its own call even after unrelated input, and missing results stay missing."""
