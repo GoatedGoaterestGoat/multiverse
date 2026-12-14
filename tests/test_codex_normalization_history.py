@@ -336,3 +336,63 @@ class CodexHistoryTest(unittest.TestCase):
                          ['task_started', 'item_completed', 'task_started', 'item_completed', 'turn_aborted'])
         self.assertEqual(output[-1]['payload']['reason'], 'replaced')
         self.assertIn('<turn_aborted>', json.dumps(output[-2]))
+
+    def test_legacy_checkpoint_user_prompts_and_injection_wrappers(self):
+        """Legacy user prompts in replacement_history must stay Prompts without misclassifying wrappers, roles or summaries."""
+        def raw(role, text, **extra):
+            return {'type': 'message', 'role': role, 'content': [{'type': 'input_text', 'text': text}], **extra}
+
+        replacement = [
+            raw('user', '<environment_context>\n<cwd>/old</cwd>\n</environment_context>'),
+            raw('user', '# AGENTS.md instructions for /old\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>'),
+            raw('user', '<goal_context>Continue working toward the active thread goal.</goal_context>'),
+            raw('user', '<hook_prompt hook_run_id="h1">hook note</hook_prompt>'),
+            raw('user', 'explicit harness context', internal_chat_message_metadata_passthrough={
+                'content_item_metadata': [{'provenance': {'type': 'harness'}}],
+            }),
+            raw('user', 'inherited copy'),
+            raw('developer', 'developer guidance'),
+            raw('user', 'legacy plain prompt'),
+            raw('user', 'Message from lead:\ndo not guess mv2'),
+            raw('user', fragments.SUMMARY_PREFIX + 'kept summary'),
+        ]
+        meta = [{}] * len(replacement)
+        meta[5] = {'inherited_user_message': True}
+        checkpoint = {'type': 'compacted', 'payload': {
+            'message': '', 'replacement_history': replacement, 'replacement_history_metadata': meta,
+        }}
+        transcript = normalization.read(source(checkpoint))
+        comp = transcript.turns[0].entries[-1].body
+        self.assertIsInstance(comp, n.Compaction)
+        self.assertEqual(comp.summary, 'kept summary')
+        self.assertEqual(
+            [(e.role, e.kind, getattr(e.body, 'kind', getattr(e.body, 'topic', getattr(e.body, 'source', None))))
+             for e in comp.kept],
+            [
+                ('harness', 'session_context', 'environment'),
+                ('harness', 'session_context', 'instructions'),
+                ('harness', 'harness_note', 'goal'),
+                ('harness', 'harness_note', 'hook'),
+                ('harness', 'session_context', 'context'),
+                ('harness', 'session_context', 'inherited_user_message'),
+                ('harness', 'harness_note', None),
+                ('user', 'prompt', 'person'),
+                ('user', 'prompt', 'person'),
+            ],
+        )
+        prompts = [e.body for e in comp.kept if isinstance(e.body, n.Prompt)]
+        self.assertEqual([p.parts[0].text for p in prompts],
+                         ['legacy plain prompt', 'Message from lead:\ndo not guess mv2'])
+        self.assertTrue(all(p.source == 'person' and p.started_turn is None for p in prompts))
+
+        # Cross-harness write to Claude preserves the legacy prompts and drops SessionContext wrappers.
+        from multiverse.harnesses.claude.normalize import provider as claude_provider
+        from multiverse.harnesses.types import NormalizeWriteRequest
+        written = claude_provider.write(NormalizeWriteRequest(transcript=transcript, cwd='/work'))
+        blob = b''.join(f.content for f in written.files).decode('utf-8')
+        self.assertIn('legacy plain prompt', blob)
+        self.assertIn('Message from lead:\\ndo not guess mv2', blob)
+        self.assertIn('kept summary', blob)
+        self.assertNotIn('<environment_context>', blob)
+        self.assertNotIn('AGENTS.md instructions', blob)
+        self.assertNotIn('inherited copy', blob)

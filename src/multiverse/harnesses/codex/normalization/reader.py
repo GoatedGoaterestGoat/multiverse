@@ -47,7 +47,7 @@ def _checkpoint(payload, ctx, conversation, handlers):
             # One native message may become zero or several kept entries.
             opaque.append((len(kept), row['payload']))
             continue
-        kept.extend(_entries(items, i, tools, ctx, conversation, handlers, label=None, source=None))
+        kept.extend(_entries(items, i, tools, ctx, conversation, handlers, label='checkpoint', source=None))
     return n.Compaction(summary=summary, kept=tuple(kept),
                         opaque=ctx.opaque('codex-compaction', opaque) if opaque else None)
 

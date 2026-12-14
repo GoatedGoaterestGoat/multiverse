@@ -10,7 +10,7 @@ import re
 
 from multiverse import normalized_transcript as n
 
-from ..transcripts import DEV_CONTEXT_PREFIXES, mapping, string
+from ..transcripts import DEV_CONTEXT_PREFIXES, mapping, string, user_context
 from . import display, fragments, media, messages
 
 REASONING_FORMAT = 'codex-reasoning-v1'
@@ -321,6 +321,22 @@ def _is_session_context_kind(kind, provenance, text, *, role):
             or re.fullmatch(r'<external_([^>]*)>.*</external_\1>', trimmed, re.DOTALL) is not None
             or re.fullmatch(r'<codex_internal_context source="[a-z][a-z0-9_]*">.*</codex_internal_context>',
                             trimmed, re.DOTALL) is not None)
+
+
+def _is_legacy_user_injection(annotated):
+    """True when an unannotated user-role message carries a known Codex injection wrapper or non-user kind."""
+    for part, kind, prov in annotated:
+        if (kind not in ('unknown', 'user.text', 'user.image', 'user.audio', 'user.answered_question')
+                and kind not in _MEDIA_REPLACEMENT_KINDS):
+            return True
+        text = part.get('text') if isinstance(part, dict) and isinstance(part.get('text'), str) else ''
+        if text and (
+            user_context(text)
+            or _classify_harness_note(kind, prov, text, role='user') is not None
+            or _is_session_context_kind(kind, prov, text, role='user')
+        ):
+            return True
+    return False
 
 
 def _read_agent_communication(payload, *, ctx, label, previous, ref, at, legacy_outer=False):
@@ -768,9 +784,14 @@ def _read_user_message(payload, metadata, *, ctx, label, source, ref, at):
     annotated = list(messages.annotated_parts(payload))
     has_user = any(src.get('type') == 'user' or kind == 'user.answered_question' for _, kind, src in annotated)
     all_unknown = all(src.get('type') == 'unknown' for _, _, src in annotated)
+    legacy_checkpoint_prompt = (
+        label == 'checkpoint'
+        and all_unknown
+        and not _is_legacy_user_injection(annotated)
+    )
 
-    # Async question reply check (only on user-attributed or authenticated prompt rows).
-    if has_user or (all_unknown and label in ('prompt', 'mid_turn')):
+    # Async question reply check (only on user-attributed, authenticated, or legacy checkpoint prompt rows).
+    if has_user or (all_unknown and label in ('prompt', 'mid_turn')) or legacy_checkpoint_prompt:
         replies = messages.question_replies(payload)
         if replies:
             entries = []
@@ -809,9 +830,10 @@ def _read_user_message(payload, metadata, *, ctx, label, source, ref, at):
                 ))
             return tuple(entries)
 
-    # Pure legacy prompt (no provenance annotations, authenticated by transcripts.py).
-    if all_unknown and label in ('prompt', 'mid_turn'):
-        return _emit_user_prompt(content, ctx=ctx, label=label, source=source, ref=ref, at=at)
+    # Pure legacy prompt (no provenance annotations, authenticated by transcripts.py or kept in a checkpoint).
+    if (all_unknown and label in ('prompt', 'mid_turn')) or legacy_checkpoint_prompt:
+        prompt_source = None if legacy_checkpoint_prompt else source
+        return _emit_user_prompt(content, ctx=ctx, label=label, source=prompt_source, ref=ref, at=at)
 
     # Pure non-user injected user-role message (or unauthenticated legacy contextual fragment).
     if not has_user:
