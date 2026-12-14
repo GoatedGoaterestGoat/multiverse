@@ -237,7 +237,7 @@ def _rows_for_result(rows, native, result, ctx, handlers):
         body = []
         ctx.lost.append('Codex tool search records an empty list for an interruption')
     elif result.interruption:
-        text = interruptions.sentence(result, result.tool)
+        text = interruptions.sentence(result, result.tool, lost=ctx.lost)
         if result.content:
             parts = media.write_parts(result.content, ctx=ctx)
             suffix = text if isinstance(text, list) else [{'type': 'input_text', 'text': text}]

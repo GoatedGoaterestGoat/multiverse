@@ -185,17 +185,32 @@ def classify(notice):
     return n.Interruption(kind='blocked', by='rule', reason=notice.reason or None, started=False)
 
 
-def sentence(result, tool):
+def sentence(result, tool, *, lost):
     """A saved native form carries only the template and variable fields."""
     interruption = result.interruption
     native = result.native
+    header = None
     if native and native.harness == 'codex' and native.format == 'codex-interruption':
         fields = native.to_json()
         header = fields.pop('header', None)
-        text = render(Notice(**fields))
-        if isinstance(header, dict):
-            return [header, {'type': 'input_text', 'text': text}]
-        return (header or '') + text
+        notice = Notice(**fields)
+        text = render(notice)
+    else:
+        text = _sentence(interruption, tool)
+        notice = parse(text)
+    # Only the native notice carries structured fields. A plain "aborted"
+    # or "timed out" supplies no attribution, timing or explanation.
+    actual = classify(notice) if notice else n.Interruption(kind=interruption.kind)
+    missing = [key for key in ('kind', 'by', 'started', 'reason', 'feedback', 'timeout_ms')
+               if getattr(interruption, key) is not None and getattr(interruption, key) != getattr(actual, key)]
+    if missing:
+        lost.append(f'Codex could not preserve {tool} interruption fields ({", ".join(missing)})')
+    if isinstance(header, dict):
+        return [header, {'type': 'input_text', 'text': text}]
+    return (header or '') + text
+
+
+def _sentence(interruption, tool):
     if interruption.kind == 'cancelled':
         return 'aborted before dispatch' if interruption.started is False else 'aborted'
     if interruption.kind == 'timed_out':

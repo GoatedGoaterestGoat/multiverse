@@ -1158,6 +1158,8 @@ def _write_thinking(entry, *, ctx):
 def _write_user_command(entry, *, ctx):
     body = entry.body
     if not body.expansion:
+        if body.model_saw:
+            ctx.lost.append('Omitted a model-visible command without its expansion')
         return ()
     payload = messages.message('user', [{'type': 'input_text', 'text': body.expansion}],
                                item_id=ctx.new_id(), turn_id=ctx.turn_id)
@@ -1378,6 +1380,8 @@ def _write_task_notice(entry, *, ctx):
         )
 
     # All non-subagent-completion task notices become developer harness notes on Codex.
+    if body.usage is not None:
+        ctx.lost.append('Omitted task usage from a Codex task notice')
     header_parts = []
     if body.task_kind:
         header_parts.append(f'kind={body.task_kind}')

@@ -359,6 +359,25 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual(output[-1]['payload']['reason'], 'replaced')
         self.assertNotIn('<turn_aborted>', json.dumps(output[-2]))
 
+    def test_missing_command_notice_and_checkpoint_details(self):
+        """The readable notice and summary can survive even when usage and instructions are lost."""
+        command = n.UserCommand(name='setting', model_saw=True)
+        notice = n.TaskNotice(task_kind='shell', status='completed', summary='complete', usage=n.TaskUsage(tokens=0))
+        checkpoint = n.Compaction(summary='checkpoint', instructions='private instructions')
+        def write(*bodies):
+            turn = n.Turn(entries=tuple(n.Entry(body=b) for b in bodies))
+            return build(n.NormalizedTranscript(turns=(turn,)))
+
+        rows, lost = write(command, notice, checkpoint)
+        self.assertEqual(len(lost), 3)
+        for key in ('command', 'usage', 'instructions'):
+            self.assertIn(key, ' '.join(lost))
+        self.assertNotIn(checkpoint.instructions, json.dumps([rows, lost]))
+        self.assertIn('complete', json.dumps(rows))
+        self.assertIn('checkpoint', json.dumps(rows))
+        self.assertFalse(write(replace(command, model_saw=False), replace(command, expansion='expanded'),
+                               replace(notice, usage=None), replace(checkpoint, instructions=None))[1])
+
     def test_legacy_checkpoint_user_prompts_and_injection_wrappers(self):
         """Legacy user prompts in replacement_history must stay Prompts without misclassifying wrappers, roles or summaries."""
         def raw(role, text, **extra):

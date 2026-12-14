@@ -214,6 +214,27 @@ class ToolStreamTest(unittest.TestCase):
         self.assertEqual(generated.call.tool, 'generate_image')
         self.assertEqual(generated.result.content[0].file_id, 'file_99')
 
+    def test_interruption_reports_only_unrepresented_fields(self):
+        """An interruption can retain a reason but omit who blocked it, feedback or a time limit."""
+        def losses(interruption, args=n.ShellArgs(command='pwd')):
+            call = n.ToolCall(call_id='x', arguments=args)
+            result = n.ToolResult(call_id='x', tool=call.tool, interruption=interruption)
+            ctx = replace(self.ctx, lost=[])
+            tool_writer.project([n.Entry(body=call), n.Entry(body=result)], ctx, [shell, mcp])
+            return ' '.join(ctx.lost)
+
+        blocked = n.Interruption(kind='blocked', by='hook', reason='private reason', started=False)
+        self.assertFalse(losses(blocked))
+        self.assertIn('by', losses(replace(blocked, by='plugin')))
+        missing = losses(replace(blocked, feedback='private feedback'))
+        self.assertIn('feedback', missing)
+        self.assertNotIn('reason', missing)
+        self.assertNotIn('private', missing)
+        self.assertIn('reason', losses(n.Interruption(kind='cancelled', reason='private')))
+        timeout = n.Interruption(kind='timed_out', timeout_ms=123, by='harness')
+        self.assertIn('timeout_ms', losses(timeout))
+        self.assertFalse(losses(timeout, n.McpCallArgs(server='example', tool='read')))
+
     def test_interrupted_calls_keep_direct_shape(self):
         """An interruption cannot replace a JS cell header or turn a tool-search array into prose."""
         for args, expected in ((n.ToolSearchArgs(query='x'), 'tool_search_call'),
@@ -386,6 +407,7 @@ class ToolStreamTest(unittest.TestCase):
             self.assertEqual(result.interruption.timeout_ms, 300000)
             rendered = tool_writer.project([n.Entry(body=indexed[i][0]) for i in (0, 1)], self.ctx, [mcp])
             self.assertEqual(rendered[1][-1][1]['output'], body)
+            self.assertFalse(self.ctx.lost)
 
     def test_non_prefixed_mcp_rejection(self):
         """A rejected call may have no MCP display row to identify its output header."""

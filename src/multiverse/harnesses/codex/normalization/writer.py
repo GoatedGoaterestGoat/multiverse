@@ -13,6 +13,8 @@ from ..transcripts import mapping, string
 
 def _checkpoint(entry, ctx, conversation, handlers):
     checkpoint = entry.body
+    if checkpoint.instructions:
+        ctx.lost.append('Codex checkpoints cannot carry compaction instructions')
     replacement, metadata = [], []
     message = checkpoint.summary
     opaque = checkpoint.opaque
