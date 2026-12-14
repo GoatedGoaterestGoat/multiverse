@@ -8777,6 +8777,98 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 p_dup_b = normalization.read_normalized(self.root, ag_dup)
                 self.assertEqual([e.ref for t in p_dup_b.transcript.turns for e in t.entries], ['r_cav'])
 
+    def test_with_unwritten_entries_keeps_multipart_written_row_part_index_unshifted(self):
+        """Attaching an unwritten entry to a multi-part written row must not shift link_order / by_part for later written parts on that row."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _MultiPartWrittenAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        ag, nid_src = self._make_agent()
+        nid_w = str(uuid4())
+        props = read_json(ag / 'properties.json')
+        ad = _MultiPartWrittenAdapter(self.work / 'native-home')
+        think_e = nt.Entry(body=nt.Thinking(text='sealed'), role='assistant', ref='src_th')
+        call_e = nt.Entry(body=nt.ToolCall(call_id='tc1', arguments=nt.ShellArgs(command='id'), unanswered=True), role='assistant', ref='src_tc')
+        res_e = nt.Entry(body=nt.ToolResult(call_id='tc1', tool='shell', content=(nt.TextPart(text='uid'),), detail=nt.ShellDetail(state='completed', exit_code=0)), role='harness', ref='step_res')
+        ad.views[nid_src] = (
+            RowFact(position='0', ref='src_p', kind='user', label='prompt'),
+            RowFact(position='1', ref='src_tx', kind='assistant', label='reply'),
+            RowFact(position='2', ref='src_th', kind='assistant', label='thinking'),
+            RowFact(position='3', ref='src_tc', kind='assistant', label='tool_call'),
+        )
+        ad.queue(nid_src, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='src_p', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='src_p', turn_id='src_p', entries=(_prompt_entry('go', ref='src_p'),)),
+                NormalizedRowRecord(native_row='src_tx', turn_id='src_p', entries=(_text_entry('hi', ref='src_tx'),)),
+                NormalizedRowRecord(native_row='src_th', turn_id='src_p', entries=(think_e,)),
+                NormalizedRowRecord(native_row='src_tc', turn_id='src_p', entries=(call_e,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            # Writer writes Text (part 0) and ToolCall (part 1) on the SAME multi-part row 'step-1', leaving Thinking unwritten.
+            normalized_store.record_written_session(
+                ag, source_harness='claude', source_native_id=nid_src, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(NormalizedFile(path=f'sessions/{nid_w}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='step-1',
+                        rows=(
+                            WrittenRowLink(native_row='step-0', turn_index=0, entry_index=0, turn_ref='step-0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='step-1', turn_index=0, entry_index=1, turn_ref='step-0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='step-1', turn_index=0, entry_index=3, turn_ref='step-0', turn_kind='prompt'),
+                        ),
+                        state={'w': 1},
+                    ),
+                ),
+            )
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w})
+            ad.views[nid_w] = (
+                RowFact(position='0', ref='step-0', kind='user', label='prompt'),
+                RowFact(position='1', ref='step-1', kind='assistant', label='reply'),
+                RowFact(position='2', ref='step-2', kind='tool', label='tool_result'),
+            )
+            # New tool result answers part_index=1 (ToolCall) on 'step-1'!
+            ad.queue(nid_w, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='step-2', turn_id='step-0', entries=(res_e,)),),
+                updates=(NormalizedEntryUpdate(native_row='step-1', part_index=1, unanswered=False, caused_by_row='step-2'),),
+                state={'w': 2},
+            ))
+            w_view = normalization.read_normalized(self.root, ag)
+            w_entries = w_view.transcript.turns[0].entries
+            self.assertEqual([e.ref for e in w_entries], ['src_p', 'src_tx', 'src_th', 'src_tc', 'step_res'])
+            self.assertFalse(next(e for e in w_entries if e.kind == 'tool_call').body.unanswered)
+            ad.absent.add(nid_w)
+            w_store = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.ref for e in w_store.transcript.turns[0].entries], ['src_p', 'src_tx', 'src_th', 'src_tc', 'step_res'])
+            self.assertFalse(next(e for e in w_store.transcript.turns[0].entries if e.kind == 'tool_call').body.unanswered)
+
     def test_written_unwritten_linear_mixed_merge_split_end_and_nonblocking_watermark(self):
         """_with_unwritten_entries stays linear on large gaps, a written turn merging a source turn with the first part of a split turn finishes on the next part's opening row without ended_at, and _record_written_native_read never stalls or fails a ready page."""
         import errno

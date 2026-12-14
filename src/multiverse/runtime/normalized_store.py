@@ -2953,7 +2953,9 @@ def _with_unwritten_entries(boundary, active_turns):
     if first is None:
         return boundary
     placed, reached = [], {}  # a row with no entry stands where it was written: behind what its turn had by then
+    last_of_row: dict[str, int] = {}
     for n, link in enumerate(boundary.rows):
+        last_of_row[link.native_row] = n
         if link.turn_ref is not None and link.turn_index is not None:
             so_far = reached.get(link.turn_index, -1)
             place = so_far if link.entry_index is None else link.entry_index
@@ -2961,16 +2963,20 @@ def _with_unwritten_entries(boundary, active_turns):
             placed.append(((link.turn_index, place), n))
     placed.sort()
     last = list(accumulate((n for _, n in placed), max))  # the last row written of anything up to each place
-    behind: dict[int, list[tuple[int, int]]] = {}
+    # Attach unwritten entries AFTER the last real link sharing anchor.native_row so real multi-part
+    # link_order / by_part indices on that row stay unshifted for late NormalizedEntryUpdate(part_index=k)
+    # patches; _entry_sort_key still orders same-row entries by source (row_seq, part_index, seq).
+    behind: dict[int, list[tuple[WrittenRowLink, int, int]]] = {}
     for place in missing:
         at = bisect_left(placed, (place,))
-        behind.setdefault(last[at - 1] if at else first, []).append(place)
+        anchor = boundary.rows[last[at - 1] if at else first]
+        behind.setdefault(last_of_row[anchor.native_row], []).append((anchor, place[0], place[1]))
     rows = [each for n, link in enumerate(boundary.rows) for each in (link, *(
         WrittenRowLink(
-            native_row=link.native_row, turn_index=turn, entry_index=entry,
-            turn_ref=link.turn_ref, turn_kind=link.turn_kind,
+            native_row=anchor.native_row, turn_index=turn, entry_index=entry,
+            turn_ref=anchor.turn_ref, turn_kind=anchor.turn_kind,
         )
-        for turn, entry in behind.get(n, ())))]
+        for anchor, turn, entry in behind.get(n, ())))]
     return replace(boundary, rows=tuple(rows))
 
 
