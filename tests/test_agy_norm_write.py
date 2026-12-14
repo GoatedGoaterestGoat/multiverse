@@ -605,6 +605,29 @@ class ToolTests(unittest.TestCase):
             with self.subTest(name=name, tool=args.tool_name):
                 self.check(Written(pair(args, detail, text('said'))), [(name, given)], ['said'])
 
+    def test_exit_worktree_kept_on_remove_stays_foreign_and_restart_clears_schedules(self):
+        """A non-removed exit_worktree must not claim git removal, and restarts clear pending schedules."""
+        kept_exit = Written(pair(
+            nt.ExitWorktreeArgs(action='remove'),
+            nt.ExitWorktreeDetail(outcome='exited', worktree_path='/w', branch='t'),
+            text('Kept worktree because it has uncommitted changes.'),
+        ))
+        self.assertEqual(kept_exit.calls()[0][0], 'exit_worktree')
+        self.assertIn('uncommitted changes', kept_exit.results()[0].result)
+
+        for restart_entry in (
+            nt.Entry(body=nt.HarnessNote(content=text('Session restarted.'), topic='restart'), role='harness', at=AT),
+            nt.Entry(body=nt.TaskNotice(task_id='bg-1', status='unfinished_at_restart', content=text('stopped')),
+                     role='harness', at=AT),
+        ):
+            with self.subTest(restart=type(restart_entry.body).__name__):
+                sched = pair(nt.SchedulePromptArgs(delay_seconds=30, prompt='ping'),
+                             nt.SchedulePromptDetail(outcome='scheduled', schedule_id='t-1'))
+                cancel = pair(nt.CancelScheduleArgs(all_pending=True),
+                              nt.CancelScheduleDetail(outcome='cancelled', cancelled_count=0))
+                written = Written([prompt('go'), *sched, restart_entry, *cancel])
+                self.assertEqual([name for name, _ in written.calls()], ['schedule', 'cancel_schedule'])
+
     def test_every_catalog_tool_is_written(self):
         """A tool the writer trips over, with any outcome or with no details at all, would stop a whole conversion."""
         sample = {'str': 'x', 'int': 1, 'bool': True, 'tuple': ()}

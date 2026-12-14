@@ -1029,6 +1029,8 @@ class _Writer:
             agent_message=parts, media=media))
 
     def _note(self, entry: nt.Entry, body: nt.HarnessNote) -> None:
+        if body.topic == 'restart':
+            self._clear_schedules()
         base = self._base(entry)
         text, media = self._prompt(body.content)
         if base and base.get('type') == StepType.ERROR_MESSAGE:
@@ -1055,7 +1057,10 @@ class _Writer:
             text = f'{body.summary}\n\n{text}' if text else body.summary
         if body.usage:
             self.lose('task_notice: usage')
-        self._end_schedule(task, fired=False)
+        if body.status == 'unfinished_at_restart':
+            self._clear_schedules()
+        else:
+            self._end_schedule(task, fired=False)
         if body.status in (None, 'event', 'unfinished_at_restart'):  # news of a task that Antigravity has no words for
             envelope = fmt.Envelope(task, text, fmt.PRIORITY_HIGH, self._envelope_time(entry.at))
             message = fmt.build_envelope(envelope)
@@ -1421,7 +1426,8 @@ class _Writer:
 
     def _exit_worktree(self, args: nt.ExitWorktreeArgs, result: nt.ToolResult | None, call=None) -> _Native:
         detail = result.detail if result and not result.interruption else None
-        if args.action != 'remove' or detail is None or not detail.worktree_path:
+        kept = detail is not None and detail.outcome == 'exited' and bool(result and result.content)
+        if args.action != 'remove' or detail is None or not detail.worktree_path or kept:
             return self._foreign(args, result)
 
         def ok(detail: nt.ExitWorktreeDetail, body: _Body):
@@ -1648,6 +1654,10 @@ class _Writer:
         return self._native('read_resource', {'ServerName': args.server, 'Uri': args.uri}, result, ok)
 
     # Schedules, time and waiting
+
+    def _clear_schedules(self) -> None:
+        for known in self.schedules.values():
+            known.pending = False
 
     def _end_schedule(self, schedule: str, *, fired: bool) -> None:
         known = self.schedules.get(schedule)
