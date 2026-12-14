@@ -589,21 +589,53 @@ class ToolTests(unittest.TestCase):
     def test_calls_with_no_native_match_stay_foreign(self):
         """Written as a native tool, each of these would claim something that did not happen."""
         rows = (
-            ('web_fetch', nt.WebFetchArgs(url='u', prompt='p'), nt.WebFetchDetail(outcome='ok'), {'url': 'u', 'prompt': 'p'}),
-            ('claude_read_file', nt.ReadFileArgs(path='/d.pdf', pages='1-2'), nt.ReadFileDetail(), {'path': '/d.pdf', 'pages': '1-2'}),
+            ('web_fetch', nt.WebFetchArgs(url='u', prompt='p'), nt.WebFetchDetail(outcome='ok'),
+             {'url': 'u', 'prompt': 'p'}, 'said'),
+            ('claude_read_file', nt.ReadFileArgs(path='/d.pdf', pages='1-2'), nt.ReadFileDetail(),
+             {'path': '/d.pdf', 'pages': '1-2'}, 'said'),
             ('enter_worktree', nt.EnterWorktreeArgs(path='/w'), nt.EnterWorktreeDetail(
-                outcome='entered', created=False, worktree_path='/w', branch='b'), {'path': '/w'}),
+                outcome='entered', created=False, worktree_path='/w', branch='b'), {'path': '/w'},
+             '{"outcome":"entered","created":false,"worktree_path":"/w","branch":"b","content":"said"}'),
             ('exit_worktree', nt.ExitWorktreeArgs(action='keep'), nt.ExitWorktreeDetail(outcome='exited', worktree_path='/w'),
-             {'action': 'keep'}),
-            ('load_skill', nt.LoadSkillArgs(name='s'), nt.LoadSkillDetail(outcome='forked', skill_dir='/s'), {'name': 's'}),
-            ('mcp_list_resources', nt.McpListResourcesArgs(), nt.McpListResourcesDetail(outcome='ok'), {}),
-            ('claude_run_workflow', nt.RunWorkflowArgs(script='js'), nt.RunWorkflowDetail(outcome='started'), {'script': 'js'}),
-            ('run_script', nt.RunScriptArgs(source='js'), nt.RunScriptDetail(outcome='completed'), {'source': 'js'}),
-            ('claude_read_file', nt.OtherToolArgs(name='read_file', arguments={'a': 1}), nt.OtherToolDetail(outcome='ok'), {'a': 1}),
+             {'action': 'keep'}, '{"outcome":"exited","worktree_path":"/w","content":"said"}'),
+            ('load_skill', nt.LoadSkillArgs(name='s'), nt.LoadSkillDetail(outcome='forked', skill_dir='/s'),
+             {'name': 's'}, '{"outcome":"forked","skill_dir":"/s","content":"said"}'),
+            ('claude_mcp_list_resources', nt.McpListResourcesArgs(), nt.McpListResourcesDetail(outcome='ok'), {},
+             '{"outcome":"ok","resources":[],"content":"said"}'),
+            ('claude_run_workflow', nt.RunWorkflowArgs(script='js'), nt.RunWorkflowDetail(outcome='started'),
+             {'script': 'js'}, '{"outcome":"started","content":"said"}'),
+            ('run_script', nt.RunScriptArgs(source='js'), nt.RunScriptDetail(outcome='completed'),
+             {'source': 'js'}, '{"outcome":"completed","actions":[],"content":"said"}'),
+            ('claude_read_file', nt.OtherToolArgs(name='read_file', arguments={'a': 1}), nt.OtherToolDetail(outcome='ok'),
+             {'a': 1}, 'said'),
         )
-        for name, args, detail, given in rows:
+        for name, args, detail, given, result_text in rows:
             with self.subTest(name=name, tool=args.tool_name):
-                self.check(Written(pair(args, detail, text('said'))), [(name, given)], ['said'])
+                self.check(Written(pair(args, detail, text('said'))), [(name, given)], [result_text])
+
+    def test_foreign_results_keep_detail_alongside_content_and_prefix_mcp_names(self):
+        """Foreign results preserve detail fields alongside content and never collide with mcp_<server>_<tool>."""
+        redirect = nt.WebFetchDetail(outcome='redirect', status_code=301, resolved_url='https://b')
+        written = Written(pair(nt.WebFetchArgs(url='https://a', prompt='read'), redirect, text('moved')))
+        parsed = json.loads(written.results()[0].result)
+        self.assertEqual(parsed, {'outcome': 'redirect', 'status_code': 301, 'resolved_url': 'https://b', 'content': 'moved'})
+
+        # A failed, unreadable or cut-short result says as much, with the status that shows it.
+        half = nt.Interruption(kind='cancelled', by='user', started=True)
+        for outcome, stopped, status in (('error', None, ERROR), ('raw', None, DONE), ('ok', half, CANCELED)):
+            for facts in ({'status_code': 404, 'resolved_url': 'https://b'}, {}):
+                with self.subTest(outcome=outcome, **facts):
+                    step, = Written(pair(nt.WebFetchArgs(url='https://a', prompt='read'), nt.WebFetchDetail(
+                        outcome=outcome, **facts), text('not found'), interruption=stopped)).results()
+                    said = step.error if status == ERROR else step.result
+                    self.assertEqual(step.status, status)
+                    self.assertEqual(json.loads(said) if facts else said, {
+                        'outcome': outcome, **facts, 'content': 'not found'} if facts else 'not found')
+
+        mcp_ctrl = Written(pair(nt.McpTaskControlArgs(action='list'), nt.McpTaskControlDetail(outcome='ok'), text('[]')))
+        called = mcp_ctrl.calls()[0][0]
+        self.assertEqual(called, 'claude_mcp_task_control')
+        self.assertIsNone(fmt.parse_mcp_name(called, ()))
 
     def test_exit_worktree_kept_on_remove_stays_foreign_and_restart_clears_schedules(self):
         """A non-removed exit_worktree must not claim git removal, and restarts clear pending schedules."""

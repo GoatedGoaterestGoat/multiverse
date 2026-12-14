@@ -1170,37 +1170,47 @@ class _Writer:
 
     def _native(self, name: str, args: Mapping[str, Any], result: nt.ToolResult | None,
                 ok: Callable[[Any, _Body], fmt.StepText | str], *, target: str = '', server: str = '',
-                media: bool = True, **extra) -> _Native:
-        """One native call. `ok` words a result that is neither an error, raw text nor interrupted."""
+                media: bool = True, said: Callable[[_Body], str] | None = None, **extra) -> _Native:
+        """One native call. `ok` words a result that is neither an error, raw text nor interrupted.
+
+        Of those, only the content is written, unless `said` words what else such a result holds.
+        """
         if result is None:
             return _Native(name, args)
         body, detail = _Body(self, result.content), result.detail
-        step = self._unfinished(name, result, body, target, server)
+        step = self._unfinished(name, result, said(body) if said else body.text, target, server)
         if step is None:
             worded = ok(detail, body)
             step = worded if isinstance(worded, fmt.StepText) else fmt.StepText(fmt.DONE, worded)
         return _Native(name, args, step, body.media if media else (), **extra)
 
-    def _unfinished(self, name: str, result: nt.ToolResult, body: _Body, target: str = '',
+    def _unfinished(self, name: str, result: nt.ToolResult, said: str, target: str = '',
                     server: str = '') -> fmt.StepText | None:
         if record := result.interruption:
             return fmt.build_interruption(
                 fmt.Interruption(record.kind, record.by, record.reason, record.feedback, record.started, record.timeout_ms),
-                name, target=target, output=body.text, server=server)
+                name, target=target, output=said, server=server)
         outcome = getattr(result.detail, 'outcome', None) or getattr(result.detail, 'state', None)
         if outcome == 'error':
-            return fmt.StepText(fmt.ERROR, error=body.text or 'the call failed; no error text was recorded')
-        return fmt.StepText(fmt.DONE, body.text) if outcome == 'raw' else None
+            return fmt.StepText(fmt.ERROR, error=said or 'the call failed; no error text was recorded')
+        return fmt.StepText(fmt.DONE, said) if outcome == 'raw' else None
 
     def _foreign(self, args: Any, result: nt.ToolResult | None, call: nt.ToolCall | None = None, *,
                  name: str | None = None, given: Mapping[str, Any] | None = None) -> _Native:
         """The call under its normalized name, with every argument and its readable result."""
+        plain = self._plain(result.detail) if result and result.detail is not None else None
+
+        def said(body):
+            if not plain or plain.keys() == {'outcome'} and plain['outcome'] in ('ok', 'error', 'raw'):
+                return body.text  # Antigravity has a status for these
+            return _json({**plain, 'content': body.text} if body.text else plain)
+
         def ok(detail, body):
-            return body.text or _json(self._plain(detail))
-        if name or args.tool_name in fmt.NATIVE_TOOLS:
-            name = fmt.foreign_tool_name(name or args.tool_name, self.harness or 'other')
+            return said(body) or (_json(plain) if plain else '')
+
+        chosen = fmt.foreign_tool_name(name or args.tool_name, self.harness or 'other')
         return replace(self._native(
-            name or args.tool_name, self._plain(args) if given is None else given, result, ok), foreign=True)
+            chosen, self._plain(args) if given is None else given, result, ok, said=said), foreign=True)
 
     def _plain(self, value: Any) -> Any:
         """Plain JSON data, without unset fields. Payloads only their own harness can read are left out."""

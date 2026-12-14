@@ -386,7 +386,6 @@ Into Codex:
 
 Into Antigravity:
 
-- A foreign tool's result loses its detail when it has text.
 - A question that timed out or was followed up loses the answers given so far.
 
 ## Commands for later
