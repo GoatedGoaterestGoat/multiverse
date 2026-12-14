@@ -879,6 +879,11 @@ def _write_shell(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> tuple
                   and detail.state != 'running' and detail.chunk_id is None and detail.original_token_count is None)
     if legacy:
         timed_out_ms = out_meta.get('timed_out_ms') if detail.exit_code == 124 else None
+        in_script = bool(ctx.target and ctx.target.use_script(native_call))
+        if detail.state == 'timed_out' and (timed_out_ms is None or in_script):
+            ctx.lost.append('shell timed_out state')
+        elif detail.state == 'killed':
+            ctx.lost.append('shell killed state')
         exec_out = ExecOutput(
             text, seconds, exit_code=detail.exit_code, legacy=True,
             total_lines=out_meta.get('total_lines'), timed_out_ms=timed_out_ms,
@@ -886,8 +891,10 @@ def _write_shell(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> tuple
         rendered = render(exec_out)
         nested = _pty_nested(ExecOutput(text, seconds, exit_code=detail.exit_code))
     else:
-        if detail.state == 'timed_out' and detail.exit_code is None:
+        if detail.state == 'timed_out':
             ctx.lost.append('shell timed_out state')
+        elif detail.state == 'killed':
+            ctx.lost.append('shell killed state')
         session_id = detail.task_id if detail.state == 'running' else None
         exec_out = ExecOutput(
             text, seconds, exit_code=detail.exit_code, session_id=session_id,
