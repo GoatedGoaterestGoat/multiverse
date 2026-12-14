@@ -351,6 +351,46 @@ A version check of a harness covers, for this design:
 - Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
 - A memory call that passes through Claude comes back as a regular file call.
 - After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.
+- With a Claude session's file gone, a stored read leaves out the empty opening block that the direct read lists.
+- When a forked Claude session and its original are stored in alternating slices, a tool result can be read twice or be missing, or stand in another turn, if a prompt was typed while the tool ran and then left.
+- A reader that reports copied rows and a cut in one first read can lose the rows a fork shares with its original. No reader of today does.
+- Thinking written back within Claude was checked live only from Haiku as the source model, not from Opus, another account, Bedrock or Vertex.
+
+### Writing a conversation for another harness
+
+Nothing in mv2 writes a session into another harness yet; a plugin can, through `harness.from_normalized`. These faults are known in what the writers produce.
+
+Into Claude:
+
+- An agent's message read from Antigravity loses its sender's name.
+- A command that expanded into a prompt loses the expansion when the source does not say whether the model saw it.
+- A file read that ends in a newline shows one blank line too many.
+- An encrypted Codex MCP result is written as an empty result, not as the sentence that says it was lost.
+- A restart does not clear pending wake-ups or another harness's schedules.
+- A prompt with an image marker and a file that is not an image is not split at the marker.
+- An unknown tool's original is kept on the call and the result, not where Codex and Antigravity keep it, so it is not restored across them.
+
+From Claude:
+
+- A stop of an agent that already finished reads as raw text, not as `not_running`.
+- A worktree removal Claude tried and could not do reads as an exit, and a refused exit names no worktree or branch. Codex and Antigravity then write a `git worktree remove` that succeeds.
+
+Into Codex:
+
+- A foreign tool's result loses its detail when it has content, and a web search loses its sources.
+- An edit Claude staged without changing a file is written as a successful change.
+- A task check is written as a Code Mode `wait` for a model that does not use Code Mode, and an Antigravity task state in capitals is not recognised.
+- Page images Claude took from a PDF are written as one viewed image.
+- A question that timed out or was followed up loses the answers given so far.
+- A foreign tool whose name is already taken is not always renamed, and loses its namespace.
+
+Into Antigravity:
+
+- A compaction with no summary of its own, such as a plugin's or "Summarize from here", is written with a summary-unavailable text, a loss it did not have, and its kept prompts in another order.
+- A foreign tool's result loses its detail when it has text.
+- Thinking signatures are written back when the caller names no target model or provenance.
+- A question that timed out or was followed up loses the answers given so far.
+- A restart does not clear pending schedules.
 
 ## Commands for later
 
