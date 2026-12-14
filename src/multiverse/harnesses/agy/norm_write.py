@@ -29,7 +29,7 @@ from uuid import uuid4
 from ... import normalized_transcript as nt
 from ...session_ids import normalize_session_id
 from ..types import NormalizedWriteBoundary, WrittenRowLink
-from . import db, models, proto, storage
+from . import db, proto, storage
 from . import norm_formats as fmt
 from .norm_media import Limits, MediaStore, Placed
 
@@ -206,15 +206,16 @@ def write_normalized_session(
 ) -> WrittenSession:
     """Build a resumable conversation from `transcript`. Nothing is written to disk.
 
-    `model` is the model to resume with. Antigravity takes it at launch and it is not stored, but only reasoning which
-    that model signed is sent back. `cwd` is the folder to resume in.
+    `model` is the model to resume with. Antigravity takes it at launch and it is not stored. `cwd` is the folder to
+    resume in.
 
     `settings` describes the target session:
     - `skip_tool_name_prefix`: True, or the MCP servers whose tools have no `mcp_<server>_` prefix.
     - `call_mcp_tool`: True, or the MCP servers reached through `call_mcp_tool`. Unset, a call keeps its stored form.
     - `media`: `max_bytes` and `max_side` for images, below Antigravity's own limits.
 
-    `target_provenance` may name the `model`, `account` and `provider` that signed reasoning must come from as well.
+    `target_provenance` may name the target `account`; signed Antigravity reasoning stays across model and provider
+    switches (as Antigravity itself keeps it in the DB) and is dropped on an account mismatch or cross-harness write.
     `home` is Antigravity's home, where the files will be placed: stored media are named by absolute path.
 
     `native_id` is the new conversation's ID, and a new one is made without it. `now` is an ISO time, and stands for the
@@ -346,6 +347,31 @@ def _opaque_message(payload: nt.OpaquePayload | None, format: str, schema: proto
         return schema.parse(payload.data)
     except proto.InvalidProto:
         return None
+
+
+# The signatures in a stored step, and the parts of a reply that can hold more of them and have no schema to look into.
+_SIGNATURES = frozenset({'signature', 'thought_signature', 'thinking_signature'})
+_SEALED = frozenset({'steps', 'passback_context', 'side_channels'})
+
+
+def _unsigned(stored: proto.Message) -> proto.Message:
+    """A reply, call or result as Antigravity stored it, without what may not be sent when signatures are refused.
+
+    A step can hold several copies of a call, each with a signature. Everything else in it stays as it is.
+    """
+    changed: dict[str, Any] = {}
+    for name in dict.fromkeys(spec.name for item in stored.fields if (spec := stored.schema._by_number.get(item.number))):
+        value = stored.get(name)
+        if name in _SIGNATURES or name in _SEALED:
+            changed[name] = None
+        elif isinstance(value, proto.Message):
+            if (new := _unsigned(value)) is not value:
+                changed[name] = new
+        elif isinstance(value, tuple) and any(isinstance(item, proto.Message) for item in value):
+            new = tuple(_unsigned(item) for item in value)
+            if any(a is not b for a, b in zip(value, new)):
+                changed[name] = new
+    return stored.replace(**changed) if changed else stored
 
 
 # One call, ready to store
@@ -681,7 +707,9 @@ class _Writer:
     def _reply(self, members: tuple[nt.Entry, ...]) -> None:
         """One PLANNER_RESPONSE with the calls it made, their results, and what those started."""
         first = members[0]
+        base = self._base(first)
         signed = self._signed_for_target(members)
+        base = base if signed or base is None else _unsigned(base)
         calls: list[tuple[proto.Message, _Native, nt.Entry | None, bool, nt.Entry]] = []
         self.next_result = len(self.rows) + 1
         for entry in members:
@@ -691,8 +719,7 @@ class _Writer:
                 for call_id, native in zip(self._call_ids(entry.body.call_id, len(natives)), natives):
                     chat_call = self._chat_call(call_id, native, entry.body)
                     unchanged = self._unchanged(chat_call, entry.body, result)
-                    if not signed and (chat_call.get('thought_signature') or chat_call.get('thinking_signature')):
-                        chat_call = chat_call.replace(thought_signature=None, thinking_signature=None)
+                    chat_call = chat_call if signed else _unsigned(chat_call)
                     calls.append((chat_call, native, result, unchanged, result or entry))
                     self.next_result += native.answered
         came_back = [self._place(result) for _, _, result, *_ in calls if result]
@@ -705,16 +732,13 @@ class _Writer:
                 texts += [text] if text else []
                 media += files
         response = dict(response='\n\n'.join(texts) or None, tool_calls=[call for call, *_ in calls], media=media)
-        base = self._base(first)
         usage = next((entry.usage for entry in members if entry.usage), None)
         original = base.get('planner_response') if base else None
         content_id = str(uuid4())
         planner = self._thinking(members, original, response, content_id, signed)
         metadata = None
         if base is None and self.same:
-            model = next((entry.model for entry in members if entry.model), None)
-            metadata = _given(generator_model=int(model) if model and model.isascii() and model.isdigit() else None,
-                              **_usage(usage))
+            metadata = _given(generator_model=_model_number(members), **_usage(usage))
         if any(response.values()) or planner.get('thinking') or planner.get('thinking_signature') or base and usage:
             dropped = base is not None and base.get('status') in _DROPPED
             self.sources = members
@@ -724,7 +748,7 @@ class _Writer:
         for call, native, result, unchanged, source in calls:
             if native.answered:
                 self.sources = (source,)
-                self._result(call, native, result or first, unchanged)
+                self._result(call, native, result or first, unchanged, signed)
         for _, native, result, _, source in calls:
             self.sources = (source,)
             if result:
@@ -774,18 +798,18 @@ class _Writer:
         return original.replace(**{**unsigned, **signed, **known, 'stop_reason': original.get('stop_reason'), **kept})
 
     def _signed_for_target(self, members: Sequence[nt.Entry]) -> bool:
-        """Whether this reply's signatures may be sent back: only with every fact the target names known to match."""
+        """Whether this reply's signatures stay in the written DB.
+
+        Across harnesses opaque thinking is never written. Within Antigravity, a native `/model` switch keeps earlier
+        thinking and signatures in the DB tagged with each step's `generator_model` (`TrajectoryChatConverter` filters
+        incompatible steps at send time), so model and provider switches stay kept while account mismatches fail closed.
+        """
         if not self.same:
             return False
         payloads = [entry.body.opaque for entry in members if isinstance(entry.body, nt.Thinking) and entry.body.opaque]
-        for name in ('account', 'provider'):
-            wanted = self.provenance.get(name)
-            found = [getattr(payload, name) for payload in payloads] or [None]
-            if wanted is not None and any(value != wanted for value in found):
-                return False
-        model = next((entry.model for entry in members if entry.model), None)
-        signers = {_base_model(payload.model or model) for payload in payloads} or {_base_model(model)}
-        return all(signers == {_base_model(wanted)} for wanted in (self.model, self.provenance.get('model')) if wanted)
+        wanted = self.provenance.get('account')
+        found = [payload.account for payload in payloads] or [None]
+        return all(value == wanted for value in found)
 
     def _call_ids(self, call_id: str, count: int) -> tuple[str, ...]:
         """The IDs to store. One call keeps its own ID when Antigravity can hold it and no earlier call has it."""
@@ -819,14 +843,15 @@ class _Writer:
         return bool(stored) and all(
             copy.get('name') == call.get('name') and _arguments(copy) == _arguments(call) for copy in stored)
 
-    def _result(self, call: proto.Message, native: _Native, entry: nt.Entry, unchanged: bool) -> None:
+    def _result(self, call: proto.Message, native: _Native, entry: nt.Entry, unchanged: bool, signed: bool) -> None:
         """The GENERIC step that answers one call."""
         body = entry.body if isinstance(entry.body, nt.ToolResult) else None
-        if native.original and native.original[1]:
-            self._original_result(call, native, entry, native.original[1])
+        if native.original and (original := native.original[1]):
+            self._original_result(call, native, entry, original if signed else _unsigned(original))
             return
         step = native.step
         base = self._base(entry, body.native if body else None)
+        base = base if signed or base is None else _unsigned(base)
         generic = base.get('generic') if base else None
         result = generic.get('result') if generic else None
         before = fmt.StepText(base.get('status'), result.get('result', '') if result else '',
@@ -1957,9 +1982,15 @@ def _usage(usage: nt.TokenUsage | None) -> dict[str, Any]:
     return _given(model_usage=counts or None, model_cost=usage.cost_usd)
 
 
-def _base_model(model: str | None) -> str | None:
-    """A model without the effort its name may end in, which signatures don't depend on."""
-    return models.split_model_effort(model)[0]
+def _model_number(reply: Sequence[nt.Entry]) -> int | None:
+    """The number Antigravity knows a reply's model by. Without it, Antigravity sends none of the reply's reasoning back.
+
+    Prefer the signed thinking payload's numeric model over entry.model so generator_model matches the signature's source.
+    """
+    named = [
+        entry.body.opaque.model for entry in reply if isinstance(entry.body, nt.Thinking) and entry.body.opaque
+    ] + [entry.model for entry in reply]
+    return next((int(name) for name in named if name and re.fullmatch('[0-9]{1,9}', name)), None)
 
 
 def _relocated(result: proto.Message, text: str, media: Sequence[proto.Message]) -> proto.Message:

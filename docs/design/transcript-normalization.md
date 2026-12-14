@@ -387,7 +387,6 @@ Into Codex:
 Into Antigravity:
 
 - A foreign tool's result loses its detail when it has text.
-- Thinking signatures are written back when the caller names no target model or provenance.
 - A question that timed out or was followed up loses the answers given so far.
 - A restart does not clear pending schedules.
 

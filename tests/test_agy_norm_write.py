@@ -13,7 +13,7 @@ import zlib
 from isolation import isolate
 
 from multiverse import normalized_transcript as nt
-from multiverse.harnesses.agy import db, norm_formats as fmt, norm_media, norm_write, proto, storage
+from multiverse.harnesses.agy import db, norm_formats as fmt, norm_media, norm_read, norm_write, proto, storage
 
 try:
     from PIL import Image
@@ -804,7 +804,7 @@ class SameHarnessTests(unittest.TestCase):
     def setUp(self):
         isolate(self)
 
-    def reply(self, *, signer='gemini', **options):
+    def reply(self, *, signer='gemini', account=None, provider=None, harness='agy', **options):
         call = proto.ChatToolCall.build(id='call', name='run_command', thought_signature='call-signature', arguments_json=(
             '{"CommandLine": "ls", "WaitMsBeforeAsync": 500, "toolSummary": "Listing"}'))
         step = proto.CortexStep.build(type=PLANNER, status=DONE, metadata={
@@ -815,12 +815,13 @@ class SameHarnessTests(unittest.TestCase):
         signature = proto.CortexStepPlannerResponse.build(thinking_signature=b'signature')
         facts = dict(group_id='step-1', ref='step-1', at=AT)
         entries = [
-            nt.Entry(body=nt.Thinking(text='hm', opaque=payload(signature, 'agy-thinking-v1', model=signer)), role='assistant',
+            nt.Entry(body=nt.Thinking(text='hm', opaque=payload(
+                signature, 'agy-thinking-v1', model=signer, account=account, provider=provider)), role='assistant',
                      native=payload(step, 'agy-step-v1'), **facts),
             said('on it', group_id='step-1', ref='step-1'),
             *pair(nt.ShellArgs(command='ls', wait_ms_before_async=500, description='Listing'),
                   nt.ShellDetail(state='completed', exit_code=0), native=payload(call, 'agy-tool-call-v1'), group_id='step-1')]
-        return step, Written(entries, harness='agy', **options)
+        return step, Written(entries, harness=harness, **options)
 
     def test_a_reply_is_restored(self):
         """Signatures, usage and exact arguments exist only in the payload; losing them loses the model's own reasoning."""
@@ -835,24 +836,102 @@ class SameHarnessTests(unittest.TestCase):
         self.assertNotEqual((metadata.get('execution_id'), planner.get('message_id')), ('old', 'old'))
         self.assertEqual(written.generated, [])
 
-    def test_signatures_go_back_only_to_the_model_that_made_them(self):
-        """A request with another model's or account's signature is refused, and the conversation can't go on."""
-        for signer, options, kept in (
-                ('gemini', {'model': 'other'}, False),
-                ('gemini', {'target_provenance': {'model': 'other'}}, False),
-                ('gemini', {'model': 'other', 'target_provenance': {'model': 'gemini'}}, False),
-                ('gemini', {'model': 'gemini', 'target_provenance': {'model': 'gemini', 'account': 'someone'}}, False),
-                ('1532', {'model': 'gemini-4-neon'}, False),  # a number alone doesn't say which model it is
-                ('gemini', {'model': 'gemini'}, True),
-                ('gemini-4-neon-high', {'model': 'gemini-4-neon'}, True),
-                ('gemini-4-neon', {'model': 'gemini-4-neon-xhigh'}, True)):
-            with self.subTest(signer=signer, **options):
-                _, written = self.reply(signer=signer, **options)
+    def test_signatures_follow_antigravity_model_switch_rules(self):
+        """Antigravity keeps thinking across model/provider switches in the DB, while account mismatches and cross-harness writes drop it."""
+        for signer, payload_prov, options, kept in (
+                ('gemini', {}, {}, True),
+                ('gemini', {}, {'model': 'other'}, True),
+                ('1535', {'provider': 'google'}, {'model': '1532', 'target_provenance': {'model': '1532', 'provider': 'anthropic'}}, True),
+                ('1535', {'provider': 'google', 'account': 'a1'},
+                 {'model': '1532', 'target_provenance': {'model': '1532', 'provider': 'anthropic', 'account': 'a1'}}, True),
+                ('1532', {}, {'model': 'gemini-4-neon'}, True),
+                ('gemini', {'account': 'a1'}, {'model': 'gemini'}, False),  # unverified target account fails closed
+                ('gemini', {'account': 'a1'}, {'model': 'gemini', 'target_provenance': {'account': 'a2'}}, False),
+                ('gemini', {}, {'model': 'gemini', 'target_provenance': {'model': 'gemini', 'account': 'someone'}}, False),
+                ('gemini', {}, {'harness': 'claude', 'model': 'gemini'}, False),  # cross-harness never writes opaque thinking
+        ):
+            with self.subTest(signer=signer, **payload_prov, **options):
+                _, written = self.reply(signer=signer, **payload_prov, **options)
                 self.assertEqual(any(b'signature' in step.to_bytes() for step in written.steps), kept)
                 self.assertEqual(written.of(PLANNER)[0].get('planner_response').get('thinking'), 'hm' if kept else None)
                 self.assertEqual(bool(written.of(PLANNER)[0].get('planner_response').get('steps')), kept)
-                self.assertEqual('reasoning from agy' in written.lost, not kept)
+                expected_loss = f"reasoning from {options.get('harness', 'agy')}"
+                self.assertEqual(expected_loss in written.lost, not kept)
                 self.assertEqual(written.calls()[0][1]['toolSummary'], 'Listing')
+
+        # Without a native step payload, the source model's number populates generator_model for send-time filtering,
+        # wherever it is. An entry can have the model's name, and a number no model has must not stop the conversion.
+        signature = proto.CortexStepPlannerResponse.build(thinking_signature=b'signature')
+        for named, signer, number in ((None, '1535', 1535), ('gemini-display-name', '1535', 1535), ('1532', '1535', 1535),
+                                      ('1532', 'gemini-display-name', 1532), ('gemini-display-name', 'gemini-display-name', None),
+                                      ('name', '9' * 5_000, None)):
+            with self.subTest(named=named, signer=signer[:30]):
+                without_base = Written([
+                    nt.Entry(body=nt.Thinking(text='hm', opaque=payload(signature, 'agy-thinking-v1', model=signer)),
+                             role='assistant', group_id='step-1', ref='step-1', at=AT, model=named),
+                    said('on it', group_id='step-1', ref='step-1'),
+                ], harness='agy', model='1532')
+                stored, = without_base.of(PLANNER)
+                self.assertEqual(stored.get('metadata').get('generator_model'), number)
+                self.assertEqual(stored.get('planner_response').get('thinking_signature'), b'signature')
+
+    def test_no_copy_of_a_signature_leaks_when_refused(self):
+        """Antigravity keeps several copies of a signed reply (including steps, passback_context, side_channels and tool results); when signatures are refused, every copy is stripped, even with no Thinking entry."""
+        def sealed(place):
+            return proto.encode_field(1, proto.WireType.LENGTH_DELIMITED, f'<signed {place}>'.encode())
+
+        def stored(tool, thinking, account=None):
+            def call(place):
+                return proto.ChatToolCall.build(**{**LS, 'name': tool}, thought_signature=f'<signed {place}>',
+                                                thinking_signature=b'<signed bytes>')
+
+            def copy(place):
+                return {'id': 'call', 'signature': f'<signed {place}>'.encode()}
+
+            def extra(place):
+                return [proto.Any.build(type_url='x/y', value=sealed(place))]
+            steps = (
+                dict(type=USER, metadata={'source': 4}, user_input={'user_response': 'go', 'items': [{'text': 'go'}]}),
+                dict(type=PLANNER, metadata={'source': 2, 'model_info': {'model_name': 'gemini', 'api_provider': 24},
+                                             'tool_call_choices': [call('choice')]},
+                     planner_response=dict(
+                         response='on it', tool_calls=[call('reply')], stop_reason=2, passback_context=extra('passback'),
+                         side_channels=extra('channel'), steps=[{'thought': sealed('thought')}, {'tool_call': copy('step')}],
+                         **({'thinking': 'hm', 'thinking_signature': b'<signed thinking>'} if thinking else {}))),
+                dict(type=TOOL, metadata={'source': 2, 'tool_call': call('answered'), 'modified_tool_call': call('modified')},
+                     generic={'tool_call_step': copy('generic'), 'result': {
+                         'result': ran('hi'), 'tool_call_step': copy('result call'),
+                         'tool_result_step': {'call_id': 'call', 'signature': b'<signed result>'}}}))
+            rows = [db.StepRow.from_step(index, proto.CortexStep.build(status=DONE, **step))
+                    for index, step in enumerate(steps)]
+            native = str(UUID(int=1))
+            return rows, norm_read.read_normalized_bytes(
+                db.write_database(db.TrajectoryMeta('t', native, 4), rows), native_id=native, account=account).transcript.turns
+
+        mine = {'model': 'gemini', 'provider': 'google_gemini'}
+        for tool, thinking, (options, kept) in product(('run_command', 'only_in_antigravity'), (False, True), (
+                ({}, True),
+                ({'model': 'other'}, True),
+                ({'model': 'other', 'target_provenance': {'model': 'other', 'provider': 'anthropic_vertex'}}, True),
+                ({'model': 'gemini', 'target_provenance': {**mine, 'account': 'someone'}}, False),
+        )):
+            with self.subTest(tool=tool, thinking=thinking, **options):
+                rows, turns = stored(tool, thinking)
+                self.assertEqual(any(isinstance(entry.body, nt.Thinking) for entry in turns[0].entries), thinking)
+                written = Written(*turns, **options)
+                found = [set(re.findall(rb'<signed [a-z ]+>', step.to_bytes())) for step in written.steps]
+                planner, answer = written.of(PLANNER)[0], written.of(TOOL)[0]
+                if kept:
+                    self.assertEqual(found[1], set(re.findall(rb'<signed [a-z ]+>', rows[1].step_payload)))
+                    self.assertLessEqual({b'<signed modified>', b'<signed result>'}, found[2])
+                else:
+                    self.assertEqual(found, [set(), set(), set()])
+                # What the model reads, and the IDs that pair the result with its call, don't depend on signatures.
+                self.assertEqual((planner.get('planner_response').get('response'), written.call_ids(), written.results()),
+                                 ('on it', ['call'], [fmt.StepText(DONE, ran('hi'), '')]))
+                self.assertEqual((answer.get('metadata').get('modified_tool_call').get('arguments_json'),
+                                  answer.get('generic').get('result').get('tool_result_step').get('call_id')),
+                                 (LS['arguments_json'], 'call'))
 
     def test_usage_without_a_payload_is_written_as_antigravity_counts_it(self):
         """Antigravity counts cached input apart, so the normalized total would count it twice."""
