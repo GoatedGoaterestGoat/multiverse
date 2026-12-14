@@ -66,6 +66,7 @@ Covers Claude `Write`, a successful Claude `Edit` with an empty `old_string`, An
 
 - **Arguments:** `path` (required), `content` (required), `overwrite`, `append`, `artifact_metadata` (Antigravity), `environment_id` (Codex).
 - **Result (`WriteFileDetail`):** `outcome` (created, updated, appended, staged), `staged_wording`, `user_modified`, `wall_time_ms`, `request_feedback`.
+- **`overwrite`** set to false is a write that must not replace a file. Claude and Codex have no form for it, so it is named in `lost`.
 - **`append`** into Claude is a shell append. Into Codex it is an `apply_patch` when the content ends with a newline, and a shell `printf` otherwise, so the bytes are exact.
 
 ### `edit_file`

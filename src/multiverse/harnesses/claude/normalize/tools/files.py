@@ -509,6 +509,8 @@ def _split_rows(given, record):
 
 def _write_call(args, ctx):
     lose('write_file', args, ('artifact_metadata', 'environment_id'), ctx)
+    if args.overwrite is False:  # only if the file is new. Claude's tool replaces one that is there
+        ctx.lost('write_file', 'overwrite')
     return 'Write', {'file_path': whole(args.path, ctx), 'content': args.content}
 
 
