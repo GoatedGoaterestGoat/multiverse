@@ -121,8 +121,9 @@ def write_message(body, values, ctx):
     if values.pop('plain', False):
         return content
     sender, report = None if values.pop('unnamed', False) else body.sender, values.pop('report', False)
+    relation = body.relation or 'subagent'  # another harness can leave it out, and only an envelope names the sender
     return entries.render_message(
-        entries.AgentMessage(content, body.relation, sender, body.summary, report, values),
+        entries.AgentMessage(content, relation, sender, body.summary, report, values),
         started_turn=body.started_turn is True and ctx.harness != 'claude')
 
 

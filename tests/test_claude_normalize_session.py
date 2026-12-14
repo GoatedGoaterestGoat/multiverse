@@ -424,6 +424,20 @@ class ClaudeSessionTest(unittest.TestCase):
         carried = [row['attachment'] for row in built if row['type'] == 'attachment']
         self.assertEqual([[task['id'] for task in row['tasks']] for row in carried], [['keep']] * 2)
 
+    def test_a_message_names_its_sender_also_without_a_relation(self):
+        """Antigravity doesn't say how the sender of an agent's message is related. Claude names a sender only in an envelope, so
+        without one the model can't tell who wrote it, or that another agent did."""
+        sent = nt.AgentMessage(sender='worker', content=(nt.TextPart(text='done'),), started_turn=True)
+        for body, sender in ((sent, 'worker'), (replace(sent, sender=None), 'agent'), (replace(sent, started_turn=False), 'worker')):
+            turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(
+                nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True), at=at(0)),
+                nt.Entry(body=nt.ToolCall(call_id='c', arguments=nt.OtherToolArgs(name='view', arguments={})), at=at(1)),
+                nt.Entry(body=nt.ToolResult(call_id='c', detail=nt.OtherToolDetail(outcome='ok'), content=sent.content), at=at(2)),
+                nt.Entry(body=body, at=at(3))))
+            built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+            self.assertIn(f'<agent-message from="{sender}">\ndone\n</agent-message>',
+                          built[-1]['message']['content'] if body.started_turn else built[-1]['attachment']['prompt'])
+
     def test_a_turn_that_names_no_harness_is_not_claudes(self):
         """Taken for Claude's own, another harness's instructions are stored as what the person said, and the model follows
         them as such."""

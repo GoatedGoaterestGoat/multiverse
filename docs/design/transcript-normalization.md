@@ -362,7 +362,6 @@ Nothing in mv2 writes a session into another harness yet; a plugin can, through 
 
 Into Claude:
 
-- An agent's message read from Antigravity loses its sender's name.
 - A prompt with an image marker and a file that is not an image is not split at the marker.
 
 From Claude:
