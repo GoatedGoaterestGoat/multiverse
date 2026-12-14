@@ -3150,6 +3150,7 @@ def record_written_session(
                 # Emit unmapped prefix entries (and unmapped source turns in legacy mode, or only turns with
                 # unmapped entries in turn_ref mode so source turn IDs never leak into target_nid).
                 unmapped_turn_indices: set[int] = set()
+                seen_unmapped_rows: set[str] = set()
                 for t_idx, (stored_tid, active_entries) in enumerate(active_turns):
                     unmapped_entries = [e for e in active_entries if e.seq not in linked_seqs]
                     if not has_turn_refs:
@@ -3168,6 +3169,11 @@ def record_written_session(
                             'row_seq': entry_obj.row_seq,
                             'turn_id': stored_tid,
                         })
+                        if entry_obj.native_row not in seen_unmapped_rows:
+                            seen_unmapped_rows.add(entry_obj.native_row)
+                            if target_sess['first_row'] is None:
+                                target_sess['first_row'] = entry_obj.native_row
+                            target_sess['row_count'] += 1
 
                 written_row_by_src: dict[tuple[str, int], tuple[str, int]] = {}
                 written_row_by_name: dict[str, tuple[str, int]] = {}
@@ -4254,9 +4260,8 @@ def _find_vanished_turn_specs(
     reader=None,
 ) -> tuple[list[tuple[int, str, tuple[str, ...]]], dict[str, tuple[str, tuple[str, ...], int]]]:
     """Rule 2(b): collect vanished turns and vanished prefixes of partially-vanished turns without reading log.jsonl."""
-    first_row = sess_pos.get('first_row')
-    if first_row is None or _row_in_view_set(idx, native_id, first_row, all_view_row_ids, has_rotate=has_rotate):
-        return [], {}  # O(1) fast path when native storage has not been retention-trimmed
+    if sess_pos.get('turn_count', 0) == 0:
+        return [], {}
     vanished: list[tuple[int, str, tuple[str, ...]]] = []
     partial_by_view_row: dict[str, tuple[str, tuple[str, ...], int]] = {}
     for ord_idx in range(sess_pos.get('turn_count', 0)):
@@ -5143,27 +5148,25 @@ def _assemble_view_page(
                         reader=snapshot.reader,
                     )
                 elif item[0] == 'partial':
-                    # Partially-vanished stored turn: vanished stored rows first (out of context), then surviving view rows.
+                    # Partially-vanished stored turn: combine vanished stored rows (out of context)
+                    # and surviving view rows in stored entry order so middle/tail cleanup preserves order.
                     _, ptid, prows, p_view_indexes = item
-                    turn_entries = []
-                    entry_cursors = []
-                    entry_in_ctx = []
+                    combined_entries: list[tuple[_LoadedEntry, str, bool]] = []
                     seen_seqs = set()
                     if log_fd >= 0:
-                        partial_entries: list[_LoadedEntry] = []
                         for rname in prows:
                             loaded_rows, _, _ = _load_entries_for_row(
                                 idx, log_fd, native_id, rname,
                                 is_cause_active=is_cause_active, rewinds=rewinds,
                                 include_abandoned=False, seen_seqs=seen_seqs,
                             )
-                            partial_entries.extend(loaded_rows)
-                        partial_entries.sort(key=_entry_sort_key)
-                        for le in partial_entries:
-                            turn_entries.append(le)
-                            entry_cursors.append(_fallback_entry_cursor(
-                                snapshot.universe_id, session.agent_id, loaded.generation, le, ptid))
-                            entry_in_ctx.append(False)
+                            for le in loaded_rows:
+                                combined_entries.append((
+                                    le,
+                                    _fallback_entry_cursor(
+                                        snapshot.universe_id, session.agent_id, loaded.generation, le, ptid),
+                                    False,
+                                ))
                         for i in p_view_indexes:
                             rid = _view_row_id(loaded.view, i)
                             if rid is None:
@@ -5177,15 +5180,20 @@ def _assemble_view_page(
                             )
                             for le in loaded_rows:
                                 le.abandoned = False
-                                turn_entries.append(le)
-                                entry_cursors.append(row_cursor)
-                                entry_in_ctx.append(row_in_ctx)
+                                combined_entries.append((le, row_cursor, row_in_ctx))
+                        combined_entries.sort(key=lambda triple: _entry_sort_key(triple[0]))
+                        turn_entries = [triple[0] for triple in combined_entries]
+                        entry_cursors = [triple[1] for triple in combined_entries]
+                        entry_in_ctx = [triple[2] for triple in combined_entries]
                         pmeta = _load_turn_meta(
                             idx, log_fd, native_id, ptid,
                             is_cause_active=is_cause_active, rewinds=rewinds,
                             active_entry_rseqs=[le.row_seq for le in turn_entries],
                         )
                     else:
+                        turn_entries = []
+                        entry_cursors = []
+                        entry_in_ctx = []
                         pmeta = {}
                     if ptid == 'preamble':
                         pmeta = {'source': 'harness', **pmeta}

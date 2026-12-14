@@ -4441,6 +4441,102 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     self.assertEqual(aliases, {'r_a': cc_a, 'r_b': cc_b}, msg=(perm, sizes, sched))
                     self.assertEqual(own_rows, set(), msg=(perm, sizes, sched))
 
+    def test_vanished_turn_fast_path_recovers_middle_tail_and_legacy_unmapped_turns(self):
+        """_find_vanished_turn_specs recovers middle-cleaned turns, tail-cleaned intra-turn order, and legacy unmapped written turns even when first_row survives."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _VanishedFastPathAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.view_override: dict[str, TranscriptView] = {}
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.view_override:
+                    return self.view_override[session.native_id]
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return True
+
+        ag, nid_m = self._make_agent()
+        nid_lw = str(uuid4())
+        props = read_json(ag / 'properties.json')
+        ad = _VanishedFastPathAdapter(self.work / 'native-home')
+        full_m = (
+            RowFact(position='0', ref='m1', kind='user', label='prompt'),
+            RowFact(position='1', ref='m1_a', kind='assistant', label='reply'),
+            RowFact(position='2', ref='m2', kind='user', label='prompt'),
+            RowFact(position='3', ref='m3', kind='user', label='prompt'),
+        )
+        ad.views[nid_m] = full_m
+        ad.queue(nid_m, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='m1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='m2', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='m3', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='m1', turn_id='m1', entries=(_prompt_entry('1', ref='m1'),)),
+                NormalizedRowRecord(native_row='m1_a', turn_id='m1', entries=(_text_entry('1-reply', ref='m1_a'),)),
+                NormalizedRowRecord(native_row='m2', turn_id='m2', entries=(_prompt_entry('2', ref='m2'),)),
+                NormalizedRowRecord(native_row='m3', turn_id='m3', entries=(_prompt_entry('3', ref='m3'),)),
+            ),
+            state={'m': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            # (1) Middle turn m2 is removed from the view while first_row (m1) and m3 survive -> m2 stays visible.
+            ad.views[nid_m] = (full_m[0], full_m[1], full_m[3])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+            # (1b) Same middle cleanup with an unseen off-history row keeping len(all_view_row_ids) == row_count:
+            #      m2 must STILL be recovered (no cardinality shortcut).
+            ad.view_override[nid_m] = TranscriptView(
+                source=TranscriptSource(state='supported', home=ad.home, format='v', version='1'),
+                rows=(full_m[0], full_m[1], RowFact(position='2', ref='off-history', kind='user', label='prompt'), full_m[3]),
+                history=(0, 1, 3), context_from=0, tip='m3', gap=None, summary=None, history_version=5,
+            )
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['m1', 'm2', 'm3'])
+            del ad.view_override[nid_m]
+            # (2) Tail row m1_a of turn m1 is removed while m1 survives -> entry order stays [m1, m1_a], never [m1_a, m1].
+            ad.views[nid_m] = (full_m[0], full_m[2], full_m[3])
+            p_tail = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.ref for e in p_tail.transcript.turns[0].entries], ['m1', 'm1_a'])
+            # (3) Legacy written session (has_turn_refs=False) leaves m1 unmapped and writes only m2->lw2, m3->lw3:
+            #     unmapped turn m1 stays visible even while lw2 and lw3 exist in the native view.
+            ad.views[nid_m] = full_m
+            normalized_store.record_written_session(
+                ag, source_harness='claude', source_native_id=nid_m, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_lw,
+                    files=(NormalizedFile(path=f'sessions/{nid_lw}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='lw3',
+                        rows=(
+                            WrittenRowLink(native_row='lw2', turn_index=1, entry_index=0, turn_id='m2'),
+                            WrittenRowLink(native_row='lw3', turn_index=2, entry_index=0, turn_id='m3'),
+                        ),
+                        state={'lw': 1},
+                    ),
+                ),
+            )
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_lw})
+            ad.views[nid_lw] = (
+                RowFact(position='0', ref='lw2', kind='user', label='prompt'),
+                RowFact(position='1', ref='lw3', kind='user', label='prompt'),
+            )
+            lw_view = normalization.read_normalized(self.root, ag)
+            self.assertEqual([t.id for t in lw_view.transcript.turns], ['m1', 'lw2', 'lw3'])
+            self.assertEqual([e.ref for t in lw_view.transcript.turns for e in t.entries], ['m1', 'm1_a', 'm2', 'm3'])
+
 
     def test_partial_turn_cleanup_preserves_vanished_prefix_entries_and_turn_metadata(self):
         """Clean-up cutting inside a turn keeps vanished prefix entries, turn metadata, in_context split, and paging."""
