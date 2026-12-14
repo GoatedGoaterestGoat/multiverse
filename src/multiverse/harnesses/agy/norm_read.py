@@ -829,6 +829,22 @@ def _shell(tool: _Tool) -> _MappedTool | None:
     return _MappedTool(normalized, tools.ShellDetail(state=tool.raw_outcome), tool.raw_content)
 
 
+_TASK_STATES = {
+    'RUNNING': 'running',
+    'DONE': 'completed',
+    'COMPLETED': 'completed',
+    'CANCELED': 'cancelled',
+    'CANCELLED': 'cancelled',
+    'KILLED': 'killed',
+    'ERROR': 'failed',
+    'FAILED': 'failed',
+}
+
+
+def _task_state(status: str | None) -> str | None:
+    return _TASK_STATES.get(status.upper(), status.lower()) if status else None
+
+
 def _manage_task(tool: _Tool) -> _MappedTool | None:
     args = tool.args
     action = args.text('Action')
@@ -863,9 +879,9 @@ def _manage_task(tool: _Tool) -> _MappedTool | None:
                                        wait_ms=args.integer('WaitMs'), max_output_tokens=args.integer('MaxOutputTokens'))
     if killed is not None:
         return _MappedTool(normalized, tools.TaskControlDetail(
-            outcome='ok' if killed.killed else 'not_running', state=killed.status))
+            outcome='ok' if killed.killed else 'not_running', state=_task_state(killed.status)))
     if status := fmt.parse_task_status(tool.text):
-        return _MappedTool(normalized, tools.TaskControlDetail(outcome='ok', state=status.status),
+        return _MappedTool(normalized, tools.TaskControlDetail(outcome='ok', state=_task_state(status.status)),
                            _part_text(status.output))
     if fmt.parse_task_input(tool.text) is not None:
         return _MappedTool(normalized, tools.TaskControlDetail(outcome='ok'))

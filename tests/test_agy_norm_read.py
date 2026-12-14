@@ -163,10 +163,16 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual((reply.tool, reply.detail.outcome), ('task_control', expected))
         _, old_kill = body_pair('manage_task', {'Action': 'kill', 'TaskId': 'shell-task'}, '', status=STATUS.ERROR,
                                 error='cannot kill task "shell-task": task is not running (status: DONE)')
-        self.assertEqual((old_kill.detail.outcome, old_kill.detail.state, old_kill.content), ('not_running', 'DONE', ()))
-        ping = fmt.TaskStatus('shell-task', 'RUNNING', 'file:///task.log', 'latest output')
-        args, reply = body_pair('manage_task', {'Action': 'status', 'TaskId': 'shell-task'}, fmt.build_task_status(ping))
-        self.assertEqual((args.arguments.action, body_text(reply)), ('poll', 'latest output'))
+        self.assertEqual((old_kill.detail.outcome, old_kill.detail.state, old_kill.content),
+                         ('not_running', 'completed', ()))
+        for native_state, expected_state in (('RUNNING', 'running'), ('DONE', 'completed'),
+                                             ('CANCELED', 'cancelled'), ('ERROR', 'failed')):
+            with self.subTest(state=native_state):
+                ping = fmt.TaskStatus('shell-task', native_state, 'file:///task.log', 'latest output')
+                args, reply = body_pair('manage_task', {'Action': 'status', 'TaskId': 'shell-task'},
+                                        fmt.build_task_status(ping))
+                self.assertEqual((args.arguments.action, reply.detail.state, body_text(reply)),
+                                 ('poll', expected_state, 'latest output'))
 
     def test_numbered_read_and_resumed_byte_range_keep_native_bounds(self):
         """Byte offset is in the numbered stream, and the resumed text can start inside a source line."""
