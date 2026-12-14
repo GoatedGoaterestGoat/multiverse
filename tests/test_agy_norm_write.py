@@ -49,6 +49,32 @@ def pair(args, detail=None, content=(), call_id='call', *, interruption=None, na
                                     interruption=interruption), role='harness', at=AT)]
 
 
+SCRIPT_OUTPUT = 'line "one"\nline two'
+
+
+def script_launch(outer=(), detail=nt.ShellDetail(state='completed', exit_code=0), content=text(SCRIPT_OUTPUT), cell='7', **result):
+    """A Codex script that still ran when Codex answered, with the one command it had started."""
+    inner = nt.ScriptAction(call=nt.ToolCall(call_id='inner', arguments=nt.ShellArgs(command='make')), result=nt.ToolResult(
+        call_id='inner', detail=detail, content=content, **result))
+    return pair(nt.RunScriptArgs(source='js'), nt.RunScriptDetail(outcome='running', cell_id=cell, actions=(inner,)), outer)
+
+
+def script_poll(words=SCRIPT_OUTPUT, task='7', call_id='poll', *, script=True, outcome='ok', action='poll', **result):
+    return pair(nt.TaskControlArgs(action=action, task_id=task, script=script), nt.TaskControlDetail(outcome=outcome),
+                words if isinstance(words, tuple) else text(words), call_id=call_id, **result)
+
+
+def sample_args(spec):
+    """The least a call of a catalog tool can say."""
+    sample = {'str': 'x', 'int': 1, 'bool': True, 'tuple': ()}
+    needed = {each.name: sample.get(str(each.type).partition('[')[0].partition(' ')[0], 'x')
+              for each in fields(spec.args_type) if each.default is each.default_factory}
+    if spec.name in ('task_control', 'plan_mode', 'task_board', 'update_goal'):
+        needed = {next(iter(needed)): {'task_control': 'poll', 'plan_mode': 'enter', 'task_board': 'list',
+                                       'update_goal': 'paused'}[spec.name]}
+    return spec.args_type(**needed)
+
+
 NO_PILLOW = {'PIL': None, 'PIL.Image': None, 'PIL.ImageOps': None}
 LS = {'id': 'call', 'name': 'run_command', 'arguments_json': '{"CommandLine": "ls", "WaitMsBeforeAsync": 10000}'}
 
@@ -707,14 +733,8 @@ class ToolTests(unittest.TestCase):
 
     def test_every_catalog_tool_is_written(self):
         """A tool the writer trips over, with any outcome or with no details at all, would stop a whole conversion."""
-        sample = {'str': 'x', 'int': 1, 'bool': True, 'tuple': ()}
         for spec in nt.TOOL_SPECS.values():
-            needed = {each.name: sample.get(str(each.type).partition('[')[0].partition(' ')[0], 'x')
-                      for each in fields(spec.args_type) if each.default is each.default_factory}
-            if spec.name in ('task_control', 'plan_mode', 'task_board', 'update_goal'):
-                needed = {next(iter(needed)): {'task_control': 'poll', 'plan_mode': 'enter', 'task_board': 'list',
-                                               'update_goal': 'paused'}[spec.name]}
-            args = spec.args_type(**needed)
+            args = sample_args(spec)
             hints = nt.codec._hints(spec.detail_type)
             name = 'state' if 'state' in hints and spec.name == 'shell' else 'outcome'
             for outcome in hints[name].__args__:
@@ -724,6 +744,162 @@ class ToolTests(unittest.TestCase):
             for kind in ('cancelled', 'rejected', 'blocked', 'timed_out'):
                 with self.subTest(tool=spec.name, interruption=kind):
                     self.assertTrue(Written(pair(args, interruption=nt.Interruption(kind=kind))).results())
+
+    def test_a_failed_result_drops_nothing_unsaid(self):
+        """Only the words of a result that failed, couldn't be read or was interrupted are written. A detail that is neither
+        among them nor in `lost` is gone, and nobody is told."""
+        values = {str: 'marker', int: 7654321, float: 7654321.5, bool: True}
+        stopped = nt.Interruption(kind='cancelled', by='user', started=True)
+        checked = 0
+        for spec in nt.TOOL_SPECS.values():
+            args = sample_args(spec)
+            hints = nt.codec._hints(spec.detail_type)
+            state = 'state' if spec.name == 'shell' else 'outcome'
+            for each in fields(spec.detail_type):
+                kinds = getattr(hints[each.name], '__args__', (hints[each.name],))
+                value = next((value for kind, value in values.items() if kind in kinds), None)
+                if each.name in (state, 'native', 'wall_time_ms', 'duration_ms') or value is None:
+                    continue
+                for outcome, interruption in (('error', None), ('raw', None), ('raw', stopped)):
+                    if outcome not in hints[state].__args__:
+                        continue
+                    with self.subTest(tool=spec.name, field=each.name, outcome=outcome, interrupted=bool(interruption)):
+                        written = Written(pair(args, spec.detail_type(**{state: outcome, each.name: value}), text('said'),
+                                               interruption=interruption))
+                        said = any(str(value).encode() in step.to_bytes() for step in written.of(TOOL)) or value is True and any(
+                            f'"{each.name}":true'.encode() in step.to_bytes() for step in written.of(TOOL))
+                        self.assertTrue(said or any(line.endswith(f': {each.name}') for line in written.lost), written.lost)
+                        checked += 1
+        self.assertGreater(checked, 300)
+        timed = Written(pair(nt.ShellArgs(command='ls'), nt.ShellDetail(state='error', wall_time_ms=5, truncated=False), text('no')))
+        self.assertEqual(timed.lost, ())
+
+    def test_a_running_script_s_command_keeps_its_output(self):
+        """Codex shows the model a command's output only once the script prints it. Told at the launch as well, the model would
+        read it twice. Told nowhere, it would never learn what the command did."""
+        output = SCRIPT_OUTPUT
+        poll, launch = script_poll, script_launch
+
+        def script(polls=(), outer=(), **more):
+            asked = [poll(words, task, f'poll-{number}') for number, (task, words) in enumerate(polls)]
+            return Written([*launch(outer, **more), *(each for entries in asked for each in entries)], harness='codex')
+        for name, polls, outer, shown in (
+                ('never asked about', (), (), output),
+                ('not printed', (('7', 'still going'),), (), output),
+                ('printed later', (('7', 'still going'), ('7', f'Done:\n{output}\n')), (), ''),
+                ('printed later as JSON', (('7', json.dumps({'output': output, 'exit_code': 0})),), (), ''),
+                ('printed by another script', (('8', output),), (), output),
+                ('beside what the script printed', (), text('so far'), f'so far\n{output}'),
+                ('in what the script printed', (), text(f'so far: {output}'), f'so far: {output}')):
+            with self.subTest(name):
+                written = script(polls, outer)
+                self.assertEqual(written.results()[0].result, fmt.build_background(fmt.Background('7', output=shown)))
+                self.assertEqual(written.lost, ('run_script: source',))
+        for polls in ((), (('7', output),)):
+            failed = script(polls, detail=nt.ShellDetail(state='completed', exit_code=2), interruption=nt.Interruption(kind='cancelled'))
+            self.assertEqual(failed.lost, ('run_script: source', 'shell: exit_code', 'run_script: interruption of its command'))
+
+        # An image has no words to look for, so it is looked for itself.
+        image = nt.ImagePart(data=png(1, 1), mime_type='image/png')
+        missing = nt.ImagePart(mime_type='image/png', path='/gone.png', missing=True)
+        for name, content, entries, media, shown, lost in (
+                ('alone', (image,), [], 1, '', False), ('with words', (*text(output), image), [], 1, output, False),
+                ('with words printed later', (*text(output), image), poll(output), 1, '', False),
+                ('shown later', (image,), poll((image,)), 0, '', False),
+                ('gone', (missing,), [], 0, None, True)):
+            with self.subTest(image=name):
+                written = Written([*launch(content=content), *entries], harness='codex')
+                result = written.of(TOOL)[0].get('generic').get('result')
+                self.assertEqual(len(result.get('media')), media)
+                if shown is not None:
+                    self.assertEqual(result.get('result'), fmt.build_background(fmt.Background('7', output=shown)))
+                self.assertEqual((sum('/brain/' in f'/{path}' for path in written.files), len(written.lost)),
+                                 (1 if image in content else 0, 2 if lost else 1))
+        both, = Written(launch(outer=(image,), content=(image,)), harness='codex').of(TOOL)
+        self.assertEqual(len(both.get('generic').get('result').get('media')), 1)
+
+    def test_only_an_answer_the_model_is_shown_replaces_a_script_s_output(self):
+        """The output of a running script's command is left out where a later answer has it. An answer that comes earlier, is
+        about something else or is hidden from the model would leave it out for good."""
+        image = nt.ImagePart(data=png(1, 1), mime_type='image/png')
+        stopped = nt.Interruption(kind='cancelled', by='user')
+
+        def keeping(*entries):
+            return nt.Entry(body=nt.Compaction(kept=tuple(entries)), role='harness')
+        launch, poll = script_launch, script_poll
+        picture = launch(content=(*text(SCRIPT_OUTPUT), image))
+        for name, turns, words, images in (  # whether the launch holds the words, and the image
+                ('later', [launch(), poll()], False, 0),
+                ('before the launch', [[*poll(), prompt('go'), *launch()]], True, 0),
+                ('in an earlier turn', [poll(), launch()], True, 0),
+                ('about a command with that ID', [[*launch(), *poll(script=None)]], True, 0),
+                ('about all tasks', [[*launch(), *poll(action='list')]], True, 0),
+                ('about a script without an ID', [[*launch(cell=None), *poll(task=None)]], True, 0),
+                ('cut short', [[*launch(), *poll(interruption=stopped)]], True, 0),
+                ('with the image', [[*picture, *poll((*text(SCRIPT_OUTPUT), image))]], False, 0),
+                ('with the image, but cut short', [[*picture, *poll((*text(SCRIPT_OUTPUT), image), interruption=stopped)]], True, 1),
+                ('with the image, but failed', [[*picture, *poll((*text(SCRIPT_OUTPUT), image), outcome='error')]], False, 1),
+                ('kept with the launch', [[keeping(*launch(), *poll())]], False, 0),
+                ('kept before the launch', [[keeping(*poll(), prompt('go'), *launch())]], True, 0),
+                ('kept in a compaction that was kept', [[keeping(prompt('go'), keeping(*launch(), *poll()))]], False, 0),
+                ('after a compaction that kept the launch', [[keeping(*launch()), *poll()]], False, 0),
+                ('before a compaction that kept the launch', [[prompt('go'), *poll(), keeping(*launch())]], True, 0)):
+            with self.subTest(name):
+                written = Written(*turns, harness='codex')
+                at, = (index for index, (call, _) in enumerate(written.calls()) if call == 'run_command')
+                result = written.of(TOOL)[at].get('generic').get('result')
+                self.assertEqual((fmt.parse_background(result.get('result')).output, len(result.get('media'))),
+                                 (SCRIPT_OUTPUT if words else '', images))
+
+    def test_an_answer_about_a_task_says_how_it_stands(self):
+        """Told that a script still runs, the model waits for it again, and without a word it can't know that it failed. What
+        was printed last is shown beside the state."""
+        image = nt.ImagePart(data=png(1, 1), mime_type='image/png')
+        for outcome, state, words, shown in (
+                ('ok', 'running', '', 'RUNNING'), ('ok', None, '', 'RUNNING'), ('ok', 'completed', 'printed', 'DONE'),
+                ('failed', 'failed', 'printed', 'ERROR'), ('failed', None, '', 'ERROR'), ('terminated', 'terminated', '', 'CANCELED'),
+                ('terminated', None, 'printed', 'CANCELED'), ('not_running', None, '', 'DONE')):
+            with self.subTest(outcome=outcome, state=state, words=words):
+                written = Written(pair(nt.TaskControlArgs(action='poll', task_id='7', script=True), nt.TaskControlDetail(
+                    outcome=outcome, state=state), (*text(*([words] if words else [])), image)))
+                self.assertEqual(written.results(), [fmt.StepText(DONE, fmt.build_task_status(
+                    fmt.TaskStatus('7', shown, output=words)), '')])
+                self.assertEqual((len(written.of(TOOL)[0].get('generic').get('result').get('media')), written.lost), (1, ()))
+
+    def test_only_what_was_done_to_a_task_is_said_to_be_done(self):
+        """A stop that failed without a word once read as "cancelled", so the model would go on as if the task were gone."""
+        stands = {'failed': 'ERROR', 'terminated': 'CANCELED', 'not_running': 'DONE'}
+        for action, outcome, words, shown in (
+                *(('send_input', outcome, '', fmt.build_task_status(fmt.TaskStatus('7', state))) for outcome, state in stands.items()),
+                ('kill', 'failed', '', fmt.build_task_status(fmt.TaskStatus('7', 'ERROR'))),
+                ('kill', 'failed', 'No such task', 'No such task'), ('send_input', 'failed', 'No such task', 'No such task'),
+                ('list', 'failed', '', 'the call failed; no error text was recorded'), ('list', 'failed', 'Refused', 'Refused'),
+                ('list', 'ok', 'One task runs', 'One task runs'), ('list', 'ok', '', fmt.NO_TASKS),
+                ('kill', 'ok', '', fmt.build_task_kill(fmt.TaskKill('7'))), ('send_input', 'ok', '', fmt.build_task_input('7'))):
+            with self.subTest(action=action, outcome=outcome, words=words):
+                written = Written(pair(nt.TaskControlArgs(action=action, task_id='7'), nt.TaskControlDetail(outcome=outcome),
+                                       text(*([words] if words else []))))
+                self.assertEqual(written.results(), [fmt.StepText(DONE, shown, '')])
+
+    def test_a_schedule_is_over_only_if_it_was_cancelled(self):
+        """One that a failed cancel took off the list is left out when all are cancelled later, and goes on in Antigravity."""
+        timer = pair(nt.SchedulePromptArgs(prompt='look', delay_seconds=90),
+                     nt.SchedulePromptDetail(outcome='scheduled', schedule_id='w'), call_id='timer')
+        stop_all = pair(nt.CancelScheduleArgs(all_pending=True), nt.CancelScheduleDetail(outcome='cancelled'), call_id='all')
+        cancel, kill = nt.CancelScheduleArgs(schedule_id='w'), nt.TaskControlArgs(action='kill', task_id='w')
+        refused = nt.Interruption(kind='rejected', by='user', started=False)
+        for name, over, attempt in (
+                *((outcome, outcome in ('cancelled', 'not_running', 'not_found'),
+                   pair(cancel, nt.CancelScheduleDetail(outcome=outcome), call_id='try'))
+                  for outcome in ('cancelled', 'not_running', 'not_found', 'error', 'raw')),
+                ('refused', False, pair(cancel, interruption=refused, call_id='try')),
+                ('unanswered', False, pair(cancel, nt.CancelScheduleDetail(outcome='raw'), call_id='try')[:1]),
+                ('killed', True, pair(kill, nt.TaskControlDetail(outcome='ok'), call_id='try')),
+                ('kill failed', False, pair(kill, nt.TaskControlDetail(outcome='failed'), call_id='try'))):
+            with self.subTest(name):
+                self.assertEqual(Written([*timer, *attempt, *stop_all]).calls()[-1],
+                                 ('cancel_schedule', {'all_pending': True}) if over else (
+                                     'manage_task', {'Action': 'kill', 'TaskId': 'w'}))
 
     def test_interruptions_keep_native_status(self):
         """The status decides what the model is told, so a refusal stored as done reads as a success."""
@@ -893,9 +1069,84 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(written.call_ids(), ['call_0', 'call_1'])
         self.assertEqual(written.kinds(), [PLANNER, TOOL, TOOL, SYSTEM])
         running = nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make,))
-        self.check(Written(pair(script, running), harness='codex'), [run('make', 500)], [fmt.build_background(fmt.Background('7'))])
+        self.check(Written(pair(script, running), harness='codex'), [run('make', 500)],
+                   [fmt.build_background(fmt.Background('7', output='full output'))])
         self.check(Written(pair(script, replace(running, actions=(make, wait)), text('so far')), harness='codex'),
                    [('run_script', {'source': 'js'})], ['Script running with cell ID 7\nso far'])
+
+    def test_unrepresented_fields_are_reported_in_lost(self):
+        """Fields Antigravity cannot represent must be recorded in lost rather than dropped silently."""
+        def action(args, detail, content=()):
+            return nt.ScriptAction(call=nt.ToolCall(call_id='inner', arguments=args),
+                                   result=nt.ToolResult(call_id='inner', detail=detail, content=content))
+        make = action(nt.ShellArgs(command='make'), nt.ShellDetail(state='completed', exit_code=0), text('ok'))
+        wait = action(nt.PauseArgs(duration_ms=1000), nt.PauseDetail(outcome='completed'))
+        script = nt.RunScriptArgs(source='js', yield_time_ms=500, max_output_tokens=100)
+        expanded = Written(pair(script, nt.RunScriptDetail(outcome='completed', actions=(make,)), text('summary')),
+                           harness='codex')
+        self.assertLessEqual(
+            {'run_script: source', 'run_script: yield_time_ms', 'run_script: max_output_tokens', 'run_script: output'},
+            set(expanded.lost),
+        )
+        cut_short = Written(pair(script, nt.RunScriptDetail(outcome='failed', actions=(make,)),
+                                 interruption=nt.Interruption(kind='cancelled', by='user')), harness='codex')
+        self.assertLessEqual({'run_script: outcome', 'run_script: interruption'}, set(cut_short.lost))
+        self.assertFalse({'run_script: outcome', 'run_script: interruption'} & set(expanded.lost))
+        running_multi = Written(pair(script, nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make, wait)),
+                                     text('so far')), harness='codex')
+        self.assertIn('run_script: actions', running_multi.lost)
+        linked = Written(pair(script, nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make, wait)),
+                              (nt.ResourceLinkPart(uri='x://y'),)), harness='codex')
+        self.assertIn('a link to an MCP resource: x://y', linked.lost)  # once
+        running_single = Written(pair(script, nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make,))),
+                                 harness='codex')
+        self.assertLessEqual({'run_script: source', 'run_script: yield_time_ms', 'run_script: max_output_tokens'},
+                             set(running_single.lost))
+
+        question = nt.QuestionItem(id='q1', question='Secret?', kind='text', description='desc', is_secret=True,
+                                   options=(nt.QuestionOption(label='A'),))
+        answer = nt.QuestionAnswer(question_id='q1', selected=('A',), selected_preview='preview')
+        tx = nt.NormalizedTranscript(
+            schema_version=1, catalog_version=1, title='Session Title',
+            turns=(nt.Turn(id='t0', kind='prompt', source='person', source_harness='claude', entries=(
+                nt.Entry(role='user', body=nt.Prompt(parts=text('hi'), question='Why?')),
+                nt.Entry(role='harness', body=nt.TaskNotice(task_id='b1', status='completed', workspace='/w',
+                                                            content=text('done'))),
+                *pair(nt.WriteFileArgs(path='/a', content='x'),
+                      nt.WriteFileDetail(outcome='created', user_modified=True)),
+                *pair(nt.EditFileArgs(path='/a', edits=(nt.TextEdit(old_string='x', new_string='y'),)),
+                      nt.EditFileDetail(outcome='updated', user_modified=True, stale_recovered=True,
+                                        content_not_in_context=True)),
+                *pair(nt.AskQuestionArgs(questions=(question,)),
+                      nt.AskQuestionDetail(outcome='answered', answers=(answer,))),
+                *pair(nt.PlanModeArgs(action='exit', plan='p'),
+                      nt.PlanModeDetail(outcome='approved', plan_was_edited=True, is_agent=True,
+                                        awaiting_leader_approval=True, request_id='req-1')),
+                *pair(nt.MemoryListArgs(),
+                      nt.MemoryListDetail(outcome='ok', stores=('project',), next_cursor='c2', truncated=True)),
+            )),),
+        )
+        written = norm_write.write_normalized_session(tx, home=HOME)
+        self.assertEqual(set(written.lost), {
+            'conversation title',
+            'prompt: question without answer',
+            'task_notice: workspace',
+            'write_file: user_modified',
+            'edit_file: user_modified',
+            'edit_file: stale_recovered',
+            'edit_file: content_not_in_context',
+            'ask_question: is_secret',
+            'ask_question: kind',
+            'ask_question: description',
+            'ask_question: selected_preview',
+            'plan_mode: plan_was_edited',
+            'plan_mode: is_agent',
+            'plan_mode: awaiting_leader_approval',
+            'plan_mode: request_id',
+            'memory_list: stores',
+            'memory_list: next_cursor',
+            'memory_list: truncated',
+        })
 
 
 class SameHarnessTests(unittest.TestCase):
@@ -1032,6 +1283,49 @@ class SameHarnessTests(unittest.TestCase):
                 self.assertEqual((answer.get('metadata').get('modified_tool_call').get('arguments_json'),
                                   answer.get('generic').get('result').get('tool_result_step').get('call_id')),
                                  (LS['arguments_json'], 'call'))
+
+    def test_same_harness_round_trip_adds_no_lost_entries(self):
+        """A same-harness Antigravity round trip (including native title checkpoint, prompts, tools, notices) adds no lost."""
+        def tc(cid, name, args):
+            return proto.ChatToolCall.build(id=cid, name=name, arguments_json=json.dumps(args))
+        c_write = tc('c1', 'write_file', {'Path': '/a', 'Content': 'x\n'})
+        c_edit = tc('c2', 'edit_file', {'Path': '/a', 'Target': 'x', 'Replacement': 'y'})
+        c_ask = tc('c3', 'ask_question', {'questions': [{'question': 'Q?', 'options': ['A'], 'is_multi_select': False}]})
+        c_plan = tc('c4', 'exit_plan_mode', {'plan': 'do it'})
+        c_mem = tc('c5', 'memory_search', {'query': '*', 'list': True})
+        notice_msg = fmt.build_task_notice(fmt.TaskNotice('t1', 'completed', 'done', '/log'))
+        steps = (
+            dict(type=USER, metadata={'source': 4}, user_input={'user_response': 'go', 'items': [{'text': 'go'}]}),
+            dict(type=PLANNER, metadata={'source': 2, 'generator_model': 1535}, planner_response={
+                'response': 'doing it', 'thinking': 'hm', 'thinking_signature': b'sig',
+                'tool_calls': [c_write, c_edit, c_ask, c_plan, c_mem], 'stop_reason': 2}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_write},
+                 generic={'result': {'result': fmt.build_write()}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_edit},
+                 generic={'result': {'result': fmt.build_edit(fmt.Edited('/a', 1, 1, 1, 1))}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_ask},
+                 generic={'result': {'result': 'A1: A'}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_plan},
+                 generic={'result': {'result': fmt.build_plan_result('approved', 'Go ahead.')}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_mem},
+                 generic={'result': {'result': fmt.build_memory_search([fmt.MemoryMatch('m.md', 'project')])}}),
+            dict(type=SYSTEM, metadata={'source': 1}, system_message={
+                'message': notice_msg, 'event_type': 'task_notification', 'agent_message': {'sender': 't1'}}),
+            dict(type=USER, metadata={'source': 4}, user_input={
+                'user_response': fmt.question_reply_prompt('Proceed?', 'yes'),
+                'items': [{'text': fmt.question_reply_prompt('Proceed?', 'yes')}]}),
+            dict(type=CHECKPOINT, metadata={'source': 1}, checkpoint={
+                'session_summary': 'Summary.', 'conversation_title': 'My Antigravity Title',
+                'included_step_index_end': 9, 'render_latest_checkpoint': True}),
+        )
+        rows = [db.StepRow.from_step(index, proto.CortexStep.build(status=DONE, **step))
+                for index, step in enumerate(steps)]
+        native = str(UUID(int=2))
+        read = norm_read.read_normalized_bytes(
+            db.write_database(db.TrajectoryMeta('t', native, 4), rows), native_id=native).transcript
+        self.assertEqual(read.title, 'My Antigravity Title')
+        written = norm_write.write_normalized_session(read, home=HOME)
+        self.assertEqual(written.lost, ())
 
     def test_usage_without_a_payload_is_written_as_antigravity_counts_it(self):
         """Antigravity counts cached input apart, so the normalized total would count it twice."""

@@ -47,6 +47,7 @@ _FOREGROUND_PAUSE_MS = 10_000
 _LONG_CALL_MS = 10_000  # a result says how long the call took from here on
 
 _PROMPT_LOST = ('Task text lost in transcript; see the surrounding messages for what this agent was asked to do.')
+_NO_ERROR_TEXT = 'the call failed; no error text was recorded'
 _UNCHANGED = 'The file has not changed since it was last read. Its contents are in the earlier read_file result.'
 _SUMMARY_LOST = 'The summary of the earlier conversation is unavailable.'
 _WORKSPACES = {'none': 'inherit', 'worktree': 'branch', 'shared': 'share'}
@@ -445,6 +446,24 @@ class _Schedule:
 
 
 @dataclass
+class _Scope:
+    """Entries that are written one after the other: those of the turns, or what a compaction kept."""
+    entries: tuple[nt.Entry, ...]
+    answers: dict[int, nt.Entry]  # the result of each call, by the `id` of the call's entry
+    at: nt.Entry | None = None  # the call or the compaction being written
+    places: dict[int, int] = field(init=False)  # where each entry is, by its `id`
+    asked: dict[str, list[tuple[int, nt.ToolResult]]] = field(init=False)  # where each script is asked about, and the answer
+
+    def __post_init__(self) -> None:
+        self.places, self.asked = {}, defaultdict(list)
+        for place, entry in enumerate(self.entries):
+            self.places.setdefault(id(entry), place)
+            args = entry.body.arguments if id(entry) in self.answers else None
+            if isinstance(args, nt.TaskControlArgs) and args.script and args.task_id and args.action != 'list':
+                self.asked[args.task_id].append((place, self.answers[id(entry)].body))
+
+
+@dataclass
 class _Writer:
     transcript: nt.NormalizedTranscript
     settings: Mapping[str, Any]
@@ -474,12 +493,13 @@ class _Writer:
         entries = [entry for turn in self.transcript.turns for entry in turn.entries if not entry.abandoned]
         self.used_ids = {entry.body.call_id for entry in entries if isinstance(entry.body, (nt.ToolCall, nt.ToolResult))}
         self.given_ids: set[str] = set()
-        self.answers = self._pair(turn.entries for turn in self.transcript.turns)
+        self.scopes = [self._entered([turn.entries for turn in self.transcript.turns])]
         times = (_parse_time(at) for turn in self.transcript.turns
                  for at in (turn.started_at, *(entry.at for entry in turn.entries if not entry.abandoned)))
         self.now = next((at for at in times if at), self.present)
         self.started = self.now
         self.goals = _goal_commands(self.transcript.turns)
+        self.title_written = False
 
     @property
     def same(self) -> bool:
@@ -493,6 +513,21 @@ class _Writer:
         for name in names:
             if getattr(args, name, None) not in (None, (), ''):
                 self.lose(f'{args.tool_name}: {name}')
+
+    def unsaid(self, detail: Any) -> None:
+        """Record what a result holds beside its content, where only the content is written. Its status says how it ended, and
+        how long it took is no loss."""
+        ending = 'outcome' if hasattr(detail, 'outcome') else 'state'  # beside an outcome, a state is that of a task
+        for item in fields(detail) if detail is not None else ():
+            if item.name not in (ending, 'native', 'wall_time_ms', 'duration_ms') and getattr(detail, item.name):
+                self.lose(f'{detail.tool_name}: {item.name}')
+
+    @property
+    def answers(self) -> dict[int, nt.Entry]:
+        return self.scopes[-1].answers
+
+    def _entered(self, turns: Sequence[Sequence[nt.Entry]]) -> _Scope:
+        return _Scope(tuple(entry for entries in turns for entry in entries), self._pair(turns))
 
     def _pair(self, turns: Iterable[Iterable[nt.Entry]]) -> dict[int, nt.Entry]:
         """The result of each call, by the `id` of the call's entry.
@@ -539,6 +574,8 @@ class _Writer:
             first = len(self.rows)
             self.entries(turn.entries)
             self._ending(turn, self.rows[first:])
+        if self.transcript.title and not self.title_written:
+            self.lose('conversation title')
         data = db.write_database(
             db.TrajectoryMeta(self.trajectory_id, self.native_id, _TRAJECTORY_CASCADE), self.rows,
             trajectory_metadata_blob=self._trajectory_metadata(cwd))
@@ -714,6 +751,7 @@ class _Writer:
         self.next_result = len(self.rows) + 1
         for entry in members:
             if isinstance(entry.body, nt.ToolCall):
+                self.scopes[-1].at = entry
                 result = self.answers.get(id(entry))
                 natives = self.convert(entry.body, result.body if result else None)
                 for call_id, native in zip(self._call_ids(entry.body.call_id, len(natives)), natives):
@@ -937,6 +975,8 @@ class _Writer:
     def _prompt_body(self, body: nt.Prompt) -> tuple[str, tuple[proto.Message, ...]]:
         if body.question and body.answer is not None:
             return fmt.question_reply_prompt(body.question, body.answer), ()
+        if body.question:
+            self.lose('prompt: question without answer')
         return self._prompt(body.parts)
 
     def _person(self, entry: nt.Entry, text: str, media: Sequence[proto.Message], *, mv2: bool = False,
@@ -1057,6 +1097,8 @@ class _Writer:
             text = f'{body.summary}\n\n{text}' if text else body.summary
         if body.usage:
             self.lose('task_notice: usage')
+        if body.workspace:
+            self.lose('task_notice: workspace')
         if body.status == 'unfinished_at_restart':
             self._clear_schedules()
         else:
@@ -1135,6 +1177,8 @@ class _Writer:
                             user_requests=plain)
             checkpoint: Any = stored.replace(included_step_indices=(), render_user_message_step_index=None, **span, **captured,
                                              **_given(summary_content_id=stored.get('summary_content_id') and content_id))
+            if self.transcript.title and stored.get('conversation_title') == self.transcript.title:
+                self.title_written = True
             inside, kept = kept, ()
         else:
             base = None
@@ -1153,9 +1197,10 @@ class _Writer:
                  content_id=content_id, checkpoint=checkpoint)
         self.last_checkpoint = number, index
         if kept:
-            answers, self.answers = self.answers, self._pair([kept])
+            self.scopes[-1].at = entry
+            self.scopes.append(self._entered([kept]))
             self.entries(kept)
-            self.answers = answers
+            self.scopes.pop()
 
     def _captured(self, body: nt.Prompt | nt.AgentMessage) -> proto.Message:
         text, media = self._prompt(body.parts if isinstance(body, nt.Prompt) else body.content)
@@ -1173,7 +1218,7 @@ class _Writer:
                 media: bool = True, said: Callable[[_Body], str] | None = None, **extra) -> _Native:
         """One native call. `ok` words a result that is neither an error, raw text nor interrupted.
 
-        Of those, only the content is written, unless `said` words what else such a result holds.
+        Of those, only the content is written and the rest is lost, unless `said` words what else such a result holds.
         """
         if result is None:
             return _Native(name, args)
@@ -1182,6 +1227,8 @@ class _Writer:
         if step is None:
             worded = ok(detail, body)
             step = worded if isinstance(worded, fmt.StepText) else fmt.StepText(fmt.DONE, worded)
+        elif not said:
+            self.unsaid(detail)
         return _Native(name, args, step, body.media if media else (), **extra)
 
     def _unfinished(self, name: str, result: nt.ToolResult, said: str, target: str = '',
@@ -1192,7 +1239,7 @@ class _Writer:
                 name, target=target, output=said, server=server)
         outcome = getattr(result.detail, 'outcome', None) or getattr(result.detail, 'state', None)
         if outcome == 'error':
-            return fmt.StepText(fmt.ERROR, error=said or 'the call failed; no error text was recorded')
+            return fmt.StepText(fmt.ERROR, error=said or _NO_ERROR_TEXT)
         return fmt.StepText(fmt.DONE, said) if outcome == 'raw' else None
 
     def _foreign(self, args: Any, result: nt.ToolResult | None, call: nt.ToolCall | None = None, *,
@@ -1278,22 +1325,26 @@ class _Writer:
         action = {'poll': 'status'}.get(args.action, args.action)
 
         def ok(detail: nt.TaskControlDetail, body: _Body):
-            if detail.outcome == 'failed':
-                return body.text
             if args.action == 'list':
-                return fmt.build_task_list([_task_row(row) for row in detail.tasks or ()])
-            if args.action == 'kill':
+                if detail.outcome == 'ok' and (detail.tasks is not None or not body.text):
+                    return fmt.build_task_list([_task_row(row) for row in detail.tasks or ()])
+                return body.text or _NO_ERROR_TEXT
+            if detail.outcome == 'failed' and args.action != 'poll' and body.text:
+                return body.text
+            # What was asked for is said to be done only if it was. Otherwise the model is told how the task stands.
+            if args.action == 'kill' and detail.outcome != 'failed':
                 self._end_schedule(task, fired=False)
                 ended = _task_state(detail, 'DONE') if detail.outcome == 'not_running' else None
                 killed = fmt.build_task_kill(fmt.TaskKill(task, ended))
                 return f'{killed}\n{body.text}' if body.text else killed
-            if args.action == 'send_input':
+            if args.action == 'send_input' and detail.outcome == 'ok':
                 sent = fmt.build_task_input(task)
                 return f'{sent}\n{body.text}' if body.text else sent
             output = body.text
             if detail.exit_code is not None:
                 output = fmt.build_shell(fmt.Shell('completed', output, detail.exit_code))
-            default = 'RUNNING' if detail.exit_code is None else 'DONE'
+            default = {'failed': 'ERROR', 'terminated': 'CANCELED', 'not_running': 'DONE'}.get(
+                detail.outcome, 'RUNNING' if detail.exit_code is None else 'DONE')
             return fmt.build_task_status(fmt.TaskStatus(task, _task_state(detail, default), output=output))
 
         return self._native('manage_task', {'Action': action, **_given(TaskId=args.task_id, Input=args.input)}, result, ok)
@@ -1339,6 +1390,8 @@ class _Writer:
         outcome = getattr(result and result.detail, 'outcome', None)
 
         def ok(detail: nt.WriteFileDetail, body: _Body):
+            if detail.user_modified:
+                self.lose('write_file: user_modified')
             if detail.outcome == 'staged':
                 return body.text or detail.staged_wording or fmt.build_write()
             return fmt.build_write(bool(detail.request_feedback))
@@ -1370,6 +1423,9 @@ class _Writer:
                        sum(_lines(edit.old_string) for edit in args.edits))
 
         def ok(detail: nt.EditFileDetail, body: _Body):
+            for name in ('user_modified', 'stale_recovered', 'content_not_in_context'):
+                if getattr(detail, name, None):
+                    self.lose(f'edit_file: {name}')
             if detail.outcome == 'staged':
                 return body.text or detail.staged_wording or 'The edit was staged for review.'
             return fmt.build_edit(fmt.Edited(args.path, len(edits), detail.replacement_count or len(edits), added, removed,
@@ -1469,8 +1525,13 @@ class _Writer:
                    for question in args.questions]
         if any(option.preview for question in args.questions for option in question.options):
             self.lose('ask_question: option previews')
+        for name in ('is_secret', 'kind', 'description'):
+            if any(getattr(question, name, None) for question in args.questions):
+                self.lose(f'ask_question: {name}')
 
         detail = result.detail if result and isinstance(result.detail, nt.AskQuestionDetail) else None
+        if detail and any(answer.selected_preview for answer in detail.answers):
+            self.lose('ask_question: selected_preview')
         answers = tuple(_answer(detail.answers, number, question.id, options[number])
                         for number, question in enumerate(args.questions)) if detail else ()
         stopped = result.interruption if result else None
@@ -1491,7 +1552,8 @@ class _Writer:
                     or fmt.build_answers([fmt.Answer(skipped=True)] * len(args.questions)))
 
         def said(body: _Body) -> str:  # what was answered before the user gave up
-            return fmt.build_asked(fmt.Asked('stopped', answers, other=body.text))
+            reply = detail.free_response if detail else None
+            return fmt.build_asked(fmt.Asked('stopped', answers, other='\n'.join(filter(None, (reply, body.text)))))
 
         return self._native('ask_question', {'questions': [
             {'question': question.question, 'options': list(shown.values()), 'is_multi_select': bool(question.multi_select)}
@@ -1512,8 +1574,13 @@ class _Writer:
         unsaid = {'rejected': 'The plan was not approved.', 'submitted': 'The plan was submitted for approval.'}
         name, given = (('enter_plan_mode', _given(reason=args.reason)) if args.action == 'enter' else
                        ('exit_plan_mode', _given(plan=args.plan)))
-        return self._native(name, given, result, lambda detail, body: fmt.build_plan_result(
-            detail.outcome, body.text or unsaid.get(detail.outcome, '')))
+        def ok(detail: nt.PlanModeDetail, body: _Body):
+            for name in ('plan_was_edited', 'is_agent', 'awaiting_leader_approval', 'request_id'):
+                if getattr(detail, name, None):
+                    self.lose(f'plan_mode: {name}')
+            return fmt.build_plan_result(detail.outcome, body.text or unsaid.get(detail.outcome, ''))
+
+        return self._native(name, given, result, ok)
 
     # Subagents and messages
 
@@ -1688,7 +1755,9 @@ class _Writer:
             known.pending = False
 
     def _kill(self, schedule: str, result: nt.ToolResult | None, ended: str | None = None) -> _Native:
-        self._end_schedule(schedule, fired=False)
+        detail = result.detail if result and not result.interruption else None
+        if detail is not None and detail.outcome in ('cancelled', 'not_running'):  # else it may still be pending
+            self._end_schedule(schedule, fired=False)
         return self._native('manage_task', {'Action': 'kill', 'TaskId': schedule}, result,
                             lambda detail, body: fmt.build_task_kill(fmt.TaskKill(schedule, ended)))
 
@@ -1729,6 +1798,7 @@ class _Writer:
         if not targets or detail is not None and detail.outcome == 'none_pending':
             return self._foreign(args, result)
         if detail is not None and detail.outcome == 'not_found':
+            self._end_schedule(targets[0], fired=False)
             result = replace(result, detail=nt.CancelScheduleDetail(outcome='error'), content=result.content or (
                 nt.TextPart(text=f'no task {fmt.go_quote(targets[0])} was found'),))
         ended = 'DONE' if detail is not None and detail.outcome == 'not_running' else None
@@ -1837,10 +1907,16 @@ class _Writer:
     def _memory_list(self, args: nt.MemoryListArgs, result: nt.ToolResult | None, call=None) -> _Native:
         self.unused(args, 'cursor')
         scope = self._scope(args.store)
+
+        def ok(detail: nt.MemoryListDetail, body: _Body):
+            for name in ('stores', 'next_cursor', 'truncated'):
+                if getattr(detail, name, None):
+                    self.lose(f'memory_list: {name}')
+            return fmt.build_memory_search([
+                fmt.MemoryMatch(entry.path or '', scope or 'project') for entry in detail.entries])
+
         return self._native('memory_search', {'query': args.path or '*', **_given(scope=scope, limit=args.limit),
-                                              **fmt.MEMORY_LISTING}, result,
-                            lambda detail, body: fmt.build_memory_search([
-                                fmt.MemoryMatch(entry.path or '', scope or 'project') for entry in detail.entries]))
+                                              **fmt.MEMORY_LISTING}, result, ok)
 
     # Other tools
 
@@ -1892,6 +1968,26 @@ class _Writer:
         return self._native('finish', output if isinstance(output, dict) else {'output': output}, result,
                             lambda detail, body: fmt.FINISHED)
 
+    def _untold(self, script: str | None, launched: Sequence[nt.Part], printed: Sequence[nt.Part]) -> tuple[nt.Part, ...]:
+        """What a running script's command printed and the model is given nowhere else: neither at the launch nor by a later
+        call that asks about the script. Scripts print an output as it is or inside JSON."""
+        words, others = [launched], [launched]  # an Antigravity step that failed or was cut short may show less than it holds
+        for answer in self._told_later(script):
+            if not answer.interruption:
+                words.append(answer.content)
+                others += [answer.content] if answer.detail.outcome != 'error' else []
+        output = _text(printed).strip()
+        said = any(form in _text(parts) for parts in words for form in (output, _json(output)[1:-1]))
+        return tuple(part for part in printed if (
+            not said if isinstance(part, nt.TextPart) else all(part not in parts for parts in others)))
+
+    def _told_later(self, script: str | None) -> Iterable[nt.ToolResult]:
+        """The answers about a script to the calls after the one being converted. After what a compaction kept come the turns
+        that follow it."""
+        for scope in self.scopes:
+            place = scope.places[id(scope.at)]
+            yield from (answer for later, answer in scope.asked.get(script, ()) if later > place)
+
     def _run_script(self, args: nt.RunScriptArgs, result: nt.ToolResult | None, call=None):
         """A Codex script: the calls it made, as Codex recorded them, or the script itself when none were."""
         detail = result.detail if result and isinstance(result.detail, nt.RunScriptDetail) else None
@@ -1899,15 +1995,36 @@ class _Writer:
         if detail and detail.outcome == 'running' and not result.interruption:
             only = actions[0].call.arguments if len(actions) == 1 else None
             if isinstance(only, nt.ShellArgs):
-                # The result names the task that later polls ask about.
+                if args.source:
+                    self.lose('run_script: source')
+                self.unused(args, 'yield_time_ms', 'max_output_tokens')
+                # The result names the task that later polls ask about. What its command printed is most often in one of theirs.
+                content, done = result.content, actions[0].result
+                if done:
+                    content += self._untold(detail.cell_id, content, done.content)
+                    self.unsaid(done.detail)
+                    if done.interruption:
+                        self.lose('run_script: interruption of its command')
                 return self._shell(replace(only, background=True), replace(
-                    result, tool='shell', native=None, detail=nt.ShellDetail(state='running', task_id=detail.cell_id)))
-            native = self._foreign(args, result)
+                    result, tool='shell', native=None, content=content,
+                    detail=nt.ShellDetail(state='running', task_id=detail.cell_id)))
+            if actions:
+                self.lose('run_script: actions')
+            native = self._foreign(args, None)
             running = f'Script running with cell ID {detail.cell_id}' if detail.cell_id else 'Script running'
-            printed = _Body(self, result.content).text
-            return replace(native, step=fmt.StepText(fmt.DONE, f'{running}\n{printed}' if printed else running))
+            return replace(self._native(native.name, native.args, result, lambda detail, body: (
+                f'{running}\n{body.text}' if body.text else running)), foreign=True)
         if not actions:
             return self._foreign(args, result)
+        if args.source:
+            self.lose('run_script: source')
+        self.unused(args, 'yield_time_ms', 'max_output_tokens')
+        if result.content:
+            self.lose('run_script: output')
+        if detail.outcome != 'completed':
+            self.lose('run_script: outcome')
+        if result.interruption:
+            self.lose('run_script: interruption')
         made: list[_Native] = []
         for action in actions:
             for native in self.convert(action.call, action.result):
@@ -1936,6 +2053,10 @@ def _is_reply(entry: nt.Entry) -> bool:
     if isinstance(entry.body, nt.Text):
         return entry.role != 'user'
     return isinstance(entry.body, (nt.Thinking, nt.ToolCall))
+
+
+def _text(parts: Iterable[nt.Part]) -> str:
+    return '\n'.join(part.text for part in parts if isinstance(part, nt.TextPart))
 
 
 def _silent(detail: Any, body: _Body) -> str:
