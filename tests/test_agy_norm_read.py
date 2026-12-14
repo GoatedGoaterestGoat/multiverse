@@ -567,6 +567,12 @@ class ToolTests(unittest.TestCase):
                 cleared_step(3, STEP.GENERIC, tool_id=None, tool_name='read_file'),
                 planner(4, response='done'),
             ], good_log),
+            ('duplicate_db_call_id', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                cleared_step(3, STEP.GENERIC, tool_id='c-1', tool_name='read_file'),
+                planner(4, response='done'),
+            ], good_log),
             ('missing_db_tool_name', [
                 prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
                 cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
