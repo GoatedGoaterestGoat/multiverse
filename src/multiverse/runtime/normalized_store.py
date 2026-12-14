@@ -1796,21 +1796,30 @@ def _apply_batch(
             found = lookup.find_row_anywhere(position, native_id, target_row)
             if found is not None:
                 src_nid, src_info = found
+                concrete_nid, concrete_row = lookup.resolve_concrete(src_nid, target_row)
+                alias_tid = src_info['turn_id']
                 alias_rec = {
                     'op': 'alias',
                     'native_id': native_id,
                     'alias_row': alias_row,
-                    'target_native_id': src_nid,
-                    'target_row': target_row,
+                    'target_native_id': concrete_nid,
+                    'target_row': concrete_row,
                     'kind': 'rotate',
                     'row_seq': src_info['row_seq'],
-                    'turn_id': src_info['turn_id'],
+                    'turn_id': alias_tid,
+                    **({'written_ord': src_info['written_ord']} if src_info.get('written_ord') is not None else {}),
                 }
                 log_items.append(alias_rec)
                 lookup.add_pending(normalized_index.row_key(native_id, alias_row), {
-                    'k': 'a', 'to_nid': src_nid, 'to_row': target_row, 'kind': 'rotate',
-                    'rs': src_info['row_seq'], 't': src_info['turn_id'],
+                    'k': 'a', 'to_nid': concrete_nid, 'to_row': concrete_row, 'kind': 'rotate',
+                    'rs': src_info['row_seq'], 't': alias_tid,
                 })
+                if alias_tid:
+                    lookup.add_pending(normalized_index.turn_rows_key(native_id, alias_tid), {
+                        'k': 'tr', 'row': alias_row, 'rs': src_info['row_seq'],
+                        'to_nid': concrete_nid,
+                        **({'wo': src_info['written_ord']} if src_info.get('written_ord') is not None else {}),
+                    })
 
         # 1. Rewinds FIRST (before any new rows, updates or turn metadata).
         for rewind in result.rewinds:

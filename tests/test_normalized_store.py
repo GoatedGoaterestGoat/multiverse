@@ -10490,6 +10490,120 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             a3_again = normalization.read_normalized(self.root, ag3)
             self.assertEqual([e.body.output for t in a3_again.transcript.turns for e in t.entries if e.kind == 'user_command'], ['from-A'])
 
+    def test_row_aliases_flatten_chains_and_preserve_written_ord(self):
+        """row_aliases must flatten chains via resolve_concrete beyond _MAX_ALIAS_DEPTH and preserve written_ord on rotated written rows."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _AliasAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        ag, nid = self._make_agent()
+        adapter = _AliasAdapter(self.work / 'native-home')
+        adapter.views[nid] = (RowFact(position='0', ref='r0', kind='user', label='prompt'),)
+        adapter.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r0', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='r0', turn_id='r0', entries=(_prompt_entry('deep', ref='r0'),)),),
+            state={'step': 0},
+        ))
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            normalization.read_normalized(self.root, ag)
+            # Rotate r0 -> r1 -> ... -> r10 (exceeding _MAX_ALIAS_DEPTH = 8).
+            for step in range(1, 11):
+                prev_row = f'r{step - 1}'
+                next_row = f'r{step}'
+                adapter.views[nid] = (RowFact(position='0', ref=next_row, kind='user', label='prompt'),)
+                adapter.queue(nid, NormalizeIncrementalResult(
+                    row_aliases=((next_row, prev_row),),
+                    state={'step': step},
+                ))
+                page = normalization.read_normalized(self.root, ag)
+                self.assertEqual([e.body.parts[0].text for t in page.transcript.turns for e in t.entries], ['deep'])
+
+            # Without the file, the deep rotated chain still resolves cleanly.
+            adapter.absent.add(nid)
+            store_page = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for t in store_page.transcript.turns for e in t.entries], ['deep'])
+
+        # Rotating a written row must carry written_ord onto the alias record and turn_rows index entry.
+        ag2, nid_s = self._make_agent()
+        nid_w = str(uuid4())
+        props2 = json.loads((ag2 / 'properties.json').read_text(encoding='utf-8'))
+        ad2 = _AliasAdapter(self.work / 'native-home')
+        ad2.views[nid_s] = (RowFact(position='0', ref='s1', kind='user', label='prompt'),)
+        ad2.queue(nid_s, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='s1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='s1', turn_id='s1', entries=(_prompt_entry('src', ref='s1'),)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            normalized_store.record_written_session(
+                ag2,
+                source_harness='claude', source_native_id=nid_s, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(NormalizedFile(path=f'sessions/{nid_w}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='w1',
+                        rows=(WrittenRowLink(native_row='w1', turn_index=0, entry_index=0, turn_id='s1', turn_ref='w1', turn_kind='prompt'),),
+                        state={'w': 0},
+                    ),
+                ),
+            )
+            write_json(ag2 / 'properties.json', {**props2, 'native_session_id': nid_w})
+            ad2.views[nid_w] = (
+                RowFact(position='0', ref='w1_rot', kind='user', label='prompt'),
+                RowFact(position='1', ref='n2', kind='user', label='prompt'),
+                RowFact(position='2', ref='ncp', kind='system', label='compaction'),
+            )
+            ad2.queue(nid_w, NormalizeIncrementalResult(
+                written_matched=True,
+                row_aliases=(('w1_rot', 'w1'),),
+                turns=(NormalizedTurnMeta(id='n2', kind='prompt', source='person'),),
+                rows=(
+                    NormalizedRowRecord(native_row='n2', turn_id='n2', entries=(_prompt_entry('native', ref='n2'),)),
+                    NormalizedRowRecord(native_row='ncp', turn_id='n2', entries=(
+                        nt.Entry(body=nt.Compaction(trigger='harness', summary='own-cp'), role='harness', ref='ncp'),
+                    )),
+                ),
+                state={'w': 1},
+            ))
+            page_w = normalization.read_normalized(self.root, ag2)
+            self.assertEqual([e.body.parts[0].text for t in page_w.transcript.turns for e in t.entries if e.kind == 'prompt'], ['src', 'native'])
+            # Verify alias record in log carries written_ord and points directly to w1.
+            conv_id = read_json(ag2 / 'normalized' / 'conversations.json')['sessions'][f'claude:{nid_w}']
+            log_lines = [json.loads(line) for line in (ag2 / 'normalized' / conv_id / 'log.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+            rot_recs = [r for r in log_lines if r.get('op') == 'alias' and r.get('alias_row') == 'w1_rot']
+            self.assertEqual(len(rot_recs), 1)
+            self.assertEqual(rot_recs[0]['target_row'], 'w1')
+            self.assertEqual(rot_recs[0].get('written_ord'), 1)
+            # Without the file, w1_rot stays ordered before native turns and out of context behind ncp.
+            ad2.absent.add(nid_w)
+            store_w = normalization.read_normalized(self.root, ag2)
+            self.assertEqual([(t.id, t.in_context) for t in store_w.transcript.turns], [('w1', False), ('n2', True)])
+
 
 if __name__ == '__main__':
     unittest.main()
