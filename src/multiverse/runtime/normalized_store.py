@@ -3030,7 +3030,11 @@ def _load_session_active_turns_for_write(
 def _with_unwritten_entries(boundary, active_turns):
     """The boundary with a link for every source entry the writer gave none: the written row before it, or the first one.
     The entry stays stored, and in the turn of that row, with the native file and without it."""
-    given = {(link.turn_index, link.entry_index) for link in boundary.rows if link.turn_index is not None and link.entry_index is not None}
+    given = {
+        (link.turn_index, link.entry_index)
+        for link in boundary.rows
+        if link.turn_index is not None and link.entry_index is not None and link.kept_index is None
+    }
     missing = [(t, e) for t, (_, entries) in enumerate(active_turns) for e in range(len(entries)) if (t, e) not in given]
     if not missing:
         return boundary
@@ -3150,8 +3154,8 @@ def record_written_session(
                             _, active_entries = active_turns[link.turn_index]
                             if link.entry_index is not None and 0 <= link.entry_index < len(active_entries):
                                 seq_id = active_entries[link.entry_index].seq
-                                linked_seqs.add(seq_id)
                                 if link.kept_index is None:
+                                    linked_seqs.add(seq_id)
                                     first_link_by_seq.setdefault(seq_id, idx_i)
                                     if link.turn_ref is not None and seq_id not in entry_owning_link_idx:
                                         entry_owning_link_idx[seq_id] = idx_i

@@ -10708,6 +10708,122 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             ad2.absent.add(nid2)
             self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
 
+    def test_kept_index_links_do_not_hide_unwritten_compaction_entry(self):
+        """WrittenRowLinks with kept_index != None point inside a compaction's kept list and must not mark the compaction entry itself as written in _with_unwritten_entries or linked_seqs."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _KeptLinkAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        kept_prompt = _prompt_entry('kept-msg', ref='sk')
+        comp_entry = nt.Entry(body=nt.Compaction(trigger='harness', summary=None, kept=(kept_prompt,)), role='harness', ref='sc')
+
+        # 1. turn_ref mode: writer links only sp1 and kept_index=0 (no link for the compaction itself).
+        ag, nid_s = self._make_agent()
+        nid_w = str(uuid4())
+        props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
+        ad = _KeptLinkAdapter(self.work / 'native-home')
+        ad.views[nid_s] = (
+            RowFact(position='0', ref='sp1', kind='user', label='prompt'),
+            RowFact(position='1', ref='sc', kind='system', label='compaction'),
+        )
+        ad.queue(nid_s, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='sp1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='sp1', turn_id='sp1', entries=(_prompt_entry('first', ref='sp1'),)),
+                NormalizedRowRecord(native_row='sc', turn_id='sp1', entries=(comp_entry,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            normalized_store.record_written_session(
+                ag,
+                source_harness='claude', source_native_id=nid_s, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(NormalizedFile(path=f'sessions/{nid_w}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='wk',
+                        rows=(
+                            WrittenRowLink(native_row='wp1', turn_index=0, entry_index=0, turn_ref='wp1', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wk', turn_index=0, entry_index=1, kept_index=0, turn_ref='wk', turn_kind='prompt'),
+                        ),
+                        state={'w': 0},
+                    ),
+                ),
+            )
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w})
+            ad.views[nid_w] = (
+                RowFact(position='0', ref='wp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='wk', kind='user', label='prompt'),
+            )
+            ad.queue(nid_w, NormalizeIncrementalResult(written_matched=True, state={'w': 1}))
+            page_view = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.ref for t in page_view.transcript.turns for e in t.entries], ['sp1', 'sc'])
+            ad.absent.add(nid_w)
+            page_store = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.ref for t in page_store.transcript.turns for e in t.entries], ['sp1', 'sc'])
+
+        # 2. Legacy mode (no turn_ref): kept_index != None must not add compaction to linked_seqs.
+        ag2, nid_s2 = self._make_agent()
+        nid_w2 = str(uuid4())
+        props2 = json.loads((ag2 / 'properties.json').read_text(encoding='utf-8'))
+        ad2 = _KeptLinkAdapter(self.work / 'native-home')
+        ad2.views[nid_s2] = ad.views[nid_s]
+        ad2.queue(nid_s2, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='sp1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='sp1', turn_id='sp1', entries=(_prompt_entry('first', ref='sp1'),)),
+                NormalizedRowRecord(native_row='sc', turn_id='sp1', entries=(comp_entry,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            normalized_store.record_written_session(
+                ag2,
+                source_harness='claude', source_native_id=nid_s2, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w2,
+                    files=(NormalizedFile(path=f'sessions/{nid_w2}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='wk',
+                        rows=(
+                            WrittenRowLink(native_row='wp1', turn_index=0, entry_index=0, turn_id='sp1'),
+                            WrittenRowLink(native_row='wk', turn_index=0, entry_index=1, kept_index=0, turn_id='sp1'),
+                        ),
+                        state={'w': 0},
+                    ),
+                ),
+            )
+            write_json(ag2 / 'properties.json', {**props2, 'native_session_id': nid_w2})
+            ad2.absent.add(nid_w2)
+            page_legacy = normalization.read_normalized(self.root, ag2)
+            self.assertEqual([e.ref for t in page_legacy.transcript.turns for e in t.entries], ['sp1', 'sc'])
+
 
 if __name__ == '__main__':
     unittest.main()
