@@ -917,7 +917,8 @@ def _by_mv2(origin, text, delivered=()):
         return name == 'multiverse'
     if origin.get('kind') == 'plugin':
         return origin.get('name') == 'multiverse'
-    return origin.get('kind') in (None, 'peer') and (MV2.match(text) is not None or origin.get('msg_id') in delivered)
+    sent = origin.get('msg_id')
+    return origin.get('kind') in (None, 'peer') and (MV2.match(text) is not None or isinstance(sent, str) and sent in delivered)
 
 
 def _topic(row, text):

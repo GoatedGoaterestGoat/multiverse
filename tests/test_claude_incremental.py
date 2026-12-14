@@ -189,6 +189,19 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         generation = earlier(native)
         path.unlink()
         self.assertEqual(plain(self.read(generation=generation).turns), whole)
+        # But not for an agent that runs, whose file can come back, nor when nobody knows where the file would be.
+        self.renew()
+        self.stored(session())
+        self.read()
+        self.path.unlink()
+        for changes, stopped, retry, reads in (
+                ({}, False, True, (self.read, self.sync)), ({'native_session_home': None}, True, False, (self.read,))):
+            recorded(**changes)
+            for read in reads:  # the background sync would give up for good
+                with self.subTest(retry=retry), patch.object(normalization, '_is_launch_proven_stopped', return_value=stopped):
+                    with self.assertRaises(core.Unavailable) as raised:
+                        read()
+                    self.assertIs(raised.exception.retry, retry)
 
     def test_a_growing_transcript_reads_as_the_whole_one(self):
         """A row is read once, and later ones change what it was: wrong here, it stays wrong in the store for good. Where a
@@ -483,6 +496,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.prompt('Look again', origin={**peer, 'msg_id': 'sent-2'}, **marks)
         source.say('m2', text('Yes'))
         source.prompt('Hello', origin={**peer, 'msg_id': 'not-ours'}, **marks)
+        source.prompt('Damaged', origin={**peer, 'msg_id': ['sent-2']}, **marks)
         self.stored(source)
         direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
         with patch.object(normalization, '_delivered_ids', return_value=frozenset(('sent-1', 'sent-2'))):
@@ -492,7 +506,8 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         for turns in found:
             self.assertEqual([(turn.source, [(entry.kind, getattr(entry.body, 'source', None)) for entry in turn.entries
                                              if entry.kind in ('prompt', 'agent_message')]) for turn in turns], [
-                ('person', [('prompt', 'person'), ('prompt', 'mv2')]), ('mv2', [('prompt', 'mv2')]), ('agent', [('agent_message', None)])])
+                ('person', [('prompt', 'person'), ('prompt', 'mv2')]), ('mv2', [('prompt', 'mv2')]),
+                *[('agent', [('agent_message', None)])] * 2])
 
     def test_a_copy_of_a_conversation_shares_what_is_stored(self):
         """Claude copies the rows since the last compaction under their names when it forks. Normalized again, they would be
