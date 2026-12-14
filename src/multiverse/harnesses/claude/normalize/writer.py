@@ -43,11 +43,22 @@ REAL = ('origin', 'promptSource', 'turnOrigin')
 def write(transcript, *, cwd, model=None, session_id=None, version=None, memory_dir=None, now=None):
     """`(rows, lost)` of a new session with the conversation of `transcript`. `model` is the one the session will run
     on, for the replies of other harnesses. `now` is the time of what has none."""
+    rows, lost, _ = linked(transcript, cwd=cwd, model=model, session_id=session_id, version=version, memory_dir=memory_dir,
+                           now=now)
+    return rows, lost
+
+
+def linked(transcript, *, cwd, model=None, session_id=None, version=None, memory_dir=None, now=None):
+    """The same, and a third value: `(row, source)` pairs in the order of the rows, where `row` is a row's name and `source`
+    the indexes `(turn, entry, kept)` of what it was written from. `entry` is None for a row about the turn, `kept` for one
+    that no compaction holds, and `source` for one about the session. An entry that Claude has no row for goes with the row
+    before it in its turn, or the next one."""
     start = next((entry.at for turn in transcript.turns for entry in turn.entries if _milliseconds(entry.at) is not None), None)
     session = Session(cwd=cwd, at=start or now or datetime.now(timezone.utc), session_id=session_id, model=model,
                       version=version)
     writer = _Writer(transcript, session, Context(cwd=str(cwd), memory_dir=memory_dir))
-    return writer.rows(), writer.ctx.losses()
+    rows = writer.rows()
+    return rows, writer.ctx.losses(), _sourced(transcript, rows, session.sources)
 
 
 @dataclass
@@ -56,7 +67,8 @@ class _Scope:
     results: dict  # the place of a call among the entries: its result entry
     paired: set  # the result entries that have a call
     within: bool = False
-    waiting: list = field(default_factory=list)  # [step ID, its step, the result entry or None]
+    waiting: list = field(default_factory=list)  # [step ID, its step, the result entry or None, within, the call's source]
+    sources: dict = field(default_factory=dict)  # the id() of an entry: where it stands in the transcript
     ids: dict = field(default_factory=dict)  # a call's ID in the transcript: its ID in the session
     ended: list = field(default_factory=list)  # (the result entry that showed a command's end, the notice of it)
 
@@ -70,7 +82,11 @@ class _Writer:
                      if isinstance(entry.body, nt.TaskNotice) and not entry.abandoned}  # the tasks with a notice
 
     def rows(self):
-        self._walk(_in_order(self.transcript.turns))
+        turns = {id(turn): number for number, turn in enumerate(self.transcript.turns)}
+        places = {id(entry): (number, place, None) for number, turn in enumerate(self.transcript.turns)
+                  for place, entry in enumerate(turn.entries)}
+        said = _in_order(self.transcript.turns)
+        self._walk(said, [places.get(id(entry), (turns[id(turn)], None, None)) for turn, entry in said])
         self._carry(None)
         return self.session.rows()
 
@@ -79,12 +95,13 @@ class _Writer:
         if self.last is not None and (row := self.schedules.row(self.last)) is not None:
             self.session.attach(row, at=at, restored=True)
 
-    def _walk(self, said, within=False):
-        """Write the pairs that `_in_order` gives."""
+    def _walk(self, said, sources, within=False):
+        """Write the pairs that `_in_order` gives. `sources`: where each stands in the transcript."""
         outer, self.scope = self.scope, _scope([entry for _, entry in said], within)
+        self.scope.sources = {id(entry): source for (_, entry), source in zip(said, sources)}
         self.ctx.schedules = ScheduleTable() if within else self.schedules  # what a compaction stored starts nothing
         for place, (turn, entry) in enumerate(said):
-            self.turn, self.ctx.harness = turn, _harness(turn)
+            self.turn, self.ctx.harness, self.session.about = turn, _harness(turn), sources[place]
             if isinstance(entry, tuple):
                 self._end(turn, *entry)
                 continue
@@ -162,7 +179,7 @@ class _Writer:
                     step.name, step.input, id=call.call_id if len(steps) == 1 else f'{call.call_id}_{number}',
                     caller=step.caller, wire=step.wire, **self._reply(entry, native))
                 self.scope.ids[call.call_id] = self.scope.ids[body.call_id] = made
-                self.scope.waiting.append((made, step, result, self.scope.within))
+                self.scope.waiting.append((made, step, result, self.scope.within, self.session.about))
             if not self.own and not self.scope.within and said is not None:
                 self._saw_end(call.arguments, said.detail, result)
 
@@ -208,8 +225,10 @@ class _Writer:
         """Store the results that are due: those of one result entry, or all before another reply begins."""
         due = [each for each in self.scope.waiting if entry is None or each[2] is entry]
         self.scope.waiting = [each for each in self.scope.waiting if each not in due]
-        for made, step, result, within in due:
+        about = self.session.about
+        for made, step, result, within, call in due:
             at = result.at if result is not None else None
+            self.session.about = call if result is None else self.scope.sources[id(result)]
             if step.result is None:
                 self.session.abandon(made, at=at)
                 continue
@@ -224,6 +243,7 @@ class _Writer:
             for content, marks in step.rows:
                 of_call = {'sourceToolUseID': made} if marks.get('sourceToolUseID') else {}
                 self.session.note(content, at=at, marks={**marks, **of_call})
+        self.session.about = about
 
     # What was given to the model.
 
@@ -429,9 +449,10 @@ class _Writer:
                 text = NOTHING_LEFT
         if text is not None:  # with none, what it kept says all there is, as a plugin's summaries do
             self._summary(entry, text, kept=bool(body.kept))
-        turn = self.turn
-        self._walk([(turn, each) for each in body.kept], within=True)
-        self.turn, self.ctx.harness = turn, _harness(turn)
+        turn, about = self.turn, self.session.about
+        kept_at = [(*about[:2], number) if about is not None else None for number in range(len(body.kept))]
+        self._walk([(turn, each) for each in body.kept], kept_at, within=True)
+        self.turn, self.ctx.harness, self.session.about = turn, _harness(turn), about
         self.last = _milliseconds(entry.at) or self.last
         self.schedules.compacted()
         self._carry(entry.at)
@@ -463,6 +484,26 @@ def _harness(turn):
     """The harness that a turn came from. One that doesn't say isn't Claude's: Claude's own entries go back as the rows they
     were, so another harness's instructions would become a message of the person."""
     return turn.source_harness or 'other'
+
+
+def _sourced(transcript, rows, sources):
+    """The pairs that `linked` gives, for every row and then for each entry without one."""
+    homes, pairs = {}, []
+    for row, source in zip(rows, sources):
+        if source is not None and source[2] is None:
+            homes.setdefault(source[:2], row['uuid'])
+    beside = {}
+    for number, turn in enumerate(transcript.turns):
+        row = next((homes[number, place] for place in range(len(turn.entries)) if (number, place) in homes), None)
+        for place, entry in enumerate(turn.entries):
+            if (number, place) in homes:
+                row = homes[number, place]
+            elif row is not None and not entry.abandoned:
+                beside.setdefault(row, []).append((number, place, None))
+    for row, source in zip(rows, sources):
+        pairs.append((row['uuid'], source))
+        pairs += [(row['uuid'], each) for each in beside.pop(row['uuid'], ())]
+    return pairs
 
 
 def _scope(said, within):

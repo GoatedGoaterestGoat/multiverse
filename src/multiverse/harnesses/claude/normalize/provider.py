@@ -9,7 +9,9 @@ import os
 from uuid import UUID, uuid4
 
 from .... import normalized_transcript as nt
-from ...types import NormalizationOptions, NormalizedFile, NormalizeReadResult, NormalizeWriteResult
+from ...transcript_groups import turn_anchors
+from ...types import (NormalizationOptions, NormalizedFile, NormalizedWriteBoundary, NormalizeReadResult,
+                      NormalizeWriteResult, WrittenRowLink)
 from .. import transcripts
 from . import writer
 from .reader import FORMAT, walk
@@ -70,6 +72,20 @@ def _size(value):
     return sum(_size(getattr(value, each.name)) for each in fields(value)) if is_dataclass(value) else 8
 
 
+def _turns(content):
+    """The name of each row of a session file: the turn it is in, with the ID and the kind that the transcript view will
+    give that turn. Claude's labels decide both: the row that opens a turn is its ID, and the label of that row its kind.
+    A message that joined a turn elsewhere can begin one here, and a command that only the screen showed begins none."""
+    items, offset, chain = [], 0, ''
+    for line in content.splitlines(keepends=True):
+        items.append(transcripts.entry(offset, line, chain))
+        offset, chain = offset + items[-1].size, items[-1].chain
+    labels = transcripts.labels(items)
+    return {items[i].ref: {'turn_ref': 'preamble', 'turn_kind': 'preamble'} if anchor is None else {
+        'turn_ref': items[anchor].ref, 'turn_kind': labels[anchor][0]} for i, _, anchor in turn_anchors(
+            (i, labels[i][0]) for i in transcripts.walk(items, labelled=labels).rows)}
+
+
 def write(request, model=None):
     """The session file of `request`, for a Claude that runs `model`. `settings` can name the Claude `version` that its
     rows say they are from, and the `memory_dir`, when that isn't Claude's own for the folder."""
@@ -83,10 +99,15 @@ def write(request, model=None):
     cwd, settings = os.path.realpath(cwd), request.settings or {}
     folder = f'projects/{transcripts.project_key(cwd)}'
     home = request.home or transcripts.claude_home(request.environment)
-    rows, lost = writer.write(
+    rows, lost, sources = writer.linked(
         request.transcript, cwd=cwd, model=model, session_id=native_id, version=settings.get('version'),
         now=request.now, memory_dir=settings.get('memory_dir') or os.path.join(home, folder, 'memory'))
     if request.transcript.title:
         rows = [*rows, {'type': 'ai-title', 'aiTitle': request.transcript.title, 'sessionId': native_id}]
     file = NormalizedFile(path=f'{folder}/{native_id}.jsonl', content=encode(rows))
-    return NormalizeWriteResult(native_id=native_id, files=(file,), lost=lost)
+    turns, begun = request.transcript.turns, _turns(file.content)
+    links = tuple(WrittenRowLink(native_row=row, **begun.get(row, {}), **({} if source is None else {
+        'turn_index': source[0], 'entry_index': source[1], 'kept_index': source[2], 'turn_id': turns[source[0]].id}))
+        for row, source in sources)
+    return NormalizeWriteResult(native_id=native_id, files=(file,), lost=lost, written=NormalizedWriteBoundary(
+        through=links[-1].native_row if links else None, rows=links))

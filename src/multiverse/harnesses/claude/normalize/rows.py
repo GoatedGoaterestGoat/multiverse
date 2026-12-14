@@ -135,6 +135,7 @@ class Session:
         self.id, self.cwd, self.model, self.version = session_id or str(uuidlib.uuid4()), str(cwd), model, version
         self._made = 0
         self._rows, self._reply, self._ids = [], None, set()
+        self.about, self.sources = None, []  # what the caller says now, in its own terms, and the same for every row
         self._now = _time(at)
         if self._now is None:
             raise Unusable('a session needs a time to start from')
@@ -244,7 +245,7 @@ class Session:
         fields = {'message': {'role': 'user', 'content': [block]}, 'promptId': reply.prompt_id, **carried(marks)}
         if record is not None:
             fields['toolUseResult'] = record
-        reply.results.append((reply.waiting.pop(call), at, fields))
+        reply.results.append((reply.waiting.pop(call), at, fields, self.about))
 
     def abandon(self, call, *, at=None):
         """A call that never got a result: the error Claude sends for one while its session runs."""
@@ -258,7 +259,7 @@ class Session:
         before = self._rows[-1]['uuid'] if self._rows else None
         self._add('system', at, {'subtype': 'compact_boundary', 'content': 'Conversation compacted', 'isMeta': False,
                                  'level': 'info', 'logicalParentUuid': before, 'compactMetadata': metadata,
-                                 **carried(marks)}, parent=None)
+                                 **carried(marks)}, self.about, parent=None)
 
     # The session.
 
@@ -274,16 +275,16 @@ class Session:
 
     def _other(self, kind, at, fields):
         if self._reply is not None:
-            self._reply.after.append((kind, at, fields))
+            self._reply.after.append((kind, at, fields, self.about))
         else:
-            self._store(kind, at, fields, joins=False)
+            self._store(kind, at, fields, self.about, joins=False)
 
     def _block(self, block, at, group, message, marks, fields=None):
         if not self.continues(group):
             self._close()
             self._reply = _Reply(group, message, self._prompt_id, self._short())
         reply = self._reply
-        reply.blocks.append((block, at, {**carried(marks), **(fields or {})}))
+        reply.blocks.append((block, at, {**carried(marks), **(fields or {})}, self.about))
         return reply
 
     def _close(self):
@@ -291,20 +292,20 @@ class Session:
         reply, self._reply = self._reply, None
         if reply is None:
             return
-        calls = any(block['type'] == 'tool_use' for block, _, _ in reply.blocks)
+        calls = any(block['type'] == 'tool_use' for block, *_ in reply.blocks)
         message = {'id': reply.id, 'type': 'message', 'role': 'assistant', 'usage': {}, 'stop_sequence': None,
                    'stop_reason': 'tool_use' if calls else 'end_turn', **({'model': self.model} if self.model else {}),
                    **reply.message}
-        stored = [self._add('assistant', at, {'message': {**message, 'content': [block]}, **marks})
-                  for block, at, marks in reply.blocks]
-        for position, at, fields in reply.results:
+        stored = [self._add('assistant', at, {'message': {**message, 'content': [block]}, **marks}, about)
+                  for block, at, marks, about in reply.blocks]
+        for position, at, fields, about in reply.results:
             source = stored[position]['uuid']
-            self._add('user', at, {**fields, 'sourceToolAssistantUUID': source}, parent=source)
+            self._add('user', at, {**fields, 'sourceToolAssistantUUID': source}, about, parent=source)
         joins = bool(reply.results)
-        for kind, at, fields in reply.after:
-            joins = self._store(kind, at, fields, joins)
+        for kind, at, fields, about in reply.after:
+            joins = self._store(kind, at, fields, about, joins)
 
-    def _store(self, kind, at, fields, joins):
+    def _store(self, kind, at, fields, about, joins):
         """One row that isn't the reply's; whether a message can still join the turn after it."""
         if kind == 'join' and joins:
             attachment = {'type': 'queued_command', 'prompt': fields['content'], 'commandMode': fields['mode']}
@@ -322,10 +323,10 @@ class Session:
             content = EMPTY if _blank(fields['content']) else fields['content']
             kind, fields = 'user', {'message': {'role': 'user', 'content': content}, 'promptId': self._prompt_id,
                                     **carried(fields['marks'])}
-        self._add(kind, at, fields)
+        self._add(kind, at, fields, about)
         return joins
 
-    def _add(self, kind, at, fields, parent=...):
+    def _add(self, kind, at, fields, about, parent=...):
         self._now = _time(at) or self._now
         row = {'parentUuid': (self._rows[-1]['uuid'] if self._rows else None) if parent is ... else parent,
                'isSidechain': False, 'type': kind, **fields, 'uuid': self._uuid(),
@@ -334,6 +335,7 @@ class Session:
         if self.version:
             row['version'] = self.version
         self._rows.append(row)
+        self.sources.append(about)
         return row
 
 
