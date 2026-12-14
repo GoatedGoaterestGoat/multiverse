@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -1009,7 +1008,7 @@ class RunnerTest(unittest.TestCase):
         self.slots.unlink()
         result = self.run_tests()  # made fresh, as only this user can use it
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(stat.S_IMODE(os.lstat(self.slots).st_mode), 0o700)
+        self.assertEqual(os.lstat(self.slots).st_mode & 0o777, 0o700)
 
     def kill_if_running(self, pid):
         """Kill `pid` if it is still one this test started (never a process that took the number since)."""

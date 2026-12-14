@@ -216,11 +216,12 @@ class StoredNormalizedTranscriptTests(BaseTest):
         self.assertEqual(turn.entries[4].body.parts[1].data, png_bytes)
 
         norm_root = agent_dir / 'normalized'
-        self.assertEqual(stat.S_IMODE(os.lstat(norm_root).st_mode), 0o700)
+        # A folder also takes the setgid bit of the one it is in, which opens it to nobody.
+        self.assertEqual(os.lstat(norm_root).st_mode & 0o777, 0o700)
         reg = read_json(norm_root / 'conversations.json')
         conv_id = reg['sessions'][f'codex:{nid}']
         conv_dir = norm_root / conv_id
-        self.assertEqual(stat.S_IMODE(os.lstat(conv_dir).st_mode), 0o700)
+        self.assertEqual(os.lstat(conv_dir).st_mode & 0o777, 0o700)
         self.assertEqual(stat.S_IMODE(os.lstat(conv_dir / 'log.jsonl').st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.lstat(conv_dir / 'position.json').st_mode), 0o600)
         media_files = list((conv_dir / 'media').iterdir())
