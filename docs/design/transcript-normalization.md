@@ -78,7 +78,7 @@ The source harness is per turn because one conversation can hold turns from seve
 
 A text entry is an ordered list of parts: text, image, audio, file.
 
-A thinking entry holds readable text, an optional opaque payload and a redacted flag. The opaque payload goes back only to the same harness with matching provenance. Thinking is never sent to a different harness's model; a harness may show the readable text where it can.
+A thinking entry holds readable text, an optional opaque payload and a redacted flag. The opaque payload is never written into a different harness. Written back into its own harness, it is kept or dropped as that harness itself does when a person switches models in a session: kept if the harness keeps earlier thinking across the switch, dropped if it drops it. Where that is not established for a harness, the payload goes back only when the model, account and provider match. Thinking is never sent to a different harness's model; a harness may show the readable text where it can.
 
 ### Tool calls and results
 
