@@ -1,7 +1,10 @@
 """Offline integration tests for the Codex incremental adapter through runtime.normalized_store."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -13,9 +16,9 @@ from multiverse.harnesses.codex.normalization import calls, cells, display
 from multiverse.harnesses.types import (
     NormalizeIncrementalResult, NormalizedRowRecord, NormalizedTurnMeta, SessionHandle,
 )
-from multiverse.runtime import normalization, normalized_store
+from multiverse.runtime import normalization, normalized_store, normalized_sync, transcripts
 from multiverse.store import read as read_json, write as write_json
-from multiverse.universe import mailbox
+from multiverse.universe import agents, mailbox
 from test_codex_normalization_history import sample as usage_sample
 import test_codex_transcript_reading as fixtures
 from test_codex_transcript_reading import event, message
@@ -99,6 +102,136 @@ class CodexIncrementalStoreTest(BaseTest):
         db.execute('UPDATE threads SET rollout_path = ? WHERE id = ?', (str(rollout_path), native_id))
         db.commit()
         transcript_state._last_selection = None
+
+    def _write_fork(self, child, parent, *, physical=None):
+        header = {'id': child, 'history_mode': 'paginated', 'forked_from_id': parent,
+                  'history_base': {'thread_id': physical or parent, 'end_ordinal_exclusive': 26, 'end_byte_offset': 4096}}
+        self.path.write_text(json.dumps(dict(type='session_meta', ordinal=26, payload=header)) + '\n')
+        self._append(self.path, [event('task_started', turn_id='fork'),
+                                 _prompt('child only', item_id='u1', turn_id='fork', at='2026-12-13T10:00:02Z')])
+
+    def test_interrupted_archive_scan_does_not_prove_absence(self):
+        """A sibling can disappear before the scan reaches a still-readable archived rollout."""
+        directory, child = self._agent()
+        path, _ = self.segment([message('retained')])
+        archive = self.home / 'archived_sessions'
+        archive.mkdir()
+        archived = path.rename(archive / path.name)
+        sibling = archive / 'disappearing-sibling'
+        sibling.touch()
+        session = SessionHandle(directory.name, 'codex', str(self.work), native_id=child, home=str(self.home))
+        scandir, lstat = os.scandir, Path.lstat
+
+        @contextmanager
+        def ordered_scan(root):
+            with scandir(root) as entries:
+                yield sorted(entries, key=lambda e: e.name) if root == archive else entries
+
+        def remove_sibling(entry):
+            if entry == sibling:
+                sibling.unlink()
+            return lstat(entry)
+
+        with patch.object(os, 'scandir', ordered_scan), patch.object(Path, 'lstat', remove_sibling):
+            source = self.adapter.transcript_view(session).source
+        self.assertTrue(archived.is_file())
+        self.assertEqual((source.state, source.native_absent), ('error', False))
+        self.assertEqual(self.adapter.transcript_view(session).source.state, 'supported')
+
+    def test_archived_fallback_requires_absence_not_a_fork(self):
+        """A deleted rollout can use the stored generation, but a fork refusal must never expose stale turns."""
+        directory, old = self._agent()
+        path, _ = self.segment([
+            event('task_started', turn_id='t'),
+            _prompt('original', item_id='u1', turn_id='t', at='2026-12-13T10:00:02Z'),
+            event('task_complete', turn_id='t'),
+        ])
+        self.select_rollout(path)
+        original = normalization.read_normalized(self.root, directory)
+        agents.rebind_session(self.root, directory.name, old, str(uuid4()), 'clear', 'launch-1', home=str(self.home))
+
+        def archived():
+            return normalization.read_normalized(self.root, directory, generation=original.generation)
+
+        before = path.read_bytes()
+        parent = str(uuid4())
+        sync = normalized_store.sync_session
+
+        def change_before_view(*args, **kwargs):
+            result = sync(*args, **kwargs)
+            change()
+            return result
+
+        for change, state in [(path.unlink, 'gone'), (lambda: self._write_fork(old, parent), 'unavailable'),
+                              (lambda: path.write_bytes(b'invalid header\n'), 'error')]:
+            for stage in ('sync', 'view'):
+                with self.subTest(state=state, stage=stage):
+                    path.write_bytes(before)
+                    if stage == 'sync':
+                        change()
+                    action = sync if stage == 'sync' else change_before_view
+                    with patch.object(normalized_store, 'sync_session', side_effect=action):
+                        if state == 'gone':
+                            turns = archived().transcript.turns
+                            self.assertEqual([e.body.parts[0].text for t in turns for e in t.entries
+                                              if e.kind == 'prompt'], ['original'])
+                            continue
+                        with self.assertRaises(transcripts.Unavailable) as refused:
+                            archived()
+                        self.assertFalse(refused.exception.retry)
+                        self.assertEqual(refused.exception.state, state)
+                        if state == 'unavailable':
+                            self.assertEqual(str(refused.exception), codex_transcripts.FORK_UNAVAILABLE)
+
+    def test_native_fork_refuses_both_reads_without_opening_the_parent(self):
+        """A native Codex fork starts at the parent's cut and must never look like a standalone child."""
+        agent_dir, child = self._agent()
+        parent = str(uuid4())
+        parent_path = self.path.with_name(self.path.name.replace(child, parent))
+        parent_path.write_bytes(b'not owned by the child')
+        self._write_fork(child, parent)
+        session = SessionHandle(agent_dir.name, 'codex', str(self.work), native_id=child, home=str(self.home))
+        with patch.object(codex_transcripts, 'open_rollout', wraps=codex_transcripts.open_rollout) as opened, \
+                patch.object(codex_transcripts, '_header', wraps=codex_transcripts._header) as headers:
+            view = self.adapter.transcript_view(session)
+            self.assertEqual((view.source.state, view.rows), ('unavailable', ()))
+            self.assertFalse(view.source.retry)
+            self.assertIs(view.source.native_absent, False)
+            self.assertEqual(view.source.reason, "This Codex conversation is a fork of another one. mv2 can't read forks yet.")
+            self.assertEqual(normalized_sync._sync_agent_once(self.root, agent_dir), 'd')
+            for read in (transcripts.turns, normalization.read_normalized):
+                with self.assertRaises(transcripts.Unavailable) as refused:
+                    read(self.root, agent_dir)
+                self.assertFalse(refused.exception.retry)
+                self.assertEqual((refused.exception.state, str(refused.exception)), ('unavailable', view.source.reason))
+            for call in opened.call_args_list + headers.call_args_list:
+                self.assertEqual(call.args[0], self.path)
+        self.assertFalse(list((agent_dir / 'normalized').glob('*/position.json')))
+
+        missing = self.path.with_stem(f'{self.path.stem}_{uuid4()}')
+        db = self.select_rollout(missing)
+        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
+        self._switch(db, child, self.path)
+        self._write_fork(child, parent, physical=str(uuid4()))
+        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
+
+    def test_incremental_refusal_preserves_native_state_and_retry(self):
+        """An invalid base is a stable read error, while an unwritten rollout can still appear."""
+        agent_dir, child = self._agent()
+        session = SessionHandle(agent_dir.name, 'codex', str(self.work), native_id=child, home=str(self.home))
+        for state, retry, worker in [('unavailable', True, 'b'), ('error', False, 'e:Unavailable')]:
+            if state == 'error':
+                self.segment([message('orphan')], base={'thread_id': str(uuid4()), 'end_ordinal_exclusive': 4,
+                                                       'end_byte_offset': 100})
+                self.select_rollout(self.path)
+            source = self.adapter.transcript_view(session).source
+            self.assertEqual((source.state, source.retry), (state, retry))
+            self.assertIs(source.native_absent, state == 'unavailable')
+            with self.assertRaises(transcripts.Unavailable) as refused:
+                normalization.read_normalized(self.root, agent_dir)
+            error = refused.exception
+            self.assertEqual((error.state, error.retry, str(error)), (state, retry, source.reason))
+            self.assertEqual(normalized_sync._sync_agent_once(self.root, agent_dir), worker)
 
     def test_instructions_after_start_keep_preamble_provenance(self):
         """A task can start before its instructions without owning the public preamble."""

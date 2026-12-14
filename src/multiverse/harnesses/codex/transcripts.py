@@ -32,6 +32,13 @@ class Unreadable(ValueError):
     pass
 
 
+FORK_UNAVAILABLE = "This Codex conversation is a fork of another one. mv2 can't read forks yet."
+
+
+class _ForkedThread(Unreadable):
+    """The child header names a distinct parent outside the recorded thread."""
+
+
 class _UnwrittenHeader(Unreadable):
     """An exact rollout has no complete first row yet."""
 
@@ -84,7 +91,15 @@ def copies(home, native_id, reader=None):
         try:
             if directory.is_symlink():
                 raise Unreadable('A Codex sessions directory is linked')
-            with os.scandir(directory) as entries:
+            # Only a missing optional root is empty. An entry disappearing
+            # during enumeration leaves the rest of that scan unverified.
+            try:
+                scan = os.scandir(directory)
+            except FileNotFoundError:
+                if directory in roots:
+                    continue
+                raise Unreadable('A Codex sessions directory disappeared') from None
+            with scan as entries:
                 for entry in entries:
                     check(reader)
                     scanned += 1
@@ -109,9 +124,6 @@ def copies(home, native_id, reader=None):
                         raise Unreadable('A Codex sessions entry is linked')
                     elif stat.S_ISDIR(mode):
                         pending.append(path)
-        except FileNotFoundError:
-            if directory not in roots:
-                raise Unreadable('A Codex sessions directory disappeared') from None
         except CompressionUnavailable:
             raise
         except OSError:
@@ -667,6 +679,15 @@ def parent_position(segment, reader):
     if (not isinstance(parent, str) or type(end) is not int or end <= 0
             or type(size) is not int or size <= 0):
         raise Unreadable('Invalid Codex history position')
+    # An external-looking physical ID alone may just be a missing rewind
+    # segment. Name a fork only on the confirmed direct-parent shape.
+    if parent == payload.get('forked_from_id') and first.ordinal == end:
+        try:
+            distinct = normalize_session_id(parent) != normalize_session_id(payload.get('id'))
+        except ValueError as error:
+            raise Unreadable('Invalid Codex fork identity') from error
+        if distinct:
+            raise _ForkedThread(FORK_UNAVAILABLE)
     return parent, end, size
 
 
@@ -759,11 +780,11 @@ def snapshot(session, home, reader=None, *, index_dir=None):
     single = None
     if len(paths) == 1 or not any('_' in path.name for path in paths):
         single = read_segment(paths[-1], session.native_id, reader, index_dir)
-        if single.entries[0].history_base:
-            raise Unreadable('No same-thread Codex history base')
         # The native history mode defaults to legacy. Only paginated
         # threads can have a committed replacement missing from this scan.
         if single.entries[0].legacy:
+            if single.entries[0].history_base:
+                raise Unreadable('No same-thread Codex history base')
             verify_copies(single, paths, session.native_id, reader)
             return (single,), single.entries
 
@@ -777,6 +798,9 @@ def snapshot(session, home, reader=None, *, index_dir=None):
         verify_copies(single, paths, session.native_id, reader)
         if active_rollout(session, home, reader) != active:
             raise Unreadable('Codex switched rollouts during the read')
+        if single.entries[0].history_base:
+            parent_position(single, reader)  # Classify only the selected child's strict header.
+            raise Unreadable('No same-thread Codex history base')
         return (replace(single, selection=active),), single.entries
 
     segments = lineage(session, home, paths, reader, active, selected)
@@ -1031,9 +1055,9 @@ def project_turn_event(session, view, transition, *, reader=None):
                           row_position=row if matches == 1 else None)
 
 
-def empty(state, reason, *, retry=False):
-    return TranscriptView(source=TranscriptSource(state=state, reason=reason, retry=retry), rows=(), history=(),
-                          context_from=0, tip=None, gap=None, history_version=0)
+def empty(state, reason, *, retry=False, native_absent=False):
+    source = TranscriptSource(state=state, reason=reason, retry=retry, native_absent=native_absent)
+    return TranscriptView(source=source, rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0)
 
 
 def view(session, *, tip=None, reader=None):
@@ -1047,12 +1071,17 @@ def view(session, *, tip=None, reader=None):
         segments, entries = snapshot(session, home, reader, index_dir=transcript_index.location(session))
     except CompressionUnavailable as error:
         return empty('error', str(error))
+    except _ForkedThread:
+        return empty('unavailable', FORK_UNAVAILABLE)
     except _UnwrittenHeader:
         return empty('error', 'Codex rollout storage cannot be read consistently', retry=True)
     except (Unreadable, OSError):
         return empty('error', 'Codex rollout storage cannot be read consistently')
     if not segments:
-        return empty('unavailable', 'Codex has not written a rollout for this session yet', retry=True)
+        # Only a completed scan with no matching file can justify using a
+        # stored generation. A pending header or an unsupported fork cannot.
+        return empty('unavailable', 'Codex has not written a rollout for this session yet',
+                     retry=True, native_absent=True)
     check(reader)
     try:
         facts, history, context, latest, gap, version = analyse(entries, tip, reader)

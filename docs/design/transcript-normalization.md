@@ -336,6 +336,7 @@ A version check of a harness covers, for this design:
 
 ## Limits
 
+- A paginated Codex fork that refers to its parent's history cannot be read yet, so it has no stored transcript. mv2 reads only the conversation an agent is recorded as owning.
 - Codex gives the model no error flag for an MCP tool that reported an error.
 - A Codex server-side compaction summary, and Codex's encrypted prompts, agent messages and MCP results, can be read only by Codex on the same account.
 - A converted goal does not run on Codex, nor on Claude when it came from another harness.

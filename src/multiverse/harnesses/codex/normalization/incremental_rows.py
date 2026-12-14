@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 import hashlib
 from io import BytesIO
 
-from ...types import NormalizeIncrementalResult, NormalizedRewind, TranscriptRowsChanged
+from ...types import NormalizeIncrementalResult, NormalizedRewind, TranscriptRowsChanged, TranscriptUnavailable
 from .. import transcripts as t
 from .calls import OUTPUT_TYPES, OUTPUTS
 from .cells import is_notification
@@ -76,10 +76,11 @@ def window(request, reader):
     session = request.session
     native = session.native_id
     view = request.view or t.view(session, reader=reader)
-    if view.source.state == 'unavailable' and view.source.retry:
-        return NormalizeIncrementalResult()
-    if (not isinstance(view, t.CodexView) or view.native_id != native
-            or view.source.home != t.reading_home(session) or view.source.state != 'supported'):
+    source = view.source
+    if source.state != 'supported':
+        raise TranscriptUnavailable(source.reason, state=source.state, retry=source.retry,
+                                    native_absent=source.native_absent)
+    if not isinstance(view, t.CodexView) or view.native_id != native or source.home != t.reading_home(session):
         raise TranscriptRowsChanged()
     segments, entries = t.snapshot(session, view.source.home, reader)
     if len(entries) != len(view.rows) or any(e.fact.position != f.position for e, f in zip(entries, view.rows)):
