@@ -46,6 +46,40 @@ def _make_agent(root: Path, name: str, native_id: str, storage: Path, *, harness
     return agent_dir
 
 
+class _FakeStopClock:
+    """Deterministic monotonic clock + stop event so backoff tests never depend on wall-clock scheduling."""
+
+    def __init__(self, start: float = 100.0, max_waits: int = 200, max_reads: int = 5000):
+        self.now = start
+        self.waits = 0
+        self.reads = 0
+        self.max_waits = max_waits
+        self.max_reads = max_reads
+        self._stopped = False
+
+    def monotonic(self) -> float:
+        self.reads += 1
+        if self.reads > self.max_reads:
+            raise AssertionError(f'run_loop spun without advancing fake clock ({self.max_reads} reads)')
+        return self.now
+
+    def is_set(self) -> bool:
+        return self._stopped
+
+    def set(self) -> None:
+        self._stopped = True
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self._stopped:
+            return True
+        self.waits += 1
+        if self.waits > self.max_waits:
+            raise AssertionError(f'run_loop exceeded fake clock budget ({self.max_waits} waits)')
+        if timeout is not None and timeout > 0:
+            self.now += timeout
+        return False
+
+
 class NormalizedSyncHostLaneTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -167,8 +201,8 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
         logs: list[str] = []
         scan_calls = [0]
         first_pass_scans = [0]
-        done_event = threading.Event()
         real_tree = universes.tree
+        clock = _FakeStopClock()
 
         def count_tree(root):
             scan_calls[0] += 1
@@ -178,48 +212,37 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             order.append(directory.name)
             counts[directory] += 1
             if directory == bad:
-                bad_times.append(time.monotonic())
-                if counts[bad] >= 3 and counts[a1] >= 2 and counts[a2] >= 2:
-                    done_event.set()
+                bad_times.append(clock.monotonic())
+                if counts[bad] >= 4 and counts[a1] >= 2 and counts[a2] >= 2:
+                    clock.set()
                 return None, 'e', 'BrokenNativeFormat'
             if counts[directory] < 2:
                 return None, 'm', ''
             if first_pass_scans[0] == 0 and counts[a1] >= 2 and counts[a2] >= 2:
                 first_pass_scans[0] = scan_calls[0]
-            if counts[bad] >= 3 and counts[a1] >= 2 and counts[a2] >= 2:
-                done_event.set()
+            if counts[bad] >= 4 and counts[a1] >= 2 and counts[a2] >= 2:
+                clock.set()
             return None, 'd', ''
 
-        stopping = threading.Event()
-        thread = threading.Thread(
-            target=normalized_sync.run_loop,
-            args=(self.root, stopping, lambda _r, msg: logs.append(msg)),
-            daemon=True,
-        )
-        with patch.object(normalized_sync, 'POLL_SECONDS', 0.03), \
+        with patch.object(normalized_sync.time, 'monotonic', side_effect=clock.monotonic), \
+             patch.object(normalized_sync, 'POLL_SECONDS', 0.25), \
              patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
-             patch.object(normalized_sync, 'ERROR_BACKOFF_MIN', 0.06), \
-             patch.object(normalized_sync, 'ERROR_BACKOFF_MAX', 1.0), \
+             patch.object(normalized_sync, 'ERROR_BACKOFF_MIN', 1.0), \
+             patch.object(normalized_sync, 'ERROR_BACKOFF_MAX', 3.0), \
              patch.object(universes, 'tree', side_effect=count_tree), \
              patch.object(normalized_sync, '_run_slice_on_worker', side_effect=fake_slice):
-            thread.start()
-            try:
-                self.assertTrue(done_event.wait(3.0), f'slices did not finish: {counts}')
-            finally:
-                stopping.set()
-                thread.join(timeout=2.0)
+            normalized_sync.run_loop(self.root, clock, lambda _r, msg: logs.append(msg))
 
         # Round-robin: neither a1 nor a2 ran twice in a row before the other got its first slice.
         a_only = [name for name in order if name in (a1.name, a2.name)]
         self.assertEqual(len(a_only), 4)
         self.assertNotEqual(a_only[0], a_only[1])
-        # Failing agent logged once and its second retry interval doubled over the first.
+        # Failing agent logged once and its retry intervals double (1.0 -> 2.0) then cap at ERROR_BACKOFF_MAX (3.0).
         self.assertEqual(len(logs), 1)
         self.assertIn(bad.name, logs[0])
         self.assertIn('BrokenNativeFormat', logs[0])
-        gap1 = bad_times[1] - bad_times[0]
-        gap2 = bad_times[2] - bad_times[1]
-        self.assertGreater(gap2, gap1 * 1.4, f'backoff did not double: gap1={gap1:.3f}s gap2={gap2:.3f}s')
+        gaps = [bad_times[i] - bad_times[i - 1] for i in range(1, len(bad_times))]
+        self.assertEqual(gaps, [1.0, 2.0, 3.0], f'unexpected error backoff intervals: {gaps}')
         # First pass drained all five initial slices on ONE tree scan (never rescanning before every slice).
         self.assertEqual(first_pass_scans[0], 1)
 
@@ -826,35 +849,28 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
         # Repeated 'b' replies back off exponentially after BUSY_BACKOFF_AFTER tries in a row (capped at BUSY_RETRY_MAX).
         busy_dir = _make_agent(self.root, 'busy-loop', str(uuid4()), self.work / 's-busy')
         busy_times: list[float] = []
-        done_busy = threading.Event()
+        busy_clock = _FakeStopClock()
 
         def busy_slice(root, process, scope, directory, stopping, *, slice_seconds=None):
             if directory == busy_dir:
-                busy_times.append(time.monotonic())
-                if len(busy_times) >= 6:
-                    done_busy.set()
+                busy_times.append(busy_clock.monotonic())
+                if len(busy_times) >= 7:
+                    busy_clock.set()
                     return None, 'd', ''
                 return None, 'b', ''
             return None, 'd', ''
 
-        stop_busy = threading.Event()
-        with patch.object(normalized_sync, 'POLL_SECONDS', 0.01), \
+        with patch.object(normalized_sync.time, 'monotonic', side_effect=busy_clock.monotonic), \
+             patch.object(normalized_sync, 'POLL_SECONDS', 0.125), \
              patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
-             patch.object(normalized_sync, 'BUSY_RETRY_SECONDS', 0.03), \
+             patch.object(normalized_sync, 'BUSY_RETRY_SECONDS', 0.25), \
              patch.object(normalized_sync, 'BUSY_BACKOFF_AFTER', 3), \
-             patch.object(normalized_sync, 'BUSY_RETRY_MAX', 0.12), \
+             patch.object(normalized_sync, 'BUSY_RETRY_MAX', 1.0), \
              patch.object(normalized_sync, '_run_slice_on_worker', side_effect=busy_slice):
-            t_busy = threading.Thread(
-                target=normalized_sync.run_loop, args=(self.root, stop_busy, lambda *a: None), daemon=True)
-            t_busy.start()
-            try:
-                self.assertTrue(done_busy.wait(3.0), f'busy backoff did not finish: {len(busy_times)} tries')
-            finally:
-                stop_busy.set()
-                t_busy.join(timeout=2.0)
+            normalized_sync.run_loop(self.root, busy_clock, lambda *a: None)
         gaps = [busy_times[i] - busy_times[i - 1] for i in range(1, len(busy_times))]
-        # First 3 retries wait ~0.03 s; 4th waits ~0.06 s; 5th waits ~0.12 s (significantly longer than the flat gaps).
-        self.assertGreater(gaps[4], gaps[0] * 2.0, f'repeated busy replies did not back off: {gaps}')
+        # First 3 retries wait 0.25 s; 4th doubles to 0.5 s; 5th doubles to 1.0 s; 6th caps at BUSY_RETRY_MAX (1.0 s).
+        self.assertEqual(gaps, [0.25, 0.25, 0.25, 0.5, 1.0, 1.0], f'unexpected busy backoff intervals: {gaps}')
 
         # Over 1,100 consecutive 'b' replies must never raise OverflowError and kill run_loop.
         over_dir = _make_agent(self.root, 'busy-overflow', str(uuid4()), self.work / 's-over')
