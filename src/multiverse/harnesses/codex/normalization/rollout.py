@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .. import models
-from ...types import NormalizedWriteBoundary, WrittenRowLink, normalize_session_id
+from ...types import WrittenRowLink, normalize_session_id
 
 
 def session_header(native_id, *, at, cwd, version, provider, source, system):
@@ -159,13 +159,6 @@ class Rollout:
         """An incomplete source turn must not acquire a synthetic completion."""
         self.turn_id = self.started_ms = None
         self._source_turn_index = self._source_turn_id = None
-
-    def boundary(self, *, state=None):
-        """Return the written-prefix boundary recorded during rendering."""
-        if len(self.links) != len(self.rows):
-            raise ValueError('Codex rollout row links are out of sync with physical rows')
-        through = self.links[-1].native_row if self.links else None
-        return NormalizedWriteBoundary(through=through, rows=tuple(self.links), state=state)
 
     def content(self):
         return encode(self.rows, at=self.at)

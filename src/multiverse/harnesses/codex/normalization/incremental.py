@@ -25,10 +25,15 @@ def _turns(batch):
         fact = batch.view.rows[i]
         if i < batch.written:
             if fact.kind in _START and fact.native_turn:
-                active = fact.native_turn
+                active, prompted = fact.native_turn, False
                 written[active] = batch.ids[i]
+            elif active in written and fact.label in ('prompt', 'command'):
+                # Task starts precede their public prompt. A continued task
+                # belongs to its last written prompt, including after a split.
+                written[active] = batch.ids[i]
+                prompted = True
             elif fact.kind in _END and fact.native_turn == active:
-                active = 'preamble'
+                active, prompted = 'preamble', False
             continue
         if fact.kind in _START:
             active, prompted = fact.native_turn or batch.ids[i], False
@@ -37,6 +42,10 @@ def _turns(batch):
         if fact.label in ('prompt', 'command'):
             if prompted or active == 'preamble':
                 active = fact.ref or batch.ids[i]
+            elif active in written:
+                # A cut between task_started and its first prompt left only
+                # the start row, which belongs to the preceding public turn.
+                del written[active]
             prompted = True
         addressed = fact.kind in _END or fact.kind == 'token_usage_record'
         turns[i] = (fact.native_turn or active) if addressed else active

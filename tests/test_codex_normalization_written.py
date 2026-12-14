@@ -25,8 +25,9 @@ class CodexWrittenBoundaryTests(BaseTest):
         with mock.patch.object(provider, 'read', side_effect=AssertionError('Re-read generated rows')):
             result = provider.from_normalized(request)
         rid = f'{result.native_id}:0'
-        self.assertEqual(result.written.rows, (WrittenRowLink(native_row=rid),))
+        self.assertEqual(result.written.rows, (WrittenRowLink(native_row=rid, turn_ref='preamble', turn_kind='preamble'),))
         self.assertEqual(result.written.through, rid)
+        self.assertEqual(result.written.preamble_started_at, '2026-12-13T08:00:00.000Z')
         self.assertEqual(result.written.state['end_offset'], len(result.files[0].content))
 
     def test_every_physical_ordinal_maps_to_source_turn_and_entry_across_metadata_tools_compaction_and_skipped_turns(self):
@@ -176,6 +177,11 @@ class CodexWrittenBoundaryTests(BaseTest):
         self.assertTrue(any(ei == 0 for _, _, ei in t3_rows))
         self.assertEqual(t3_rows[-2:], [('response_item', 'message', None), ('event_msg', 'turn_aborted', None)])
 
+        # A source turn with no new public prompt continues the preceding Codex turn.
+        prompt = next(row['payload']['id'] for row, link in zip(raw_rows, written.rows, strict=True)
+                      if link.turn_index == 2 and link.entry_index == 0 and row['type'] == 'response_item')
+        self.assertEqual({link.turn_ref for link in written.rows if link.turn_index == 3}, {prompt})
+
         # Turn 4 (open): ends on entry 0, no task_complete.
         t4_rows = [(t, pt, ei) for t, pt, ti, ei, ki, tid in by_type if ti == 4]
         self.assertEqual(t4_rows[:2], [('event_msg', 'task_started', None), ('turn_context', None, None)])
@@ -230,7 +236,10 @@ class CodexWrittenBoundaryTests(BaseTest):
         self.assertEqual([(r['type'], r['payload'].get('type')) for r in e1_rows],
                          [('event_msg', 'item_completed'), ('response_item', 'custom_tool_call_output')])
 
-        # Entry 3 (foreground spawn_agent completed) emits display, output, metadata and agent_message, all mapped to entry 3.
+        # Trigger metadata precedes the agent_message and carries no entry itself.
+        trigger, = [link for row, link in zip(raw_rows, written.rows, strict=True)
+                    if row['type'] == 'inter_agent_communication_metadata']
+        self.assertIsNone(trigger.entry_index)
         e3_rows = [row for row, link in zip(raw_rows, written.rows, strict=True)
                    if link.turn_index == 0 and link.entry_index == 3]
         self.assertEqual(
@@ -238,7 +247,6 @@ class CodexWrittenBoundaryTests(BaseTest):
             [
                 ('event_msg', 'item_completed'),
                 ('response_item', 'function_call_output'),
-                ('inter_agent_communication_metadata', None),
                 ('response_item', 'agent_message'),
             ],
         )

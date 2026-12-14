@@ -4,7 +4,9 @@ from dataclasses import dataclass, replace
 import hashlib
 from io import BytesIO
 
-from ...types import NormalizeIncrementalResult, NormalizedRewind, TranscriptRowsChanged, TranscriptUnavailable
+from ...transcript_groups import turn_anchors
+from ...types import (NormalizeIncrementalResult, NormalizedRewind, NormalizedWriteBoundary,
+                      TranscriptRowsChanged, TranscriptUnavailable)
 from .. import transcripts as t
 from .calls import OUTPUT_TYPES, OUTPUTS
 from .cells import is_notification
@@ -15,14 +17,32 @@ def header_fields(payload):
             ('cwd', 'model_provider', 'creator_account_id', 'history_mode', 'id')}
 
 
-def written_state(history, content, transcript):
-    """Seed a physical watermark at the end of a newly encoded standalone rollout."""
-    chain = ''
+def written_boundary(history, content, transcript):
+    """Use the view's row labels on the in-memory bytes already scanned for the watermark."""
+    entries = []
+    offset, chain = 0, ''
     for line in BytesIO(content):
-        digest = hashlib.sha256(line).hexdigest()
-        chain = hashlib.sha256((chain + ':' + digest).encode()).hexdigest()
+        entry = t.entry(line, offset, chain)
+        entries.append(entry)
+        offset, chain = offset + len(line), entry.chain
+    facts, indexes, *_ = t.analyse(entries)
+    if len(indexes) != len(history.links):
+        raise ValueError('Codex written history must cover every physical row')
+    links = []
+    for i, _, anchor in turn_anchors((i, facts[i].label) for i in indexes):
+        ref = 'preamble' if anchor is None else facts[anchor].ref
+        turn_kind = 'preamble' if anchor is None else facts[anchor].label
+        if not ref:
+            raise ValueError('A written Codex turn must open with an item ID')
+        link = history.links[i]
+        # The trigger is metadata in the preceding turn. Only the following
+        # agent_message carries the source entry and opens the new turn.
+        if facts[i].kind == 'inter_agent_communication_metadata':
+            link = replace(link, entry_index=None)
+        links.append(replace(link, turn_ref=ref, turn_kind=turn_kind))
+
     settings, pending = {}, {}
-    for link, row in zip(history.links, history.rows, strict=True):
+    for link, row in zip(links, history.rows, strict=True):
         if row['type'] == 'turn_context':
             fields = row['payload']
             model, effort = t.turn_settings(fields)
@@ -36,10 +56,12 @@ def written_state(history, content, transcript):
                 pending[key] = dict(row=link.native_row, tool=source.tool, call_id=source.call_id)
             elif key and kind in OUTPUTS and not is_notification(item):
                 pending.pop(key, None)
-    return dict(native_id=history.native_id, segments=[history.native_id], settings=settings, pending=pending,
-                through=f'{history.native_id}:{len(history.rows) - 1}',
-                digest=digest, chain=chain, end_offset=len(content),
-                header=header_fields(history.rows[0]['payload']))
+    through = links[-1].native_row
+    state = dict(native_id=history.native_id, segments=[history.native_id], settings=settings, pending=pending,
+                 through=through, digest=entries[-1].digest, chain=chain, end_offset=offset,
+                 header=header_fields(history.rows[0]['payload']))
+    return NormalizedWriteBoundary(through=through, rows=tuple(links), state=state,
+                                   preamble_started_at=facts[0].at)
 
 
 @dataclass(frozen=True)
@@ -127,7 +149,8 @@ def window(request, reader):
     receipts = _receipts(request)
     if first == len(ids) and not matched and (
             first == written or receipts == previous.get('receipts')):
-        return NormalizeIncrementalResult()
+        # A verified written file may have no new rows to emit.
+        return NormalizeIncrementalResult(written_matched=bool(ids and request.written_through == ids[-1]))
 
     stop = len(ids)
     if request.max_rows is not None:

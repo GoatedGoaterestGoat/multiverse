@@ -18,7 +18,7 @@ def options():
 
 
 def from_normalized(request):
-    from .incremental_rows import written_state
+    from .incremental_rows import written_boundary
 
     environment = request.environment
     if request.home is not None:
@@ -36,7 +36,7 @@ def from_normalized(request):
     )
     content = history.content()
     file = NormalizedFile(path=history.path, content=content)
-    written = history.boundary(state=written_state(history, content, request.transcript))
+    written = written_boundary(history, content, request.transcript)
     return NormalizeWriteResult(native_id=history.native_id, files=(file,), lost=lost, written=written)
 
 

@@ -181,6 +181,16 @@ class IncrementalTest(BaseTest):
         self.assertTrue(closed.updates[0].entry.body.unanswered)
         self.assertTrue(all(u.caused_by_row == closed.rows[0].native_row for u in closed.updates))
 
+    def test_first_prompt_after_written_task_start_keeps_its_own_end(self):
+        """A cut before the prompt must not attach the resumed task or its end to the preceding turn."""
+        self.segment([event('task_started', turn_id='t1'), message('one', id='u1'),
+                      event('user_message', message='one'), event('task_complete', turn_id='t1'),
+                      event('task_started', turn_id='t2'), message('two', id='u2'),
+                      event('user_message', message='two'), event('task_complete', turn_id='t2')])
+        result = self.sync(written_through=f'{self.native}:5')
+        self.assertEqual([row.turn_id for row in result.rows if row.entries], ['t2'])
+        self.assertEqual([(turn.id, turn.end_state) for turn in result.turns if turn.end_state], [('t2', 'finished')])
+
     def test_late_answer_to_written_call_uses_source_id(self):
         """Closing an open foreign call may patch unanswered but must never translate its arguments back."""
         from multiverse import normalized_transcript as n
@@ -191,6 +201,10 @@ class IncrementalTest(BaseTest):
             transcript=n.NormalizedTranscript(turns=(turn,)), model='gpt-6-luna', settings={},
             cwd=str(self.work), native_id=self.native))
         content = result.files[0].content
+        self.path.write_bytes(content)
+        matched = self.sync(written_through=result.written.through, state=result.written.state)
+        self.assertTrue(matched.written_matched)
+        self.assertFalse(matched.rows)
         wire = json.loads(content.splitlines()[-1])
         output = response(calls.tool_output(wire['payload'], 'Wall time: 1 seconds\nProcess exited with code 0\nOutput:\nok'))
         self.path.write_bytes(content + json.dumps(dict(output, ordinal=wire['ordinal'] + 1)).encode() + b'\n')

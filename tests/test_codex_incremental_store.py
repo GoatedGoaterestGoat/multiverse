@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -254,6 +255,78 @@ class CodexIncrementalStoreTest(BaseTest):
                          ('harness', None, None, None, None))
         self.assertEqual((prompt.source, prompt.model, prompt.effort, prompt.started_at, prompt.end_state),
                          ('person', 'gpt-6-luna', 'high', '2026-12-13T10:00:01Z', 'finished'))
+
+    def test_written_turns_survive_archiving_and_deletion(self):
+        """An expanded command becomes a prompt, and the peer message starts a second turn that keeps the steer."""
+        agent, source = self._agent(harness='claude')
+        start, split, end = (f'2026-12-13T10:00:0{i}Z' for i in range(3))
+        usage = nt.TokenUsage(input_tokens=12, output_tokens=3, total_tokens=15)
+        seed = NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='source', kind='command', source='person', source_harness='claude',
+                                      started_at=start, ended_at=end, end_state='finished',
+                                      model='claude-opus-4-6', effort='high', usage=usage),),
+            rows=(NormalizedRowRecord(native_row='original', turn_id='source', entries=(
+                nt.Entry(ref='first', role='user', at=start, body=nt.UserCommand(
+                    name='/review', expansion='Review this diff', model_saw=True)),
+                nt.Entry(ref='peer', role='harness', at=split, body=nt.AgentMessage(
+                    sender='/root/peer', started_turn=True, content=(nt.TextPart(text='two'),))),
+                nt.Entry(ref='steer', role='user', at=end, body=nt.Prompt(parts=(nt.TextPart(text='three'),))),
+            )),),
+        )
+
+        def read(**bounds):
+            return normalization.read_normalized(self.root, agent, **bounds)
+
+        with patch('multiverse.harnesses.load', return_value=_SeedAdapter(seed)):
+            original = read().transcript
+        written = normalization.write_normalized(
+            self.root, self.adapter, original, cwd=str(self.work), model='gpt-6.1-terra',
+            home=str(self.home), settings={}, environment={'CODEX_HOME': str(self.home)}, now=start)
+        normalized_store.record_written_session(
+            agent, source_harness='claude', source_native_id=source, target_harness='codex', write_result=written)
+        props = read_json(agent / 'properties.json')
+        write_json(agent / 'properties.json', {**props, 'harness': 'codex', 'native_session_id': written.native_id})
+        write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
+        write_json(agent / 'launches/launch-1/cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete', 'errors': [], 'completed_at': end, 'pid': 1})
+        with self.assertRaises(transcripts.Retry):
+            read()  # The writer's links alone cannot prove that the file ever existed.
+
+        (file,) = written.files
+        path = self.home / file.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(file.content)
+        native = transcripts.turns(self.root, agent).turns
+        ids = [t.id for t in native]
+        self.assertEqual([t.kind for t in native], ['preamble', 'prompt', 'prompt'])
+        self.assertEqual([(link.turn_ref, link.turn_kind) for link in written.written.rows],
+                         [(t.id, t.kind) for t in native for _ in range(t.rows)])
+        first = read().transcript.turns
+        cursor = read(limit=2).next
+        self.assertEqual([t.id for t in first], ids)
+        self.assertEqual([(t.started_at, t.usage) for t in first[1:]], [(start, None), (split, usage)])
+        self.assertEqual([(t.end_state, t.ended_at) for t in first[1:]], [('finished', None), ('finished', end)])
+        self.assertTrue(all(t.model == 'claude-opus-4-6' and t.effort == 'high'
+                            and t.source_harness == 'claude' for t in first[1:]))
+        for stage in ('present', 'archived', 'gone'):
+            with self.subTest(stage=stage):
+                if stage == 'archived':
+                    archive = self.home / 'archived_sessions'
+                    archive.mkdir()
+                    path = path.rename(archive / path.name)
+                elif stage == 'gone':
+                    path.unlink()
+                turns = read().transcript.turns
+                self.assertEqual([t.kind for t in turns], [t.kind for t in native])
+                self.assertEqual([[e.ref for e in t.entries] for t in turns], [[], ['first'], ['peer', 'steer']])
+                for after in (cursor, ids[1]):
+                    self.assertEqual([t.id for t in read(after=after).transcript.turns], ids[2:])
+                self.assertEqual([t.id for t in read(before=ids[2]).transcript.turns], ids[:2])
+                with self.assertRaises(ValueError):
+                    read(after='source')
+                for actual, expected in zip(turns, first, strict=True):
+                    with self.subTest(turn=expected.id):
+                        self.assertEqual(replace(actual, entries=()), replace(expected, entries=()))
 
     def test_written_session_appends_without_round_trip_and_rewinds_into_prefix(self):
         """Appending to a written Codex rollout preserves foreign turns without round-trip, joins an open written turn, and rewinds into the written prefix."""
