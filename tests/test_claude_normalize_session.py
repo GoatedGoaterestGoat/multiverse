@@ -438,6 +438,26 @@ class ClaudeSessionTest(unittest.TestCase):
             self.assertIn(f'<agent-message from="{sender}">\ndone\n</agent-message>',
                           built[-1]['message']['content'] if body.started_turn else built[-1]['attachment']['prompt'])
 
+    def test_a_marker_is_one_only_where_its_image_is(self):
+        """A person can type "[Image #9]", or attach a PDF beside a picture. The real markers must still place their pictures,
+        or another harness's model reads them as words, and Claude's own prompt must come back as it was."""
+        def block(kind, mime):
+            return {'type': kind, 'source': {'type': 'base64', 'media_type': mime, 'data': PNG}}
+        first, second, file = block('image', 'image/png'), block('image', 'image/gif'), block('document', 'application/pdf')
+        for said, files, ids, expected in (
+                ('As in [Image #9], see [Image #1] here', [first], [1], ['As in [Image #9], see ', 'image/png', ' here']),
+                ('See [Image #1] and the file', [first, file], [1], ['See ', 'image/png', ' and the file', 'application/pdf']),
+                ('[Image #2] before [Image #1]', [file, first, second], [1, 2], ['image/gif', ' before ', 'image/png', 'application/pdf']),
+                ('Only [Image #1]', [first, second], [1, 2], ['Only ', 'image/png', 'image/gif']),
+                ('Which? [Image #1]', [first, second], None, ['Which? [Image #1]', 'image/png', 'image/gif'])):
+            with self.subTest(said):
+                s = Stored()
+                s.prompt([text(said), *files], **HUMAN, **({'imagePasteIds': ids} if ids else {}))
+                found = reader.read(s.lines())
+                self.assertEqual([getattr(part, 'mime_type', None) or part.text for part in found.turns[0].entries[0].body.parts], expected)
+                row = writer.write(found, cwd='/work')[0][0]
+                self.assertEqual((row['message']['content'], row.get('imagePasteIds')), ([text(said), *files], ids))
+
     def test_a_turn_that_names_no_harness_is_not_claudes(self):
         """Taken for Claude's own, another harness's instructions are stored as what the person said, and the model follows
         them as such."""

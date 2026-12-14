@@ -16,30 +16,47 @@ TOLD = 'The text of this message could not be read from the other harness.'
 # --- Prompts ---
 
 def read_prompt(content, ids=None):
-    """A prompt's parts, with each pasted image where its marker stands, and the markers' numbers. `ids`: the numbers
-    the row lists. Where images and markers don't match one to one, the markers stay in the text and the numbers are
-    None."""
+    """A prompt's parts, with each pasted image where its marker stands, and `how` to put them back: the markers' numbers. `ids`:
+    the numbers the row lists, one for each image. A marker without an image is text the person typed, and an image without a
+    marker, or another file, comes after the text. Where the numbers don't tell which image is which, all stays as it is and
+    `how` is None."""
     parts = media.to_parts(content)
-    if [each.kind for each in parts] != ['text'] + ['image'] * (len(parts) - 1) or len(parts) < 2:
+    if len(parts) < 2 or parts[0].kind != 'text' or any(each.kind == 'text' for each in parts[1:]):
         return parts, None
-    text, images = parts[0].text, parts[1:]
-    found = [int(number) for number in MARKER.findall(text)]
-    if len(found) != len(images) or len(set(found)) != len(found) or isinstance(ids, list) and ids != found:
+    said, *pieces = MARKER.split(parts[0].text)
+    files, images = parts[1:], [place for place, each in enumerate(parts[1:]) if each.kind == 'image']
+    known = list(map(str, ids)) if isinstance(ids, list) and len(ids) == len(images) else pieces[::2]
+    if len(known) != len(images) or len(set(known)) != len(known):
         return parts, None
-    texts = MARKER.split(text)[::2]
-    mixed = [each for text, image in zip(texts, (*images, None)) for each in (nt.TextPart(text=text), image)]
-    return tuple(each for each in mixed if each is not None and each != nt.TextPart(text='')), found
+    where, mixed, numbers, order = dict(zip(known, images)), [], [], []
+    for number, after in zip(pieces[::2], pieces[1::2]):
+        if (place := where.pop(number, None)) is None:
+            said += f'[Image #{number}]{after}'
+            continue
+        mixed += nt.TextPart(text=said), files[place]
+        numbers.append(int(number))
+        order.append(place)
+        said = after
+    order += [place for place in range(len(files)) if place not in order]
+    mixed += nt.TextPart(text=said), *(files[place] for place in order[len(numbers):])
+    how = None if not numbers else numbers if order == list(range(len(numbers))) else {'numbers': numbers, 'order': order}
+    return tuple(each for each in mixed if each != nt.TextPart(text='')), how
 
 
-def write_prompt(parts, numbers, ctx):
-    """`(content, numbers)`: one text with a marker for each image, then the images. `numbers` None: the parts are
-    written as they are."""
+def write_prompt(parts, how, ctx):
+    """`(content, numbers)`: one text with a marker for each image, then the images. `how`: what `read_prompt` gave, and with
+    None the parts are written as they are."""
     blocks = media.to_blocks(parts, ctx)
-    images = [block for block in blocks if block['type'] == 'image']
-    if numbers is None or not images or any(block['type'] not in ('text', 'image') for block in blocks):
+    numbers, order = (how['numbers'], how['order']) if isinstance(how, dict) else (how, None)
+    files = [block for block in blocks if block['type'] != 'text']
+    if order is not None and len(order) == len(files):
+        marks = iter([*(f'[Image #{number}]' for number in numbers), *[''] * len(files)])  # the rest came after the text
+        text = ''.join(block['text'] if block['type'] == 'text' else next(marks) for block in blocks)
+        return [{'type': 'text', 'text': text}, *(files[order.index(place)] for place in range(len(files)))], numbers
+    if numbers is None or not files or any(block['type'] != 'image' for block in files):
         return media.joined(blocks), None
-    if len(numbers) != len(images):
-        numbers = list(range(1, len(images) + 1))
+    if len(numbers) != len(files):
+        numbers = list(range(1, len(files) + 1))
     text, before, left = '', None, iter(numbers)
     for block in blocks:
         if block['type'] == 'text':
@@ -47,7 +64,7 @@ def write_prompt(parts, numbers, ctx):
         else:
             text += f'[Image #{next(left)}]'
         before = block['type']
-    return [{'type': 'text', 'text': text}, *images], numbers
+    return [{'type': 'text', 'text': text}, *files], numbers
 
 
 # --- Notices of background work ---
