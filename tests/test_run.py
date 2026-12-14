@@ -359,10 +359,11 @@ class RunnerTest(unittest.TestCase):
     def test_a_test_and_its_children_get_no_credential_nor_another_mv2_but_short_waits_and_low_priority(self):
         """Before it imports or starts anything, the runner drops every variable that may hold a credential (tokens,
         secrets, keys, passwords, auth sockets, askpass helpers) and points MV2_CLI and MV2_PYTHON at the mv2 under
-        test, not the running agent's, and runs every test and child at low priority with short waits; otherwise a
-        failing assertion that prints an environment leaks a token, a worktree's tests run the live checkout's mv2,
-        and a full run slows the person's own work or waits out the real retry and startup windows, and nothing
-        shows any of them."""
+        test, not the running agent's, and runs every test and child at low priority with short waits, and async
+        tests without asyncio's debug mode but with its thread check; otherwise a failing assertion that prints an
+        environment leaks a token, a worktree's tests run the live checkout's mv2, a full run slows the person's own
+        work or waits out the real retry and startup windows, and a call from the wrong thread goes wrong at random,
+        and nothing shows any of them."""
         planted = {"FAKE_SERVICE_TOKEN": "planted-token-value", "GITHUB_PERSONAL_ACCESS_TOKEN": "planted-gh-value",
                    "DEPLOY_KEY": "planted-key", "NPM_AUTH": "planted-auth", "MYSQL_PWD": "planted-pwd",
                    "GIT_ASKPASS": "/planted/askpass", "VSCODE_GIT_ASKPASS_MAIN": "/planted/vscode-askpass",
@@ -410,15 +411,26 @@ class RunnerTest(unittest.TestCase):
                     from isolation import isolate
                     isolate(self)
                     self.assertEqual(os.environ.get("MV2_TEST_TIMINGS"), "fast")
+            class Asynchronous(unittest.IsolatedAsyncioTestCase):
+                async def test_asyncio_debug_only_with_the_real_waits(self):
+                    import asyncio
+                    loop = asyncio.get_running_loop()
+                    self.assertEqual(loop.get_debug(), os.environ["MV2_TEST_TIMINGS"] == "real")
+                    for call in (loop.call_soon, lambda callback: loop.call_later(0, callback)):  # checked either way
+                        with self.assertRaises(RuntimeError):
+                            await asyncio.to_thread(call, print)
             """)
         environment = {**os.environ, **planted, **kept, **elsewhere}
         environment.pop("MV2_TEST_TIMINGS", None)  # as an agent's shell has it: the runner chooses
         result = subprocess.run(self.command("-v", "test_secrets"), env=environment, text=True, capture_output=True,
                                 timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Ran 2 tests", result.stdout)
+        self.assertIn("Ran 3 tests", result.stdout)
         for value in planted.values():
             self.assertNotIn(value, result.stdout + result.stderr)
+        result = subprocess.run(self.command("test_secrets.Asynchronous"), text=True, capture_output=True, timeout=120,
+                                env={**environment, "MV2_TEST_TIMINGS": "real"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_no_test_or_child_reaches_the_live_agents_tmux_servers_or_sockets(self):
         """The live agents' default tmux server and native sockets are in the run folder (MV2_RUN_DIR, or

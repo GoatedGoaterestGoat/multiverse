@@ -77,12 +77,13 @@ class UsageLaterTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         gate.set()
         await d.until(lambda: not d.app.usage_reading, "the held usage read to finish")
 
-    def assertNoUsageRead(self, patience=10):
+    async def assertNoUsageRead(self, patience=10):
         """No usage read outlives the test. A finished read's thread still has to return from handing the dashboard
-        its result, which a loaded runner may not schedule at once, so each gets `patience` seconds to end."""
+        its result, which a loaded runner may not schedule at once, so each gets `patience` seconds to end. The event
+        loop runs meanwhile: handing over a result needs it."""
         deadline = time.monotonic() + patience
         for thread in [thread for thread in threading.enumerate() if thread.name == "mv2-usage"]:
-            thread.join(max(0, deadline - time.monotonic()))
+            await asyncio.to_thread(thread.join, max(0, deadline - time.monotonic()))
         alive = [thread for thread in threading.enumerate() if thread.name == "mv2-usage" and thread.is_alive()]
         self.assertEqual(alive, [], "a usage read outlived the test")
 
@@ -146,7 +147,7 @@ class UsageLaterTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     await d.settle()
                     self.assertEqual(self.cells(d)["ada"], "82k/200k")
                 await self.release(d, gate)
-            self.assertNoUsageRead()
+            await self.assertNoUsageRead()
 
     async def test_the_refresh_timer_starts_no_listing_during_the_first_usage_read_for_at_most_its_bound(self):
         """While the first usage read of a dashboard runs, the refresh timer starts no listing, for at most
@@ -207,7 +208,7 @@ class UsageLaterTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 leaving.set()
                 await d.until(lambda: not d.app.scanning, "the last listing")
             self.assertEqual(in_flight[0], 0, "a listing outlived the dashboard")
-            self.assertNoUsageRead()
+            await self.assertNoUsageRead()
 
     async def test_a_changed_agent_record_lists_again_within_a_tick_even_during_the_first_usage_read(self):
         """A write to an agent's records (its runtime, properties, focus or inbox) starts a listing within a tick,
@@ -291,7 +292,7 @@ class UsageLaterTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await self.release(d, gate)
                 leaving.set()
                 await d.until(lambda: not d.app.scanning, "the last listing")
-            self.assertNoUsageRead()
+            await self.assertNoUsageRead()
 
     def test_quitting_never_waits_for_a_usage_read(self):
         """q ends the process while a usage read is still running, leaving that read behind; fragile because a read
