@@ -5919,7 +5919,9 @@ def _allows_store_fallback(
         return False
     # A view that isn't written yet says so by its class: its public `retry` stays False.
     pending = error.retry or isinstance(error, transcripts._PendingTranscript)
-    return not pending or (absent is True and (is_earlier_generation or current_proven_gone))
+    if not pending:
+        return is_earlier_generation or absent is True
+    return absent is True and (is_earlier_generation or current_proven_gone)
 
 
 def read_stored(
@@ -5971,6 +5973,21 @@ def read_stored(
     # Fall back to stored data ONLY when an earlier generation's native conversation is unavailable (gone),
     # never on provider/store errors or for the current live conversation.
     is_earlier_generation = generation is not None and session.native_id != snapshot.session.native_id
+
+    def _raise_unfallbackable(error: transcripts.Unavailable, *, absent: bool | None, proven_stopped: bool):
+        # An earlier generation or a launch proven stopped will never write a missing native file,
+        # and a terminal error or explicit native_absent=False is never a pending write:
+        # refuse fallback without returning a permanent Retry(retry=True).
+        pending_err = error.retry or isinstance(error, transcripts._PendingTranscript)
+        if isinstance(error, transcripts._PendingTranscript):
+            if (error.state == 'unavailable' and absent is not False
+                    and not is_earlier_generation and not proven_stopped):
+                raise transcripts.Retry(str(error), native_absent=absent) from None
+            raise transcripts.Unavailable(str(error), state=error.state, native_absent=absent) from None
+        if pending_err and (is_earlier_generation or proven_stopped):
+            raise transcripts.Unavailable(str(error), state=error.state, native_absent=absent) from None
+        raise error
+
     conv_id: str | None = None
     try:
         conv_id, _ = sync_session(
@@ -5988,8 +6005,12 @@ def read_stored(
             raise
         if not is_earlier_generation and not pending and absent is not True:
             raise
-        if not is_earlier_generation and pending and not normalization._is_launch_proven_stopped(
-                snapshot.directory, snapshot):
+        proven_stopped = (
+            not is_earlier_generation
+            and pending
+            and normalization._is_launch_proven_stopped(snapshot.directory, snapshot)
+        )
+        if not is_earlier_generation and pending and not proven_stopped:
             raise
         existing_conv_id, has_watermark, _ = _lookup_stored_session_state(
             snapshot.directory, harness, session.native_id, snapshot.reader)
@@ -6001,10 +6022,10 @@ def read_stored(
         if not _allows_store_fallback(
             error, is_earlier_generation=is_earlier_generation, current_proven_gone=current_proven_gone,
         ):
-            raise
+            _raise_unfallbackable(error, absent=absent, proven_stopped=proven_stopped)
         conv_id = existing_conv_id
         if conv_id is None:
-            raise
+            _raise_unfallbackable(error, absent=absent, proven_stopped=proven_stopped)
 
     if conv_id is None:
         raise transcripts.Unavailable('No stored normalized transcript is available')
@@ -6023,22 +6044,30 @@ def read_stored(
             absent = getattr(error, 'native_absent', None)
             pending = error.retry or isinstance(error, transcripts._PendingTranscript)
             # Fast-reject errors that prohibit fallback BEFORE touching the store lock or index.
-            if error.state != 'unavailable' or absent is False or (pending and absent is not True):
-                if isinstance(error, transcripts._PendingTranscript) and not is_earlier_generation:
-                    raise transcripts.Retry(str(error), native_absent=absent) from None
+            if (error.state != 'unavailable' or absent is False
+                    or (pending and absent is not True)
+                    or (not is_earlier_generation and not pending and absent is not True)):
+                if isinstance(error, transcripts._PendingTranscript):
+                    stopped_pending = (
+                        not is_earlier_generation
+                        and error.state == 'unavailable'
+                        and absent is not False
+                        and normalization._is_launch_proven_stopped(snapshot.directory, snapshot)
+                    )
+                    _raise_unfallbackable(error, absent=absent, proven_stopped=stopped_pending)
                 raise
+            proven_stopped = False
             current_proven_gone = False
             if not is_earlier_generation and pending and absent is True:
-                if normalization._is_launch_proven_stopped(snapshot.directory, snapshot):
+                proven_stopped = normalization._is_launch_proven_stopped(snapshot.directory, snapshot)
+                if proven_stopped:
                     _, has_watermark, _ = _lookup_stored_session_state(
                         snapshot.directory, harness, session.native_id, snapshot.reader)
                     current_proven_gone = has_watermark
             if not _allows_store_fallback(
                 error, is_earlier_generation=is_earlier_generation, current_proven_gone=current_proven_gone,
             ):
-                if isinstance(error, transcripts._PendingTranscript) and not is_earlier_generation:
-                    raise transcripts.Retry(str(error), native_absent=absent) from None
-                raise
+                _raise_unfallbackable(error, absent=absent, proven_stopped=proven_stopped)
             loaded = None
         if loaded is not None:
             _, has_watermark, is_unresolved = _lookup_stored_session_state(

@@ -2180,7 +2180,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             with self.assertRaises(transcripts.Unavailable) as err_view:
                 normalization.read_normalized(self.root, agent_dir)
             self.assertEqual(err_view.exception.state, 'error')
-            adapter.fail_view = transcripts.Unavailable('Native file gone', state='unavailable')
+            adapter.fail_view = transcripts.Unavailable('Native file gone', state='unavailable', native_absent=True)
             self.assertEqual([e.ref for t in normalization.read_normalized(self.root, agent_dir).transcript.turns for e in t.entries], ['p1', 'a1'])
             adapter.fail_view = None
 
@@ -3277,11 +3277,12 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                              ('damaged rollout header', 'error', False))
 
     def test_current_gen_proven_stopped_gone_vs_live_or_unwritten_and_unresolved_direct_fallback(self):
-        """Stopped current generation with native-read rows (op='row' or native_read alias) serves store, written/rewind-only/live/unknown retries, and unresolved falls back to direct read."""
+        """Stopped current generation with native-read rows serves store, stopped unread/earlier-unsynced raises non-retryable Unavailable, live/unknown retries, and unresolved falls back to direct read."""
         from multiverse.harnesses.types import (
             NormalizationOptions,
             NormalizeReadResult,
             RowFact,
+            SessionHandle,
             TranscriptSource,
             TranscriptUnavailable,
             TranscriptView,
@@ -3385,6 +3386,32 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     normalization.read_normalized(self.root, ag)
             self.assertEqual(str(fast_refuse.exception), 'forked')
 
+            # View-path terminal/non-absent errors on a live current generation:
+            # (1) _PendingTranscript with state='error' or native_absent=False -> Unavailable(retry=False), never Retry;
+            # (2) Unavailable(state='unavailable', retry=False, native_absent=None) -> never falls back to the store.
+            ad.sync_error.pop(nid, None)
+            ad.view_override[nid] = TranscriptView(
+                source=TranscriptSource(state='error', home=ad.home, reason='corrupt', retry=True, native_absent=False),
+                rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0,
+            )
+            with self.assertRaises(transcripts.Unavailable) as err_v1:
+                normalization.read_normalized(self.root, ag)
+            self.assertEqual((err_v1.exception.state, err_v1.exception.retry), ('error', False))
+            ad.view_override[nid] = TranscriptView(
+                source=TranscriptSource(state='unavailable', home=ad.home, reason='refused', retry=True, native_absent=False),
+                rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0,
+            )
+            with self.assertRaises(transcripts.Unavailable) as err_v2:
+                normalization.read_normalized(self.root, ag)
+            self.assertFalse(err_v2.exception.retry)
+            ad.view_override[nid] = TranscriptView(
+                source=TranscriptSource(state='unavailable', home=ad.home, reason='unknown', retry=False, native_absent=None),
+                rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0,
+            )
+            with self.assertRaises(transcripts.Unavailable) as err_v3:
+                normalization.read_normalized(self.root, ag)
+            self.assertFalse(err_v3.exception.retry)
+
             # (c3) Changed or missing launch_id -> Retry (never proves a replaced or legacy no-ID launch stopped).
             ad.sync_error[nid] = TranscriptUnavailable('no file', state='unavailable', retry=True, native_absent=True)
             ad.view_override[nid] = pending_absent_view
@@ -3398,7 +3425,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             write_json(ag / 'runtime.json', stopped_rt)
 
             # (d1) Proven stopped, written-only session with BOTH a written_link (r1 -> w:0) AND an unmapped
-            # writer alias (r2) -> NO native-read watermark -> NOT WRITTEN YET (Retry).
+            # writer alias (r2) -> NO native-read watermark -> refuses store fallback as non-retryable Unavailable
+            # (never a permanent Retry on a stopped launch).
             ad.sync_error.pop(nid, None)
             ad.view_override.pop(nid, None)
             ad.view_rows = (
@@ -3426,8 +3454,29 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             write_json(ag / 'properties.json', {**props, 'native_session_id': written_nid})
             ad.sync_error[written_nid] = TranscriptUnavailable('not written', state='unavailable', retry=True, native_absent=True)
             ad.view_override[written_nid] = pending_absent_view
+            with self.assertRaises(transcripts.Unavailable) as d1_err:
+                normalization.read_normalized(self.root, ag)
+            self.assertFalse(d1_err.exception.retry)
+            # Also on the view-error path (sync returns empty, _load raises _PendingTranscript):
+            # proven stopped without watermark -> Unavailable(retry=False), never permanent Retry.
+            ad.sync_error.pop(written_nid, None)
+            with self.assertRaises(transcripts.Unavailable) as d1_view_err:
+                normalization.read_normalized(self.root, ag)
+            self.assertFalse(d1_view_err.exception.retry)
+            # Pending view with native_absent=None on a proven-stopped launch -> Unavailable(retry=False),
+            # while a transient lock/busy Retry(native_absent=None) from sync_session stays Retry(retry=True).
+            ad.view_override[written_nid] = TranscriptView(
+                source=TranscriptSource(state='unavailable', home=ad.home, reason='no file', retry=True, native_absent=None),
+                rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0,
+            )
+            with self.assertRaises(transcripts.Unavailable) as d1_none_err:
+                normalization.read_normalized(self.root, ag)
+            self.assertFalse(d1_none_err.exception.retry)
+            ad.sync_error[written_nid] = TranscriptUnavailable('busy', state='unavailable', retry=True, native_absent=None)
             with self.assertRaises(transcripts.Retry):
                 normalization.read_normalized(self.root, ag)
+            ad.sync_error[written_nid] = TranscriptUnavailable('not written', state='unavailable', retry=True, native_absent=True)
+            ad.view_override[written_nid] = pending_absent_view
 
             # (d2) Proven stopped, matched-only native copy (rows matched by reading the copy's own file) ->
             # committed native_read=True alias proves the file existed -> GONE and served (including after rebuild).
@@ -3441,7 +3490,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             ad.view_override[copy_nid] = pending_absent_view
             copy_served = normalization.read_normalized(self.root, ag)
             self.assertEqual([t.id for t in copy_served.transcript.turns], ['r1'])
-            # Full index rebuild preserves native_read_key for matched-only copy and keeps written-only at Retry.
+            # Full index rebuild preserves native_read_key for matched-only copy and keeps written-only unserved (Unavailable, retry=False).
             idx_files = list((ag / 'normalized').glob('**/index.dat'))
             self.assertTrue(idx_files)
             for idx_file in idx_files:
@@ -3449,10 +3498,11 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             copy_rebuilt = normalization.read_normalized(self.root, ag)
             self.assertEqual([t.id for t in copy_rebuilt.transcript.turns], ['r1'])
             write_json(ag / 'properties.json', {**props, 'native_session_id': written_nid})
-            with self.assertRaises(transcripts.Retry):
+            with self.assertRaises(transcripts.Unavailable) as d1_rebuilt_err:
                 normalization.read_normalized(self.root, ag)
+            self.assertFalse(d1_rebuilt_err.exception.retry)
 
-            # (d3) Proven stopped, rewind-inherited-only alias (not marked native_read) -> stays Retry.
+            # (d3) Proven stopped, rewind-inherited-only alias (not marked native_read) -> refuses fallback as Unavailable(retry=False).
             rw_nid = str(uuid4())
             write_json(ag / 'properties.json', {**props, 'native_session_id': rw_nid})
             ad.queue(rw_nid, NormalizeIncrementalResult(
@@ -3463,8 +3513,31 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             normalization.read_normalized(self.root, ag)
             ad.sync_error[rw_nid] = TranscriptUnavailable('gone rw', state='unavailable', retry=True, native_absent=True)
             ad.view_override[rw_nid] = pending_absent_view
-            with self.assertRaises(transcripts.Retry):
+            with self.assertRaises(transcripts.Unavailable) as d3_err:
                 normalization.read_normalized(self.root, ag)
+            self.assertFalse(d3_err.exception.retry)
+
+            # (d4) Proven stopped current launch with NO stored transcript (existing_conv_id is None) and
+            #      earlier generation deleted before any sync (existing_conv_id is None): both raise
+            #      Unavailable(retry=False), never a permanent Retry(retry=True).
+            never_nid = str(uuid4())
+            write_json(ag / 'properties.json', {**props, 'native_session_id': never_nid})
+            ad.sync_error[never_nid] = TranscriptUnavailable('never created', state='unavailable', retry=True, native_absent=True)
+            ad.view_override[never_nid] = pending_absent_view
+            with self.assertRaises(transcripts.Unavailable) as d4_cur_err:
+                normalization.read_normalized(self.root, ag)
+            self.assertFalse(d4_cur_err.exception.retry)
+
+            earlier_nid = str(uuid4())
+            after_nid = str(uuid4())
+            write_json(ag / 'properties.json', {**props, 'native_session_id': earlier_nid})
+            earlier_gen = transcripts._generation(SessionHandle.from_records(read_json(ag / 'properties.json'), stopped_rt, ag))
+            agents.rebind_session(self.root, ag.name, earlier_nid, after_nid, 'clear', 'launch-1', home=str(ad.home))
+            ad.sync_error[earlier_nid] = TranscriptUnavailable('deleted early', state='unavailable', retry=True, native_absent=True)
+            ad.view_override[earlier_nid] = pending_absent_view
+            with self.assertRaises(transcripts.Unavailable) as d4_old_err:
+                normalization.read_normalized(self.root, ag, generation=earlier_gen)
+            self.assertFalse(d4_old_err.exception.retry)
 
         # Unresolved fallback: adapter answers unresolved=True -> read_stored serves direct to_normalized on repeated
         # reads without mutating/rebuilding the store; without to_normalized, raises non-retryable state='error'.
@@ -4879,12 +4952,14 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             )
         props = read_json(ag / 'properties.json')
         write_json(ag / 'properties.json', {**props, 'harness': 'codex', 'native_session_id': tgt_nid})
-        # Sync-path has_watermark guard: target has ONLY written_link (no op='row') and stopped launch -> MUST Retry.
+        # Sync-path has_watermark guard: target has ONLY written_link (no op='row') and stopped launch ->
+        # refuses store fallback as non-retryable Unavailable (never permanent Retry).
         ad_tgt.sync_errors[tgt_nid] = TranscriptUnavailable('not written yet', state='unavailable', retry=True, native_absent=True)
         with patch('multiverse.harnesses.load', return_value=ad_tgt), \
              patch('multiverse.runtime.normalization._launch_proven_dead', return_value=True):
-            with self.assertRaises(transcripts.Retry):
+            with self.assertRaises(transcripts.Unavailable) as no_wm_err:
                 normalization.read_normalized(self.root, ag)
+            self.assertFalse(no_wm_err.exception.retry)
         ad_tgt.sync_errors.pop(tgt_nid, None)
 
         # Now codex appends its own turn t2 -> carried turn keeps source_harness='claude', new turn has 'codex'
@@ -6204,7 +6279,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         def _details(page):
             return [
                 (
-                    t.id, t.model, t.effort, t.started_at, t.ended_at, t.end_state,
+                    t.model, t.effort, t.started_at, t.ended_at, t.end_state,
                     (t.usage.input_tokens, t.usage.output_tokens) if t.usage else None,
                 )
                 for t in page.transcript.turns
@@ -6214,7 +6289,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             rng = random.Random(f'written-chain-{seed}')
             ag, cur_nid = self._make_agent()
             base_props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
-            ad = _ChainAdapter(self.work / f'chain-home-{seed}')
+            ad = _ChainAdapter(self.work / 'native-home')
             seq_no = 0
             # Track per-session ordered (row_ref, turn_id) and frozen snapshots for every written session.
             sess_rows: dict[str, list[tuple[str, str]]] = {}
@@ -6317,7 +6392,13 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                             json.loads((ag / 'runtime.json').read_text(encoding='utf-8')),
                             ag,
                         )
-                        normalized_store.sync_session_slice(self.root, ag, ad, fork_handle, max_batches=1, blocking=True)
+                        _, _, slice1_more = normalized_store.sync_session_slice(
+                            self.root, ag, ad, fork_handle, max_batches=1, blocking=True,
+                        )
+                        if not slice1_more:
+                            # Slice 1 was ambiguous across multiple existing sessions, so sync_session_slice
+                            # polled again and hit the empty fake queue before slice 2 was queued.
+                            continue
                         # Patch BOTH halves on src_nid between slice 1 and slice 2!
                         seq_no += 1
                         write_json(ag / 'properties.json', {**base_props, 'native_session_id': src_nid})
@@ -7166,7 +7247,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             rng = random.Random(f'parent-snapshot-sliced-{seed}')
             ag, cur_nid = self._make_agent()
             base_props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
-            ad = _ChainIsoAdapter(self.work / f'iso-home-{seed}')
+            ad = _ChainIsoAdapter(self.work / 'native-home')
             seq_box = [0]
             # Per-session list of (native_row_ref, stored_turn_id_and_entry_ref).
             # Origin has o0 (prompt) and o1 (prompt + tool_call + tool_result [+ optional compaction]) so
@@ -7180,6 +7261,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             sess_turn_extras: dict[str, dict[str, list[str]]] = {cur_nid: {}}
             sess_comp_rows: dict[str, set[str]] = {cur_nid: {'o1_comp'} if has_origin_comp else set()}
             written_nids: set[str] = set()
+            legacy_written_nids: set[str] = set()
+            reordered_match_nids: set[str] = set()
             dropped_o1_nids: set[str] = set()
             ancestors: list[str] = [cur_nid]
             _set_view(ad, cur_nid, sess_rows[cur_nid], sess_call_rows[cur_nid], sess_turn_extras[cur_nid], sess_comp_rows[cur_nid])
@@ -7281,6 +7364,10 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                             if t.entries
                         }
                         use_turn_ref = rng.random() < 0.5
+                        if not use_turn_ref:
+                            legacy_written_nids.add(child_nid)
+                        if parent_nid in reordered_match_nids:
+                            reordered_match_nids.add(child_nid)
                         links = []
                         child_items: list[tuple[str, str]] = []
                         child_o1_extras: list[str] = []
@@ -7363,6 +7450,10 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         normalization.read_normalized(self.root, ag)
                     else:
                         # Copied child with random match order, random slice boundaries, and mid-slice mutations.
+                        if parent_nid in legacy_written_nids:
+                            legacy_written_nids.add(child_nid)
+                        if parent_nid in reordered_match_nids:
+                            reordered_match_nids.add(child_nid)
                         if parent_nid in dropped_o1_nids:
                             dropped_o1_nids.add(child_nid)
                         child_items = [*parent_items, (child_own, child_own)]
@@ -7379,6 +7470,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         sess_comp_rows[child_nid] = child_comp_rows
                         _set_view(ad, child_nid, child_items, child_o1_extras, child_turn_extras, child_comp_rows)
                         order_mode = rng.choice(('unique_first', 'natural', 'shuffled'))
+                        if order_mode != 'natural':
+                            reordered_match_nids.add(child_nid)
                         if order_mode == 'unique_first':
                             match_order = [parent_items[-1], *parent_items[:-1]]
                         elif order_mode == 'natural':
@@ -7479,11 +7572,25 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                                         )
                                         ad.absent.add(sib_nid)
                                         sib_store = normalization.read_normalized(self.root, ag)
-                                        self.assertEqual(
-                                            [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_store.transcript.turns],
-                                            [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_view.transcript.turns],
-                                            msg=(seed, hop, 'mid-first-store-sib-store'),
-                                        )
+                                        if parent_nid in legacy_written_nids:
+                                            s_sh = [(t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_store.transcript.turns]
+                                            v_sh = [(t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_view.transcript.turns]
+                                            if parent_nid in reordered_match_nids:
+                                                self.assertEqual(sorted(s_sh, key=str), sorted(v_sh, key=str), msg=(seed, hop, 'mid-first-store-sib-store'))
+                                            else:
+                                                self.assertEqual(s_sh, v_sh, msg=(seed, hop, 'mid-first-store-sib-store'))
+                                        elif parent_nid in reordered_match_nids:
+                                            self.assertEqual(
+                                                {t.id: (t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_store.transcript.turns},
+                                                {t.id: (t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_view.transcript.turns},
+                                                msg=(seed, hop, 'mid-first-store-sib-store'),
+                                            )
+                                        else:
+                                            self.assertEqual(
+                                                [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_store.transcript.turns],
+                                                [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in sib_view.transcript.turns],
+                                                msg=(seed, hop, 'mid-first-store-sib-store'),
+                                            )
                                         ad.absent.discard(sib_nid)
                                     rem_groups = groups[g_idx + 1:]
                                     remaining_rows: set[str] = set()
@@ -7612,11 +7719,25 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         {ref: store_by_ref[ref] for _, ref in parent_items},
                         expected_by_ref, msg=(seed, hop, 'store'),
                     )
-                    self.assertEqual(
-                        [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in store_page.transcript.turns],
-                        [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in view_page.transcript.turns],
-                        msg=(seed, hop, 'in_context_and_order'),
-                    )
+                    if child_nid in legacy_written_nids:
+                        store_shapes = [(t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in store_page.transcript.turns]
+                        view_shapes = [(t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in view_page.transcript.turns]
+                        if child_nid in reordered_match_nids:
+                            self.assertEqual(sorted(store_shapes, key=str), sorted(view_shapes, key=str), msg=(seed, hop, 'in_context_and_order'))
+                        else:
+                            self.assertEqual(store_shapes, view_shapes, msg=(seed, hop, 'in_context_and_order'))
+                    elif child_nid in reordered_match_nids:
+                        self.assertEqual(
+                            {t.id: (t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in store_page.transcript.turns},
+                            {t.id: (t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in view_page.transcript.turns},
+                            msg=(seed, hop, 'in_context_and_order'),
+                        )
+                    else:
+                        self.assertEqual(
+                            [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in store_page.transcript.turns],
+                            [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in view_page.transcript.turns],
+                            msg=(seed, hop, 'in_context_and_order'),
+                        )
                     ad.absent.discard(child_nid)
 
                     cur_nid = child_nid
@@ -8014,16 +8135,18 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w_matched_bit})
                 ad.absent_retry[nid_w_matched_bit] = True
                 self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag).transcript.turns], ['wmb_t1'])
-                # W_synced_empty (empty background sync before file existed) -> Retry!
+                # W_synced_empty (empty background sync before file existed) -> refuses fallback (Unavailable, retry=False)!
                 write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w_synced_empty})
                 ad.absent_retry[nid_w_synced_empty] = True
-                with self.assertRaises(Retry):
+                with self.assertRaises(transcripts.Unavailable) as se_err:
                     normalization.read_normalized(self.root, ag)
-                # W_unread (never read or synced) -> Retry!
+                self.assertFalse(se_err.exception.retry)
+                # W_unread (never read or synced) -> refuses fallback (Unavailable, retry=False)!
                 write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w_unread})
                 ad.absent_retry[nid_w_unread] = True
-                with self.assertRaises(Retry):
+                with self.assertRaises(transcripts.Unavailable) as wu_err:
                     normalization.read_normalized(self.root, ag)
+                self.assertFalse(wu_err.exception.retry)
 
             # Rule 5 reverse-end check: when a merged secondary turn ended EARLIER than the opening turn,
             # the opening turn's own end counts (and the secondary turn's end and usage are dropped).

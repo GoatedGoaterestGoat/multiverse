@@ -289,8 +289,9 @@ class CodexIncrementalStoreTest(BaseTest):
         write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
         write_json(agent / 'launches/launch-1/cleanup.json', {
             'schema': 1, 'launch_id': 'launch-1', 'state': 'complete', 'errors': [], 'completed_at': end, 'pid': 1})
-        with self.assertRaises(transcripts.Retry):
-            read()  # The writer's links alone cannot prove that the file ever existed.
+        with self.assertRaises(transcripts.Unavailable) as unread_err:
+            read()  # The writer's links alone cannot prove that the file ever existed (stopped launch -> non-retryable).
+        self.assertFalse(unread_err.exception.retry)
 
         (file,) = written.files
         path = self.home / file.path

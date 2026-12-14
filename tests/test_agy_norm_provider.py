@@ -1028,7 +1028,7 @@ class AgyProviderTests(PluginTestCase):
             'completed_at': '2026-12-13T10:00:00Z', 'pid': 1,
         }))
 
-        # Control: a written session whose .db was never read must still ask to Retry when absent.
+        # Control: a stopped written session whose .db was never read must refuse fallback without permanent Retry.
         unread_id = '66f1995d-7ef1-4bb9-9c2d-9f43248f0a11'
         unread = normalization.write_normalized(self.root, self.adapter, foreign,
                                                 home=str(self.home), native_id=unread_id)
@@ -1036,8 +1036,9 @@ class AgyProviderTests(PluginTestCase):
         normalized_store.record_written_session(
             self.worker, source_harness='agy', source_native_id=ID, target_harness='agy', write_result=unread)
         props.write_text(json.dumps({**base_props, 'native_session_id': unread_id}))
-        with self.assertRaises(transcripts.Retry):
+        with self.assertRaises(transcripts.Unavailable) as unread_err:
             normalization.read_normalized(self.root, self.worker)
+        self.assertFalse(unread_err.exception.retry)
 
         # Install the written .db, read it with the file, then remove the .db and read again.
         writer_id = '9a09f65b-1f27-4ad1-a1f6-7c655c5f9b22'
@@ -1178,8 +1179,9 @@ class AgyProviderTests(PluginTestCase):
         earlier = normalization.read_normalized(self.root, self.worker, generation=old_gen)
         self.assertEqual(summary(earlier.transcript), summary(baseline.transcript))
         unsynced_gen = transcripts._generation(self._session(unsynced_id))
-        with self.assertRaises(transcripts.Retry):
+        with self.assertRaises(transcripts.Unavailable) as unsynced_err:
             normalization.read_normalized(self.root, self.worker, generation=unsynced_gen)
+        self.assertFalse(unsynced_err.exception.retry)
 
         # Control: a present corrupt .db is not absent and must fail closed instead of serving the store.
         self.conversation.write_bytes(b'not a sqlite database')
