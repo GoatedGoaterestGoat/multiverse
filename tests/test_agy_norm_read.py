@@ -501,6 +501,100 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(reply.body.call_id, live.body.call_id)
         self.assertEqual(body_text(reply.body), 'current')
 
+    def test_cleared_planner_recovers_calls_only_when_order_count_id_and_name_all_agree(self):
+        """Cleared tool calls rebuild from a verified log only when every following DB tool step agrees exactly."""
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        def read_with_log(rows, cleared_log):
+            raw = db.write_database(META, rows)
+            with db.open_bytes(raw) as snap:
+                headers = tuple(snap.step_headers())
+                following = read._following_from_headers(headers, {h.idx: i for i, h in enumerate(headers)})
+                media = read._Media(ID, None, None, True)
+                tx, _, _ = read._read_transcript(snap, media, ID, None, (), None, None,
+                                                 cleared_log=cleared_log, following_tools=following)
+                return replace(tx, lost=tuple(dict.fromkeys(media.lost)))
+
+        # Exact match: text + parallel calls recover in order with DB call IDs and no synthetic native blob.
+        good_rows = [
+            prompt(0, 'check files'),
+            cleared_step(1, STEP.PLANNER_RESPONSE),
+            cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+            cleared_step(3, STEP.GENERIC, tool_id='c-2', tool_name='read_file'),
+            planner(4, response='done'),
+        ]
+        good_log = {
+            1: {'content': 'checking', 'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/demo.txt'}},
+            ]},
+        }
+        tx = read_with_log(good_rows, good_log)
+        step1 = [e for e in tx.turns[0].entries if e.ref == 'step-1']
+        self.assertEqual([e.kind for e in step1], ['text', 'tool_call', 'tool_call'])
+        self.assertEqual(step1[0].body.parts[0].text, 'checking')
+        self.assertEqual((step1[1].body.call_id, step1[1].body.tool, step1[1].body.unanswered, step1[1].body.native),
+                         ('c-1', 'shell', False, None))
+        self.assertEqual(step1[1].body.arguments.command, 'echo hi')
+        self.assertEqual((step1[2].body.call_id, step1[2].body.tool, step1[2].body.unanswered, step1[2].body.native),
+                         ('c-2', 'read_file', False, None))
+        self.assertEqual(step1[2].body.arguments.path, '/tmp/demo.txt')
+        results = [e.body for e in tx.turns[0].entries if e.kind == 'tool_result']
+        self.assertEqual([(r.call_id, r.tool) for r in results], [('c-1', 'shell'), ('c-2', 'read_file')])
+        self.assertIn(read._CLEARED_LOST, tx.lost)
+
+        # Every mismatch or malformed case refuses the entire reply (zero partial pairing) and records lost.
+        refusal_cases = (
+            ('count_too_few', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+            ]}}),
+            ('count_too_many', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/a'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/b'}},
+            ]}}),
+            ('name_mismatch_second', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+                {'name': 'write_file', 'args': {'Path': '/tmp/demo.txt', 'Content': 'x'}},
+            ]}}),
+            ('missing_db_call_id', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                cleared_step(3, STEP.GENERIC, tool_id=None, tool_name='read_file'),
+                planner(4, response='done'),
+            ], good_log),
+            ('missing_db_tool_name', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                cleared_step(3, STEP.GENERIC, tool_id='c-2', tool_name=None),
+                planner(4, response='done'),
+            ], good_log),
+            ('intervening_non_tool', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                system(3, 'intervening note'),
+                cleared_step(4, STEP.GENERIC, tool_id='c-2', tool_name='read_file'),
+                planner(5, response='done'),
+            ], good_log),
+            ('malformed_args', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': 'not-a-dict'},
+                {'name': 'read_file', 'args': {'Path': '/tmp/demo.txt'}},
+            ]}}),
+            ('broken_unicode_args', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': '\ud800'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/demo.txt'}},
+            ]}}),
+        )
+        for label, rows, log in refusal_cases:
+            with self.subTest(label):
+                refused = read_with_log(rows, log)
+                self.assertEqual([e for e in refused.turns[0].entries if e.kind == 'tool_call'], [])
+                self.assertIn(read._CLEARED_LOST, refused.lost)
+
     def test_legacy_url_rejection_wins_over_a_populated_document(self):
         """An old URL step can carry document data even though the user rejected the fetch."""
         page = read_rows(

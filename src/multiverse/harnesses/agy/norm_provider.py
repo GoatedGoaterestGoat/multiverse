@@ -600,15 +600,22 @@ def to_normalized(request: NormalizeReadRequest, *, reader: TranscriptReader | N
             raise TranscriptRowsChanged()
         media = norm_read._Media(identity, Path(home), None, request.include_media)
         through = _history_tip(request)
+        headers = tuple(snapshot.step_headers(reader=reader))
         cleared = {
             header.idx: (header.step_type, header.created_at)
-            for header in snapshot.step_headers(reader=reader)
+            for header in headers
             if header.status == _STATUS.CLEARED and (through is None or header.idx <= through)
         }
         cleared_log = _cleared_jsonl_rows(home, identity, snapshot, cleared, reader) if cleared else None
+        following_tools = (
+            norm_read._following_from_headers(headers, {header.idx: i for i, header in enumerate(headers)},
+                                              snapshot=snapshot, reader=reader)
+            if cleared_log else None
+        )
         transcript, complete, tip = norm_read._read_transcript(
             snapshot, media, identity, request.generation, request.mcp_servers, request.session.workspace,
             request.account, reader=reader, through=through, cleared_log=cleared_log,
+            following_tools=following_tools,
         )
         turns = _select_turns(transcript.turns, request, reader)
         transcript = replace(transcript, turns=turns, partial=request.partial)
@@ -764,12 +771,35 @@ class _OpenCall:
     part: int | None
     call_id: str
     turn_id: str
+    recovered: tuple[str, str, str, int | None] | None = None
 
     @classmethod
     def capture(cls, pair: norm_read._Pair, turn: norm_read._Turn) -> '_OpenCall':
-        return cls(pair.call_step.row.idx, pair.ordinal, pair.part, pair.call_id, turn.id)
+        recovered = None
+        if pair.recovered and pair.native_call is not None:
+            recovered = (
+                pair.native_call.get('id', ''),
+                pair.native_call.get('name', ''),
+                pair.native_call.get('arguments_json', ''),
+                pair.target_idx,
+            )
+        return cls(pair.call_step.row.idx, pair.ordinal, pair.part, pair.call_id, turn.id, recovered)
+
+    @classmethod
+    def from_state(cls, saved: Sequence[Any]) -> '_OpenCall':
+        step_idx, ordinal, part, call_id, turn_id, *rest = saved
+        recovered = None
+        if rest and rest[0] is not None:
+            native_id, name, arguments_json, *extra = rest[0]
+            recovered = (native_id, name, arguments_json, extra[0] if extra else None)
+        return cls(step_idx, ordinal, part, call_id, turn_id, recovered)
 
     def restore(self, step: norm_read._Step, turn: norm_read._Turn) -> norm_read._Pair | None:
+        if self.recovered is not None:
+            native_id, name, arguments_json, target_idx = self.recovered
+            call = proto.ChatToolCall.build(id=native_id, name=name, arguments_json=arguments_json)
+            return norm_read._Pair(step, call, self.call_id, turn=turn, part=self.part,
+                                   ordinal=self.ordinal, recovered=True, target_idx=target_idx)
         if self.ordinal is None:
             call = step.call or step.modified_call
         else:
@@ -781,7 +811,10 @@ class _OpenCall:
         return norm_read._Pair(step, call, self.call_id, turn=turn, part=self.part, ordinal=self.ordinal)
 
     def state(self) -> list:
-        return [self.step_idx, self.ordinal, self.part, self.call_id, self.turn_id]
+        base = [self.step_idx, self.ordinal, self.part, self.call_id, self.turn_id]
+        if self.recovered is not None:
+            base.append(list(self.recovered))
+        return base
 
 
 @dataclass(frozen=True)
@@ -821,6 +854,8 @@ class _Batch:
     def __init__(self, snapshot: db.Database, request: NormalizeIncrementalRequest, identity: str,
                  home: str, origins: _Origins, ranges: list[list], reader: TranscriptReader | None):
         self.snapshot = snapshot
+        self._headers: tuple[db.StepHeader, ...] | None = None
+        self._header_positions: dict[int, int] | None = None
         self._tool_results: dict[str, list[db.StepHeader]] | None = None
         self.request = request
         self.identity = identity
@@ -854,10 +889,10 @@ class _Batch:
             self.open_turns[id] = norm_read._Turn(id=id, **fields)
         self.current = self.open_turns.get(state.get('current'))
         for saved in state.get('calls', ()):
-            call = _OpenCall(*saved)
+            call = _OpenCall.from_state(saved)
             self.calls[(call.step_idx, call.ordinal)] = call
         for idx, revision, saved in state.get('background', ()):
-            self.background[idx] = _Background(revision, _OpenCall(*saved))
+            self.background[idx] = _Background(revision, _OpenCall.from_state(saved))
         self.tasks.update(state.get('tasks', {}))
         self.schedules.update(state.get('schedules', {}))
         self.servers.update(state.get('servers', ()))
@@ -951,6 +986,12 @@ class _Batch:
             else:
                 del self.background[idx]
 
+    def _snapshot_headers(self) -> tuple[tuple[db.StepHeader, ...], dict[int, int]]:
+        if self._headers is None or self._header_positions is None:
+            self._headers = tuple(self.snapshot.step_headers(reader=self.reader))
+            self._header_positions = {header.idx: i for i, header in enumerate(self._headers)}
+        return self._headers, self._header_positions
+
     def _competing_tool_result(self, pair: norm_read._Pair, first: int, last: int) -> bool:
         native = pair.native_call
         if native is None or not (call_id := native.get('id')):
@@ -959,7 +1000,8 @@ class _Batch:
         call_idx = pair.call_step.row.idx
         if self._tool_results is None:
             index: dict[str, list[db.StepHeader]] = {}
-            for header in self.snapshot.step_headers(reader=self.reader):
+            headers, _ = self._snapshot_headers()
+            for header in headers:
                 if header.step_type in norm_read._NON_TOOLS:
                     continue
                 for alias in {header.call_id, header.modified_call_id}:
@@ -985,16 +1027,22 @@ class _Batch:
         previous = {idx: norm_read._Step.from_row(row, preserve_native=emit)
                     for idx, row in self.snapshot.steps_by_index(indices, reader=self.reader).items()}
         media = norm_read._Media(self.identity, self.home, None, emit)
-        cleared = {step.row.idx: (step.kind, step.at) for step in steps if step.status == _STATUS.CLEARED}
+        cleared = {step.row.idx: (step.kind, db.step_created_at(step.row))
+                   for step in steps if step.status == _STATUS.CLEARED}
         cleared_log = (_cleared_jsonl_rows(str(self.home), self.identity, self.snapshot, cleared, self.reader)
                        if cleared else None)
         def competing_result(pair: norm_read._Pair) -> bool:
             return self._competing_tool_result(pair, steps[0].row.idx, steps[-1].row.idx)
 
+        following_tools = (
+            norm_read._following_from_headers(*self._snapshot_headers(), snapshot=self.snapshot, reader=self.reader)
+            if cleared_log else None
+        )
         engine = norm_read._Reader(steps, media, self.cwd, tuple(self.servers), self.request.account, True,
                                   _models(self.snapshot, steps, self.identity),
                                   prior=self._restore_pairs(previous), checkpoint_indices=self._checkpoint_indices,
-                                  cleared_log=cleared_log, competing_result=competing_result if steps else None)
+                                  cleared_log=cleared_log, competing_result=competing_result if steps else None,
+                                  following_tools=following_tools)
         engine.tasks.update(self.tasks)
         engine.schedules = self.schedules | engine.schedules
         engine.current = self.current

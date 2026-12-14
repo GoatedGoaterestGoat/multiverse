@@ -235,7 +235,7 @@ An interrupted tool call keeps its direct form so Codex can preserve the interru
 
 ## Reading Antigravity
 
-The resumable conversation is `conversations/<uuid>.db`, a SQLite file of protobuf steps. The JSONL transcript beside it drops data and is not used here.
+The resumable conversation is `conversations/<uuid>.db`, a SQLite file of protobuf steps, and it is what the reader reads. The JSONL log beside it drops data, so it is used for one thing only: a step Antigravity emptied before mv2 first read it gets its text, its tool calls and its tool output back from its log line, once that line is checked against the database.
 
 - **The reader never writes to Antigravity's folder.** A closed database is opened read-only and immutable. A database in write-ahead mode is read without creating side files or triggering a checkpoint.
 - **It fails closed** on a database version or step format it does not know.
