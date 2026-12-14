@@ -316,6 +316,52 @@ class ToolTests(unittest.TestCase):
             fmt.build_resource('docs', 'docs://page', (fmt.ResourceText('docs://page', 'contents', 'text/plain'),)))
         self.assertEqual((resource.content[0].uri, resource.content[0].text), ('docs://page', 'contents'))
 
+    def test_invoke_subagent_pretty_json_and_fired_timer_duration_read_structured(self):
+        """Real Antigravity 1.5.30 invoke_subagent and fired-timer schedule wordings must not fall back to raw."""
+        pretty = (
+            'Created the following subagent:\n'
+            '{\n'
+            '  "conversationId":  "sub-1",\n'
+            '  "logAbsoluteUri":  "file:///logs/sub-1.jsonl",\n'
+            '  "workspaceUris":  [\n'
+            '    "file:///work/a"\n'
+            '  ]\n'
+            '}\n'
+            'The subagent will send you a message when it has completed its task or requires guidance. '
+            'There is no need to poll for its response.'
+        )
+        call_s, res_s = body_pair('invoke_subagent', {'TypeName': 'self', 'Role': 'Worker', 'Prompt': 'go'}, pretty)
+        self.assertEqual((call_s.tool, res_s.tool, res_s.detail.outcome), ('spawn_agent', 'spawn_agent', 'launched'))
+        self.assertEqual(res_s.detail.agents[0].agent_id, 'sub-1')
+        self.assertEqual(res_s.detail.agents[0].output_file_path, '/logs/sub-1.jsonl')
+        self.assertEqual(res_s.detail.agents[0].workspace_paths, ('/work/a',))
+
+        call_t, res_t = body_pair(
+            'schedule', {'DurationSeconds': 60, 'Prompt': 'check', 'TimerCondition': 'any'}, 'Duration: 1m0s',
+            task_details={'id': 'conv/task-7'},
+        )
+        self.assertEqual((call_t.tool, res_t.tool, res_t.detail.outcome, res_t.detail.schedule_id),
+                         ('schedule_prompt', 'schedule_prompt', 'fired', 'conv/task-7'))
+        self.assertEqual(res_t.content, ())
+
+        # Bare Duration without task_details.id or on a cron call stays raw.
+        _, no_id = body_pair('schedule', {'DurationSeconds': 60, 'Prompt': 'check'}, 'Duration: 1m0s')
+        self.assertEqual(no_id.detail.outcome, 'raw')
+        _, cron_dur = body_pair('schedule', {'CronExpression': '*/5 * * * *', 'Prompt': 'check'}, 'Duration: 1m0s',
+                                task_details={'id': 'conv/task-8'})
+        self.assertEqual(cron_dur.detail.outcome, 'raw')
+
+    def test_interrupted_timer_duration_preserves_shutdown(self):
+        """A timer can retain its duration and task ID after a server shutdown."""
+        _, timer = body_pair(
+            'schedule', {'DurationSeconds': 60, 'Prompt': 'check'}, 'Duration: 1m0s',
+            status=STATUS.INTERRUPTED, task_details={'id': 'conv/task-7'},
+        )
+        self.assertEqual(timer.detail.outcome, 'error')
+        self.assertEqual(timer.interruption, nt.Interruption(
+            kind='cancelled', by='harness', reason='Step was interrupted due to server shutdown'))
+        self.assertEqual(body_text(timer), 'Duration: 1m0s')
+
     def test_truncated_tool_output_keeps_the_middle_marker(self):
         """A short preview cannot make separated head and tail lines appear contiguous."""
         marker = '<truncated 80 of 99 bytes from the middle of the output>'

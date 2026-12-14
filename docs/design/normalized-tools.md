@@ -298,6 +298,7 @@ Covers Claude `ScheduleWakeup` and `CronCreate`, and Antigravity `schedule`. A f
 - **Arguments:** `prompt` (required), exactly one of `delay_seconds` and `cron`, `recurring`, `max_iterations`, `end_early_on`, `outlive_task`, `exact_timing`, `reason`, `quiet`, `replaces` (the pending wake-up this call replaced).
 - **Result (`SchedulePromptDetail`):** `outcome` (scheduled, fired, completed, cancelled, cancelled_early), `schedule_id`, `next_fire_at`, `human_schedule`, `expires_after_ms`, `clamped_delay_seconds`, `iterations`, `cancelled_by`, `log_path`.
 - A Claude wake-up and an Antigravity timer map to each other. So do a recurring Claude cron job and an Antigravity cron. A one-shot Claude cron job is an Antigravity cron limited to one firing.
+- On Antigravity, a result that holds only a duration means the timer fired, when its step is `DONE` and has a task ID.
 - **An Antigravity timer into Claude** is a `ScheduleWakeup` only when it is the one timer pending and its delay is 60 seconds to an hour; otherwise it is a one-shot `CronCreate`.
 - **`replaces`** into Antigravity: the replaced timer is cancelled first, then the new one is scheduled.
 

@@ -1226,6 +1226,9 @@ def _schedule(tool: _Tool) -> _MappedTool | None:
         replaces=args.text('Replaces'),
     )
     result = fmt.parse_scheduled(tool.text)
+    if result is not None and result.mode == 'timer' and result.outcome == 'fired' and result.task_id is None:
+        if tool.status != Status.DONE or cron or not _task_id(tool.step):
+            result = None
     if result is None:
         return _MappedTool(normalized, tools.SchedulePromptDetail(outcome=tool.raw_outcome), tool.raw_content)
     return _MappedTool(normalized, tools.SchedulePromptDetail(
