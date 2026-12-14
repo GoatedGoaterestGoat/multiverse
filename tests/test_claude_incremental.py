@@ -204,8 +204,14 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 self.assertEqual(direct[0], ('preamble', 'preamble', 'harness', 'claude', reader.FORMAT, first.get('timestamp'),
                                              not compacted, 0))
                 self.assertEqual(listed(), direct)
-                if compacted:  # Claude's clean-up leaves what comes from the boundary on
-                    self.stored(source, begins)
+                # Claude's clean-up leaves what comes from the boundary on. It writes some rows again behind that one, and a row
+                # of a kind that adds up stays in front of it. Neither has an ID.
+                again, kept = {'type': 'mode', 'mode': 'normal', 'sessionId': 'old'}, {'type': 'data-flow-records', 'sessionId': 'old'}
+                for front in ((), (kept,)) if compacted else ():
+                    boundary, *rest = source.rows[begins:]
+                    left = Stored()
+                    left.rows = [*front, boundary, again, *rest]
+                    self.stored(left)
                     t._transcripts.clear()
                     self.assertEqual(listed(), direct)
                 self.assertEqual(listed(self.without_the_file()), direct)
