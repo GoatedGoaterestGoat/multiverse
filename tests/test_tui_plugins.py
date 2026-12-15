@@ -855,23 +855,30 @@ class InstallerTests(DashboardCase):
             await self.asked(pilot)
             dialog = self.app.screen
             about, choices = dialog.query_one("#dialog-about"), dialog.query_one("#choices")
+            text = dialog.query_one("#dialog-description")
             visible = dialog.region
             self.assertTrue(choices.region.height >= 2 and visible.contains_region(choices.region), choices.region)
             self.assertGreater(about.max_scroll_y, 0)
             def frame():  # what the terminal shows
                 return "\n".join(strip.text for strip in dialog._compositor.render_strips())
 
+            async def page():  # each page drawn before the next: two drawn as one would skip the lines between them
+                top = text.region.y
+                await pilot.press("pagedown")
+                await self.until(pilot, lambda: text.region.y != top or about.scroll_y >= about.max_scroll_y,
+                                 "the next page drawn")
+
             self.assertIn("Install it", frame())
             self.assertNotIn("asks for act", frame())  # below, in the scrolled part
             for _ in range(40):
-                await pilot.press("pagedown")
+                await page()
                 if "asks for act" in frame():
                     break
             self.assertIn("asks for act", frame())  # its permissions, reached (lines wrap at 60 columns)
             self.assertIn("Install it", frame())
             for _ in range(40):
-                await pilot.press("pagedown")
-            self.assertIn("its source.", frame())  # its last line
+                await page()
+            await self.until(pilot, lambda: "its source." in frame(), "its last line")
             self.assertIn("Cancel", frame())
             self.assertIs(self.app.focused, choices)
 

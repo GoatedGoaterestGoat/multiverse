@@ -265,6 +265,7 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
                 continue
             try:
                 properties = records.properties(path)
+                records.require_agent_id(path, properties)
             except records.RecordError as error:
                 rows.append((path.parent, damaged_row(scope, error)))
                 continue
@@ -287,6 +288,7 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
                 except Exception as error:
                     identity_problem = str(error)
                     facts = records.runtime(path.parent / "runtime.json")
+                records.require_agent_id(path, properties)
                 facts = _listing_runtime(path.parent, facts)
                 if preparing_launch and facts.get('launch_id') == preparing_launch and facts.get('state') == 'starting':
                     facts = {**facts, 'preparing': True}  # Reconciliation may reread the same launch without this display hint.

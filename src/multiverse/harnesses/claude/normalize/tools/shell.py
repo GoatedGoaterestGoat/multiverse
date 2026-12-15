@@ -367,8 +367,8 @@ def render_listing(call_input, result):
 UNSANDBOXED = 'require_escalated'  # `sandbox_mode` of a command that asks to run outside the sandbox
 _PREVIEW = 2048  # what Claude's 'first 2KB' reads as
 # What a call from another harness can say and Claude's can't.
-_NO_PLACE = ('login', 'wait_ms_before_async', 'notification_timeout_s', 'daemon', 'environment_id', 'max_output_tokens',
-             'justification', 'prefix_rule', 'additional_permissions')
+_NO_PLACE = ('login', 'wait_ms_before_async', 'notification_timeout_s', 'environment_id', 'max_output_tokens', 'justification',
+             'prefix_rule', 'additional_permissions')
 
 
 def _args(given, ctx, shell=None):
@@ -403,8 +403,9 @@ def _call(args, ctx):
     for name in _NO_PLACE:
         if getattr(args, name) is not None:
             ctx.lost('shell', name)
-    if args.tty:
-        ctx.lost('shell', 'tty')
+    for name in ('tty', 'daemon'):  # False is how every command of Claude's runs
+        if getattr(args, name):
+            ctx.lost('shell', name)
     program = (args.shell or '').replace('\\', '/').rpartition('/')[2].removesuffix('.exe')
     powershell = program in ('powershell', 'pwsh')
     if program and not powershell:
@@ -438,11 +439,11 @@ def _record_of(args, detail, parts, ctx):
     for name in ('signal', 'original_token_count', 'chunk_id'):
         if getattr(detail, name) is not None:
             ctx.lost('shell', name)
+    if detail.state == 'running':  # a picture would leave no room for the sentence that names the task
+        output = '\n'.join(filter(None, media.to_texts(parts, ctx, 'the result of a command in the background')))
+        return ShellResult(output, cwd_reset_to=detail.cwd_reset_to, background=_background(args, detail, bool(output), ctx))
     image, texts = _blocks(parts, ctx)
     facts = {'image': image, 'cwd_reset_to': detail.cwd_reset_to, 'exit_code': detail.exit_code}
-    if detail.state == 'running':
-        output = '\n'.join(texts)
-        return ShellResult(output, **{**facts, 'exit_code': None}, background=_background(args, detail, bool(output), ctx))
     if detail.output_file_path is not None:
         if detail.truncated and detail.original_size_bytes and texts:
             shown = _PREVIEW if ctx.harness == 'claude' else len(texts[0].encode())

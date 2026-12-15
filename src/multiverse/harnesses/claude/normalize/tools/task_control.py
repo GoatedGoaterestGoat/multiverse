@@ -9,6 +9,7 @@ import json
 import re
 
 from ..... import normalized_transcript as nt
+from .. import media
 from ..results import Native, parse_tool_error, render_tool_error, text_of
 from ..wording import Wording, first, to_json
 from . import scripts
@@ -224,7 +225,8 @@ def _parts(text):
 
 
 def _record(args, detail, parts, ctx):
-    task, said, status = task_of(args, ctx), text_of(parts) or '', ended(detail)
+    task, status = task_of(args, ctx), ended(detail)
+    said = '\n'.join(media.to_texts(parts, ctx, "a task's result"))
     if args.action == 'poll':
         return _status(args, detail, said, status, task, ctx)
     if detail.outcome == 'not_running':  # any text with it is the harness's own sentence for that
@@ -245,10 +247,12 @@ def _record(args, detail, parts, ctx):
 
 def _status(args, detail, output, status, task, ctx):
     code, command = detail.exit_code, getattr(task, 'ended', None)
-    if command is not None and command.detail is not None:  # a script's command: all that it printed, and the script's own error
-        printed = text_of(command.content) or ''
-        output = '\n'.join(text for text in (printed, output) if text) if status == 'failed' else printed if status else output
-        code = command.detail.exit_code if status == 'completed' else code
+    if status is not None and command is not None and command.detail is not None:
+        # A script's command: all that it printed, in place of what the script made of it. The script's own error is shown too.
+        printed, code = text_of(command.content) or '', command.detail.exit_code if status == 'completed' else code
+        if status == 'completed' and printed and output.strip() not in printed:
+            ctx.lost('run_script', 'output')
+        output = '\n'.join(text for text in (printed, output) if text) if status == 'failed' else printed or output
     if status == 'killed' and output:
         ctx.lost(_OUTPUT)
     outcome = 'running' if status is None else 'stopped' if status == 'killed' else 'exited' if code is not None else (

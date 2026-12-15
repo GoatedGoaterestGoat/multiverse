@@ -13,6 +13,7 @@ from ....normalized_transcript import (
 
 BLOCK = 'claude-block'  # the payload of a block we have no part for
 IMAGES = frozenset(('image/png', 'image/jpeg', 'image/gif', 'image/webp'))
+LOSSY = ('image/jpeg', 'image/webp')  # encoding an image again as one of these costs detail
 PDF = 'application/pdf'
 _STARTS = ((b'\x89PNG', 'image/png'), (b'\xff\xd8\xff', 'image/jpeg'), (b'GIF8', 'image/gif'), (b'%PDF-', PDF))
 LARGEST = 5 * 1024 * 1024  # characters of an image in base64
@@ -121,8 +122,11 @@ def _image(part, kind, ctx):
         fitted = fit_image(data, allowed_mimes=tuple(sorted(IMAGES)), max_side=LONGEST_SIDE, max_bytes=largest)
         if fitted.ok:
             data, kind = fitted.data, fitted.mime_type
-            if (fitted.width, fitted.height) != (fitted.original_width, fitted.original_height):
-                ctx.lost('detail of an image that is too large for Claude')
+            if fitted.changed and fitted.animated:
+                ctx.lost('the motion of an animated image')
+            resized = (fitted.width, fitted.height) != (fitted.original_width, fitted.original_height)
+            if resized or fitted.changed and kind in LOSSY:
+                ctx.lost('detail of an image that was changed to fit Claude')
         elif fitted.error == 'invalid_image':
             return _text(_note(part, "it can't be read as an image", ctx))
         elif kind not in IMAGES or len(data) > largest:  # it needs a change that can't be made here

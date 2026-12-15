@@ -294,19 +294,26 @@ class DeliveryPublicationTest(DeliveryRecords, unittest.TestCase):
         self.assertTrue(self.publisher(self.evidence(replacement['native_message_id'])))
         self.assertTrue(self.tracking(message)['native_receipt']['transcript_confirmed'])
 
-    def test_final_commit_rechecks_opened_read_bounds_after_concurrent_ledger_growth(self):
-        """A small admission snapshot must not permit an unbounded final ledger read after another writer grows it."""
+    def test_large_inbox_ledger_can_confirm_exact_attempts_after_growth(self):
+        """Long-lived inboxes must still confirm receipts without reviving a replaced attempt."""
+        previous, previous_attempts = self.seed()
         message, attempts = self.seed()
         expected = mailbox.delivery_observation_snapshot(self.directory)[message['id']]
-        mailbox.update_message(self.directory, message['id'], padding='x' * (records.MAX_BYTES + 1))
-        before = (self.directory / 'inbox-state.json').read_bytes()
-        with self.assertRaises(ValueError):
-            mailbox.confirm_delivery_attempt(self.directory, message['id'], expected, 0,
-                self.evidence(attempts[0]['native_message_id']), current_index=0)
-        self.assertEqual((self.directory / 'inbox-state.json').read_bytes(), before)
-        write(self.directory / 'inbox-state.json', {message['id']: expected})
-        self.assertTrue(self.publisher(self.evidence(attempts[0]['native_message_id'])))
+        mailbox.update_message(self.directory, previous['id'], padding='x' * (records.MAX_BYTES + 1))
+        self.assertGreater((self.directory / 'inbox-state.json').stat().st_size, records.MAX_BYTES)
+
+        event = self.evidence(attempts[0]['native_message_id'])
+        self.assertTrue(mailbox.confirm_delivery_attempt(self.directory, message['id'], expected, 0, event,
+                                                        current_index=0))
         self.assertTrue(self.tracking(message)['native_receipt']['transcript_confirmed'])
+        self.assertTrue(self.publisher(self.evidence(previous_attempts[0]['native_message_id'])))
+        self.assertTrue(self.tracking(previous)['native_receipt']['transcript_confirmed'])
+
+        mailbox.update_message(self.directory, message['id'], attempts=[self.attempt()])
+        replacement = self.tracking(message)
+        self.assertFalse(mailbox.confirm_delivery_attempt(self.directory, message['id'], expected, 0, event,
+                                                         current_index=0))
+        self.assertEqual(self.tracking(message), replacement)
 
     def test_stored_identity_survives_a_folder_move_but_never_adopts_another_agents_attempt(self):
         """The folder is an address, while stored and captured launch IDs must agree with the saved attempt."""

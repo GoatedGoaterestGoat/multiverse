@@ -49,6 +49,14 @@ def native(payload, outer='response_item'):
 
 
 class CodexHistoryTest(unittest.TestCase):
+    def test_title_is_outside_the_rollout(self):
+        """Silently adding a title to the header would look successful but leave the session unnamed."""
+        rows, lost = build(n.NormalizedTranscript(title='Private thread name'))
+        self.assertNotIn('Private thread name', json.dumps([rows, lost]))
+        self.assertEqual(len(lost), 1)
+        self.assertIn('title', lost[0])
+        self.assertFalse(build(n.NormalizedTranscript())[1])
+
     def test_mcp_names_span_turns_and_checkpoints(self):
         """Two servers can sanitize to one namespace even when one appears only inside a checkpoint."""
         def pair(server):
@@ -180,6 +188,23 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual(message['role'], 'user')
         self.assertEqual(start['call_id'], end['call_id'])
         self.assertIn('hello', json.dumps(end['output']))
+
+    def test_missing_tool_call_does_not_break_remaining_pairs(self):
+        """A cleared call must not strand later replies or make a reused ID look like a shell."""
+        orphan = n.Entry(body=n.ToolResult(call_id='old', detail=n.ShellDetail(state='running', task_id='5'),
+                                           content=(n.TextPart(text='orphan output'),)))
+        stop = n.Entry(body=n.ToolCall(call_id='stop', arguments=n.TaskControlArgs(action='kill', task_id='5')))
+        reply = n.Entry(body=n.ToolResult(call_id='stop', detail=n.TaskControlDetail(outcome='not_running')))
+        for first in (orphan, n.Entry(body=n.Compaction(kept=(orphan,), summary='summary'))):
+            with self.subTest(kind=first.kind):
+                turn = n.Turn(entries=(first, stop, reply))
+                rows, lost = build(n.NormalizedTranscript(turns=(turn,)))
+                self.assertEqual(lost, ('Omitted the result of a call that is not in the transcript',))
+                self.assertNotIn('orphan output', json.dumps(rows))
+                call, result = [r['payload'] for r in rows if r['type'] == 'response_item']
+                self.assertEqual(call['name'], 'task_control')
+                self.assertEqual(call['call_id'], result['call_id'])
+                self.assertIn('not_running', result['output'])
 
     def test_version_and_empty_turn(self):
         """A newer catalog cannot be guessed, and dead context alone cannot manufacture an empty turn."""
@@ -323,6 +348,20 @@ class CodexHistoryTest(unittest.TestCase):
             if not lost:
                 self.assertEqual(remaining[0]['type'], 'compaction')
 
+    def test_interrupted_turn_reasons(self):
+        """A superseded turn must remain distinguishable from a generic interruption on resume."""
+        prompt = n.Entry(body=n.Prompt(parts=(n.TextPart(text='go'),)))
+        for reason, expected in [('newer_turn', 'replaced'), ('shutdown', 'interrupted'), ('user', 'interrupted'),
+                                 ('interrupted', 'interrupted'), ('review_ended', 'review_ended'),
+                                 ('budget_limited', 'budget_limited'), (None, 'interrupted')]:
+            with self.subTest(reason=reason):
+                turn = n.Turn(entries=(prompt,), end_state='interrupted', end_reason=reason)
+                rows, lost = build(n.NormalizedTranscript(turns=(turn,)))
+                self.assertEqual(rows[-1]['payload']['reason'], expected)
+                self.assertEqual(bool(lost), reason == 'shutdown')
+                marked = reason in (None, 'user', 'interrupted', 'budget_limited')
+                self.assertEqual('<turn_aborted>' in json.dumps(rows), marked)
+
     def test_foreign_turn_and_incomplete_history(self):
         """An imported or interrupted turn must not transfer foreign model settings or fabricate an end."""
         prompt = n.Entry(body=n.Prompt(parts=(n.TextPart(text='go'),)), role='user')
@@ -335,7 +374,26 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual([r['payload']['type'] for r in output if r['type'] == 'event_msg'],
                          ['task_started', 'item_completed', 'task_started', 'item_completed', 'turn_aborted'])
         self.assertEqual(output[-1]['payload']['reason'], 'replaced')
-        self.assertIn('<turn_aborted>', json.dumps(output[-2]))
+        self.assertNotIn('<turn_aborted>', json.dumps(output[-2]))
+
+    def test_missing_command_notice_and_checkpoint_details(self):
+        """The readable notice and summary can survive even when usage and instructions are lost."""
+        command = n.UserCommand(name='setting', model_saw=True)
+        notice = n.TaskNotice(task_kind='shell', status='completed', summary='complete', usage=n.TaskUsage(tokens=0))
+        checkpoint = n.Compaction(summary='checkpoint', instructions='private instructions')
+        def write(*bodies):
+            turn = n.Turn(entries=tuple(n.Entry(body=b) for b in bodies))
+            return build(n.NormalizedTranscript(turns=(turn,)))
+
+        rows, lost = write(command, notice, checkpoint)
+        self.assertEqual(len(lost), 3)
+        for key in ('command', 'usage', 'instructions'):
+            self.assertIn(key, ' '.join(lost))
+        self.assertNotIn(checkpoint.instructions, json.dumps([rows, lost]))
+        self.assertIn('complete', json.dumps(rows))
+        self.assertIn('checkpoint', json.dumps(rows))
+        self.assertFalse(write(replace(command, model_saw=False), replace(command, expansion='expanded'),
+                               replace(notice, usage=None), replace(checkpoint, instructions=None))[1])
 
     def test_legacy_checkpoint_user_prompts_and_injection_wrappers(self):
         """Legacy user prompts in replacement_history must stay Prompts without misclassifying wrappers, roles or summaries."""
@@ -396,3 +454,52 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertNotIn('<environment_context>', blob)
         self.assertNotIn('AGENTS.md instructions', blob)
         self.assertNotIn('inherited copy', blob)
+
+    def test_foreign_media_file_id_blocked_across_messages_compactions_and_tools(self):
+        """Foreign file_id handles must not escape into Codex messages, compactions or tool outputs while Codex handles stay."""
+        def entries_for(tag):
+            img = n.ImagePart(file_id=f'{tag}_img', mime_type='image/png', path=f'/work/{tag}.png')
+            aud = n.AudioPart(file_id=f'{tag}_aud', mime_type='audio/wav', path=f'/work/{tag}.wav')
+            view_call = n.ToolCall(call_id=f'{tag}_v', arguments=n.ReadFileArgs(path=f'/work/{tag}.png'))
+            view_res = n.ToolResult(call_id=f'{tag}_v', detail=n.ReadFileDetail(outcome='ok'), content=(img,))
+            gen_call = n.ToolCall(call_id=f'{tag}_g', arguments=n.GenerateImageArgs(prompt='draw'))
+            gen_res = n.ToolResult(call_id=f'{tag}_g', detail=n.GenerateImageDetail(outcome='ok'), content=(img,))
+            other_call = n.ToolCall(call_id=f'{tag}_o', arguments=n.OtherToolArgs(name='custom_tool'))
+            other_res = n.ToolResult(call_id=f'{tag}_o', detail=n.OtherToolDetail(outcome='ok'), content=(img, aud))
+            kept_call = n.ToolCall(call_id=f'{tag}_kv', arguments=n.ReadFileArgs(path=f'/work/{tag}_kept.png'))
+            kept_res = n.ToolResult(call_id=f'{tag}_kv', detail=n.ReadFileDetail(outcome='ok'),
+                                    content=(n.ImagePart(file_id=f'{tag}_kept_img', mime_type='image/png'),))
+            comp = n.Compaction(summary='summary', kept=(
+                n.Entry(role='user', body=n.Prompt(parts=(n.ImagePart(file_id=f'{tag}_comp_img', mime_type='image/png'),))),
+                n.Entry(role='assistant', body=kept_call),
+                n.Entry(role='harness', body=kept_res),
+            ))
+            return (
+                n.Entry(role='user', body=n.Prompt(parts=(n.TextPart(text=tag), img, aud))),
+                n.Entry(role='assistant', body=view_call), n.Entry(role='harness', body=view_res),
+                n.Entry(role='assistant', body=gen_call), n.Entry(role='harness', body=gen_res),
+                n.Entry(role='assistant', body=other_call), n.Entry(role='harness', body=other_res),
+                n.Entry(role='harness', body=comp),
+            )
+
+        # Also check a cross-harness split where a Codex call's result arrives in a foreign turn.
+        split_call = n.ToolCall(call_id='split_v', arguments=n.ReadFileArgs(path='/work/split.png'))
+        split_res = n.ToolResult(call_id='split_v', detail=n.ReadFileDetail(outcome='ok'),
+                                 content=(n.ImagePart(file_id='split_foreign_img', mime_type='image/png'),))
+        transcript = n.NormalizedTranscript(turns=(
+            n.Turn(source_harness='codex', entries=(*entries_for('cdx'), n.Entry(role='assistant', body=split_call))),
+            n.Turn(source_harness='agy', entries=(*entries_for('agy'), n.Entry(role='harness', body=split_res))),
+            n.Turn(source_harness=None, entries=(
+                n.Entry(role='user', body=n.Prompt(parts=(n.ImagePart(file_id='unknown_img', mime_type='image/png'),))),
+            )),
+        ))
+        history, lost = normalization.write(transcript, cwd='/work', model='gpt-6.3-astra', settings={})
+        rendered = history.content().decode('utf-8')
+        # Valid Codex file_ids survive across prompts, tools and compactions.
+        for expected in ('cdx_img', 'cdx_aud', 'cdx_comp_img', 'cdx_kept_img'):
+            self.assertIn(expected, rendered)
+        # Foreign (agy) and unknown-provenance file_ids never escape anywhere (including ImageGeneration.fileId).
+        for forbidden in ('agy_img', 'agy_aud', 'agy_comp_img', 'agy_kept_img', 'split_foreign_img', 'unknown_img'):
+            self.assertNotIn(forbidden, rendered)
+        self.assertTrue(any('foreign image reference' in line for line in lost))
+        self.assertTrue(any('foreign audio reference' in line for line in lost))

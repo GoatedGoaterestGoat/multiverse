@@ -225,6 +225,7 @@ class StepHeader:
     has_task_details: bool
     modified_call_id: str | None = None
     modified_tool_name: str | None = None
+    tool_arguments: tuple[tuple[str | None, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -369,6 +370,10 @@ def _call_identity(metadata: proto.Message | None) -> tuple[str | None, str | No
     modified = _get(metadata, 'modified_tool_call')
     return (_get(call, 'id') or _get(modified, 'id') or None,
             _get(call, 'name') or _get(modified, 'name') or None)
+
+
+def _tool_arguments(*calls: proto.Message | None) -> tuple[tuple[str | None, str], ...]:
+    return tuple((_get(call, 'name') or None, raw) for call in calls if (raw := _get(call, 'arguments_json')))
 
 
 def generic_step_summary(row: StepRow) -> GenericStepSummary | None:
@@ -821,7 +826,7 @@ class Database:
             placeholders = ', '.join('?' for _ in batch)
             yield from self._rows(f'{select} WHERE idx IN ({placeholders}) ORDER BY idx', batch, reader=reader)
 
-    def step_headers(self, indices: Iterable[int] | None = None, *,
+    def step_headers(self, indices: Iterable[int] | None = None, *, include_tool_arguments: bool = False,
                      reader: TranscriptReader | None = None) -> Iterator[StepHeader]:
         """Stream the selected step headers in index order without fetching step_payload."""
         for idx, kind, status, subtrajectory, meta, task, step_format in self._selected_rows(
@@ -835,7 +840,9 @@ class Database:
             yield StepHeader(idx, kind, status, bool(subtrajectory), call_id, tool_name, _get(metadata, 'source'),
                              _created_at(metadata), task is not None,
                              modified_call_id=_get(modified, 'id') or None,
-                             modified_tool_name=_get(modified, 'name') or None)
+                             modified_tool_name=_get(modified, 'name') or None,
+                             tool_arguments=_tool_arguments(_get(metadata, 'tool_call'), modified)
+                             if include_tool_arguments else ())
 
     def steps_by_index(self, indices: Iterable[int], *, reader: TranscriptReader | None = None) -> dict[int, StepRow]:
         """Fetch the existing rows among the given step indices."""

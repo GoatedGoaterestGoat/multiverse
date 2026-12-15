@@ -115,6 +115,16 @@ class ToolTests(unittest.TestCase):
         _, cut = body_pair('run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('killed', 'partial')),
                            status=STATUS.INTERRUPTED)
         self.assertEqual(cut.detail.outcome, 'interrupted')
+        canceled_call, canceled = body_pair('run_command', {'CommandLine': 'sleep 2'},
+                                            fmt.build_shell(fmt.Shell('killed', 'partial')), status=STATUS.CANCELED)
+        self.assertEqual((canceled_call.tool, canceled.tool), ('pause', 'pause'))
+        self.assertEqual((canceled_call.arguments.duration_ms, canceled.detail, canceled.interruption.kind),
+                         (2000, None, 'cancelled'))
+        self.assertEqual(body_text(canceled), 'partial')
+        user_cut_call, user_cut = body_pair('run_command', {'CommandLine': 'sleep 2'}, 'partial',
+                                            status=STATUS.CANCELED, error='Command canceled by user')
+        self.assertEqual((user_cut_call.tool, user_cut.tool, user_cut.interruption.kind), ('pause', 'pause', 'cancelled'))
+        self.assertEqual((user_cut_call.arguments.duration_ms, user_cut.detail), (2000, None))
         background_call, background_result = body_pair(
             'run_command', {'CommandLine': 'sleep 2'}, fmt.build_shell(fmt.Shell('completed', exit_code=0)),
             task_details={'id': 'background-task'},
@@ -293,13 +303,64 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([part.kind for part in reply.content], ['text', 'file', 'text'])
         self.assertEqual(reply.content[1].data, b'%PDF')
         tool, reply = body_pair('call_mcp_tool', {'ServerName': 'docs', 'ToolName': 'list', 'Arguments': '{"n": 1}'}, 'ok')
-        self.assertEqual((tool.arguments.arguments, tool.arguments.indirect), ({'n': 1}, True))
+        self.assertEqual((tool.arguments.arguments, tool.arguments.raw_arguments, tool.arguments.indirect),
+                         ({'n': 1}, None, True))
+        bad_tool, _ = body_pair('call_mcp_tool', {'ServerName': 'docs', 'ToolName': 'list', 'Arguments': '{bad'}, 'ok')
+        self.assertEqual((bad_tool.arguments.arguments, bad_tool.arguments.raw_arguments), (None, '{bad'))
+        list_tool, _ = body_pair('call_mcp_tool', {'ServerName': 'docs', 'ToolName': 'list', 'Arguments': '[1, 2]'}, 'ok')
+        self.assertEqual((list_tool.arguments.arguments, list_tool.arguments.raw_arguments), (None, '[1, 2]'))
         _, listing = body_pair('list_resources', {'ServerName': 'docs'},
                                fmt.build_resources('docs', (fmt.Resource('docs://page', 'Page'),)))
         self.assertEqual(listing.detail.resources[0].uri, 'docs://page')
         _, resource = body_pair('read_resource', {'ServerName': 'docs', 'Uri': 'docs://page'},
             fmt.build_resource('docs', 'docs://page', (fmt.ResourceText('docs://page', 'contents', 'text/plain'),)))
         self.assertEqual((resource.content[0].uri, resource.content[0].text), ('docs://page', 'contents'))
+
+    def test_invoke_subagent_pretty_json_and_fired_timer_duration_read_structured(self):
+        """Real Antigravity 1.5.30 invoke_subagent and fired-timer schedule wordings must not fall back to raw."""
+        pretty = (
+            'Created the following subagent:\n'
+            '{\n'
+            '  "conversationId":  "sub-1",\n'
+            '  "logAbsoluteUri":  "file:///logs/sub-1.jsonl",\n'
+            '  "workspaceUris":  [\n'
+            '    "file:///work/a"\n'
+            '  ]\n'
+            '}\n'
+            'The subagent will send you a message when it has completed its task or requires guidance. '
+            'There is no need to poll for its response.'
+        )
+        call_s, res_s = body_pair('invoke_subagent', {'TypeName': 'self', 'Role': 'Worker', 'Prompt': 'go'}, pretty)
+        self.assertEqual((call_s.tool, res_s.tool, res_s.detail.outcome), ('spawn_agent', 'spawn_agent', 'launched'))
+        self.assertEqual(res_s.detail.agents[0].agent_id, 'sub-1')
+        self.assertEqual(res_s.detail.agents[0].output_file_path, '/logs/sub-1.jsonl')
+        self.assertEqual(res_s.detail.agents[0].workspace_paths, ('/work/a',))
+
+        call_t, res_t = body_pair(
+            'schedule', {'DurationSeconds': 60, 'Prompt': 'check', 'TimerCondition': 'any'}, 'Duration: 1m0s',
+            task_details={'id': 'conv/task-7'},
+        )
+        self.assertEqual((call_t.tool, res_t.tool, res_t.detail.outcome, res_t.detail.schedule_id),
+                         ('schedule_prompt', 'schedule_prompt', 'fired', 'conv/task-7'))
+        self.assertEqual(res_t.content, ())
+
+        # Bare Duration without task_details.id or on a cron call stays raw.
+        _, no_id = body_pair('schedule', {'DurationSeconds': 60, 'Prompt': 'check'}, 'Duration: 1m0s')
+        self.assertEqual(no_id.detail.outcome, 'raw')
+        _, cron_dur = body_pair('schedule', {'CronExpression': '*/5 * * * *', 'Prompt': 'check'}, 'Duration: 1m0s',
+                                task_details={'id': 'conv/task-8'})
+        self.assertEqual(cron_dur.detail.outcome, 'raw')
+
+    def test_interrupted_timer_duration_preserves_shutdown(self):
+        """A timer can retain its duration and task ID after a server shutdown."""
+        _, timer = body_pair(
+            'schedule', {'DurationSeconds': 60, 'Prompt': 'check'}, 'Duration: 1m0s',
+            status=STATUS.INTERRUPTED, task_details={'id': 'conv/task-7'},
+        )
+        self.assertEqual(timer.detail.outcome, 'error')
+        self.assertEqual(timer.interruption, nt.Interruption(
+            kind='cancelled', by='harness', reason='Step was interrupted due to server shutdown'))
+        self.assertEqual(body_text(timer), 'Duration: 1m0s')
 
     def test_truncated_tool_output_keeps_the_middle_marker(self):
         """A short preview cannot make separated head and tail lines appear contiguous."""
@@ -439,6 +500,185 @@ class ToolTests(unittest.TestCase):
         self.assertNotEqual(past.body.call_id, live.body.call_id)
         self.assertEqual(reply.body.call_id, live.body.call_id)
         self.assertEqual(body_text(reply.body), 'current')
+
+    def test_cleared_planner_recovers_calls_only_when_order_count_id_and_name_all_agree(self):
+        """Cleared tool calls rebuild from a verified log only when every following DB tool step agrees exactly."""
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        def read_with_log(rows, cleared_log):
+            raw = db.write_database(META, rows)
+            with db.open_bytes(raw) as snap:
+                headers = tuple(snap.step_headers())
+                following = read._following_from_headers(headers, {h.idx: i for i, h in enumerate(headers)})
+                media = read._Media(ID, None, None, True)
+                tx, _, _ = read._read_transcript(snap, media, ID, None, (), None, None,
+                                                 cleared_log=cleared_log, following_tools=following)
+                return replace(tx, lost=tuple(dict.fromkeys(media.lost)))
+
+        # Exact match: text + parallel calls recover in order with DB call IDs and no synthetic native blob.
+        good_rows = [
+            prompt(0, 'check files'),
+            cleared_step(1, STEP.PLANNER_RESPONSE),
+            cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+            cleared_step(3, STEP.GENERIC, tool_id='c-2', tool_name='read_file'),
+            planner(4, response='done'),
+        ]
+        good_log = {
+            1: {'content': 'checking', 'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/demo.txt'}},
+            ]},
+        }
+        tx = read_with_log(good_rows, good_log)
+        step1 = [e for e in tx.turns[0].entries if e.ref == 'step-1']
+        self.assertEqual([e.kind for e in step1], ['text', 'tool_call', 'tool_call'])
+        self.assertEqual(step1[0].body.parts[0].text, 'checking')
+        self.assertEqual((step1[1].body.call_id, step1[1].body.tool, step1[1].body.unanswered, step1[1].body.native),
+                         ('c-1', 'shell', False, None))
+        self.assertEqual(step1[1].body.arguments.command, 'echo hi')
+        self.assertEqual((step1[2].body.call_id, step1[2].body.tool, step1[2].body.unanswered, step1[2].body.native),
+                         ('c-2', 'read_file', False, None))
+        self.assertEqual(step1[2].body.arguments.path, '/tmp/demo.txt')
+        results = [e.body for e in tx.turns[0].entries if e.kind == 'tool_result']
+        self.assertEqual([(r.call_id, r.tool) for r in results], [('c-1', 'shell'), ('c-2', 'read_file')])
+        self.assertIn(read._CLEARED_LOST, tx.lost)
+
+        # Every mismatch or malformed case refuses the entire reply (zero partial pairing) and records lost.
+        refusal_cases = (
+            ('count_too_few', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+            ]}}),
+            ('count_too_many', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/a'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/b'}},
+            ]}}),
+            ('name_mismatch_second', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hi'}},
+                {'name': 'write_file', 'args': {'Path': '/tmp/demo.txt', 'Content': 'x'}},
+            ]}}),
+            ('missing_db_call_id', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                cleared_step(3, STEP.GENERIC, tool_id=None, tool_name='read_file'),
+                planner(4, response='done'),
+            ], good_log),
+            ('duplicate_db_call_id', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                cleared_step(3, STEP.GENERIC, tool_id='c-1', tool_name='read_file'),
+                planner(4, response='done'),
+            ], good_log),
+            ('missing_db_tool_name', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                cleared_step(3, STEP.GENERIC, tool_id='c-2', tool_name=None),
+                planner(4, response='done'),
+            ], good_log),
+            ('intervening_non_tool', [
+                prompt(0, 'check'), cleared_step(1, STEP.PLANNER_RESPONSE),
+                cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+                system(3, 'intervening note'),
+                cleared_step(4, STEP.GENERIC, tool_id='c-2', tool_name='read_file'),
+                planner(5, response='done'),
+            ], good_log),
+            ('malformed_args', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': 'not-a-dict'},
+                {'name': 'read_file', 'args': {'Path': '/tmp/demo.txt'}},
+            ]}}),
+            ('broken_unicode_args', good_rows, {1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': '\ud800'}},
+                {'name': 'read_file', 'args': {'Path': '/tmp/demo.txt'}},
+            ]}}),
+        )
+        for label, rows, log in refusal_cases:
+            with self.subTest(label):
+                refused = read_with_log(rows, log)
+                self.assertEqual([e for e in refused.turns[0].entries if e.kind == 'tool_call'], [])
+                self.assertIn(read._CLEARED_LOST, refused.lost)
+
+    def test_cleared_tool_results_match_pre_clearing_read_across_done_error_and_background(self):
+        """A cleared GENERIC step read from its verified log line gives what the same step gave before clearing."""
+        header = 'Created At: 2026-12-14T01:00:00Z\nCompleted At: 2026-12-14T01:00:01Z\n'
+        done_out = fmt.build_shell(fmt.Shell('completed', 'hello world', 0))
+        sleep_out = fmt.build_shell(fmt.Shell('completed', '', 0))
+        bg_out = fmt.build_background(fmt.Background(f'{ID}/task-9', output='started'))
+        err_msg = 'file not found'
+
+        c_done = call('run_command', {'CommandLine': 'echo hello'}, id='c-done')
+        c_err = call('edit_file', {'Path': '/tmp/a.py', 'Target': 'x', 'Replacement': 'y'}, id='c-err')
+        c_bg = call('run_command', {'CommandLine': 'long_job'}, id='c-bg')
+        c_sleep = call('run_command', {'CommandLine': 'sleep 1'}, id='c-sleep')
+        notice_text = (
+            f'[Message] timestamp=1970-01-01T00:01:46Z sender={ID}/task-9 '
+            'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-9" finished with result:\nall good'
+        )
+        live_rows = [
+            prompt(0, 'run tools'),
+            planner(1, c_done, c_err, c_bg, c_sleep),
+            result(2, c_done, done_out),
+            result(3, c_err, None, status=STATUS.ERROR, error=err_msg),
+            result(4, c_bg, bg_out, status=STATUS.RUNNING, task_details=proto.TaskDetails.build(id=f'{ID}/task-9')),
+            result(5, c_sleep, sleep_out),
+            system(6, notice_text, event='task_notification'),
+            planner(7, response='finished'),
+        ]
+
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        cleared_rows = [
+            prompt(0, 'run tools'),
+            cleared_step(1, STEP.PLANNER_RESPONSE),
+            cleared_step(2, STEP.GENERIC, tool_id='c-done', tool_name='run_command'),
+            cleared_step(3, STEP.GENERIC, tool_id='c-err', tool_name='edit_file'),
+            cleared_step(4, STEP.GENERIC, tool_id='c-bg', tool_name='run_command'),
+            cleared_step(5, STEP.GENERIC, tool_id='c-sleep', tool_name='run_command'),
+            system(6, notice_text, event='task_notification'),
+            planner(7, response='finished'),
+        ]
+        cleared_log = {
+            1: {'status': 'DONE', 'tool_calls': [
+                {'name': 'run_command', 'args': {'CommandLine': 'echo hello'}},
+                {'name': 'edit_file', 'args': {'Path': '/tmp/a.py', 'Target': 'x', 'Replacement': 'y'}},
+                {'name': 'run_command', 'args': {'CommandLine': 'long_job'}},
+                {'name': 'run_command', 'args': {'CommandLine': 'sleep 1'}},
+            ]},
+            2: {'status': 'DONE', 'content': f'{header}{done_out}'},
+            3: {'status': 'ERROR', 'content': f'{header}Encountered error in step execution: {err_msg}', 'error': err_msg},
+            4: {'status': 'RUNNING', 'content': f'{header}{bg_out}'},
+            5: {'status': 'DONE', 'content': f'{header}{sleep_out}'},
+        }
+
+        def read_with_log(rows, log):
+            raw = db.write_database(META, rows)
+            with db.open_bytes(raw) as snap:
+                headers = tuple(snap.step_headers())
+                following = read._following_from_headers(headers, {h.idx: i for i, h in enumerate(headers)})
+                media = read._Media(ID, None, None, False)
+                tx, _, _ = read._read_transcript(snap, media, ID, None, (), None, None,
+                                                 cleared_log=log, following_tools=following)
+                return replace(tx, lost=tuple(dict.fromkeys(media.lost)))
+
+        before = read_with_log(live_rows, None)
+        after = read_with_log(cleared_rows, cleared_log)
+
+        def shape(tx):
+            return [
+                (e.ref, e.kind, e.body)
+                for e in tx.turns[0].entries
+                if e.kind in ('tool_call', 'tool_result', 'task_notice')
+            ]
+
+        self.assertEqual(shape(after), shape(before))
+        self.assertIn(read._CLEARED_LOST, after.lost)
 
     def test_legacy_url_rejection_wins_over_a_populated_document(self):
         """An old URL step can carry document data even though the user rejected the fetch."""

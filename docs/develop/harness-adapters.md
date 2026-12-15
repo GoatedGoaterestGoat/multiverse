@@ -625,7 +625,7 @@ native transport or process controls.
 
 `transcript_view` returns a `TranscriptView`: row facts in stored order, history
 indexes in conversation order, the context boundary, tip, gap and `summary`, the ref of the harness's own
-compaction summary row the history starts at when what came before was never stored. Facts carry
+compaction summary row when something before it was never stored or is gone. Rows before it that are still reached stay on the history. Facts carry
 labels and positions, never bodies. A position changes if preceding bytes change
 and stays valid when rows are appended. The optional `TranscriptView.replaced` lists distinct indexes into `view.rows` on the history. Those rows stay in history and are out of context even when they follow `context_from`. Where the harness itself fills in or empties
 old rows in place, build it from what stays, such as a row's number and creation

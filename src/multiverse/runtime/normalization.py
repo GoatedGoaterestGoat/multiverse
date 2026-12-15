@@ -13,6 +13,7 @@ import os
 import time
 from pathlib import Path
 from types import MappingProxyType
+from uuid import UUID
 
 from ..harnesses.base import PARENT_AGY, PARENT_CLAUDE
 from ..harnesses.types import (
@@ -79,6 +80,13 @@ def _valid_versions(values) -> bool:
             and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in values))
 
 
+def _translate_unavailable(error: TranscriptUnavailable) -> transcripts.Unavailable:
+    if error.retry and error.state == 'unavailable':
+        return transcripts.Retry(error.reason, native_absent=error.native_absent)
+    return transcripts.Unavailable(error.reason, retry=error.retry, state=error.state,
+                                   native_absent=error.native_absent)
+
+
 def options(adapter, *, environment=None) -> NormalizationOptions:
     """Read an adapter's normalization capabilities and supported versions (observe)."""
     effects.require('normalization_options', getattr(adapter, 'name', 'harness'))
@@ -90,6 +98,8 @@ def options(adapter, *, environment=None) -> NormalizationOptions:
         value = effects.call(adapter, 'normalization_options', environment=env)
     except (Denied, transcripts.Unavailable):
         raise
+    except TranscriptUnavailable as error:
+        raise _translate_unavailable(error) from None
     except Exception:
         raise transcripts.Unavailable('The harness could not describe its transcript normalization support',
                                       state='error') from None
@@ -473,10 +483,7 @@ def _read_direct(
     except (Denied, AgentGone, transcripts.Unavailable):
         raise
     except TranscriptUnavailable as error:
-        if error.retry and error.state == 'unavailable':
-            raise transcripts.Retry(error.reason, native_absent=error.native_absent) from None
-        raise transcripts.Unavailable(error.reason, retry=error.retry, state=error.state,
-                                      native_absent=error.native_absent) from None
+        raise _translate_unavailable(error) from None
     except Exception:
         raise transcripts.Unavailable('The harness could not normalize its transcript', state='error') from None
     loaded.snapshot.reader.check()
@@ -567,6 +574,14 @@ def _configured_default_model(adapter, settings) -> str | None:
     return configured.strip() if isinstance(configured, str) and configured.strip() else None
 
 
+def _canonical_session_id(value: str) -> str:
+    trimmed = value.strip()
+    try:
+        return str(UUID(trimmed))
+    except ValueError:
+        return trimmed
+
+
 def write_normalized(
     root,
     adapter,
@@ -598,6 +613,11 @@ def write_normalized(
         raise ValueError('native_id must be a non-empty string or None')
     if now is not None and (not isinstance(now, str) or not now.strip()):
         raise ValueError('now must be an ISO timestamp string or None')
+
+    source_id = (_canonical_session_id(transcript.session_id)
+                 if isinstance(transcript.session_id, str) and transcript.session_id.strip() else None)
+    if native_id is not None and source_id is not None and _canonical_session_id(native_id) == source_id:
+        raise ValueError(f'native_id must differ from the session_id of the source ({transcript.session_id!r})')
 
     effects.require('from_normalized', getattr(adapter, 'name', 'harness'))
     if native.adapter_hook(adapter, 'from_normalized') is None:
@@ -642,7 +662,11 @@ def write_normalized(
 
     try:
         result = effects.call(adapter, 'from_normalized', request)
-    except (Denied, transcripts.Unavailable, ValueError):
+    except (Denied, transcripts.Unavailable):
+        raise
+    except TranscriptUnavailable as error:
+        raise _translate_unavailable(error) from None
+    except ValueError:
         raise
     except Exception:
         raise transcripts.Unavailable('The harness could not write the normalized transcript', state='error') from None
@@ -654,6 +678,11 @@ def write_normalized(
             or not isinstance(result.lost, tuple)
             or any(not isinstance(item, str) for item in result.lost)):
         raise transcripts.Unavailable('The harness returned an invalid normalized session', state='error')
+    if source_id is not None and _canonical_session_id(result.native_id) == source_id:
+        raise transcripts.Unavailable(
+            f'The harness reused the session_id of the source ({transcript.session_id!r})',
+            state='error',
+        )
     seen_paths: set[str] = set()
     for item in result.files:
         if item.path in seen_paths:

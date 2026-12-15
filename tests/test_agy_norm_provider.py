@@ -8,9 +8,11 @@ from multiverse import normalized_transcript as n
 from multiverse.harnesses.agy import (
     AgyAdapter, db, norm_formats as fmt, norm_read, proto, transcripts as agy_transcripts,
 )
+from multiverse.harnesses.claude import ClaudeAdapter
+from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.types import (
-    NormalizedTurnSlice, NormalizeIncrementalRequest, NormalizeReadRequest, SessionHandle, TargetProvenance,
-    TranscriptUnavailable,
+    NormalizedTurnSlice, NormalizeIncrementalRequest, NormalizeReadRequest, NormalizeWriteRequest, SessionHandle,
+    TargetProvenance, TranscriptUnavailable,
 )
 from multiverse.plugins import api, loader
 from multiverse.plugins.testing import PluginTestCase
@@ -51,6 +53,14 @@ class AgyProviderTests(PluginTestCase):
         path = self.conversation.with_name(f'{identity}.db')
         path.write_bytes(db.write_database(replace(META, trajectory_id=trajectory, cascade_id=identity),
                                            rows, parent_references=refs))
+
+    def _write_recovery_log(self, *rows):
+        path = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps({
+            'step_index': index, 'type': kind.name, 'source': 'MODEL',
+            'created_at': f'1970-01-01T00:01:{40 + index}Z', **data,
+        }) + '\n' for index, kind, data in rows))
 
     def _seed_turns(self, *, logged=True):
         rows, facts = [], []
@@ -1705,3 +1715,473 @@ class AgyProviderTests(PluginTestCase):
         self.assertEqual([(t.id, t.kind) for t in stored.transcript.turns], [('step-0', 'prompt')])
         self.assertEqual([(t.id, t.kind) for t in direct.turns], [('step-0', 'prompt')])
         self.assertEqual([entry.kind for entry in stored.transcript.turns[0].entries][:2], ['user_command', 'prompt'])
+
+    def test_cleared_tool_calls_recover_across_batch_boundaries_and_convert_to_codex_and_claude(self):
+        """Splitting a batch between a cleared planner and its tool steps must match direct reads and avoid orphan results."""
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        # Reuse native call_id 'dup' while an earlier live call with 'dup' is still open so step-5 gets a deduplicated
+        # normalized call_id distinct from native 'dup', exercising cross-batch native_id restore.
+        first_call = call('run_command', {'CommandLine': 'echo first'}, id='dup')
+        rows = [
+            prompt(0, 'turn one'),
+            planner(1, first_call),
+            prompt(2, 'turn two'),
+            cleared_step(3, STEP.PLANNER_RESPONSE),
+            cleared_step(4, STEP.GENERIC, tool_id='dup', tool_name='run_command'),
+            cleared_step(5, STEP.GENERIC, tool_id='c-read', tool_name='read_file'),
+            planner(6, response='done two'),
+        ]
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(''.join(json.dumps(item) + '\n' for item in (
+            dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:43Z', content='running both',
+                 tool_calls=[
+                     {'name': 'run_command', 'args': {'CommandLine': 'echo two'}},
+                     {'name': 'read_file', 'args': {'Path': '/tmp/notes.txt'}},
+                 ]),
+            dict(step_index=4, type='GENERIC', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:44Z', content='two'),
+            dict(step_index=5, type='GENERIC', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:45Z', content='file text'),
+        )))
+        self._replace_history(rows)
+        session = self._session()
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=session))
+
+        # Sync at batch sizes 1, 2 and 64 so batch boundaries split directly between step-5, step-6 and step-7.
+        log_text = log.read_text()
+        for batch_size in (1, 2, 64):
+            with self.subTest(batch_size=batch_size):
+                identity = str(uuid4())
+                worker = self.agent(f'worker-b{batch_size}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                wlog = self.home / 'brain' / identity / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                wlog.parent.mkdir(parents=True, exist_ok=True)
+                wlog.write_text(log_text)
+                self._replace_history(rows, trajectory=identity, identity=identity)
+                s = self._session(identity=identity, directory=worker)
+                while normalized_store.sync_session_slice(
+                        self.root, worker, self.adapter, s, max_rows=batch_size, max_batches=1)[2]:
+                    pass
+                stored = normalization.read_normalized(self.root, worker).transcript
+                self.assertEqual(
+                    [(t.id, [(e.ref, e.kind, getattr(e.body, 'call_id', None), getattr(e.body, 'tool', None),
+                              getattr(e.body, 'unanswered', None)) for e in t.entries]) for t in stored.turns],
+                    [(t.id, [(e.ref, e.kind, getattr(e.body, 'call_id', None), getattr(e.body, 'tool', None),
+                              getattr(e.body, 'unanswered', None)) for e in t.entries]) for t in direct.turns],
+                )
+        # Recovered calls pair cleanly, so both Codex and Claude writers succeed without orphan-result errors.
+        tx = n.NormalizedTranscript(turns=direct.turns, session_id=ID, cwd=str(self.work / 'project'))
+        codex_out = CodexAdapter.configured('codex', {}).from_normalized(
+            NormalizeWriteRequest(transcript=tx, cwd=str(self.work / 'project')))
+        claude_out = ClaudeAdapter.configured('claude', {}).from_normalized(
+            NormalizeWriteRequest(transcript=tx, cwd=str(self.work / 'project')))
+        self.assertTrue(codex_out.files)
+        self.assertTrue(claude_out.files)
+        self.assertNotIn('the result of a call that is not in the transcript', claude_out.lost)
+
+    def test_cleared_tool_calls_refuse_when_rewind_cut_is_unconfirmed_in_log(self):
+        """An append-only log whose rewind cut is not yet confirmed cannot supply cleared tool calls."""
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        rows = [
+            prompt(0, 'turn one'),
+            cleared_step(1, STEP.PLANNER_RESPONSE),
+            cleared_step(2, STEP.GENERIC, tool_id='c-1', tool_name='run_command'),
+            planner(3, response='done'),
+        ]
+        # Log has no repeated step after cut 0, so the DB's rewind at step 0 is unconfirmed for step 1.
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(''.join(json.dumps(item) + '\n' for item in (
+            dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
+                 created_at='1970-01-01T00:01:40Z', content='turn one'),
+            dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:41Z', content='old branch',
+                 tool_calls=[{'name': 'run_command', 'args': {'CommandLine': 'echo old'}}]),
+        )))
+        self._replace_history(rows, parents=(('prior-traj', 0, FORK),))
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+        self.assertEqual(_parts(direct, 'tool_call'), [])
+        self.assertEqual(len(_parts(direct, 'tool_result')), 1)
+        self.assertIn(norm_read._CLEARED_LOST, direct.lost)
+
+    def test_recovered_cleared_call_binds_to_its_proven_step_and_rejects_waiting_targets(self):
+        """A recovered call must bind to its exact validated result step and must not prove calls from WAITING steps."""
+        cleared_planner = lambda idx: db.StepRow.from_step(idx, proto.CortexStep.build(
+            type=STEP.PLANNER_RESPONSE, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 100 + idx}},
+        ))
+        # (1) An earlier live call with a reused ID must not steal the adjacent DONE result proven for a cleared planner.
+        prior = call('run_command', {'CommandLine': 'echo prior'}, id='shared')
+        target = call('run_command', {'CommandLine': 'echo target'}, id='shared')
+        rows = [
+            prompt(0, 'check'), planner(1, prior), cleared_planner(2),
+            result(3, target, fmt.build_shell(fmt.Shell('completed', 'target', 0))), planner(4, response='done'),
+        ]
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps(dict(
+            step_index=2, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+            created_at='1970-01-01T00:01:42Z', tool_calls=[{'name': 'run_command', 'args': {'CommandLine': 'echo target'}}],
+        )) + '\n')
+        self._replace_history(rows)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+        direct_calls = {item.arguments.command: item for item in _parts(direct, 'tool_call')}
+        self.assertTrue(direct_calls['echo prior'].unanswered)
+        self.assertFalse(direct_calls['echo target'].unanswered)
+        self.assertEqual(_parts(direct, 'tool_result')[0].call_id, direct_calls['echo target'].call_id)
+        # Same result when split across batches (batch 1 stops at cleared planner step-2, batch 2 reads step-3).
+        split_id = str(uuid4())
+        worker_split = self.agent('worker-target-split', harness='agy', native_id=split_id,
+                                  native_session_home=str(self.home), native_session_provider='agy')
+        wlog = self.home / 'brain' / split_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        wlog.parent.mkdir(parents=True, exist_ok=True)
+        wlog.write_text(log.read_text())
+        self._replace_history(rows, trajectory=split_id, identity=split_id)
+        split_session = self._session(identity=split_id, directory=worker_split)
+        while normalized_store.sync_session_slice(
+                self.root, worker_split, self.adapter, split_session, max_rows=2, max_batches=1)[2]:
+            pass
+        stored = normalization.read_normalized(self.root, worker_split).transcript
+        stored_calls = {item.arguments.command: item for item in _parts(stored, 'tool_call')}
+        self.assertTrue(stored_calls['echo prior'].unanswered)
+        self.assertFalse(stored_calls['echo target'].unanswered)
+        self.assertEqual(_parts(stored, 'tool_result')[0].call_id, stored_calls['echo target'].call_id)
+
+        # (2) A WAITING step with task_details is unstable and cannot prove a recovered call on direct or incremental reads.
+        waiting_id = str(uuid4())
+        worker_wait = self.agent('worker-waiting', harness='agy', native_id=waiting_id,
+                                 native_session_home=str(self.home), native_session_provider='agy')
+        self._replace_history([
+            prompt(0, 'check'), cleared_planner(1),
+            result(2, target, '', status=STATUS.WAITING, task_details=proto.TaskDetails.build(id='task-2')),
+        ], trajectory=waiting_id, identity=waiting_id)
+        wait_log = self.home / 'brain' / waiting_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        wait_log.parent.mkdir(parents=True, exist_ok=True)
+        wait_log.write_text(json.dumps(dict(
+            step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+            created_at='1970-01-01T00:01:41Z', tool_calls=[{'name': 'run_command', 'args': {'CommandLine': 'echo target'}}],
+        )) + '\n')
+        wait_session = self._session(identity=waiting_id, directory=worker_wait)
+        self.assertEqual(_parts(self.adapter.to_normalized(NormalizeReadRequest(session=wait_session)), 'tool_call'), [])
+        batch = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=wait_session, max_rows=2))
+        self.assertEqual([e for r in batch.rows for e in r.entries if e.kind == 'tool_call'], [])
+
+        # (3) A RUNNING text-only background step (no task_details) is stable and matches across direct and incremental reads.
+        bg_id = str(uuid4())
+        worker_bg = self.agent('worker-bg-text', harness='agy', native_id=bg_id,
+                               native_session_home=str(self.home), native_session_provider='agy')
+        bg_text = fmt.build_background(fmt.Background(f'{bg_id}/task-2', output='running'))
+        self._replace_history([
+            prompt(0, 'check'), cleared_planner(1),
+            result(2, target, bg_text, status=STATUS.RUNNING),
+        ], trajectory=bg_id, identity=bg_id)
+        bg_log = self.home / 'brain' / bg_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        bg_log.parent.mkdir(parents=True, exist_ok=True)
+        bg_log.write_text(wait_log.read_text())
+        bg_session = self._session(identity=bg_id, directory=worker_bg)
+        bg_direct = self.adapter.to_normalized(NormalizeReadRequest(session=bg_session))
+        self.assertEqual([c.arguments.command for c in _parts(bg_direct, 'tool_call')], ['echo target'])
+        while normalized_store.sync_session_slice(
+                self.root, worker_bg, self.adapter, bg_session, max_rows=2, max_batches=1)[2]:
+            pass
+        bg_stored = normalization.read_normalized(self.root, worker_bg).transcript
+        self.assertEqual([c.arguments.command for c in _parts(bg_stored, 'tool_call')], ['echo target'])
+
+        # (4) A saved target_idx must recheck call_id and tool name when consumed across batches.
+        repl_id = str(uuid4())
+        worker_repl = self.agent('worker-repl', harness='agy', native_id=repl_id,
+                                 native_session_home=str(self.home), native_session_provider='agy')
+        old_target = call('run_command', {'CommandLine': 'echo target'}, id='old-target')
+        replacement = call('read_file', {'Path': '/tmp/x'}, id='replacement')
+        repl_rows = [
+            prompt(0, 'check'), cleared_planner(1),
+            result(2, old_target, fmt.build_shell(fmt.Shell('completed', 'old', 0))),
+        ]
+        self._replace_history(repl_rows, trajectory=repl_id, identity=repl_id)
+        repl_log = self.home / 'brain' / repl_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        repl_log.parent.mkdir(parents=True, exist_ok=True)
+        repl_log.write_text(wait_log.read_text())
+        repl_session = self._session(identity=repl_id, directory=worker_repl)
+        first_half = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=repl_session, max_rows=2))
+        repl_rows[2] = result(2, replacement, 'file body')
+        self._replace_history(repl_rows, trajectory=repl_id, identity=repl_id)
+        second_half = self.adapter.normalize_incremental(
+            NormalizeIncrementalRequest(session=repl_session, state=first_half.state))
+        self.assertEqual(second_half.updates, ())
+        self.assertEqual(second_half.rows[0].entries[0].body.call_id, 'replacement')
+
+        # (5) Direct and incremental cleared-log timestamp proof both require created_at (never started_at fallback).
+        ts_id = str(uuid4())
+        worker_ts = self.agent('worker-ts', harness='agy', native_id=ts_id,
+                               native_session_home=str(self.home), native_session_provider='agy')
+        started_only = db.StepRow.from_step(1, proto.CortexStep.build(
+            type=STEP.PLANNER_RESPONSE, status=STATUS.CLEARED, metadata={'started_at': {'seconds': 101}},
+        ))
+        self._replace_history([
+            prompt(0, 'check'), started_only,
+            result(2, old_target, fmt.build_shell(fmt.Shell('completed', 'old', 0))),
+        ], trajectory=ts_id, identity=ts_id)
+        ts_log = self.home / 'brain' / ts_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        ts_log.parent.mkdir(parents=True, exist_ok=True)
+        ts_log.write_text(wait_log.read_text())
+        ts_session = self._session(identity=ts_id, directory=worker_ts)
+        self.assertEqual(_parts(self.adapter.to_normalized(NormalizeReadRequest(session=ts_session)), 'tool_call'), [])
+        ts_inc = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=ts_session))
+        self.assertEqual([e for r in ts_inc.rows for e in r.entries if e.kind == 'tool_call'], [])
+
+    def test_cleared_tool_recovery_refuses_reordered_arguments(self):
+        """Two calls to the same tool must agree with their own retained argument evidence."""
+        first = call('run_command', {'CommandLine': 'printf A'}, id='a')
+        second = call('run_command', {'CommandLine': 'printf B'}, id='b')
+        cleared = db.StepRow.from_step(1, proto.CortexStep.build(
+            type=STEP.PLANNER_RESPONSE, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 101}},
+        ))
+        self._replace_history([
+            prompt(0, 'check'), cleared, result(2, first, None, status=STATUS.CLEARED),
+            result(3, second, None, status=STATUS.CLEARED),
+        ])
+        session = self._session()
+        for commands in (('printf B', 'printf A'), ('printf A', 'printf B')):
+            with self.subTest(commands=commands):
+                self._write_recovery_log((1, STEP.PLANNER_RESPONSE, {'status': 'DONE', 'tool_calls': [
+                    {'name': 'run_command', 'args': {'CommandLine': command}} for command in commands
+                ]}), (2, STEP.GENERIC, {'status': 'DONE', 'content': 'A'}),
+                    (3, STEP.GENERIC, {'status': 'DONE', 'content': 'B'}))
+                expected = [('a', 'printf A'), ('b', 'printf B')] if commands[0] == 'printf A' else []
+                direct = self.adapter.to_normalized(NormalizeReadRequest(session=session))
+                batch = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=session, max_rows=2))
+                self.assertEqual([(item.call_id, item.arguments.command) for item in _parts(direct, 'tool_call')],
+                                 expected)
+                self.assertEqual([(entry.body.call_id, entry.body.arguments.command)
+                                  for row in batch.rows for entry in row.entries if entry.kind == 'tool_call'],
+                                 expected)
+
+    def test_cleared_result_text_specializes_across_batches_and_keeps_background_initial_only(self):
+        """A cleared tool output recovered across batches specializes shell to pause and preserves background state."""
+        header = 'Created At: 1970-01-01T00:01:42Z\nCompleted At: 1970-01-01T00:01:43Z\n'
+        sleep_out = fmt.build_shell(fmt.Shell('completed', '', 0))
+        bg_out = fmt.build_background(fmt.Background(f'{ID}/task-bg', output='initial text'))
+
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        rows = [
+            prompt(0, 'wait then run'),
+            cleared_step(1, STEP.PLANNER_RESPONSE),
+            cleared_step(2, STEP.GENERIC, tool_id='c-sleep', tool_name='run_command'),
+            cleared_step(3, STEP.GENERIC, tool_id='c-bg', tool_name='run_command'),
+            planner(4, response='done'),
+        ]
+        log_text = ''.join(json.dumps(item) + '\n' for item in (
+            dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:41Z', tool_calls=[
+                     {'name': 'run_command', 'args': {'CommandLine': 'sleep 1'}},
+                     {'name': 'run_command', 'args': {'CommandLine': 'bg_cmd'}},
+                 ]),
+            dict(step_index=2, type='GENERIC', source='MODEL', status='DONE',
+                 created_at='1970-01-01T00:01:42Z', content=f'{header}{sleep_out}'),
+            dict(step_index=3, type='GENERIC', source='MODEL', status='RUNNING',
+                 created_at='1970-01-01T00:01:43Z', content=f'{header}{bg_out}'),
+        ))
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(log_text)
+        self._replace_history(rows)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+
+        for batch_size in (1, 64):
+            with self.subTest(batch_size=batch_size):
+                identity = str(uuid4())
+                worker = self.agent(f'worker-res-{batch_size}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                wlog = self.home / 'brain' / identity / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                wlog.parent.mkdir(parents=True, exist_ok=True)
+                wlog.write_text(log_text)
+                self._replace_history(rows, trajectory=identity, identity=identity)
+                s = self._session(identity=identity, directory=worker)
+                while normalized_store.sync_session_slice(
+                        self.root, worker, self.adapter, s, max_rows=batch_size, max_batches=1)[2]:
+                    pass
+                stored = normalization.read_normalized(self.root, worker).transcript
+                self.assertEqual(
+                    [(e.ref, e.kind, e.body) for e in stored.turns[0].entries if e.kind.startswith('tool_')],
+                    [(e.ref, e.kind, e.body) for e in direct.turns[0].entries if e.kind.startswith('tool_')],
+                )
+        calls = _parts(direct, 'tool_call')
+        results = _parts(direct, 'tool_result')
+        self.assertEqual([(c.call_id, c.tool) for c in calls], [('c-sleep', 'pause'), ('c-bg', 'shell')])
+        self.assertEqual((results[0].tool, results[0].detail.outcome), ('pause', 'completed'))
+        self.assertEqual((results[1].tool, results[1].detail.state, results[1].detail.task_id),
+                         ('shell', 'running', f'{ID}/task-bg'))
+        self.assertEqual(results[1].content[0].text, 'initial text')
+        self.assertIn(norm_read._CLEARED_LOST, direct.lost)
+
+    def test_cleared_result_keeps_log_status_with_retained_text_and_refreshes_cleared_background(self):
+        """Retained native output must not hide a verified INTERRUPTED status, and warm background refreshes use cleared_log."""
+        # (1) Partially cleared GENERIC row: surviving output text + verified INTERRUPTED status in log.
+        native = call('run_command', {'CommandLine': 'echo half'}, id='target')
+        self._replace_history([
+            prompt(0, 'check'), planner(1, native), result(2, native, 'retained half', status=STATUS.CLEARED),
+        ])
+        log = self.home / 'brain' / ID / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps(dict(
+            step_index=2, type='GENERIC', source='MODEL', status='INTERRUPTED',
+            created_at='1970-01-01T00:01:42Z', content='a different log preview',
+        )) + '\n')
+        found, = _parts(self.adapter.to_normalized(NormalizeReadRequest(session=self._session())), 'tool_result')
+        self.assertEqual(found.content[0].text, 'retained half')
+        self.assertEqual(found.interruption, n.Interruption(
+            kind='cancelled', by='harness', reason='Step was interrupted due to server shutdown'))
+
+        # (2) Prior RUNNING background step cleared before the next sync must refresh using its verified log line.
+        bg_id = str(uuid4())
+        worker_bg = self.agent('worker-bg-cleared', harness='agy', native_id=bg_id,
+                               native_session_home=str(self.home), native_session_provider='agy')
+        bg_call = call('run_command', {'CommandLine': 'long_job'}, id='target-bg')
+        bg_text = fmt.build_background(fmt.Background(f'{bg_id}/task-2', output='started'))
+        rows = [
+            prompt(0, 'check'), planner(1, bg_call),
+            result(2, bg_call, bg_text, status=STATUS.RUNNING, task_details=proto.TaskDetails.build(id=f'{bg_id}/task-2')),
+        ]
+        self._replace_history(rows, trajectory=bg_id, identity=bg_id)
+        bg_log = self.home / 'brain' / bg_id / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        bg_log.parent.mkdir(parents=True, exist_ok=True)
+        bg_log.write_text(json.dumps(dict(
+            step_index=2, type='GENERIC', source='MODEL', status='RUNNING',
+            created_at='1970-01-01T00:01:42Z', content=bg_text,
+        )) + '\n')
+        bg_session = self._session(identity=bg_id, directory=worker_bg)
+        first = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=bg_session))
+        rows[2] = result(2, bg_call, None, status=STATUS.CLEARED)
+        self._replace_history(rows, trajectory=bg_id, identity=bg_id)
+        warm = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=bg_session, state=first.state))
+        cold, = _parts(self.adapter.to_normalized(NormalizeReadRequest(session=bg_session)), 'tool_result')
+        refreshed = [u.entry.body for u in warm.updates if u.entry and u.entry.kind == 'tool_result']
+        self.assertEqual((cold.detail.state, cold.detail.task_id), ('running', f'{bg_id}/task-2'))
+        self.assertEqual([(item.detail.state, item.detail.task_id) for item in refreshed], [('running', f'{bg_id}/task-2')])
+        self.assertEqual(refreshed[0].content[0].text, 'started')
+
+    def test_cleared_interruption_still_closes_the_turn_before_a_notice(self):
+        """A verified interrupted result keeps the next task notice in its own turn after clearing."""
+        native = call('run_command', {'CommandLine': 'long_job'})
+        task = (f'[Message] timestamp=1970-01-01T00:01:43Z sender={ID}/task-1 '
+                'priority=MESSAGE_PRIORITY_HIGH content=Task id "task-1" finished with result:\ndone')
+        rows = [prompt(0, 'check'), planner(1, native), result(2, native, 'partial', status=STATUS.INTERRUPTED),
+                system(3, task, event='task_notification'), planner(4, response='answer')]
+        request = NormalizeReadRequest(session=self._session())
+        self._replace_history(rows)
+
+        def ends(turns):
+            return [(turn.id, turn.end_state, turn.end_reason) for turn in turns]
+
+        expected = [('step-0', 'interrupted', 'shutdown'), ('step-3', 'finished', None)]
+        self.assertEqual(ends(self.adapter.to_normalized(request).turns), expected)
+        rows[2] = result(2, native, None, status=STATUS.CLEARED)
+        self._replace_history(rows)
+        self._write_recovery_log((2, STEP.GENERIC, {'status': 'INTERRUPTED', 'content': 'partial'}))
+        recovered = self.adapter.to_normalized(request)
+        stored = normalization.read_normalized(self.root, self.worker).transcript
+        for doc in (recovered, stored):
+            self.assertEqual(ends(doc.turns), expected)
+            tool_result, = _parts(doc, 'tool_result')
+            self.assertEqual(tool_result.content, (n.TextPart(text='partial'),))
+            self.assertEqual(tool_result.interruption.by, 'harness')
+
+    def test_cleared_result_with_lone_surrogate_remains_serializable(self):
+        """Escaped invalid Unicode in a verified log line cannot poison the normalized store."""
+        native = call('run_command', {'CommandLine': 'check'})
+        self._replace_history([prompt(0, 'check'), planner(1, native),
+                               result(2, native, None, status=STATUS.CLEARED)])
+        output = fmt.build_shell(fmt.Shell('completed', 'damaged \ud800 bytes', 0))
+        self._write_recovery_log((2, STEP.GENERIC, {'status': 'DONE', 'content': output}))
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+        json.dumps(n.transcript_to_data(n.NormalizedTranscript(
+            turns=direct.turns, session_id=ID, lost=direct.lost,
+        )), ensure_ascii=False).encode('utf-8')
+        stored = normalization.read_normalized(self.root, self.worker).transcript
+        for doc in (direct, stored):
+            tool_result, = _parts(doc, 'tool_result')
+            self.assertEqual(tool_result.content, ())
+            self.assertIn(norm_read._CLEARED_LOST, doc.lost)
+
+    def test_from_normalized_falls_back_to_transcript_cwd_when_request_cwd_is_none(self):
+        """Direct NormalizeWriteRequest callers omitting cwd still record transcript.cwd as workspace URI."""
+        tx = n.NormalizedTranscript(
+            schema_version=1, catalog_version=1, cwd='/tmp/fallback-workspace',
+            turns=(n.Turn(id='t0', kind='prompt', source='person', entries=(
+                n.Entry(role='user', body=n.Prompt(parts=(n.TextPart(text='hi'),))),
+                n.Entry(role='assistant', body=n.Text(parts=(n.TextPart(text='hello'),))),
+            )),),
+        )
+        from multiverse.harnesses.types import NormalizeWriteRequest
+        written = self.adapter.from_normalized(NormalizeWriteRequest(transcript=tx, cwd=None, home=str(self.home)))
+        db_bytes = next(item.content for item in written.files if item.path.endswith('.db'))
+        back = norm_read.read_normalized_bytes(db_bytes, native_id=written.native_id).transcript
+        self.assertEqual(back.cwd, '/tmp/fallback-workspace')
+
+    def test_written_empty_database_reads_as_empty_in_both_views(self):
+        """A valid 0-step written database reads as an empty conversation in both views rather than not written yet."""
+        source = n.NormalizedTranscript(
+            session_id='src-login-only',
+            cwd=str(self.work / 'project'),
+            turns=(n.Turn(id='t1', source_harness='claude', entries=(
+                n.Entry(body=n.UserCommand(name='login', model_saw=True)),
+            )),),
+        )
+        written = self.adapter.from_normalized(NormalizeWriteRequest(
+            transcript=source, cwd=str(self.work / 'project'), home=str(self.home),
+        ))
+        self.assertTrue(written.lost)
+        for item in written.files:
+            path = self.home / item.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(item.content)
+
+        worker = self.agent(
+            'empty-written', harness='agy', native_id=written.native_id,
+            native_session_home=str(self.home), native_session_provider='agy',
+        )
+        session = self._session(identity=written.native_id, directory=worker)
+        ordinary = self.adapter.transcript_view(session)
+        norm_view = self.adapter.normalization_view(session)
+        self.assertEqual((ordinary.source.state, ordinary.rows, ordinary.history), ('supported', (), ()))
+        self.assertEqual((norm_view.source.state, norm_view.rows, norm_view.history), ('supported', (), ()))
+        self.assertTrue(self.adapter.transcript_readable(session))
+        self.assertEqual(transcripts.turns(self.root, worker).turns, ())
+        self.assertEqual(normalization.read_normalized(self.root, worker).transcript.turns, ())
+
+        # A compact transcript.jsonl beside a 0-step database still takes precedence in ordinary view.
+        compact = self.home / 'brain' / written.native_id / '.system_generated' / 'logs' / 'transcript.jsonl'
+        compact.parent.mkdir(parents=True, exist_ok=True)
+        compact.write_text(json.dumps({
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': 'hello',
+        }) + '\n')
+        with_compact = self.adapter.transcript_view(session)
+        self.assertEqual((with_compact.source.state, len(with_compact.rows)), ('supported', 1))
+        compact.unlink()
+
+        # Once the database is removed, both views report absence as before.
+        (self.home / 'conversations' / f'{written.native_id}.db').unlink()
+        missing = self.adapter.transcript_view(session)
+        self.assertEqual((missing.source.state, missing.source.retry), ('unavailable', True))
+        self.assertIn('not written a transcript', missing.source.reason)
+        self.assertFalse(self.adapter.transcript_readable(session))
+        with self.assertRaises(transcripts.Retry) as ctx:
+            normalization.read_normalized(self.root, worker)
+        self.assertTrue(ctx.exception.native_absent)

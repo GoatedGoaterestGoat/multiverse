@@ -42,9 +42,10 @@ def _minimal_webp_vp8x(width, height):
     return b'RIFF' + struct.pack('<I', len(riff_body)) + riff_body
 
 
-def _write_ctx(model='gpt-6.3-astra', *, account='acct-1', provider='openai'):
+def _write_ctx(model='gpt-6.3-astra', *, account='acct-1', provider='openai', source_harness='codex'):
     resolved = target.resolve(model=model)
-    return Context(cwd='/work', model=model, account=account, provider=provider, target=resolved)
+    return Context(cwd='/work', model=model, account=account, provider=provider, target=resolved,
+                   source_harness=source_harness)
 
 
 class MediaTests(unittest.TestCase):
@@ -298,3 +299,142 @@ class MediaTests(unittest.TestCase):
             n.ImagePart(mime_type='image/png', data=png2, path='/work/b.png', size_bytes=len(png2)),
             n.TextPart(text=' and [Image #3]'),
         ))
+
+    def test_foreign_media_file_id_omitted_while_codex_retained(self):
+        """Non-Codex or unknown-provenance file_id handles must never be emitted as Codex file_ids."""
+        parts = (
+            n.ImagePart(file_id='media-img-42', mime_type='image/png', path='/work/a.png'),
+            n.AudioPart(file_id='media-aud-99', mime_type='audio/wav', path='/work/b.wav'),
+        )
+        for harness in ('agy', 'claude', None):
+            with self.subTest(source_harness=harness):
+                ctx = _write_ctx('gpt-6.3-astra', source_harness=harness)
+                blocks = media.write_parts(parts, ctx=ctx)
+                self.assertEqual([b['type'] for b in blocks], ['input_text', 'input_text'])
+                self.assertNotIn('media-img-42', str(blocks))
+                self.assertNotIn('media-aud-99', str(blocks))
+                self.assertIn('/work/a.png', blocks[0]['text'])
+                self.assertIn('/work/b.wav', blocks[1]['text'])
+                self.assertEqual(len(ctx.lost), 2)
+        codex_ctx = _write_ctx('gpt-6.3-astra', source_harness='codex')
+        codex_blocks = media.write_parts(parts, ctx=codex_ctx)
+        self.assertEqual(codex_ctx.lost, [])
+        self.assertEqual(codex_blocks, [
+            {'type': 'input_image', 'file_id': 'media-img-42'},
+            {'type': 'input_audio', 'file_id': 'media-aud-99'},
+        ])
+
+    def test_prepare_image_reencoding_loss_gating_and_unchanged_control(self):
+        """Same-dimension re-encoding reports one loss without duplicating resize/animation losses or flagging unchanged bytes."""
+        png = _minimal_png(16, 16)
+        unchanged_lost = []
+        self.assertEqual(
+            media.prepare_image(png, 'image/png', path='/work/same.png', lost=unchanged_lost),
+            ('image/png', png, None),
+        )
+        self.assertEqual(unchanged_lost, [])
+
+        bmp_stub = b'BM\x00\x00fake-bmp'
+        reencoded_result = n.ImageFitResult(
+            ok=True, data=b'\xff\xd8\xff\xe0reencoded-jpeg', mime_type='image/jpeg',
+            width=32, height=24, original_width=32, original_height=24,
+            changed=True, animated=False,
+        )
+        with patch.object(n, 'fit_image', return_value=reencoded_result):
+            reencoded_lost = []
+            prepared = media.prepare_image(bmp_stub, 'image/bmp', path='/work/shot.bmp', lost=reencoded_lost)
+        self.assertEqual(prepared, ('image/jpeg', reencoded_result.data, None))
+        self.assertEqual(len(reencoded_lost), 1)
+        self.assertIn('Re-encoded image (/work/shot.bmp) as image/jpeg', reencoded_lost[0])
+
+        # Identical bytes never emit a re-encoding loss even if changed=True.
+        same_bytes_result = n.ImageFitResult(
+            ok=True, data=png, mime_type='image/png',
+            width=16, height=16, original_width=16, original_height=16,
+            changed=True, animated=False,
+        )
+        with patch.object(n, 'fit_image', return_value=same_bytes_result):
+            same_bytes_lost = []
+            media.prepare_image(png, 'image/png', path='/work/same.png', lost=same_bytes_lost)
+        self.assertEqual(same_bytes_lost, [])
+
+        # Resize and animation flattening already report their own losses without adding a duplicate re-encode loss.
+        resized_result = n.ImageFitResult(
+            ok=True, data=b'\xff\xd8\xff\xe0smaller', mime_type='image/jpeg',
+            width=1600, height=1600, original_width=2048, original_height=2048,
+            changed=True, animated=False,
+        )
+        with patch.object(n, 'fit_image', return_value=resized_result):
+            resized_lost = []
+            media.prepare_image(bmp_stub, 'image/bmp', path='/work/big.bmp', lost=resized_lost)
+        self.assertEqual(len(resized_lost), 1)
+        self.assertIn('Resized image', resized_lost[0])
+
+        animated_result = n.ImageFitResult(
+            ok=True, data=b'\x89PNGstatic', mime_type='image/png',
+            width=20, height=10, original_width=20, original_height=10,
+            changed=True, animated=True,
+        )
+        with patch.object(n, 'fit_image', return_value=animated_result):
+            animated_lost = []
+            media.prepare_image(b'GIF89a...', 'image/gif', path='/work/anim.gif', lost=animated_lost)
+        self.assertEqual(len(animated_lost), 1)
+        self.assertIn('Converted animated image', animated_lost[0])
+
+    def test_pillow_same_dimension_reencoding_reports_loss_once_with_unchanged_control(self):
+        """With Pillow, BMP->JPEG and static GIF->PNG report one re-encoding loss while unchanged PNG/JPEG report none."""
+        try:
+            from PIL import Image as image_mod
+        except ImportError:
+            self.skipTest('Pillow is not installed in this Python environment')
+
+        bmp_buf = io.BytesIO()
+        image_mod.new('RGB', (32, 24), (10, 40, 80)).save(bmp_buf, format='BMP')
+        bmp_bytes = bmp_buf.getvalue()
+
+        static_gif_buf = io.BytesIO()
+        image_mod.new('RGB', (20, 10), (120, 60, 30)).save(static_gif_buf, format='GIF')
+        static_gif_bytes = static_gif_buf.getvalue()
+
+        png_buf = io.BytesIO()
+        image_mod.new('RGB', (32, 24), (10, 40, 80)).save(png_buf, format='PNG')
+        png_bytes = png_buf.getvalue()
+
+        jpeg_buf = io.BytesIO()
+        image_mod.new('RGB', (32, 24), (10, 40, 80)).save(jpeg_buf, format='JPEG')
+        jpeg_bytes = jpeg_buf.getvalue()
+
+        # Unchanged-bytes controls pass through byte-for-byte with no loss.
+        control_lost = []
+        self.assertEqual(media.prepare_image(png_bytes, 'image/png', path='/work/ok.png', lost=control_lost),
+                         ('image/png', png_bytes, None))
+        self.assertEqual(media.prepare_image(jpeg_bytes, 'image/jpeg', path='/work/ok.jpg', lost=control_lost),
+                         ('image/jpeg', jpeg_bytes, None))
+        self.assertEqual(control_lost, [])
+
+        # BMP -> JPEG at identical dimensions reports exactly one re-encoding loss.
+        bmp_lost = []
+        bmp_mime, bmp_out, _ = media.prepare_image(bmp_bytes, 'image/bmp', path='/work/shot.bmp', lost=bmp_lost)
+        self.assertEqual(bmp_mime, 'image/jpeg')
+        self.assertEqual(media.probe_image(bmp_out), ('image/jpeg', 32, 24))
+        self.assertNotEqual(bmp_out, bmp_bytes)
+        self.assertEqual(len(bmp_lost), 1)
+        self.assertIn('Re-encoded image (/work/shot.bmp) as image/jpeg', bmp_lost[0])
+
+        # Static GIF -> PNG at identical dimensions reports exactly one re-encoding loss.
+        gif_lost = []
+        gif_mime, gif_out, _ = media.prepare_image(static_gif_bytes, 'image/gif', path='/work/icon.gif', lost=gif_lost)
+        self.assertEqual(gif_mime, 'image/png')
+        self.assertEqual(media.probe_image(gif_out), ('image/png', 20, 10))
+        self.assertEqual(len(gif_lost), 1)
+        self.assertIn('Re-encoded image (/work/icon.gif) as image/png', gif_lost[0])
+
+        # Resized BMP reports only its resize loss (no duplicate re-encoding loss).
+        big_bmp_buf = io.BytesIO()
+        image_mod.new('RGB', (2048, 2048), (5, 10, 15)).save(big_bmp_buf, format='BMP')
+        big_bmp_lost = []
+        big_mime, big_out, _ = media.prepare_image(big_bmp_buf.getvalue(), 'image/bmp', path='/work/big.bmp', lost=big_bmp_lost)
+        self.assertEqual(big_mime, 'image/jpeg')
+        self.assertEqual(media.probe_image(big_out), ('image/jpeg', 1600, 1600))
+        self.assertEqual(len(big_bmp_lost), 1)
+        self.assertIn('Resized image (/work/big.bmp)', big_bmp_lost[0])

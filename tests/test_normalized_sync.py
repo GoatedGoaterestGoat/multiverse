@@ -182,12 +182,14 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             finally:
                 stop_started = time.monotonic()
                 stopping.set()
-                proj_thread.join(timeout=2.0)
-                sync_thread.join(timeout=2.0)
+                proj_thread.join(timeout=5.0)
+                sync_thread.join(timeout=5.0)
+                stopped_before_release = not proj_thread.is_alive() and not sync_thread.is_alive()
                 release_event.set()
+        self.assertTrue(stopped_before_release, 'threads waited for the hung worker instead of exiting on stopping')
         self.assertFalse(proj_thread.is_alive())
         self.assertFalse(sync_thread.is_alive())
-        self.assertLess(time.monotonic() - stop_started, 1.5)
+        self.assertLess(time.monotonic() - stop_started, 5.0)
 
     def test_two_agents_round_robin_backoff_doubles_and_scan_cadence_bounded(self):
         """Multi-slice agents rotate round-robin without rescanning between slices, and repeated failures double backoff while logging once."""
@@ -315,9 +317,39 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
         self.assertLessEqual(len(run_calls), 2)
         self.assertEqual(len({p.pid for p in spawned_procs}), 1)
 
-        # Stand-in ignoring SIGTERM is killed at slice + grace limit, and promptly on stop.
-        hung_cmd = [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']
+        # Stand-in ignoring SIGTERM signals readiness after installing SIG_IGN so deadlines and
+        # stop timers are armed only once SIGTERM is guaranteed ignored (no startup race under load).
+        import subprocess
+        ready_file = self.work / 'hung-sigign-ready'
+        hung_cmd = [
+            sys.executable, '-c',
+            f'import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            f'pathlib.Path({str(ready_file)!r}).write_text("ok"); time.sleep(60)',
+        ]
+        orig_popen = subprocess.Popen
+        orig_kill = subprocess.Popen.kill
+        kill_calls: list[int] = []
+
+        def spy_kill(proc_self):
+            kill_calls.append(proc_self.pid)
+            return orig_kill(proc_self)
+
+        def make_ready_popen(on_ready=None):
+            def _popen(*args, **kwargs):
+                proc = orig_popen(*args, **kwargs)
+                wait_until = time.monotonic() + 10.0
+                while not ready_file.exists() and proc.poll() is None and time.monotonic() < wait_until:
+                    time.sleep(0.01)
+                self.assertTrue(ready_file.exists(), 'hung stand-in did not install SIG_IGN in time')
+                if on_ready is not None:
+                    on_ready()
+                return proc
+            return _popen
+
+        ready_file.unlink(missing_ok=True)
         with patch.object(loader, 'module_command', return_value=hung_cmd), \
+             patch.object(normalized_sync.subprocess, 'Popen', make_ready_popen()), \
+             patch.object(orig_popen, 'kill', spy_kill), \
              patch.object(normalized_sync, 'SLICE_SECONDS', 0.1), \
              patch.object(normalized_sync, 'KILL_GRACE_SECONDS', 0.1):
             t0 = time.monotonic()
@@ -326,18 +358,25 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             elapsed_h = time.monotonic() - t0
             self.assertIsNone(proc_h)
             self.assertEqual((code_h, detail_h), ('e', 'TimeoutError'))
-            self.assertLess(elapsed_h, 2.5)
+            self.assertEqual(len(kill_calls), 1, 'hung worker ignoring SIGTERM was not escalated to SIGKILL')
+            self.assertLess(elapsed_h, 10.0)
 
+        kill_calls.clear()
+        ready_file.unlink(missing_ok=True)
+        stop_hung = threading.Event()
         with patch.object(loader, 'module_command', return_value=hung_cmd), \
-             patch.object(normalized_sync, 'SLICE_SECONDS', 10.0):
-            stop_hung = threading.Event()
-            threading.Timer(0.15, stop_hung.set).start()
+             patch.object(normalized_sync.subprocess, 'Popen',
+                          make_ready_popen(lambda: threading.Timer(0.1, stop_hung.set).start())), \
+             patch.object(orig_popen, 'kill', spy_kill), \
+             patch.object(normalized_sync, 'SLICE_SECONDS', 30.0), \
+             patch.object(normalized_sync, 'KILL_GRACE_SECONDS', 0.1):
             t0 = time.monotonic()
             proc_s, code_s, detail_s = normalized_sync._run_slice_on_worker(
                 self.root, None, self.root, agent_dir, stop_hung)
             self.assertIsNone(proc_s)
             self.assertEqual((code_s, detail_s), ('s', ''))
-            self.assertLess(time.monotonic() - t0, 2.5)
+            self.assertEqual(len(kill_calls), 1, 'stopped worker ignoring SIGTERM was not escalated to SIGKILL')
+            self.assertLess(time.monotonic() - t0, 10.0)
 
         # Stand-in exiting on its own reports WorkerExited; garbled reply reports ProtocolError.
         gone_cmd = [sys.executable, '-c', 'raise SystemExit(2)']
@@ -1009,6 +1048,154 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             finally:
                 stop_log.set()
                 t_log.join(timeout=2.0)
+
+    def test_clear_with_absent_new_file_finishes_previous_session_and_keeps_backoff(self):
+        """After /clear before the new session has a native file, the lane must finish syncing the previous session through its last row without disturbing exponential busy backoff for the missing current file."""
+        from multiverse import harnesses
+        from multiverse.harnesses.types import (
+            NormalizedRowRecord, NormalizedTurnMeta, NormalizeIncrementalResult,
+            SessionHandle, TranscriptUnavailable as AdapterUnavailable,
+        )
+        from multiverse import normalized_transcript as nt
+        from multiverse.runtime import transcripts
+        from multiverse.universe import sessions
+
+        prev_nid = str(uuid4())
+        new_nid = str(uuid4())
+        storage = self.work / 'clear-store'
+        storage.mkdir(parents=True, exist_ok=True)
+        ag = _make_agent(self.root, 'cleared', prev_nid, storage, harness='claude')
+        # Switch from prev_nid -> new_nid via real session lineage (simulating /clear).
+        sessions.transition(self.root, ag, prev_nid, new_nid, 'clear', 'launch-1', str(storage))
+
+        # Fake incremental adapter: new_nid has no file yet; prev_nid has two batches of rows left.
+        class _ClearAdapter:
+            name = 'claude'
+            family = 'claude'
+            storage_env = ()
+            settings: dict = {}
+            spec: dict = {}
+
+            def __init__(self):
+                self.current_retry = True
+                self.prev_batches = [
+                    NormalizeIncrementalResult(
+                        turns=(NormalizedTurnMeta(id='t1', kind='prompt', source='person'),),
+                        rows=(NormalizedRowRecord(
+                            native_row='r1', turn_id='t1',
+                            entries=(nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='first'),)), role='user', ref='r1'),),
+                        ),),
+                        state={'step': 1},
+                        has_more=True,
+                    ),
+                    NormalizeIncrementalResult(
+                        rows=(NormalizedRowRecord(
+                            native_row='r2', turn_id='t1',
+                            entries=(nt.Entry(body=nt.Text(parts=(nt.TextPart(text='last'),)), role='assistant', ref='r2'),),
+                        ),),
+                        state={'step': 2},
+                        has_more=False,
+                    ),
+                ]
+
+            def normalize_incremental(self, request, *, reader=None):
+                if request.session.native_id == new_nid:
+                    raise AdapterUnavailable('new session file absent', state='unavailable',
+                                             retry=self.current_retry, native_absent=True)
+                if request.session.native_id == prev_nid:
+                    if self.prev_batches:
+                        return self.prev_batches.pop(0)
+                    return NormalizeIncrementalResult(state=request.state, has_more=False)
+                return NormalizeIncrementalResult(state=request.state)
+
+        adapter = _ClearAdapter()
+        clock = _FakeStopClock()
+        call_times: list[float] = []
+        call_codes: list[str] = []
+
+        def run_in_process(root, process, scope, directory, stopping, *, slice_seconds=None):
+            code = normalized_sync._sync_agent_once(scope, directory, slice_seconds=slice_seconds)
+            if directory == ag:
+                call_times.append(clock.monotonic())
+                call_codes.append(code)
+                if len(call_codes) >= 7:
+                    clock.set()
+            return None, code, ''
+
+        with patch.object(harnesses, 'load', return_value=adapter), \
+             patch.object(normalized_sync.time, 'monotonic', side_effect=clock.monotonic), \
+             patch.object(normalized_sync, 'POLL_SECONDS', 0.125), \
+             patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
+             patch.object(normalized_sync, 'BUSY_RETRY_SECONDS', 0.25), \
+             patch.object(normalized_sync, 'BUSY_BACKOFF_AFTER', 3), \
+             patch.object(normalized_sync, 'BUSY_RETRY_MAX', 1.0), \
+             patch.object(normalized_sync, '_run_slice_on_worker', side_effect=run_in_process):
+            normalized_sync.run_loop(self.root, clock, lambda *_: None)
+
+        # Slice 0 stores prev batch 1 ('m', immediate re-queue at gap 0.0); slice 1 stores prev batch 2 ('b');
+        # slices 2..6 see prev caught up and keep exact busy backoff for the missing new file.
+        self.assertEqual(call_codes, ['m', 'b', 'b', 'b', 'b', 'b', 'b'])
+        gaps = [call_times[i] - call_times[i - 1] for i in range(1, len(call_times))]
+        self.assertEqual(gaps, [0.0, 0.25, 0.25, 0.25, 0.5, 1.0])
+        self.assertEqual(adapter.prev_batches, [])
+        # Verify prev_nid was stored through its last row r2 while new_nid still has no file.
+        prev_gen = transcripts._generation(SessionHandle(
+            agent_id=ag.name, harness='claude', native_id=prev_nid,
+            home=str(storage), workspace=str(self.work),
+        ))
+        with patch.object(harnesses, 'load', return_value=adapter):
+            stored_prev = normalization.read_normalized(self.root, ag, generation=prev_gen)
+        self.assertEqual([e.ref for t in stored_prev.transcript.turns for e in t.entries], ['r1', 'r2'])
+
+        # Stopped agent whose adapter still reports retry=True, native_absent=True (like Claude)
+        # must finish prev_nid, settle to 'd', and NOT be retried by run_loop until the sync key changes.
+        write_json(ag / 'runtime.json', {
+            'launch_id': 'launch-1', 'state': 'stopped', 'status': 'stopped',
+            'stopped_at': '2026-12-13T12:00:00Z',
+        })
+        adapter.current_retry = True
+        adapter.prev_batches.append(NormalizeIncrementalResult(
+            rows=(NormalizedRowRecord(
+                native_row='r3', turn_id='t1',
+                entries=(nt.Entry(body=nt.Text(parts=(nt.TextPart(text='tail'),)), role='assistant', ref='r3'),),
+            ),),
+            state={'step': 3},
+            has_more=False,
+        ))
+        stop_clock = _FakeStopClock()
+        stopped_calls: list[str] = []
+
+        def run_stopped(root, process, scope, directory, stopping, *, slice_seconds=None):
+            code = normalized_sync._sync_agent_once(scope, directory, slice_seconds=slice_seconds)
+            if directory == ag:
+                stopped_calls.append(code)
+            return None, code, ''
+
+        orig_wait = stop_clock.wait
+        polls = [0]
+
+        def stop_after_polls(timeout=None):
+            polls[0] += 1
+            if polls[0] == 4:
+                # Starting the agent changes the sync key and triggers a new try.
+                write_json(ag / 'runtime.json', {
+                    'launch_id': 'launch-2', 'state': 'running', 'status': 'idle',
+                    'status_changed_at': '2026-12-13T12:05:00Z',
+                })
+            elif polls[0] >= 6:
+                stop_clock.set()
+            return orig_wait(timeout)
+
+        with patch.object(harnesses, 'load', return_value=adapter), \
+             patch.object(normalized_sync.time, 'monotonic', side_effect=stop_clock.monotonic), \
+             patch.object(stop_clock, 'wait', side_effect=stop_after_polls), \
+             patch.object(normalized_sync, 'POLL_SECONDS', 0.25), \
+             patch.object(normalized_sync, 'SETTLE_SECONDS', 0.0), \
+             patch.object(normalized_sync, '_run_slice_on_worker', side_effect=run_stopped):
+            normalized_sync.run_loop(self.root, stop_clock, lambda *_: None)
+        # First poll finishes r3 and settles ('d'), polls 2-3 do not retry, restart triggers one new try ('b').
+        self.assertEqual(stopped_calls, ['d', 'b'])
+        self.assertEqual(adapter.prev_batches, [])
 
 
 if __name__ == '__main__':

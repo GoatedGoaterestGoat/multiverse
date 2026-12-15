@@ -33,11 +33,14 @@ PARTIAL = Wording('[Truncated: PARTIAL view — {path:line}: ' + _PAGE + '{?allo
                   'asked for the whole file.{/allow_large}' + _NOT_ALL,
                   older={'2.1.196': '[Truncated: PARTIAL view — ' + _PAGE + _NOT_ALL})
 # What Claude puts after the last line of some files.
-_KEPT = (' Edit and Write will refuse it: change it with a shell command that keeps its encoding, or ask the user whether to '
-         'convert it to UTF-8.]')
+_KEPT = (' Edit and Write will refuse it: to change it, use a shell command that keeps its encoding and other bytes, or ask the '
+         'user whether to convert it to UTF-8 or repair it.]')
+_KEPT_346 = (' Edit and Write will refuse it: change it with a shell command that keeps its encoding, or ask the user whether to '
+             'convert it to UTF-8.]')
 _IMAGE = '{?if_image} If it is an image: {if_image:line}{/if_image}'
 NOTES = {
-    'not text': Wording('\n\n[This file {why:line}.' + _KEPT + _IMAGE),
+    'not text': Wording('\n\n[This file {why:line}.' + _KEPT + _IMAGE,
+                        older={'2.1.346': '\n\n[This file {why:line}.' + _KEPT_346 + _IMAGE}),
     'odd length': Wording('\n\n[This file {why:line}. Its last byte is not shown above. Edit will refuse it until its length is '
                           'fixed; Write can replace it.]' + _IMAGE),
     # Claude 2.1.123 put this after every file.
@@ -509,6 +512,8 @@ def _split_rows(given, record):
 
 def _write_call(args, ctx):
     lose('write_file', args, ('artifact_metadata', 'environment_id'), ctx)
+    if args.overwrite is False:  # only if the file is new. Claude's tool replaces one that is there
+        ctx.lost('write_file', 'overwrite')
     return 'Write', {'file_path': whole(args.path, ctx), 'content': args.content}
 
 

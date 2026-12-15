@@ -46,7 +46,16 @@ class ClaudeTranscriptReadingTest(BaseTest):
                              session_file=str(agent / 'session.jsonl'))
 
     def write(self, rows, path=None):
-        (path or self.path).write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.store(''.join(json.dumps(row) + '\n' for row in rows).encode(), path or self.path)
+
+    def store(self, data, path):
+        """Write a transcript so that it is later than the one it replaces. A file system's clock can tick as slowly as
+        every 4 ms (Linux before 6.13), and a rewrite of the same size within a tick would look unchanged."""
+        before = path.stat().st_mtime_ns if path.exists() else 0
+        path.write_bytes(data)
+        status = path.stat()
+        if status.st_mtime_ns <= before:
+            os.utime(path, ns=(status.st_atime_ns, before + 1_000_000))
 
     def read(self, tip=None):
         index = t.newest_copy(self.native, self.environment, (str(self.work),))
@@ -254,8 +263,7 @@ class ClaudeTranscriptReadingTest(BaseTest):
             before = file.read_bytes()
             text = self.path.read_bytes()
             self.assertIn(b'fresh', text)
-            self.path.write_bytes(text.replace(b'fresh', b'FRESH', 1))  # the same length, an earlier row's bytes
-            os.utime(self.path, ns=(self.path.stat().st_atime_ns, self.path.stat().st_mtime_ns + 1_000_000))
+            self.store(text.replace(b'fresh', b'FRESH', 1), self.path)  # the same length, an earlier row's bytes
             self.assertTrue(adapter.transcript_index(self.session()))  # the same process: its earlier save covers other bytes
             self.assertNotEqual(file.read_bytes(), before)
 
@@ -371,9 +379,7 @@ class ClaudeTranscriptReadingTest(BaseTest):
         def rewrite(old, new):  # the same length, so only the bytes say it changed
             data = self.path.read_bytes()
             self.assertIn(old, data)
-            self.path.write_bytes(data.replace(old, new, 1))
-            status = self.path.stat()
-            os.utime(self.path, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000))
+            self.store(data.replace(old, new, 1), self.path)
 
         with self.subTest('a save a rewrite overtook never replaces what the newer save published'):
             t._transcripts.clear()
@@ -1151,6 +1157,13 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('a /compact that failed was rewound too, and is no row of this summary',
              [*talk[:4], typed('c1', 'a2'), *since5('a1', ['p1', 'a1'], 2), person('new', 's5')],
              ['b5', 'p1', 'a1', 'p2~', 'a2~', 's5', 'new']),
+            ('a prompt typed while a tool ran is stored before its result, which "from here" at that prompt kept',
+             [person('p1', None), call('a1', 'p1', ['c1'], 'm1'), person('p2', 'a1'), result('r1', 'a1', 'c1'), call('a2', 'p2', [], 'm2'),
+              *since5('r1', ['p1', 'a1', 'r1'], 2), person('new', 's5')], ['b5', 'p1', 'a1', 'r1', 'p2~', 'a2~', 's5', 'new']),
+            ('that prompt rewound, and nothing sent after it: the result is still one of the replaced rows',
+             [*talk[:2], person('p2', 'a1'), call('a2', 'p2', ['c1'], 'm2'), person('p3', 'a2'), person('p4', 'p3'), result('r1', 'a2', 'c1'),
+              call('a3', 'p4', [], 'm3'), *since5('a1', ['p1', 'a1'], 3), person('new', 's5')],
+             ['b5', 'p1', 'a1', 'p2~', 'a2~', 'r1~', 's5', 'new']),
             ('a count that is too high: Claude counts progress it never stores',
              [*talk, *since5('a1', ['p1', 'a1'], 7), person('new', 's5')],
              ['b5', 'p1', 'a1', 'p2~', 'a2~', 'p3~', 'a3~', 's5', 'new']),
@@ -1188,9 +1201,16 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('its boundary is no start: the gap is named', lost, ['b4', 'p1', 'a1', 'new'], 'lost', None),
             ('with its summary it is one, though the rows that replaced are there too: a gap would stop tree compaction for good',
              [*lost[:-1], person('new', 's4')], ['b4', 'p1', 'a1', 'p2', 'a2', 'p3', 'a3', 's4', 'new'], None, 's4'),
-            ('nor does it put its rows before a later one that is',
+            ('a later one whose summary stands for them: what is left before it stays, since no rewind took it off',
              [*lost, call('x1', 'new', [], 'm4'), keeps('b5', 'x1', []), note('s5', 'b5'), person('last', 's5')],
-             ['b5', 's5', 'last'], None, 's5')]:
+             ['b4', 'p1', 'a1', 'new', 'x1', 'b5', 's5', 'last'], None, 's5'),
+            ('the same with its parallel calls and their results, which the links pass by',
+             [person('p1', 'lost'), call('a1', 'p1', ['c1'], 'm1'), call('a2', 'a1', ['c2'], 'm1'), result('r1', 'a1', 'c1'),
+              result('r2', 'a2', 'c2'), person('p2', 'r1'), keeps('b5', 'p2', []), note('s5', 'b5'), person('last', 's5')],
+             ['p1', 'a1', 'a2', 'r1', 'r2', 'p2', 'b5', 's5', 'last'], None, 's5'),
+            ('two of Claude\'s own: the oldest one\'s summary is named, which stands for the missing rows alone',
+             [keeps('b4', 'lost', []), note('s4', 'b4'), person('p2', 's4'), keeps('b5', 'p2', []), note('s5', 'b5'),
+              person('last', 's5')], ['b4', 's4', 'p2', 'b5', 's5', 'last'], None, 's4')]:
             with self.subTest(case):
                 self.write(rows)
                 index, analysis = self.read()

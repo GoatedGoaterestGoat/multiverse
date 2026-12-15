@@ -30,6 +30,10 @@ from multiverse.store import lock, read as read_json, write as write_json
 from multiverse.universe import agents
 from test_multiverse import BaseTest
 
+# How many random histories the write-and-copy chain test builds: more with the real waits, as the nightly job runs it,
+# and MV2_CHAIN_SEEDS=300 for a deep sweep. Read here, as a test's setup clears every MV2_ variable it was started with.
+CHAIN_SEEDS = int(os.environ.get('MV2_CHAIN_SEEDS') or (80 if os.environ.get('MV2_TEST_TIMINGS') == 'real' else 20))
+
 
 def _prompt_entry(text: str, *, ref: str | None = None, media: bytes | None = None) -> nt.Entry:
     parts: list[nt.Part] = [nt.TextPart(text=text)]
@@ -216,11 +220,12 @@ class StoredNormalizedTranscriptTests(BaseTest):
         self.assertEqual(turn.entries[4].body.parts[1].data, png_bytes)
 
         norm_root = agent_dir / 'normalized'
-        self.assertEqual(stat.S_IMODE(os.lstat(norm_root).st_mode), 0o700)
+        # A folder also takes the setgid bit of the one it is in, which opens it to nobody.
+        self.assertEqual(os.lstat(norm_root).st_mode & 0o777, 0o700)
         reg = read_json(norm_root / 'conversations.json')
         conv_id = reg['sessions'][f'codex:{nid}']
         conv_dir = norm_root / conv_id
-        self.assertEqual(stat.S_IMODE(os.lstat(conv_dir).st_mode), 0o700)
+        self.assertEqual(os.lstat(conv_dir).st_mode & 0o777, 0o700)
         self.assertEqual(stat.S_IMODE(os.lstat(conv_dir / 'log.jsonl').st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.lstat(conv_dir / 'position.json').st_mode), 0o600)
         media_files = list((conv_dir / 'media').iterdir())
@@ -1139,18 +1144,29 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         with patch('multiverse.harnesses.load', return_value=adapter):
             normalization.read_normalized(self.root, agent_dir)
 
-        # 2. A held .store.lock cannot outwait the reader deadline.
+        # 2. A held .store.lock polls nonblocking flock against reader.check() and cannot outwait the deadline.
         lock_path = agent_dir / 'normalized' / '.store.lock'
         holder = os.open(lock_path, os.O_RDWR)
         try:
             fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            short_reader = normalized_store._DeadlineReader(time.monotonic() + 0.05)
+            lock_checks = [0]
+
+            class _LockDeadlineReader:
+                def check(self):
+                    lock_checks[0] += 1
+                    if lock_checks[0] >= 3:
+                        raise transcripts._ReadDeadline('lock deadline reached')
+
             started = time.monotonic()
-            with self.assertRaises(transcripts.Unavailable) as caught:
-                with normalized_store._store_lock(agent_dir, create=False, blocking=True, reader=short_reader):
-                    pass
+            with patch.object(normalized_store, '_LOCK_POLL_SECONDS', 0.005):
+                with self.assertRaises(transcripts.Unavailable) as caught:
+                    with normalized_store._store_lock(
+                        agent_dir, create=False, blocking=True, reader=_LockDeadlineReader()
+                    ):
+                        pass
             self.assertTrue(caught.exception.retry)
-            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(lock_checks[0], 3)
+            self.assertLess(time.monotonic() - started, 5.0)
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
             os.close(holder)
@@ -1384,6 +1400,28 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             view = replace(view, rows=(*facts[3:5], *facts[7:]), history=(0, 2, 3), history_version=5)
             adapter.queue(native_id, NormalizeIncrementalResult(
                 rewinds=(NormalizedRewind(off_rows=('c2', 'o2')),), state={'stored': True}))
+
+            lookup, check_deadline = normalized_store._fallback_row_lookup, transcripts.ReadExecutor._check_deadline
+            expired = False
+
+            def lookup_until_opening(idx, nid, token):
+                nonlocal expired
+                self.assertFalse(expired, 'Recovery visited another stored row after the read deadline')
+                result = lookup(idx, nid, token)
+                if token == 'c2':
+                    expired = True
+                return result
+
+            def check_recovery_deadline(reader):
+                if expired:
+                    raise transcripts._ReadDeadline('Recovery budget exhausted')
+                check_deadline(reader)
+
+            with (patch.object(normalized_store, '_fallback_row_lookup', side_effect=lookup_until_opening),
+                  patch.object(transcripts.ReadExecutor, '_check_deadline', check_recovery_deadline),
+                  self.assertRaisesRegex(transcripts.Retry, 'Recovery budget exhausted')):
+                normalization.read_normalized(self.root, directory, after=command_page.next)
+
             with self.assertRaises(transcripts.Changed) as no_opener:
                 normalization.read_normalized(self.root, directory, after=command_page.next)
             self.assertEqual(no_opener.exception.reason, 'diverged')
@@ -1410,6 +1448,94 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertIsNotNone(restored.exception.resume)
             resumed = normalization.read_normalized(self.root, directory, after=restored.exception.resume)
             self.assertEqual([turn.id for turn in resumed.transcript.turns], ['p2', 'p3'])
+
+    def test_view_backed_forward_cursor_detects_rewinds_with_vanished_turns(self):
+        """A matching turn ID in a reconstructed page cannot hide a rewind of a row the page gave."""
+        from dataclasses import replace
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        layouts = (
+            (('old', 'prompt', 'old'), ('p', 'prompt', 'p'), ('a', 'response', 'p'),
+             ('cmd', 'command', 'cmd'), ('out', 'command_output', 'cmd'),
+             ('late', 'response', 'p'), ('q', 'prompt', 'q')),
+            (('old', 'prompt', 'old'), ('p', 'prompt', 'p'), ('cmd', 'command', 'cmd'),
+             ('q', 'prompt', 'q'), ('a', 'response', 'q'), ('r', 'prompt', 'r'),
+             ('out', 'command_output', 'cmd')),
+        )
+        for layout, dropped, expected in zip(layouts, ('late', 'cmd'), (['p', 'cmd', 'q'], ['q', 'r'])):
+            with self.subTest(dropped=dropped):
+                directory, native_id = self._make_agent()
+                adapter = FakeIncrementalAdapter(self.work / 'native-home')
+                facts = tuple(RowFact(position=f'pos:{i}', ref=ref, kind='fixture', label=label)
+                              for i, (ref, label, _) in enumerate(layout))
+                old_length = len(facts) - (dropped == 'late')
+                old = TranscriptView(
+                    source=TranscriptSource(state='supported', home=adapter.home, format='fixture'),
+                    rows=facts, history=tuple(range(old_length)), context_from=0,
+                    tip=facts[old_length - 1].ref, gap=None, history_version=0,
+                )
+                old_tips = {fact.ref: replace(old, history=tuple(range(i + 1)), tip=fact.ref)
+                            for i, fact in enumerate(facts[:old_length])}
+                view = old
+                adapter.transcript_view = lambda *args, tip=None, **kwargs: old_tips.get(tip, view)
+                adapter.queue(native_id, NormalizeIncrementalResult(
+                    turns=tuple(NormalizedTurnMeta(id=ref, kind=label)
+                                for ref, label, _ in layout if label in ('prompt', 'command')),
+                    rows=tuple(NormalizedRowRecord(
+                        native_row=ref, turn_id=tid,
+                        entries=((_prompt_entry if label == 'prompt' else _text_entry)(ref, ref=ref),),
+                    ) for ref, label, tid in layout),
+                    state={'stored': True},
+                ))
+                with patch('multiverse.harnesses.load', return_value=adapter):
+                    page = normalization.read_normalized(self.root, directory, limit=3)
+                    self.assertEqual([turn.id for turn in page.transcript.turns], ['old', 'p', 'cmd'])
+                    if dropped == 'late':
+                        partial_rows = tuple(fact for fact in facts if fact.ref not in ('old', 'cmd', 'q'))
+                        view = replace(old, rows=partial_rows, history=tuple(range(len(partial_rows))))
+                        partial = normalization.read_normalized(self.root, directory, limit=3)
+                        self.assertEqual([turn.id for turn in partial.transcript.turns], ['old', 'p', 'cmd'])
+                        partial_cursor = transcripts._unpack(partial.next, normalized_store.NORM_CURSOR_PREFIX)
+                        self.assertEqual(partial_cursor['l'], ['pos:5', 'late'])
+                        clean_rows = tuple(fact for fact in facts if fact.ref not in ('old', 'late'))
+                        view = replace(old, rows=clean_rows, history=tuple(range(len(clean_rows))), tip='q')
+                        for cursor in (page.next, partial.next):
+                            kept = normalization.read_normalized(self.root, directory, after=cursor)
+                            self.assertEqual([turn.id for turn in kept.transcript.turns], ['q'])
+                    # Cleanup removes the first turn from the view, forcing combined cursor resolution.
+                    view = replace(old, rows=facts[1:],
+                                   history=tuple(i for i, fact in enumerate(facts[1:]) if fact.ref != dropped),
+                                   tip=facts[-1].ref, history_version=1)
+                    adapter.queue(native_id, NormalizeIncrementalResult(
+                        rewinds=(NormalizedRewind(off_rows=(dropped,)),), state={'stored': True}))
+                    with self.assertRaises(transcripts.Changed) as cut:
+                        normalization.read_normalized(self.root, directory, after=page.next)
+                    self.assertEqual(cut.exception.reason, 'diverged')
+                    self.assertIsNotNone(cut.exception.resume)
+                    resumed = normalization.read_normalized(self.root, directory, after=cut.exception.resume)
+                    self.assertEqual([turn.id for turn in resumed.transcript.turns], expected)
+                    self.assertNotIn(dropped, [entry.ref for turn in resumed.transcript.turns for entry in turn.entries])
+                    if dropped == 'late':
+                        with self.assertRaises(transcripts.Changed) as partial_cut:
+                            normalization.read_normalized(self.root, directory, after=partial.next)
+                        self.assertEqual(partial_cut.exception.reason, 'diverged')
+                        self.assertIsNotNone(partial_cut.exception.resume)
+                        replay = normalization.read_normalized(self.root, directory, after=partial_cut.exception.resume)
+                        self.assertEqual([turn.id for turn in replay.transcript.turns], expected)
+
+                        view = replace(view, rows=clean_rows, history=tuple(range(len(clean_rows))))
+                        with self.assertRaises(transcripts.Changed) as cleaned_cut:
+                            normalization.read_normalized(self.root, directory, after=page.next)
+                        self.assertEqual((cleaned_cut.exception.reason, cleaned_cut.exception.resume), ('diverged', None))
+                        # A missing native file must not let either cursor bypass the stored rewind check.
+                        gone = transcripts.Unavailable('Native file gone', native_absent=True)
+                        with (patch.object(adapter, 'normalize_incremental', side_effect=gone),
+                              patch.object(adapter, 'transcript_view', side_effect=gone)):
+                            for cursor in (page.next, partial.next):
+                                with self.assertRaises(transcripts.Changed) as stored_cut:
+                                    normalization.read_normalized(self.root, directory, after=cursor)
+                                self.assertEqual((stored_cut.exception.reason, stored_cut.exception.resume),
+                                                 ('diverged', None))
 
     def test_view_backed_history_cursors_diverged_tips_gap_summary_compaction_and_aliases(self):
         """View-backed stored reads inherit bidirectional cursors, diverged resume, tip/gap/summary, stored-order compaction in_context, sync-vs-view retry and double-rewind row_aliases."""
@@ -1734,21 +1860,23 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             p4 = normalization.read_normalized(self.root, agent_dir)
             self.assertEqual([e.ref for e in p4.transcript.turns[0].entries], ['r1', 'r2'])
 
-        # 4. mutate_runtime on turn_end/TurnsStored completes immediately even while .store.lock is held exclusively.
+        # 4. mutate_runtime on turn_end/TurnsStored completes without touching .store.lock even while held exclusively.
         lock_file = agent_dir / 'normalized' / '.store.lock'
         holder = os.open(lock_file, os.O_RDWR)
         fcntl.flock(holder, fcntl.LOCK_EX)
         try:
             started = time.monotonic()
-            rt_after = agents.mutate_runtime(
-                agent_dir,
-                'launch-1',
-                lambda cur: {'status': 'idle'},
-                status_observed=True,
-                turn_batch=(self.root, nid, (TurnsStored(through='r2'),)),
-            )
+            with patch.object(normalized_store, '_store_lock',
+                              side_effect=AssertionError('mutate_runtime must not touch .store.lock')):
+                rt_after = agents.mutate_runtime(
+                    agent_dir,
+                    'launch-1',
+                    lambda cur: {'status': 'idle'},
+                    status_observed=True,
+                    turn_batch=(self.root, nid, (TurnsStored(through='r2'),)),
+                )
             self.assertIsNotNone(rt_after)
-            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertLess(time.monotonic() - started, 5.0)
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
             os.close(holder)
@@ -7620,12 +7748,11 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 ))
                 normalization.read_normalized(self.root, ag)
 
-        # Configurable seed count (default 80 in suite, run with MV2_CHAIN_SEEDS=300 for deep sweeps)
+        # CHAIN_SEEDS histories, the same ones every run,
         # across 4-hop write/copy chains with random slice boundaries (one call, max_batches=1, mixed),
         # random match orders (parent-unique-first, natural, shuffled), rewind-then-write (including tool
         # call unanswered state), mid-slice and post-hop ancestor patches/rewinds, and index rebuilds.
-        n_seeds = int(os.environ.get('MV2_CHAIN_SEEDS', '80'))
-        for seed in range(n_seeds):
+        for seed in range(CHAIN_SEEDS):
             rng = random.Random(f'parent-snapshot-sliced-{seed}')
             ag, cur_nid = self._make_agent()
             base_props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
@@ -9192,9 +9319,9 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             if not (t == 0 and e == 0)
         ]
         boundary_big = NormalizedWriteBoundary(through=f'r-{n_turns - 1}-3', rows=tuple(orig_links), state={'k': 1})
-        t0 = time.monotonic()
+        t0 = time.process_time()
         filled = normalized_store._with_unwritten_entries(boundary_big, active_turns)
-        elapsed = time.monotonic() - t0
+        elapsed = time.process_time() - t0
         self.assertLess(elapsed, 2.0)
         self.assertEqual(len(filled.rows), n_turns * 4)
         # Missing (0, 0) attaches behind the first turn_ref link (r-0-1); missing (t, 2) attaches behind r-t-1.
@@ -9313,9 +9440,11 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 RowFact(position='4', ref='b4', kind='user', label='prompt'),
             )
             # 3a. Store becomes busy right after _read_view_backed builds the page:
-            #     _record_written_native_read must not wait on .store.lock and watermark stays False.
+            #     _record_written_native_read must use blocking=False on .store.lock and watermark stays False.
             lock_fd_box: list[int] = []
+            post_rvb_blockings: list[bool] = []
             orig_rvb = normalized_store._read_view_backed
+            orig_store_lock = normalized_store._store_lock
 
             def _rvb_and_lock(*args, **kwargs):
                 res = orig_rvb(*args, **kwargs)
@@ -9325,16 +9454,23 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     lock_fd_box.append(lfd)
                 return res
 
-            with patch.object(normalized_store, '_read_view_backed', side_effect=_rvb_and_lock):
+            def _spy_store_lock(*args, **kwargs):
+                if lock_fd_box:
+                    post_rvb_blockings.append(kwargs.get('blocking', True))
+                return orig_store_lock(*args, **kwargs)
+
+            with patch.object(normalized_store, '_read_view_backed', side_effect=_rvb_and_lock), \
+                 patch.object(normalized_store, '_store_lock', side_effect=_spy_store_lock):
                 try:
                     t_lock = time.monotonic()
                     p_busy = normalization.read_normalized(self.root, ag)
-                    self.assertLess(time.monotonic() - t_lock, 1.0)
+                    self.assertLess(time.monotonic() - t_lock, 5.0)
                     self.assertEqual([t.id for t in p_busy.transcript.turns], ['b1', 'b3', 'b4'])
                 finally:
                     for lfd in lock_fd_box:
                         fcntl.flock(lfd, fcntl.LOCK_UN)
                         os.close(lfd)
+            self.assertEqual(post_rvb_blockings, [False])
             _, wm_busy, _ = normalized_store._lookup_stored_session_state(ag, 'claude', nid_w)
             self.assertFalse(wm_busy)
             # 3b. Simulate full-disk OSError inside _record_written_native_read: page still returns, watermark stays False.
@@ -10387,6 +10523,503 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             write_json(ag3 / 'properties.json', {**props3, 'native_session_id': nid_a3})
             a3_again = normalization.read_normalized(self.root, ag3)
             self.assertEqual([e.body.output for t in a3_again.transcript.turns for e in t.entries if e.kind == 'user_command'], ['from-A'])
+
+    def test_row_aliases_flatten_chains_and_preserve_written_ord(self):
+        """row_aliases must flatten chains via resolve_concrete beyond _MAX_ALIAS_DEPTH and preserve written_ord on rotated written rows."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _AliasAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        ag, nid = self._make_agent()
+        adapter = _AliasAdapter(self.work / 'native-home')
+        adapter.views[nid] = (RowFact(position='0', ref='r0', kind='user', label='prompt'),)
+        adapter.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r0', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='r0', turn_id='r0', entries=(_prompt_entry('deep', ref='r0'),)),),
+            state={'step': 0},
+        ))
+        with patch('multiverse.harnesses.load', return_value=adapter):
+            normalization.read_normalized(self.root, ag)
+            # Rotate r0 -> r1 -> ... -> r10 (exceeding _MAX_ALIAS_DEPTH = 8).
+            for step in range(1, 11):
+                prev_row = f'r{step - 1}'
+                next_row = f'r{step}'
+                adapter.views[nid] = (RowFact(position='0', ref=next_row, kind='user', label='prompt'),)
+                adapter.queue(nid, NormalizeIncrementalResult(
+                    row_aliases=((next_row, prev_row),),
+                    state={'step': step},
+                ))
+                page = normalization.read_normalized(self.root, ag)
+                self.assertEqual([e.body.parts[0].text for t in page.transcript.turns for e in t.entries], ['deep'])
+
+            # Without the file, the deep rotated chain still resolves cleanly.
+            adapter.absent.add(nid)
+            store_page = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for t in store_page.transcript.turns for e in t.entries], ['deep'])
+
+        # Rotating a written row must carry written_ord onto the alias record and turn_rows index entry.
+        ag2, nid_s = self._make_agent()
+        nid_w = str(uuid4())
+        props2 = json.loads((ag2 / 'properties.json').read_text(encoding='utf-8'))
+        ad2 = _AliasAdapter(self.work / 'native-home')
+        ad2.views[nid_s] = (RowFact(position='0', ref='s1', kind='user', label='prompt'),)
+        ad2.queue(nid_s, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='s1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='s1', turn_id='s1', entries=(_prompt_entry('src', ref='s1'),)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            normalized_store.record_written_session(
+                ag2,
+                source_harness='claude', source_native_id=nid_s, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(NormalizedFile(path=f'sessions/{nid_w}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='w1',
+                        rows=(WrittenRowLink(native_row='w1', turn_index=0, entry_index=0, turn_id='s1', turn_ref='w1', turn_kind='prompt'),),
+                        state={'w': 0},
+                    ),
+                ),
+            )
+            write_json(ag2 / 'properties.json', {**props2, 'native_session_id': nid_w})
+            ad2.views[nid_w] = (
+                RowFact(position='0', ref='w1_rot', kind='user', label='prompt'),
+                RowFact(position='1', ref='n2', kind='user', label='prompt'),
+                RowFact(position='2', ref='ncp', kind='system', label='compaction'),
+            )
+            ad2.queue(nid_w, NormalizeIncrementalResult(
+                written_matched=True,
+                row_aliases=(('w1_rot', 'w1'),),
+                turns=(NormalizedTurnMeta(id='n2', kind='prompt', source='person'),),
+                rows=(
+                    NormalizedRowRecord(native_row='n2', turn_id='n2', entries=(_prompt_entry('native', ref='n2'),)),
+                    NormalizedRowRecord(native_row='ncp', turn_id='n2', entries=(
+                        nt.Entry(body=nt.Compaction(trigger='harness', summary='own-cp'), role='harness', ref='ncp'),
+                    )),
+                ),
+                state={'w': 1},
+            ))
+            page_w = normalization.read_normalized(self.root, ag2)
+            self.assertEqual([e.body.parts[0].text for t in page_w.transcript.turns for e in t.entries if e.kind == 'prompt'], ['src', 'native'])
+            # Verify alias record in log carries written_ord and points directly to w1.
+            conv_id = read_json(ag2 / 'normalized' / 'conversations.json')['sessions'][f'claude:{nid_w}']
+            log_lines = [json.loads(line) for line in (ag2 / 'normalized' / conv_id / 'log.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+            rot_recs = [r for r in log_lines if r.get('op') == 'alias' and r.get('alias_row') == 'w1_rot']
+            self.assertEqual(len(rot_recs), 1)
+            self.assertEqual(rot_recs[0]['target_row'], 'w1')
+            self.assertEqual(rot_recs[0].get('written_ord'), 1)
+            # Without the file, w1_rot stays ordered before native turns and out of context behind ncp.
+            ad2.absent.add(nid_w)
+            store_w = normalization.read_normalized(self.root, ag2)
+            self.assertEqual([(t.id, t.in_context) for t in store_w.transcript.turns], [('w1', False), ('n2', True)])
+
+    def test_partial_vanished_turn_computes_entry_in_context_without_and_around_compaction(self):
+        """Vanished entries in a partially-cleaned turn must use _vanished_entry_in_context rather than hardcoded False, matching full-view and store-only reads both without compaction and before/after a compaction."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _PartialCtxAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.context_from: dict[str, int] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=self.context_from.get(session.native_id, 0),
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        def _sig(page):
+            return [(t.id, t.in_context, tuple((e.ref, e.in_context) for e in t.entries)) for t in page.transcript.turns]
+
+        # 1. Partial cleanup with NO compaction: vanished row p1 stays in_context=True.
+        ag, nid = self._make_agent()
+        ad = _PartialCtxAdapter(self.work / 'native-home')
+        full_no_cp = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='r1', kind='assistant', label='reply'),
+        )
+        ad.views[nid] = full_no_cp
+        ad.context_from[nid] = 0
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('hi', ref='p1'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='p1', entries=(_text_entry('ok', ref='r1'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            expected_1 = [('p1', True, (('p1', True), ('r1', True)))]
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected_1)
+            # Clean up p1, leaving r1 in view: p1 must remain in_context=True.
+            ad.views[nid] = full_no_cp[1:]
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected_1)
+            ad.absent.add(nid)
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected_1)
+
+        # 2. Compaction c1 between turn t1 (p1, r1) and turn t2 (p2, m2, r2):
+        #    - vanished row p1 BEFORE c1 must be in_context=False;
+        #    - vanished middle row m2 AFTER c1 (with view.context_from > 0) must be in_context=True.
+        ag2, nid2 = self._make_agent()
+        ad2 = _PartialCtxAdapter(self.work / 'native-home')
+        full_cp = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='r1', kind='assistant', label='reply'),
+            RowFact(position='2', ref='c1', kind='system', label='compaction'),
+            RowFact(position='3', ref='p2', kind='user', label='prompt'),
+            RowFact(position='4', ref='m2', kind='assistant', label='reply'),
+            RowFact(position='5', ref='r2', kind='assistant', label='reply'),
+        )
+        ad2.views[nid2] = full_cp
+        ad2.context_from[nid2] = 2
+        ad2.queue(nid2, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='p1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='p2', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('old', ref='p1'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='p1', entries=(_text_entry('old-r', ref='r1'),)),
+                NormalizedRowRecord(native_row='c1', turn_id='p1', entries=(
+                    nt.Entry(body=nt.Compaction(trigger='harness', summary='cp'), role='harness', ref='c1'),
+                )),
+                NormalizedRowRecord(native_row='p2', turn_id='p2', entries=(_prompt_entry('new', ref='p2'),)),
+                NormalizedRowRecord(native_row='m2', turn_id='p2', entries=(_text_entry('mid', ref='m2'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='p2', entries=(_text_entry('end', ref='r2'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            expected_2 = [
+                ('p1', True, (('p1', False), ('r1', False), ('c1', True))),
+                ('p2', True, (('p2', True), ('m2', True), ('r2', True))),
+            ]
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
+            # Clean up p1 (before compaction) AND m2 (middle of post-compaction turn p2).
+            ad2.views[nid2] = (full_cp[1], full_cp[2], full_cp[3], full_cp[5])
+            ad2.context_from[nid2] = 1
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
+            ad2.absent.add(nid2)
+            self.assertEqual(_sig(normalization.read_normalized(self.root, ag2)), expected_2)
+
+    def test_kept_index_links_do_not_hide_unwritten_compaction_entry(self):
+        """WrittenRowLinks with kept_index != None point inside a compaction's kept list and must not mark the compaction entry itself as written in _with_unwritten_entries or linked_seqs."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _KeptLinkAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        kept_prompt = _prompt_entry('kept-msg', ref='sk')
+        comp_entry = nt.Entry(body=nt.Compaction(trigger='harness', summary=None, kept=(kept_prompt,)), role='harness', ref='sc')
+
+        # 1. turn_ref mode: writer links only sp1 and kept_index=0 (no link for the compaction itself).
+        ag, nid_s = self._make_agent()
+        nid_w = str(uuid4())
+        props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
+        ad = _KeptLinkAdapter(self.work / 'native-home')
+        ad.views[nid_s] = (
+            RowFact(position='0', ref='sp1', kind='user', label='prompt'),
+            RowFact(position='1', ref='sc', kind='system', label='compaction'),
+        )
+        ad.queue(nid_s, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='sp1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='sp1', turn_id='sp1', entries=(_prompt_entry('first', ref='sp1'),)),
+                NormalizedRowRecord(native_row='sc', turn_id='sp1', entries=(comp_entry,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            normalized_store.record_written_session(
+                ag,
+                source_harness='claude', source_native_id=nid_s, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(NormalizedFile(path=f'sessions/{nid_w}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='wk',
+                        rows=(
+                            WrittenRowLink(native_row='wp1', turn_index=0, entry_index=0, turn_ref='wp1', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wk', turn_index=0, entry_index=1, kept_index=0, turn_ref='wk', turn_kind='prompt'),
+                        ),
+                        state={'w': 0},
+                    ),
+                ),
+            )
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w})
+            ad.views[nid_w] = (
+                RowFact(position='0', ref='wp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='wk', kind='user', label='prompt'),
+            )
+            ad.queue(nid_w, NormalizeIncrementalResult(written_matched=True, state={'w': 1}))
+            page_view = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.ref for t in page_view.transcript.turns for e in t.entries], ['sp1', 'sc'])
+            ad.absent.add(nid_w)
+            page_store = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.ref for t in page_store.transcript.turns for e in t.entries], ['sp1', 'sc'])
+
+        # 2. Legacy mode (no turn_ref): kept_index != None must not add compaction to linked_seqs.
+        ag2, nid_s2 = self._make_agent()
+        nid_w2 = str(uuid4())
+        props2 = json.loads((ag2 / 'properties.json').read_text(encoding='utf-8'))
+        ad2 = _KeptLinkAdapter(self.work / 'native-home')
+        ad2.views[nid_s2] = ad.views[nid_s]
+        ad2.queue(nid_s2, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='sp1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='sp1', turn_id='sp1', entries=(_prompt_entry('first', ref='sp1'),)),
+                NormalizedRowRecord(native_row='sc', turn_id='sp1', entries=(comp_entry,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            normalized_store.record_written_session(
+                ag2,
+                source_harness='claude', source_native_id=nid_s2, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w2,
+                    files=(NormalizedFile(path=f'sessions/{nid_w2}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='wk',
+                        rows=(
+                            WrittenRowLink(native_row='wp1', turn_index=0, entry_index=0, turn_id='sp1'),
+                            WrittenRowLink(native_row='wk', turn_index=0, entry_index=1, kept_index=0, turn_id='sp1'),
+                        ),
+                        state={'w': 0},
+                    ),
+                ),
+            )
+            write_json(ag2 / 'properties.json', {**props2, 'native_session_id': nid_w2})
+            ad2.absent.add(nid_w2)
+            page_legacy = normalization.read_normalized(self.root, ag2)
+            self.assertEqual([e.ref for t in page_legacy.transcript.turns for e in t.entries], ['sp1', 'sc'])
+
+    def test_own_empty_preamble_preserved_first_across_view_cleanup_and_file_loss(self):
+        """A session's own declared preamble (rowless or with named zero-entry rows) must stay listed first with matching in_context across intact view, clean-up, and file loss, while sessions without a preamble record never invent one."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        class _PreambleAdapter(FakeIncrementalAdapter):
+            def __init__(self, home: Path):
+                super().__init__(home)
+                self.views: dict[str, tuple[RowFact, ...]] = {}
+                self.context_from: dict[str, int] = {}
+                self.absent: set[str] = set()
+
+            def transcript_view(self, session, *, tip=None, reader=None):
+                if session.native_id in self.absent:
+                    return TranscriptView(
+                        source=TranscriptSource(state='unavailable', home=self.home, reason='gone', retry=False, native_absent=True),
+                        rows=(), history=(), context_from=0, tip=None, gap=None, summary=None, history_version=0,
+                    )
+                facts = self.views.get(session.native_id, ())
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=self.home, format='v', version='1'),
+                    rows=facts, history=tuple(range(len(facts))), context_from=self.context_from.get(session.native_id, 0),
+                    tip=facts[-1].ref if facts else None, gap=None, summary=None, history_version=len(facts),
+                )
+
+            def transcript_bodies(self, session, view, indexes, *, max_bytes, reader=None):
+                return [{} for _ in indexes]
+
+            def transcript_readable(self, session, *, reader=None):
+                return session.native_id not in self.absent
+
+        def _sig(page):
+            return [(t.id, t.kind, t.source, t.started_at, t.in_context, len(t.entries)) for t in page.transcript.turns]
+
+        for named_preamble in (False, True):
+            for compacted in (False, True):
+                with self.subTest(named_preamble=named_preamble, compacted=compacted):
+                    ag, nid = self._make_agent()
+                    ad = _PreambleAdapter(self.work / 'native-home')
+                    lead_fact = RowFact(
+                        position='0', ref='pre0' if named_preamble else None,
+                        kind='system', label='meta', at='2026-12-14T00:00:00Z',
+                    )
+                    base_facts = [
+                        lead_fact,
+                        RowFact(position='1', ref='p1', kind='user', label='prompt', at='2026-12-14T00:01:00Z'),
+                        RowFact(position='2', ref='r1', kind='assistant', label='reply', at='2026-12-14T00:01:05Z'),
+                    ]
+                    rows_in = [
+                        *(
+                            [NormalizedRowRecord(native_row='pre0', turn_id='preamble', entries=())]
+                            if named_preamble else []
+                        ),
+                        NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('go', ref='p1'),)),
+                        NormalizedRowRecord(native_row='r1', turn_id='p1', entries=(_text_entry('yes', ref='r1'),)),
+                    ]
+                    turns_in = [
+                        NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                           source_harness='claude', started_at='2026-12-14T00:00:00Z'),
+                        NormalizedTurnMeta(id='p1', kind='prompt', source='person',
+                                           source_harness='claude', started_at='2026-12-14T00:01:00Z'),
+                    ]
+                    if compacted:
+                        base_facts.extend([
+                            RowFact(position='3', ref='cp1', kind='system', label='compaction', at='2026-12-14T00:02:00Z'),
+                            # Trailing ID-less row after compaction (Claude 'mode' row) before the next prompt:
+                            # after clean-up leaves from cp1 on, groups[0] is [cp1, mode(None)] (owned by p1),
+                            # so the stored opening preamble must STILL be recovered!
+                            RowFact(position='3b', ref=None, kind='system', label='meta'),
+                            RowFact(position='4', ref='p2', kind='user', label='prompt', at='2026-12-14T00:03:00Z'),
+                        ])
+                        rows_in.extend([
+                            NormalizedRowRecord(native_row='cp1', turn_id='p1', entries=(
+                                nt.Entry(body=nt.Compaction(trigger='harness', summary='so far'), role='harness', ref='cp1'),
+                            )),
+                            NormalizedRowRecord(native_row='p2', turn_id='p2', entries=(_prompt_entry('on', ref='p2'),)),
+                        ])
+                        turns_in.append(NormalizedTurnMeta(id='p2', kind='prompt', source='person',
+                                                           source_harness='claude', started_at='2026-12-14T00:03:00Z'))
+                    ad.views[nid] = tuple(base_facts)
+                    ad.context_from[nid] = 3 if compacted else 0
+                    ad.queue(nid, NormalizeIncrementalResult(turns=tuple(turns_in), rows=tuple(rows_in), state={'s': 1}))
+                    with patch('multiverse.harnesses.load', return_value=ad):
+                        expected = [
+                            ('preamble', 'preamble', 'harness', '2026-12-14T00:00:00Z', not compacted, 0),
+                            ('p1', 'prompt', 'person', '2026-12-14T00:01:00Z', True, 3 if compacted else 2),
+                            *([('p2', 'prompt', 'person', '2026-12-14T00:03:00Z', True, 1)] if compacted else []),
+                        ]
+                        self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                        # Clean-up removes opening block (and for compacted, leaves from cp1 on).
+                        ad.views[nid] = tuple(base_facts[3:] if compacted else base_facts[1:])
+                        ad.context_from[nid] = 0
+                        self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                        if compacted:
+                            # Clean-up leaving a leading anonymous row ahead of cp1 ([mode(None), cp1, ...]):
+                            # _build_combined_view_turns claims cp1 into p1 and drops the anonymous prefix,
+                            # so the stored opening preamble must still be recovered first.
+                            ad.views[nid] = (RowFact(position='2b', ref=None, kind='system', label='meta'), *base_facts[3:])
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                            ad.views[nid] = tuple(base_facts[3:])
+                        # Native file gone: store-only read matches order, started_at, and in_context.
+                        ad.absent.add(nid)
+                        self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+
+                        # Single-sync fork whose named rows are all matched_rows (no new rows) and declares its
+                        # own opening preamble must also place 'preamble' first with matching in_context.
+                        if not named_preamble:
+                            ad.absent.discard(nid)
+                            nid_fork = str(uuid4())
+                            props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
+                            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_fork})
+                            ad.views[nid_fork] = tuple(base_facts)
+                            ad.context_from[nid_fork] = 3 if compacted else 0
+                            matched_ids = tuple(f.ref for f in base_facts if f.ref is not None)
+                            ad.queue(nid_fork, NormalizeIncrementalResult(
+                                matched_rows=matched_ids,
+                                turns=(NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                                          source_harness='claude', started_at='2026-12-14T00:00:00Z'),),
+                                state={'f': 1},
+                            ))
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                            ad.views[nid_fork] = tuple(base_facts[3:] if compacted else base_facts[1:])
+                            ad.context_from[nid_fork] = 0
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+                            ad.absent.add(nid_fork)
+                            self.assertEqual(_sig(normalization.read_normalized(self.root, ag)), expected)
+
+        # A view whose opening group is already 'preamble' with named rows (Codex rollout shape:
+        # session_meta row has turn_id=None, later row belongs to t1, and stored preamble metadata
+        # has no started_at and no turn_id='preamble' rows) must NOT treat the rowless stored
+        # preamble as vanished and lose the view preamble's started_at.
+        ag_cx, nid_cx = self._make_agent()
+        ad_cx = _PreambleAdapter(self.work / 'native-home')
+        ad_cx.views[nid_cx] = (
+            RowFact(position='0', ref='m0', kind='system', label='meta', at='2026-10-26T00:03:42.611Z'),
+            RowFact(position='1', ref='r1', kind='other', label='context'),
+        )
+        ad_cx.queue(nid_cx, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                      source_harness='codex', source_format='codex-jsonl'),),
+            rows=(
+                NormalizedRowRecord(native_row='m0', turn_id=None, entries=()),
+                NormalizedRowRecord(native_row='r1', turn_id='t1', entries=(_text_entry('ctx', ref='r1'),)),
+            ),
+            state={'cx': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_cx):
+            cx_page = normalization.read_normalized(self.root, ag_cx)
+            self.assertEqual(_sig(cx_page), [('preamble', 'preamble', 'harness', '2026-10-26T00:03:42.611Z', True, 1)])
+
+        # A session with NO declared preamble record must never invent one.
+        ag_none, nid_none = self._make_agent()
+        ad_none = _PreambleAdapter(self.work / 'native-home')
+        ad_none.views[nid_none] = (RowFact(position='0', ref='p1', kind='user', label='prompt'),)
+        ad_none.queue(nid_none, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('only', ref='p1'),)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_none):
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag_none).transcript.turns], ['p1'])
+            ad_none.absent.add(nid_none)
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag_none).transcript.turns], ['p1'])
 
 
 if __name__ == '__main__':

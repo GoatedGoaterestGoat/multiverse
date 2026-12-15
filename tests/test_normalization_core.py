@@ -260,6 +260,89 @@ class NormalizationCoreTests(BaseTest):
         with self.assertRaises(transcripts.Unavailable):
             normalization.write_normalized(self.root, ok_adapter, wrong_schema)
 
+    def test_options_and_write_translate_adapter_transcript_unavailable(self):
+        """options() and write_normalized() must translate types.TranscriptUnavailable before ValueError/Exception so callers see Unavailable/Retry instead of raw ValueError or generic error."""
+        from multiverse.harnesses.types import TranscriptUnavailable as AdapterUnavailable
+
+        adapter = FakeNormalizerAdapter(self.work / 'store')
+        with patch.object(adapter, 'normalization_options',
+                          side_effect=AdapterUnavailable('probe missing', state='unavailable', retry=False, native_absent=True)):
+            with self.assertRaises(transcripts.Unavailable) as err:
+                normalization.options(adapter)
+            self.assertNotIsInstance(err.exception, transcripts.Retry)
+            self.assertEqual(str(err.exception), 'probe missing')
+            self.assertEqual(err.exception.state, 'unavailable')
+            self.assertIs(err.exception.native_absent, True)
+
+        with patch.object(adapter, 'normalization_options',
+                          side_effect=AdapterUnavailable('probe busy', state='unavailable', retry=True)):
+            with self.assertRaises(transcripts.Retry) as err:
+                normalization.options(adapter)
+            self.assertEqual(str(err.exception), 'probe busy')
+
+        transcript = nt.NormalizedTranscript(cwd='/src/project')
+        with patch.object(adapter, 'from_normalized',
+                          side_effect=AdapterUnavailable('target home unavailable', state='unavailable', retry=False)):
+            with self.assertRaises(transcripts.Unavailable) as err:
+                normalization.write_normalized(self.root, adapter, transcript)
+            self.assertNotIsInstance(err.exception, transcripts.Retry)
+            self.assertEqual(str(err.exception), 'target home unavailable')
+            self.assertEqual(err.exception.state, 'unavailable')
+
+        with patch.object(adapter, 'from_normalized',
+                          side_effect=AdapterUnavailable('target db locked', state='unavailable', retry=True)):
+            with self.assertRaises(transcripts.Retry) as err:
+                normalization.write_normalized(self.root, adapter, transcript)
+            self.assertEqual(str(err.exception), 'target db locked')
+
+        with patch.object(adapter, 'from_normalized', side_effect=ValueError('bad model arg')):
+            with self.assertRaises(ValueError) as err:
+                normalization.write_normalized(self.root, adapter, transcript)
+            self.assertNotIsInstance(err.exception, transcripts.Unavailable)
+
+    def test_write_normalized_refuses_reusing_source_session_id(self):
+        """write_normalized must fail closed whenever native_id equals transcript.session_id (including UUID case/whitespace variants, moved-session transcripts whose turns have another origin, and empty/unknown-origin transcripts)."""
+        src_id = '11111111-1111-4111-8111-111111111111'
+        fresh_id = '22222222-2222-4222-8222-222222222222'
+        adapter = FakeNormalizerAdapter(self.work / 'store')
+        adapter.family = 'claude'
+
+        same_tr = nt.NormalizedTranscript(
+            session_id=src_id,
+            cwd='/src/project',
+            turns=(nt.Turn(id='t1', source_harness='claude'),),
+        )
+        # Same harness + exact or case/whitespace-equivalent UUID -> refused before calling adapter.
+        for bad_id in (src_id, src_id.upper(), f' {src_id.upper()} '):
+            with self.assertRaisesRegex(ValueError, 'native_id must differ'):
+                normalization.write_normalized(self.root, adapter, same_tr, native_id=bad_id)
+
+        # Moved session (e.g. a Codex session written from Claude whose turns all carry source_harness='claude'),
+        # empty transcript (turns=()), and unknown-origin transcript (source_harness=None) -> all refused!
+        adapter.family = 'codex'
+        for tr_case in (
+            nt.NormalizedTranscript(session_id=src_id, cwd='/src/project', turns=(nt.Turn(id='t1', source_harness='claude'),)),
+            nt.NormalizedTranscript(session_id=src_id, cwd='/src/project', turns=()),
+            nt.NormalizedTranscript(session_id=src_id, cwd='/src/project', turns=(nt.Turn(id='t1', source_harness=None),)),
+        ):
+            with self.assertRaisesRegex(ValueError, 'native_id must differ'):
+                normalization.write_normalized(self.root, adapter, tr_case, native_id=src_id)
+        self.assertEqual(adapter.seen_writes, [])
+
+        # Fresh ID or omitted ID -> allowed.
+        adapter.family = 'claude'
+        res_fresh = normalization.write_normalized(self.root, adapter, same_tr, native_id=fresh_id)
+        self.assertEqual(res_fresh.native_id, fresh_id)
+        res_auto = normalization.write_normalized(self.root, adapter, same_tr)
+        self.assertNotEqual(res_auto.native_id, src_id)
+
+        # Adapter returning the source session_id on its own -> refused as error.
+        reused = NormalizeWriteResult(native_id=src_id, files=(NormalizedFile(path='a.jsonl', content=b'{}'),))
+        with patch.object(adapter, 'from_normalized', return_value=reused):
+            with self.assertRaises(transcripts.Unavailable) as err:
+                normalization.write_normalized(self.root, adapter, same_tr)
+            self.assertEqual(err.exception.state, 'error')
+
     def test_write_normalized_resolves_target_defaults_and_scrubs_environment(self):
         """write_normalized must preserve model=None when unconfigured so adapter config/profile wins, overlay storage_env from home, default cwd from transcript and scrub MV2_* env."""
         adapter = FakeNormalizerAdapter(self.work / 'store')

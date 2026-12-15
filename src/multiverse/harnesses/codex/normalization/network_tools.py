@@ -1011,7 +1011,8 @@ def _write_generate_image(call, result, *, ctx):
     inline_b64 = None
     if first_image_block is not None and isinstance(first_image_block.get('file_id'), str):
         file_id = first_image_block['file_id']
-    elif primary_image is not None and primary_image.file_id and primary_image.data is None:
+    elif (primary_image is not None and primary_image.file_id and primary_image.data is None
+          and ctx.allows_file_id()):
         file_id = primary_image.file_id
     elif first_image_block is not None and isinstance(first_image_block.get('image_url'), str):
         url = first_image_block['image_url']

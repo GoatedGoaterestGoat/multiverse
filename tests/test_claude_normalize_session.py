@@ -264,6 +264,74 @@ class ClaudeSessionTest(unittest.TestCase):
                 built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
                 self.assertEqual(sum(len(row['attachment'].get('ended', ())) for row in built if row['type'] == 'attachment'), ended)
 
+    def test_a_schedule_that_fired_is_the_one_claude_has(self):
+        """The writer gives another harness's schedule an ID of Claude's, and can turn a timer into a one-time job. With the old ID
+        or kind on its firing, nothing in the session says what fired, and the next read takes it for another schedule."""
+        def said(minute, body):
+            return nt.Entry(body=body, at=at(minute))
+
+        def made(minute, name, **when):
+            return (said(minute, nt.ToolCall(call_id=name, arguments=nt.SchedulePromptArgs(prompt=f'Look {name}', **when))),
+                    said(minute, nt.ToolResult(call_id=name, detail=nt.SchedulePromptDetail(outcome='scheduled', schedule_id=f'task-{name}'))))
+
+        def fired(minute, name, kind):
+            return said(minute, nt.ScheduledPrompt(prompt=f'Look {name}', schedule_id=f'task-{name}', kind=kind, started_turn=True,
+                                                   fired_at=at(minute)))
+        again = fired(6, 'c', 'cron')
+        start = said(0, nt.Prompt(parts=(nt.TextPart(text='Go'),), source='person', started_turn=True))
+        turn = nt.Turn(id='x:0', source_harness='agy', kind='prompt', entries=(
+            start, *made(1, 'a', delay_seconds=120), *made(2, 'b', delay_seconds=120),
+            *made(3, 'c', cron='* * * * *', recurring=True, max_iterations=2), fired(4, 'a', 'timer'), fired(5, 'b', 'timer'), again,
+            said(7, nt.Compaction(trigger='harness', summary='So far', kept=(again,)))))
+        built, _ = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+        jobs = [row['toolUseResult']['id'] for row in built if 'id' in (row.get('toolUseResult') or {})]
+        fires = [row for row in built if row.get('subtype') == 'scheduled_task_fire'][:3]
+        self.assertEqual([(row.get('taskKind'), row.get('cronKind'), row['content'].split(' (')[0]) for row in fires], [
+            ('loop', 'loop', 'Claude resuming /loop wakeup'), *[(None, None, 'Running scheduled task')] * 2])
+        self.assertEqual([row['taskId'] for row in fires[1:]], jobs)
+        self.assertEqual([row['scheduledTaskId'] for row in built if row.get('scheduledTaskId')][1:3], jobs)
+        read = [entry.body for each in reader.read(rows.encode(built).splitlines(keepends=True)).turns for entry in each.entries]
+        self.assertEqual([body.schedule_id for body in read if body.entry_kind == 'scheduled_prompt'],
+                         [body.detail.schedule_id for body in read if body.entry_kind == 'tool_result'])
+        # The job has one more firing. What the compaction kept of the first is none.
+        carried = [row['attachment'] for row in built if row.get('attachment', {}).get('type') == 'session_cron_carry']
+        self.assertEqual([task['id'] for task in carried[-1]['tasks']], jobs[1:])
+
+    def test_only_its_own_firing_ends_a_wakeup(self):
+        """Claude's rows name no wake-up, so its firing is taken for that of the one pending. A job's firing without a name, and one
+        that a compaction stored again, ended it as well, and the next wake-up then replaced nothing."""
+        def wake(source, name):
+            parent = source.say(name, call(name, 'ScheduleWakeup', delaySeconds=600, prompt='Look', reason='to see'))
+            stored = schedule.RESULTS['ScheduleWakeup'][1]({}, schedule.Wakeup('01:30:00', 600, 1797037380000))
+            source.result(name, stored.content, parent, stored.structured)
+
+        def fire(source, **marks):
+            source.add('system', subtype='scheduled_task_fire', prompt='Look', **marks)
+            source.hidden('Look', isMeta=True)
+
+        def a_job_without_a_name(source):
+            fire(source)
+
+        def stored_again(source):
+            source.compact()
+            source.hidden(entries.render_compaction(entries.Summary('So far', True)), isCompactSummary=True)
+            source.hidden('Look', isMeta=True, scheduledTaskId='timer-1', wakeupSource='loop_wakeup')
+
+        def its_own(source):
+            fire(source, taskKind='loop', cronKind='loop')
+        for happens, replaced in ((a_job_without_a_name, 'second'), (stored_again, 'second'), (its_own, None)):
+            with self.subTest(happens=happens.__name__):
+                s = Stored()
+                s.prompt('Go', **HUMAN)
+                wake(s, 'first')
+                fire(s, taskKind='loop', cronKind='loop')
+                wake(s, 'second')
+                happens(s)
+                s.prompt('On', **HUMAN)
+                wake(s, 'third')
+                calls = [entry.body for turn in reader.read(s.lines()).turns for entry in turn.entries if entry.kind == 'tool_call']
+                self.assertEqual([each.arguments.replaces for each in calls], [None, None, replaced])
+
     def test_a_reply_goes_back_with_what_only_claude_reads(self):
         """Claude sends a redacted block back as it is, and takes a null `perTurnEffort` as no effort at all. An entry
         that a rewind left behind was never sent again."""
@@ -554,6 +622,17 @@ class ClaudeSessionTest(unittest.TestCase):
             if saw is not False:
                 self.assertIn('<command-name>/review</command-name>', built[0]['message']['content'])
                 self.assertEqual((built[1]['message']['content'], built[1]['isMeta']), ('Review PR 1', True))
+
+    def test_a_shell_escape_that_printed_nothing_keeps_its_exit_code(self):
+        """A command such as `test` says all it has to say with its exit code. Left out, the model isn't told that it failed."""
+        for code, said in ((1, '<bash-stdout></bash-stdout><bash-stderr></bash-stderr><bash-exit-code>1</bash-exit-code>'),
+                           (None, None)):
+            with self.subTest(code=code):
+                turn = nt.Turn(id='x:0', source_harness='codex', kind='prompt', entries=(
+                    nt.Entry(at=at(0), body=nt.UserShell(command='test -e a', exit_code=code)),))
+                built, lost = writer.write(nt.NormalizedTranscript(turns=(turn,)), cwd='/new')
+                self.assertEqual(([row['message']['content'] for row in built], lost), (
+                    ['<bash-input>test -e a</bash-input>', *([said] if said else [])], ()))
 
     def test_a_command_the_model_never_saw_stays_on_the_screen(self):
         """Claude sends the `local_command` rows of its own commands. One for another harness's `/fast` would tell the

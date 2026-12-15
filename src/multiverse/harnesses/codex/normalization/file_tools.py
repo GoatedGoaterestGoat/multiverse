@@ -321,7 +321,7 @@ def _write_read_file(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> t
 
 
 def _record_write_file_losses(args: n.WriteFileArgs, result: n.ToolResult | None, ctx):
-    if args.overwrite is False:
+    if args.overwrite is False and not args.append:
         ctx.lost.append('write_file overwrite=False')
     if args.artifact_metadata is not None:
         ctx.lost.append('write_file artifact_metadata')

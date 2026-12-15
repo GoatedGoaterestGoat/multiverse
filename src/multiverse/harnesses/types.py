@@ -798,8 +798,8 @@ class TranscriptView:
     tip: str | None
     gap: str | None
     history_version: int
-    # When the history starts at the harness's own compaction summary because what came before was never stored:
-    # that summary row's ref, then the only record of what came before. None otherwise.
+    # The ref of the harness's own compaction summary row when something before it was never stored or is gone: then the only
+    # record of what is missing. Rows before it that are still reached stay on the history. None otherwise.
     summary: str | None = None
     # Alternate native position tokens this view can prove name the same stored rows.
     position_aliases: tuple[tuple[str, int], ...] = ()

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cached_property
@@ -465,6 +465,113 @@ _NON_TOOLS = {
 }
 
 
+@dataclass(frozen=True)
+class _ToolTarget:
+    """Identity of a database tool step used to validate positional cleared-call pairing."""
+
+    idx: int
+    call_id: str | None
+    names: frozenset[str]
+    arguments: tuple[tuple[str | None, str], ...] = ()
+
+
+def _step_target(step: _Step) -> _ToolTarget:
+    original, modified = step.call, step.modified_call
+    reply = _get(step.result, 'tool_result_step')
+    aliases = tuple(alias for alias in (_get(original, 'id'), _get(modified, 'id'), _get(reply, 'call_id')) if alias)
+    names = frozenset(name for name in (
+        _get(original, 'name'), _get(modified, 'name'), _get(_get(reply, 'function_result'), 'name'),
+    ) if name)
+    return _ToolTarget(step.row.idx, aliases[0] if aliases else None, names, db._tool_arguments(original, modified))
+
+
+def _header_is_tool(header: db.StepHeader) -> bool:
+    return (header.step_type in _LEGACY_NAMES or header.step_type == StepType.GENERIC
+            or (header.step_type not in _NON_TOOLS and bool(header.call_id or header.modified_call_id)))
+
+
+def _header_stable(header: db.StepHeader, snapshot: db.Database | None = None,
+                   reader: TranscriptReader | None = None) -> bool:
+    if header.status not in _ACTIVE:
+        return True
+    if header.step_type == StepType.GENERIC and header.status == Status.RUNNING:
+        if header.has_task_details:
+            return True
+        if snapshot is not None:
+            row = snapshot.steps_by_index((header.idx,), reader=reader).get(header.idx)
+            if row is not None:
+                return _Step.from_row(row, preserve_native=False).background
+    return False
+
+
+def _following_from_headers(headers: Sequence[db.StepHeader],
+                            positions: Mapping[int, int], *,
+                            snapshot: db.Database | None = None,
+                            reader: TranscriptReader | None = None,
+                            ) -> Callable[[int], tuple[_ToolTarget, ...]]:
+    def lookup(planner_idx: int) -> tuple[_ToolTarget, ...]:
+        pos = positions.get(planner_idx)
+        if pos is None:
+            return ()
+        found: list[_ToolTarget] = []
+        for index in range(pos + 1, len(headers)):
+            header = headers[index]
+            if not _header_stable(header, snapshot, reader) or not _header_is_tool(header):
+                break
+            call_id = header.call_id or header.modified_call_id or None
+            names = frozenset(name for name in (header.tool_name, header.modified_tool_name) if name)
+            found.append(_ToolTarget(header.idx, call_id, names))
+        if snapshot is not None and found:
+            arguments = {header.idx: header.tool_arguments for header in snapshot.step_headers(
+                (target.idx for target in found), include_tool_arguments=True, reader=reader,
+            ) if header.tool_arguments}
+            return tuple(replace(target, arguments=arguments[target.idx]) if target.idx in arguments else target
+                         for target in found)
+        return tuple(found)
+    return lookup
+
+
+def _compatible_tool_arguments(name: str, args: Mapping[str, Any],
+                               evidence: tuple[tuple[str | None, str], ...]) -> bool:
+    explicit = [_json(raw) for tool, raw in evidence if tool in (None, name)]
+    if not explicit:
+        return True
+    canonical = json.dumps(args, sort_keys=True)
+    return any(isinstance(item, dict) and json.dumps(item, sort_keys=True) == canonical for item in explicit)
+
+
+def _recover_cleared_calls(logged: Mapping[str, Any] | None,
+                           targets: Sequence[_ToolTarget]) -> list[tuple[proto.Message, int]] | None:
+    """Rebuild cleared planner calls only when position, count, call ID and tool name all agree."""
+    if not isinstance(logged, Mapping):
+        return None
+    raw_calls = logged.get('tool_calls')
+    if not isinstance(raw_calls, list) or not raw_calls or len(raw_calls) != len(targets):
+        return None
+    recovered: list[tuple[proto.Message, int]] = []
+    seen_ids: set[str] = set()
+    for raw_call, target in zip(raw_calls, targets):
+        if not isinstance(raw_call, Mapping) or not target.call_id or target.call_id in seen_ids:
+            return None
+        name = raw_call.get('name')
+        args = raw_call.get('args')
+        if not isinstance(name, str) or not name or not isinstance(args, Mapping):
+            return None
+        if not target.names or name not in target.names:
+            return None
+        try:
+            args_json = json.dumps(args, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            args_json.encode('utf-8')
+            if not _compatible_tool_arguments(name, args, target.arguments):
+                return None
+        except (TypeError, ValueError, RecursionError, UnicodeEncodeError):
+            return None
+        seen_ids.add(target.call_id)
+        recovered.append((proto.ChatToolCall.build(id=target.call_id, name=name, arguments_json=args_json),
+                          target.idx))
+    return recovered
+
+
 @dataclass
 class _Pair:
     call_step: _Step
@@ -476,6 +583,8 @@ class _Pair:
     part: int | None = None
     ordinal: int | None = None
     backgrounded: bool = False
+    recovered: bool = False
+    target_idx: int | None = None
 
     @property
     def abandoned(self) -> bool:
@@ -484,16 +593,22 @@ class _Pair:
 
 def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = (), *,
                 competing_result: Callable[[_Pair], bool] | None = None,
+                cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
+                following_tools: Callable[[int], Sequence[_ToolTarget]] | None = None,
                 ) -> tuple[dict[int, list[_Pair]], dict[int, _Pair]]:
     calls: dict[int, list[_Pair]] = defaultdict(list)
     results: dict[int, _Pair] = {}
     pending: dict[tuple[str, bool], deque[_Pair]] = defaultdict(deque)
+    targeted: dict[int, _Pair] = {}
     cleared_results: list[tuple[_Step, tuple[str, ...], set[str]]] = []
     used: set[str] = set()
     for pair in prior:
         used.add(pair.call_id)
-        if pair.result_step is None and (alias := _get(pair.native_call, 'id')):
-            pending[alias, pair.call_step.status == Status.CLEARED].append(pair)
+        if pair.result_step is None:
+            if pair.target_idx is not None:
+                targeted[pair.target_idx] = pair
+            elif alias := _get(pair.native_call, 'id'):
+                pending[alias, pair.call_step.status == Status.CLEARED].append(pair)
 
     def identify(alias: str | None, ref: str) -> str:
         candidate = alias or ref
@@ -525,13 +640,35 @@ def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = (), *,
                 return candidate
         return None
 
-    for step in steps:
+    for position, step in enumerate(steps):
         if step.kind == StepType.PLANNER_RESPONSE:
-            for number, call in enumerate(_get(_get(step.payload, 'planner_response'), 'tool_calls', ())):
+            planner_calls: list[tuple[proto.Message, int | None]] = [
+                (call, None) for call in _get(_get(step.payload, 'planner_response'), 'tool_calls', ())
+            ]
+            recovered = False
+            logged = cleared_log.get(step.row.idx) if step.status == Status.CLEARED and cleared_log else None
+            if not planner_calls and logged and logged.get('tool_calls'):
+                if following_tools is not None:
+                    targets = following_tools(step.row.idx)
+                else:
+                    found = []
+                    for index in range(position + 1, len(steps)):
+                        later = steps[index]
+                        if not later.is_tool:
+                            break
+                        found.append(_step_target(later))
+                    targets = found
+                if (rebuilt := _recover_cleared_calls(logged, targets)) is not None:
+                    planner_calls = rebuilt
+                    recovered = True
+            for number, (call, target_idx) in enumerate(planner_calls):
                 alias = call.get('id')
-                pair = _Pair(step, call, identify(alias, f'{step.ref}-call-{number}'), ordinal=number)
+                pair = _Pair(step, call, identify(alias, f'{step.ref}-call-{number}'), ordinal=number,
+                             recovered=recovered, target_idx=target_idx)
                 calls[step.row.idx].append(pair)
-                if alias:
+                if target_idx is not None:
+                    targeted[target_idx] = pair
+                elif alias:
                     pending[alias, step.status == Status.CLEARED].append(pair)
         elif step.is_tool and not step.empty_cleared_generic:
             original, modified = step.call, step.modified_call
@@ -541,7 +678,19 @@ def _pair_steps(steps: list[_Step], prior: tuple[_Pair, ...] = (), *,
             names = {name for name in (_get(original, 'name'), _get(modified, 'name'),
                                        _get(_get(reply, 'function_result'), 'name')) if name}
             cleared = step.status == Status.CLEARED
-            matched = take(aliases, names, cleared)
+            matched = None
+            if (candidate := targeted.get(step.row.idx)) is not None:
+                expected_id = _get(candidate.native_call, 'id')
+                expected_name = _get(candidate.native_call, 'name')
+                expected_args = _json(_get(candidate.native_call, 'arguments_json'))
+                if (expected_id and expected_id in aliases
+                        and expected_name and (not names or expected_name in names)
+                        and isinstance(expected_args, dict)
+                        and _compatible_tool_arguments(expected_name, expected_args,
+                                                       db._tool_arguments(original, modified))):
+                    matched = targeted.pop(step.row.idx)
+            if matched is None:
+                matched = take(aliases, names, cleared)
             if matched is None and cleared and aliases:
                 cleared_results.append((step, aliases, names))
             matched = matched or _Pair(step, original or modified,
@@ -647,12 +796,58 @@ def _stored_text(step: _Step | None, fallback: str) -> str:
     return text
 
 
+_LOGGED_RESULT_HEADER = re.compile(
+    r'^Created At: \d{4}-\d{2}-\d{2}T[^\n]+\n(?:Completed At: \d{4}-\d{2}-\d{2}T[^\n]+\n)?'
+)
+_LOGGED_ERROR_PREFIX = 'Encountered error in step execution: '
+
+
+def _logged_string(value: Any) -> str:
+    if not isinstance(value, str):
+        return ''
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return ''
+    return value
+
+
+def _ended_status(status: int, logged: Mapping[str, Any] | None) -> int:
+    if not isinstance(logged, Mapping):
+        return status
+    saved = str(logged.get('status') or '').upper()
+    if saved == 'CANCELLED':
+        return Status.CANCELED
+    return Status.__members__.get(saved, status)
+
+
+def _logged_result(step: _Step | None, logged: Mapping[str, Any] | None) -> tuple[int, str, str] | None:
+    """Recover (status, stored_text, error) from a verified GENERIC log line when DB fields were cleared."""
+    if step is None or step.kind != StepType.GENERIC or step.status != Status.CLEARED or not isinstance(logged, Mapping):
+        return None
+    ended = _ended_status(step.status, logged)
+    db_text = _get(step.result, 'result')
+    db_error = step.error
+    logged_text = _LOGGED_RESULT_HEADER.sub('', _logged_string(logged.get('content')), count=1)
+    if ended == Status.RUNNING and not fmt.parse_background(logged_text):
+        logged_text = ''
+    logged_error = _logged_string(logged.get('error'))
+    if ended in _ERRORS and logged_error and logged_text in (logged_error, f'{_LOGGED_ERROR_PREFIX}{logged_error}'):
+        logged_text = ''
+    text = db_text if db_text is not None else logged_text
+    error = db_error or logged_error
+    if ended == step.status and text == (db_text or '') and error == db_error:
+        return None
+    return ended, text, error
+
+
 @dataclass
 class _Tool:
     pair: _Pair
     media: _Media
     schedules: dict[str, int]
     servers: tuple[str, ...]
+    logged: Mapping[str, Any] | None = None
     name: str = field(init=False)
     args: _Args = field(init=False)
     text: str = field(init=False)
@@ -661,10 +856,13 @@ class _Tool:
     legacy_error: str | None = field(init=False)
     legacy_rejected: bool = field(init=False)
     interruption: nt.Interruption | None = field(init=False)
+    _status: int | None = field(init=False)
 
     def __post_init__(self):
         self.name = _tool_name(self.pair)
         step = self.step
+        recovered = _logged_result(step, self.logged)
+        self._status = recovered[0] if recovered is not None else (step.status if step is not None else None)
         legacy = _legacy(step)
         legacy_args = legacy.arguments
         native_args = _json(_get(self.pair.native_call, 'arguments_json'))
@@ -676,9 +874,9 @@ class _Tool:
             generic = _get(step.payload if step else None, 'generic')
             native_args = _map_entries(generic, 'args') or legacy_args or None
         self.args = _Args(native_args)
-        self.stored = _stored_text(step, legacy.output)
+        self.stored = recovered[1] if recovered is not None else _stored_text(step, legacy.output)
         self.text = '' if self.status in _HIDDEN_OUTPUT else self.stored
-        short = step.error if step else ''
+        short = recovered[2] if recovered is not None else (step.error if step else '')
         self.legacy_error = legacy.error
         self.legacy_rejected = legacy.rejected
         self.error = (short if self.status in _ERRORS else '') or legacy.error or ''
@@ -689,7 +887,7 @@ class _Tool:
         )
         interrupt = None
         if step is not None:
-            saved = fmt.StepText(step.status, self.stored, short if keep_reason else '')
+            saved = fmt.StepText(self.status, self.stored, short if keep_reason else '')
             interrupt = fmt.read_step(self.name, saved).interruption
         self.interruption = (
             nt.Interruption(kind=interrupt.kind, by=interrupt.by, reason=interrupt.reason,
@@ -705,7 +903,7 @@ class _Tool:
 
     @property
     def status(self) -> int | None:
-        return self.step.status if self.step is not None else None
+        return self._status
 
     @property
     def payload(self) -> proto.Message | None:
@@ -799,7 +997,7 @@ def _shell(tool: _Tool) -> _MappedTool | None:
             return _MappedTool(tools.CurrentTimeArgs(), tools.CurrentTimeDetail(outcome='ok', time=at))
     if foreground and tool.name == 'run_command' and (duration := fmt.parse_sleep(command)) is not None:
         completed = tool.text and shell and shell.state == 'completed' and shell.exit_code == 0 and not tool.interruption
-        interrupted = (shell and shell.state == 'killed') or tool.status == Status.INTERRUPTED
+        interrupted = (shell and shell.state == 'killed') or tool.status in (Status.INTERRUPTED, Status.CANCELED)
         if completed or interrupted:
             return _MappedTool(tools.PauseArgs(duration_ms=duration), tools.PauseDetail(
                 outcome='completed' if completed else 'interrupted', duration_ms=duration if completed else None),
@@ -1185,8 +1383,9 @@ def _mcp(tool: _Tool) -> _MappedTool:
     raw = arguments if isinstance(arguments, str) else None
     if isinstance(arguments, str):
         arguments = _json(arguments)
+    parsed_dict = arguments if isinstance(arguments, dict) else None
     normalized = tools.McpCallArgs(server=server, tool=name, environment_id=env, indirect=indirect,
-                                    arguments=arguments if isinstance(arguments, dict) else None, raw_arguments=raw)
+                                    arguments=parsed_dict, raw_arguments=None if parsed_dict is not None else raw)
     parsed = fmt.parse_mcp(tool.text, tool.error)
     return _MappedTool(normalized, tools.McpCallDetail(
         outcome=parsed.outcome, truncated=True if parsed.cut else None, saved_path=parsed.saved_uri,
@@ -1225,6 +1424,9 @@ def _schedule(tool: _Tool) -> _MappedTool | None:
         replaces=args.text('Replaces'),
     )
     result = fmt.parse_scheduled(tool.text)
+    if result is not None and result.mode == 'timer' and result.outcome == 'fired' and result.task_id is None:
+        if tool.status != Status.DONE or cron or not _task_id(tool.step):
+            result = None
     if result is None:
         return _MappedTool(normalized, tools.SchedulePromptDetail(outcome=tool.raw_outcome), tool.raw_content)
     return _MappedTool(normalized, tools.SchedulePromptDetail(
@@ -1380,9 +1582,10 @@ def _task_id(step: _Step | None) -> str | None:
 
 
 def _tool_entries(pair: _Pair, media: _Media, schedules: dict[str, int],
-                  servers: tuple[str, ...]) -> tuple[nt.ToolCall, nt.ToolResult | None]:
+                  servers: tuple[str, ...], *,
+                  logged: Mapping[str, Any] | None = None) -> tuple[nt.ToolCall, nt.ToolResult | None]:
     try:
-        native = _Tool(pair, media, schedules, servers)
+        native = _Tool(pair, media, schedules, servers, logged=logged)
         mapper = _MAPPERS.get(native.name)
         if mapper is None and fmt.parse_mcp_name(native.name, servers):
             mapper = _mcp
@@ -1390,7 +1593,7 @@ def _tool_entries(pair: _Pair, media: _Media, schedules: dict[str, int],
     except proto.InvalidProto as error:
         raise db.Unreadable(f'Invalid Antigravity tool payload at {pair.result_step.ref if pair.result_step else pair.call_step.ref}') from error
 
-    raw_call = _native(pair.native_call, 'agy-tool-call-v1') if media.include else None
+    raw_call = _native(pair.native_call, 'agy-tool-call-v1') if media.include and not pair.recovered else None
     raw_result = pair.result_step.native if pair.result_step else None
     if mapped is None:
         mapped = _MappedTool(
@@ -1671,8 +1874,7 @@ def _logged_text(doc: Mapping[str, Any] | None) -> str:
     if not isinstance(doc, Mapping):
         return ''
     for key in ('content', 'response', 'text'):
-        value = doc.get(key)
-        if isinstance(value, str) and value:
+        if value := _logged_string(doc.get(key)):
             return value
     return ''
 
@@ -1682,7 +1884,8 @@ class _Reader:
                  complete: bool, generation_models: Mapping[int, str], *, prior: tuple[_Pair, ...] = (),
                  checkpoint_indices: Callable[[int, int], Iterable[int]] | None = None,
                  cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
-                 competing_result: Callable[[_Pair], bool] | None = None):
+                 competing_result: Callable[[_Pair], bool] | None = None,
+                 following_tools: Callable[[int], Sequence[_ToolTarget]] | None = None):
         self.steps = steps
         self.media = media
         self.cwd = cwd
@@ -1691,7 +1894,8 @@ class _Reader:
         self.generation_models = generation_models
         self.turns: list[_Turn] = []
         self.current: _Turn | None = None
-        self.calls, self.results = _pair_steps(steps, prior, competing_result=competing_result)
+        self.calls, self.results = _pair_steps(steps, prior, competing_result=competing_result,
+                                               cleared_log=cleared_log, following_tools=following_tools)
         self.checkpoint = -1
         self.checkpoint_indices = checkpoint_indices
         self.cleared_log = cleared_log or {}
@@ -1705,7 +1909,9 @@ class _Reader:
             step = pair.result_step
             name = _tool_name(pair)
             if name == 'schedule':
-                schedule = fmt.parse_scheduled(_get(step.result, 'result', ''))
+                recovered = _logged_result(step, self._cleared_log(step))
+                raw_text = recovered[1] if recovered is not None else _get(step.result, 'result', '')
+                schedule = fmt.parse_scheduled(raw_text)
                 task_id = (schedule.task_id if schedule else None) or _task_id(step)
                 if task_id is not None:
                     self.schedules[task_id] = step.row.idx
@@ -1749,18 +1955,12 @@ class _Reader:
         return (self.current is not None and self.current.kind != 'preamble'
                 and self.current.end_state is None and not self.current.compacted)
 
-    def _cleared_log(self, step: _Step) -> Mapping[str, Any] | None:
-        return self.cleared_log.get(step.row.idx) if step.status == Status.CLEARED else None
+    def _cleared_log(self, step: _Step | None) -> Mapping[str, Any] | None:
+        return self.cleared_log.get(step.row.idx) if step is not None and step.status == Status.CLEARED else None
 
     def _ended_as(self, step: _Step) -> int:
         """How a step ended. A cleared one no longer says, but its log line does."""
-        logged = self._cleared_log(step)
-        if not logged:
-            return step.status
-        saved = str(logged.get('status') or '').upper()
-        if saved == 'CANCELLED':
-            return Status.CANCELED
-        return Status.__members__.get(saved, step.status)
+        return _ended_status(step.status, self._cleared_log(step))
 
     def _lose_cleared(self) -> None:
         self.media.lost.append(_CLEARED_LOST)
@@ -1813,16 +2013,6 @@ class _Reader:
             if text or media:
                 bodies.append((nt.Text(parts=_part_text(text) + media), 'assistant'))
             stop = response.get('stop_reason')
-        turn = self._turn(step)
-        pairs = self.calls.get(step.row.idx, ())
-        for pair in pairs:
-            # Beyond an in-flight row, the prefix cannot prove that a result is absent.
-            if pair.result_step is None and not self.complete:
-                continue
-            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers)
-            pair.turn = turn
-            pair.part = len(bodies)
-            bodies.append((call, 'assistant'))
         logged_text = ''
         logged = self._cleared_log(step) if step.status == Status.CLEARED else None
         logged_tools = bool(isinstance(logged, Mapping) and isinstance(logged.get('tool_calls'), list)
@@ -1831,6 +2021,20 @@ class _Reader:
             logged_text = _logged_text(logged)
             if logged_text:
                 bodies.append((nt.Text(parts=_part_text(logged_text)), 'assistant'))
+        turn = self._turn(step)
+        pairs = self.calls.get(step.row.idx, ())
+        for pair in pairs:
+            # Beyond an in-flight row, the prefix cannot prove that a result is absent.
+            if pair.result_step is None and not self.complete:
+                continue
+            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers,
+                                              logged=self._cleared_log(pair.result_step))
+            pair.turn = turn
+            pair.part = len(bodies)
+            bodies.append((call, 'assistant'))
+        if step.status == Status.CLEARED and (
+            response is None or any(pair.recovered for pair in pairs) or logged_tools and not pairs
+        ):
             self._lose_cleared()
         if model:
             turn.model, turn.effort = model, effort
@@ -1856,7 +2060,8 @@ class _Reader:
         turn = pair.turn or self._turn(step)
         bodies: list[tuple[nt.EntryBody, nt.Role]] = []
         if pair.result is None:
-            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers)
+            call, pair.result = _tool_entries(pair, self.media, self.schedules, self.servers,
+                                              logged=self._cleared_log(step))
             # A legacy step can hold both sides of the exchange. A modern
             # result without its planner call only survives as a history row.
             if step.kind != StepType.GENERIC:
@@ -1878,9 +2083,13 @@ class _Reader:
             task_id, kind = detail.task_id or task_id, 'workflow'
         if task_id and kind:
             self.tasks[task_id] = (result.call_id, kind)
-        if step.status == Status.INTERRUPTED:
+        ended = step.status
+        if (step.kind == StepType.GENERIC and ended == Status.CLEARED
+                and db._call_identity(step.row.decode_metadata())[0]):
+            ended = self._ended_as(step)
+        if ended == Status.INTERRUPTED:
             turn.end(step, 'interrupted', 'shutdown')
-        elif step.status == Status.CANCELED:
+        elif ended == Status.CANCELED:
             turn.end(step, 'interrupted', 'user' if result.interruption and result.interruption.by == 'user' else None)
 
     def _system(self, step: _Step) -> None:
@@ -2103,6 +2312,7 @@ def _read_transcript(snapshot: db.Database, media: _Media, identity: str, genera
                      through: int | None = None,
                      revisions: dict[int, db.StepRevision] | None = None,
                      cleared_log: Mapping[int, Mapping[str, Any]] | None = None,
+                     following_tools: Callable[[int], Sequence[_ToolTarget]] | None = None,
                      ) -> tuple[nt.NormalizedTranscript, bool, int | None]:
     steps: list[_Step] = []
     complete = True
@@ -2130,7 +2340,7 @@ def _read_transcript(snapshot: db.Database, media: _Media, identity: str, genera
         # The metadata pass needs turn boundaries and revisions, without generation names.
         generation_models = _generation_models(snapshot, steps) if revisions is None else {}
         adapter = _Reader(steps, media, cwd, servers, account, complete or revisions is not None, generation_models,
-                          cleared_log=cleared_log)
+                          cleared_log=cleared_log, following_tools=following_tools)
         turns = adapter.convert(reader=reader)
     except proto.InvalidProto as error:
         raise db.Unreadable('Invalid Antigravity transcript protobuf') from error

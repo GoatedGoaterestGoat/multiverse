@@ -230,8 +230,9 @@ show its live state as `starting`, including the short interval while its
 terminal is being tagged and published. An unreadable terminal server is still
 reported as unknown.
 
-If an agent's `properties.json` or `runtime.json` cannot be read, list and inspect
-show that agent with its file and reason. Other agents remain readable. Doctor
+If an agent's `properties.json` or `runtime.json` is unusable, list and inspect
+show that agent with its file and reason. This includes a missing or empty ID
+in a readable `properties.json`. Other agents remain readable. Doctor
 reports the damage as a problem and exits nonzero. Use the damaged row's UUID
 when its name cannot be recovered. A folder with surviving core records still reserves its
 UUID when properties.json is missing. Commands that would act on damaged

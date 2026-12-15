@@ -908,7 +908,7 @@ def update_message(agent_dir, message_id, **changes):
 
 
 def _observation_records(agent_dir, *, growing=False):
-    """Caller holds the inbox lock. The receipt snapshot and final CAS use the same bounds."""
+    """Caller holds the inbox lock. Both receipt reads allow growing history and ledgers."""
     names = ('inbox.jsonl', 'inbox-state.json', 'native-delivery.json', 'inbox.cursor')
     observed_missing = missing_records(agent_dir / name for name in names)
     max_bytes = None if growing else records.MAX_BYTES
@@ -927,7 +927,7 @@ def _observation_records(agent_dir, *, growing=False):
 
 
 def delivery_observation_snapshot(agent_dir, *, growing=False):
-    """Read canonical delivery evidence. Transcript attribution can opt into growing files."""
+    """Read canonical delivery evidence, with an opt-in for growing inbox files."""
     agent_dir = Path(agent_dir)
     with lock(agent_dir / '.inbox.lock', create_parent=False, blocking=False):
         states, identifiers = _observation_records(agent_dir, growing=growing)
@@ -938,7 +938,7 @@ def confirm_delivery_attempt(agent_dir, message_id, expected, index, event, *, c
     """Commit one scoped observation only while its exact attempt snapshot is current."""
     agent_dir = Path(agent_dir)
     with lock(agent_dir / '.inbox.lock', create_parent=False, blocking=False):
-        states, identifiers = _observation_records(agent_dir)
+        states, identifiers = _observation_records(agent_dir, growing=True)
         if message_id not in identifiers:
             return True
         current = states.get(message_id)

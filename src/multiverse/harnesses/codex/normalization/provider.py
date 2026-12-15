@@ -44,6 +44,7 @@ def from_normalized(request):
 class _Selected:
     """Keep the native position private. Only core can issue public cursors."""
     turn: str
+    native_row: str | None
     cursor: str | None
     data: dict | None
     ref: str | None
@@ -184,7 +185,8 @@ def to_normalized(request, *, reader=None):
         turn, cursor = selected.get(i, ('preamble', None))
         if i in delivered:
             delivery_rows.add(len(rows))
-        rows.append(_Selected(turn=turn, cursor=cursor, data=bodies[i], ref=fact.ref, at=fact.at,
+        rows.append(_Selected(turn=turn, native_row=view.row_ids[i] if view.row_ids else None,
+                              cursor=cursor, data=bodies[i], ref=fact.ref, at=fact.at,
                               label=fact.label, source=fact.source, stop=fact.stop, abandoned=i not in positions,
                               in_context=positions.get(i, -1) >= view.context_from))
     previous = transcripts.mapping((bodies.get(inherited) or {}).get('payload'))

@@ -5,7 +5,9 @@ and writer share one copy of every string. Nothing here knows the normalized sch
 database. A parser returns None for text it doesn't recognise; the caller keeps such text as it is.
 
 The strings were read out of the Antigravity CLI 1.5.30 binary, and the builders write its forms. The parsers also take
-the older and legacy forms that binary still holds, and the one known to have changed since 1.5.25 (`parse_task_kill`).
+the older and legacy forms that binary still holds, the one known to have changed since 1.5.25 (`parse_task_kill`),
+pretty-printed multi-line JSON alongside compact one-line JSON in `parse_spawned` ("Created the following subagent:"),
+and bare `Duration: <dur>` fired-timer results in `parse_scheduled`.
 A version check compares this module with the new binary.
 
 What a tool step stores: `result` is `GenericStepResult.result`, and `error` is `CortexErrorDetails.short_error`. The
@@ -105,10 +107,10 @@ def _compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 
-def _json(text: str, kind: type):
+def _json(text: str, kind: type, decode=json.loads):
     """`text` decoded, when it is JSON of `kind` whose strings are real text."""
     try:
-        value = json.loads(text)
+        value = decode(text)
         if '\\ud' in text.lower():
             _compact(value).encode()  # half a surrogate pair is valid JSON, but nothing can store it
     except (ValueError, RecursionError):
@@ -1442,10 +1444,23 @@ class Spawned:
     workspace_uris: tuple[str, ...] = ()
 
 
+def _json_values(text: str) -> list:
+    """JSON values with white space between them, each on one line or on several."""
+    decoder = json.JSONDecoder()
+    values = []
+    position = len(text) - len(text.lstrip())
+    while position < len(text):
+        value, position = decoder.raw_decode(text, position)
+        values.append(value)
+        while position < len(text) and text[position].isspace():
+            position += 1
+    return values
+
+
 def parse_spawned(text: str) -> tuple[Spawned, ...] | None:
     match = _SPAWNED.fullmatch(split_result_prefix(text)[1])
-    rows = [_json(line, dict) for line in match['rows'].split('\n')] if match else [None]
-    if not all(_fits(row, _SPAWNED_ROW, 'conversationId') for row in rows):
+    rows = _json(match['rows'], list, _json_values) if match else None
+    if not rows or not all(_fits(row, _SPAWNED_ROW, 'conversationId') for row in rows):
         return None
     return tuple(Spawned(row['conversationId'], row.get('logAbsoluteUri'), tuple(row.get('workspaceUris', ())))
                  for row in rows)
@@ -1776,7 +1791,9 @@ class Scheduled:
 def parse_scheduled(text: str) -> Scheduled | None:
     if background := parse_background(text):
         return Scheduled(task_id=background.task_id, background=background)
-    text = split_result_prefix(text)[1]
+    prefix, text = split_result_prefix(text)
+    if not text and prefix.duration_ms is not None:
+        return Scheduled('timer', 'fired')
     if text.startswith(_ENDED_EARLY) and text.endswith('.'):
         # The condition is the model's own words, and can hold anything.
         condition, found, sender = text[len(_ENDED_EARLY):-1].rpartition(_ENDED_BY)
