@@ -237,6 +237,61 @@ class IncrementalTest(BaseTest):
         self.assertEqual(result.updates, ())
         self.assertEqual(result.rows[-1].result_links, {0: NormalizedResultLink(call_row=self.native + ':2', answers=True)})
 
+    def test_direct_page_splits_tool_pair_without_losing_its_link(self):
+        """A page boundary cannot orphan a result, leak a different call, or turn progress into an answer."""
+        call = calls.tool_call('list_agent_models', {}, 'reuse')
+        script = cells.exec_call('script', 'notify(1)')
+        later = calls.tool_call('another', {}, 'reuse')
+        self.segment([response(call), response(script), response(calls.tool_output(call, 'first')),
+                      response(dict(calls.tool_output(script, 'progress'), name='exec')),
+                      response(later), response(calls.tool_output(later, 'second'))])
+        turns = tuple(NormalizedTurnSlice(id=str(i), kind='prompt', row_indexes=(i, i + 1))
+                      for i in (1, 3, 5))
+
+        def read(groups):
+            return self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=groups))
+
+        full = read(turns).turns
+        self.assertFalse(full[0].entries[0].body.unanswered)
+        self.assertTrue(full[0].entries[1].body.unanswered)
+        for group, expected in zip(turns, full, strict=True):
+            with self.subTest(group=group.id):
+                page = read((group,))
+                self.assertEqual(page.turns, (expected,))
+                self.assertFalse(any('without a matching call' in note for note in page.lost))
+
+    def test_off_page_calls_keep_their_own_model_after_a_switch(self):
+        """A result can belong to a later page than both the call and the call's model settings."""
+        a = calls.tool_call('first', {}, 'a')
+        b = calls.tool_call('second', {}, 'b')
+        self.segment([response(a), {'type': 'turn_context', 'payload': {'model': 'gpt-6-luna'}},
+                      response(b), {'type': 'turn_context', 'payload': {'model': 'gpt-6.1-terra'}},
+                      response(calls.tool_output(a, 'one')), response(calls.tool_output(b, 'two'))])
+        page = NormalizedTurnSlice(id='answers', kind='prompt', row_indexes=(5, 6))
+        result = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=(page,)))
+        turn, = result.turns
+        self.assertEqual(turn.model, 'gpt-6.1-terra')
+        self.assertEqual([entry.body.detail.native.model for entry in turn.entries], [None, 'gpt-6-luna'])
+
+    def test_page_does_not_pair_an_output_with_a_rolled_back_call(self):
+        """Looking across a page boundary must never cross a rollback boundary."""
+        call = calls.tool_call('list_agent_models', {}, 'left')
+        fixtures.CodexTranscriptReadingTest.write(self, [
+            message('prompt'), event('user_message', message='prompt'), response(call),
+            event('thread_rolled_back', num_turns=1), response(calls.tool_output(call, 'late')),
+        ])
+        view = self.adapter.transcript_view(self.session)
+        self.assertNotIn(3, view.history)
+        self.assertIn(5, view.history)
+        group = NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(5,))
+        page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, view=view, turns=(group,)))
+        entry, = page.turns[0].entries
+        self.assertEqual(entry.body.event, 'unpaired_tool_output')
+        self.assertTrue(self.sync().has_more)
+        self.assertTrue(self.sync().has_more)
+        result, = self.sync().rows
+        self.assertEqual(result.entries[0].body, entry.body)
+
     def test_delivery_receipt_can_follow_the_last_native_row(self):
         """A delayed receipt authenticates one echo, and a duplicate revokes that evidence."""
         def turn(key):
