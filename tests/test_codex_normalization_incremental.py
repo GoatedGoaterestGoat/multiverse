@@ -245,8 +245,9 @@ class IncrementalTest(BaseTest):
         self.segment([response(call), response(script), response(calls.tool_output(call, 'first')),
                       response(dict(calls.tool_output(script, 'progress'), name='exec')),
                       response(later), response(calls.tool_output(later, 'second'))])
-        turns = tuple(NormalizedTurnSlice(id=str(i), kind='prompt', row_indexes=(i, i + 1))
-                      for i in (1, 3, 5))
+        turns = (NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(1, 2)),
+                 NormalizedTurnSlice(id='answers', kind='prompt', row_indexes=(3, 4)),
+                 NormalizedTurnSlice(id='reuse', kind='prompt', row_indexes=(5, 6)))
 
         def read(groups):
             return self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=groups))
@@ -257,6 +258,7 @@ class IncrementalTest(BaseTest):
         for group, expected in zip(turns, full, strict=True):
             with self.subTest(group=group.id):
                 page = read((group,))
+                self.assertEqual(len(page.turns[0].entries), 2)
                 self.assertEqual(page.turns, (expected,))
                 self.assertFalse(any('without a matching call' in note for note in page.lost))
 
