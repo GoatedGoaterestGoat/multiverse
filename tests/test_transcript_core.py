@@ -497,6 +497,23 @@ class TranscriptCoreTest(BaseTest):
         resumed = t.rows(self.root, self.directory, after=changed.exception.resume, history=True, bodies=False)
         self.assertEqual([row.ref for row in resumed.rows], ['r3'])
 
+    def test_diverged_row_resume_stops_at_the_cursor_in_the_recorded_home(self):
+        """Extra rows returned with an old tip must stay unread, and a foreign home cannot prove the tip."""
+        old = self.provider.views[self.native_id]
+        page = t.rows(self.root, self.directory, history=True, limit=2, bodies=False)
+        self.provider.views[self.native_id] = replace(old, history=(0, 2, 3), history_version=1)
+        for home, expected in ((self.home, ['r2', 'r3']),
+                               (str(self.work / 'other-home'), ['r0', 'r2', 'r3'])):
+            with self.subTest(home=home):
+                source = replace(old.source, home=home)
+                self.provider.views[(self.native_id, 'r1')] = replace(old, source=source, tip='r1')
+                with self.assertRaises(t.Changed) as changed:
+                    t.rows(self.root, self.directory, after=page.next, history=True, bodies=False)
+                self.assertEqual(changed.exception.reason, 'diverged')
+                self.assertEqual(changed.exception.resume is None, home != self.home)
+                resumed = t.rows(self.root, self.directory, after=changed.exception.resume, history=True, bodies=False)
+                self.assertEqual([row.ref for row in resumed.rows], expected)
+
     def test_forward_turn_cursor_recovers_before_unseen_prompts_and_a_second_rewind(self):
         """A late command output must not make two unseen prompt turns count as read after a rewind."""
         self.set_rows(['prompt', 'command', 'prompt', 'response', 'prompt', 'response', 'command_output', 'response'])
@@ -663,6 +680,13 @@ class TranscriptCoreTest(BaseTest):
         self.assertEqual(cut.exception.reason, 'diverged')
         resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
         self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r0', 2), ('r2', 2), ('r6', 2)])
+
+        # A discarded prior ref proves the branch for row paging. Without
+        # the last row itself it cannot prove where a turn page ended.
+        self.provider.views[(self.native_id, 'r4')] = replace(old, history=tuple(range(5)))
+        with self.assertRaises(t.Changed) as truncated:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual((truncated.exception.reason, truncated.exception.resume), ('diverged', None))
 
         # The neighbouring ref survives the cut. A provider may answer with a
         # history that holds it but cannot account for the missing last row.
