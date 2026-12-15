@@ -71,7 +71,6 @@ STOPPED = 'cost-state'  # the last row of a Claude that exits. It has no name an
 _NUMBERS = re.compile(r'\d+')
 # What is known of the rows before the first prompt, which are a turn also when none of them has an entry.
 OPENING = {'kind': 'preamble', 'source': 'harness', 'source_harness': 'claude', 'source_format': FORMAT}
-LATE = 1000  # more than the entries that a row can have of its own
 LOCAL_SENT = (2, 1, 285)  # the first Claude known to send the model its `local_command` rows
 
 
@@ -189,7 +188,12 @@ class _Slot:
     entry: nt.Entry
     order: int = 0  # the row it came from, counted over the transcript
     kept: list | None = None  # of a compaction: what it kept
-    home: tuple[str, int] | None = None  # the row it is stored with, and which of that row's entries it is
+    call: '_Slot | None' = None  # of a result: its call
+
+    @property
+    def part(self):
+        """Which of its row's entries it is: the block it came from."""
+        return self.entry.part_index or 0
 
     def built(self):
         if not self.kept:
@@ -220,10 +224,9 @@ class _Call:
 class Reader:
     """The conversation as far as its rows have come."""
 
-    def __init__(self, *, ctx=None, subagent=False, apart=None, delivered=(), launches=()):
-        """`apart(call, result)`: whether a turn began between these two rows, also on a branch that isn't read. `delivered`:
-        the IDs of the messages that mv2 delivered. `launches`: the times at which mv2 started the session."""
-        self.ctx, self.subagent, self._apart = ctx or Context(), subagent, apart or (lambda call, result: False)
+    def __init__(self, *, ctx=None, subagent=False, delivered=(), launches=()):
+        """`delivered`: the IDs of the messages that mv2 delivered. `launches`: the times at which mv2 started the session."""
+        self.ctx, self.subagent = ctx or Context(), subagent
         self._delivered = delivered
         self._schedules = self.ctx.schedules
         self._launches = deque(sorted(filter(None, map(_milliseconds, launches))))  # those after the row at hand
@@ -231,7 +234,6 @@ class Reader:
         self.title, self.cwd, self.session, self.system = None, None, None, None
         self._turns, self._from = [], 0  # `_from`: the row of the latest compaction
         self._changed = {}  # the places that the row at hand changed: what stood there before
-        self._homes, self._fed = {}, 0  # a row: how many entries are stored with it; and the row at hand
         self._labels, self._count, self._queue = transcripts.LabelState(), 0, deque()
         self._anchors = turn_anchors(iter(self._queue.popleft, None))
         self._by_anchor, self._refs, self._last = {}, {}, None
@@ -254,7 +256,7 @@ class Reader:
         them and passes only some rows. Otherwise the reader works them out, and has to get every row, here or by `skip`."""
         item, self._changed, row = _main(item, self.subagent), {}, self._sound(item, row)
         labels, anchor, order = placed or self._labelled(item)
-        self._at, self._fed, label = _Here(item, labels, anchor, order, cursor), order, labels.label
+        self._at, label = _Here(item, labels, anchor, order, cursor), labels.label
         if not labels.span:  # the stretch is over, so one that opens on another branch isn't this compaction's
             self._open = None
         if label in ('prompt', 'command') and anchor == order:
@@ -427,24 +429,12 @@ class Reader:
             slot = _Slot(self._open.turn, self._open.place, entry, here.order)
             self._open.kept.append(slot)
         else:
-            slot = _Slot(turn, len(self._turns[turn].slots), entry, here.order, home=self._home(here, call))
+            slot = _Slot(turn, len(self._turns[turn].slots), entry, here.order, call=call and call.slot)
             self._turns[turn].slots.append(slot)
             self._last = last if late and call is not None else slot
         self._refs.setdefault(item.ref, []).append(slot)
         self._changed.setdefault((slot.turn, slot.place), None)
         return slot
-
-    def _home(self, here, call):
-        """The row that a new entry is stored with, and its number there. That is its own row, but a result that came after
-        the call's turn, or before the call, stands at the end of that turn. One that only a later row showed has that row's
-        number, since on another branch another row comes next."""
-        if call is not None and (here.order < call.slot.order or self._apart(call.slot.order, here.order)):
-            return self._turns[call.slot.turn].slots[-1].home[0], LATE + here.order
-        if here.order != self._fed:
-            return here.item.ref, LATE + self._fed
-        number = self._homes.get(here.item.ref, 0)
-        self._homes[here.item.ref] = number + 1
-        return here.item.ref, number
 
     def _within(self):
         """Whether the row at hand is one that a compaction stored."""

@@ -2,6 +2,7 @@
 from dataclasses import replace
 from itertools import product
 import json
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -31,6 +32,12 @@ def wake(source, reply, id):
     parent = source.say(reply, call(id, 'ScheduleWakeup', delaySeconds=60, prompt='Look', reason='to see'))
     said = schedule.RESULTS['ScheduleWakeup'][1]({}, schedule.Wakeup('01:03:00', 60, 1797037380000))
     source.result(id, said.content, parent, said.structured)
+
+
+def skill(source, id, parent):
+    """The result of a skill call, and the row after it that has the skill's text. Returns that one."""
+    source.result(id, 'Launching skill: tidy', parent, {'success': True, 'commandName': 'tidy'})
+    return source.hidden([text('How it is done')], isMeta=True, sourceToolUseID=id, turnCompanion=True)
 
 
 def said(number, body, role='assistant'):
@@ -163,6 +170,104 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         t._transcripts.clear()
         with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):  # no process of it runs
             return self.read().turns
+
+    def test_a_fork_that_opens_with_a_compaction_that_kept_rows_shares_nothing(self):
+        """Claude writes a fork after one of its own compactions that kept messages from the boundary on, and reads that boundary
+        and the summary it moved otherwise than the original does. Shared by ID, the original read the fork's entries: a second
+        compaction in its turn (seed 13 of reviewer-II's kept-fork probe), or without its file a stray opening turn (seed 280).
+        A fork stored before its original is still offered to the original, as on main."""
+        cases = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'kept-fork-seeds.json').read_text())
+        for seed, case in cases.items():
+            def replay(sessions, first=None):
+                self.renew(); folder, natives, reads = self.path.parent, {name: str(uuid4()) for name in case['rows']}, {}
+                def use(name, count=None):
+                    self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                    source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in case['rows'][name][:count]]
+                    self.stored(source); t._transcripts.clear(); return source
+                for name in first or ():  # each stored whole, in this order
+                    use(name); self.sync()
+                for name, count, most in () if first else case['steps']:
+                    if name in sessions:
+                        use(name, count); self.sync(max_rows=most, **({'max_batches': 1} if most else {}))
+                for name in sessions:
+                    source = use(name)
+                    reads[name] = plain(self.read().turns), plain(reader.read(source.lines()).turns)
+                for name in sessions:
+                    use(name); reads[name] += (plain(self.without_the_file()),)
+                return reads
+            with self.subTest(seed=seed):
+                alone, both = replay('A'), replay('AB')
+                self.assertEqual(both['A'][0], alone['A'][0])
+                self.assertEqual(both['A'][2], alone['A'][2])
+                self.assertEqual(both['B'][0], both['B'][1])  # the fork is stored as its own: as its direct read gives it
+                fork_first = replay('AB', first='BA')
+                self.assertEqual(fork_first['B'][0], fork_first['B'][1])
+                # The original still reads what the fork stored before it. A session that shares nothing must be left out of
+                # the rows the store offers to the others, which flips this.
+                self.assertNotEqual((fork_first['A'][0], fork_first['A'][2]), (alone['A'][0], alone['A'][2]))
+
+    def test_a_shared_row_stands_in_the_turn_that_its_reader_gives_it(self):
+        """A fork after a compaction that kept nothing shares the original's rows, and the session that stored a shared row first
+        gave it its own turn. Borrowed by the other, without its file the original listed the fork's opening block (u0, u2,
+        preamble, u7), and the fork had its compaction in the original's turn. Turn details are each session's own."""
+        made = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'cgoat-fork.json').read_text())
+        def listed(turns):
+            return [(each.id, each.kind, len(each.entries)) for each in turns]
+        def replay(order):
+            self.renew(); folder, natives, files, reads = self.path.parent, {name: str(uuid4()) for name in made}, dict(made), {}
+            def use(name, count=None):
+                self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in files[name][:count]]
+                self.stored(source); t._transcripts.clear(); return source
+            for name, count in order:  # each file as it grows
+                use(name, count); self.sync()
+            fork = Stored(); fork.rows = [dict(row) for row in made['F']]  # the fork, rewound to u5, goes on there
+            fork.prompt('Again', **HUMAN); fork.rows[-1].update(uuid='zF1', parentUuid='u5')
+            fork.say('m9', text('More'), parent='zF1'); fork.rows[-1].update(uuid='zF2', parentUuid='zF1')
+            files['F'] = fork.rows; use('F'); self.sync()
+            for name in made:
+                source = use(name); reads[name] = listed(self.read().turns), listed(reader.read(source.lines()).turns)
+            for name in made:
+                use(name); reads[name] += (listed(self.without_the_file()),)
+            return reads
+        for order in ((('O', 5), ('F', 3), ('O', None), ('F', None)), (('F', 3), ('O', 5), ('F', None), ('O', None))):
+            reads = replay(order)
+            for name in made:
+                with self.subTest(first=order[0][0], session=name):
+                    self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
+                    self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
+
+    def test_a_shared_row_that_a_rewind_left_stands_in_its_branchs_turn(self):
+        """A copy shares the rows of a branch that a rewind left before either session was stored. They are read on their own
+        branch, so each is given its turn there, in both sessions. None is said to be in no turn: that is only for a row
+        without entries, and these have them."""
+        source = Stored()
+        source.prompt('One', **HUMAN); said = source.say('m1', text('Said one'))
+        two = source.prompt('Two', **HUMAN); left = source.say('m2', text('Said two'))
+        source.prompt('Three', parent=said, **HUMAN); source.say('m3', text('Said three'))
+        claude, given = type(harnesses.load(self.root, 'claude')), {}
+        real = claude.normalize_incremental
+        def spy(adapter, request, **options):
+            result = real(adapter, request, **options)
+            given.setdefault(request.session.native_id, {}).update(result.matched_row_turns)
+            return result
+        for order in (('original', 'copy'), ('copy', 'original')):
+            with self.subTest(first=order[0]), patch.object(claude, 'normalize_incremental', spy):
+                self.renew(); given.clear(); folder, natives = self.path.parent, {name: str(uuid4()) for name in order}
+                def use(name):
+                    self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                    copy = Stored(); copy.rows = [{**row, 'sessionId': self.native} for row in source.rows]
+                    self.stored(copy); t._transcripts.clear(); return copy
+                for name in order:
+                    use(name); self.sync()
+                second = given[natives[order[1]]]
+                self.assertEqual({row: second.get(row) for row in (two, left)}, {two: two, left: two})
+                self.assertNotIn(None, second.values())
+                for name in order:
+                    copy = use(name)
+                    self.same(copy)
+                    self.same(copy, tip=left)  # a point on the branch the rewind left
+                    self.assertEqual(plain(self.without_the_file()), plain(reader.read(copy.lines()).turns))
 
     def test_the_opening_block_is_the_same_in_every_read(self):
         """Nearly every session of Claude begins with rows of its own that have no entry. A follower of turns sees another first
@@ -739,7 +844,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.say('m1', text('Working'))
         source.compact()
         source.add('user', message={'role': 'user', 'content': 'What happened'})
-        answered = source.result('a', 'A', source.say('m2', call('a', x=1)))
+        added = skill(source, 'a', source.say('m2', call('a', 'Skill', skill='tidy')))
         source.say('m3', text('Still working'))
         self.stored(source)
         self.same(source)
@@ -757,7 +862,82 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.same(source)
         self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 1)
         log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
-        self.assertEqual(sum(f'"caused_by_row":"{answered}"' in line for line in log), 1)  # the copy doesn't tell it again
+        self.assertEqual(sum(f'"caused_by_row":"{added}"' in line for line in log), 1)  # the copy doesn't tell it again
+        self.assertFalse([line for line in log if '"unanswered":false' in line])  # a read finds out which calls are answered
+
+    def test_a_fork_stored_in_any_order_reads_as_its_own_file(self):
+        """A conversation and its fork are stored in turns, a few rows at a time, and each row is told by the one that comes to
+        it first. Where that depended on anything but the row, one of them missed a result, had it twice, or kept a call or a
+        result as it was before a later row changed it."""
+        def left(source, asked):
+            source.prompt('Typed and left', **HUMAN)
+            source.say('m2', text('Done'), parent=source.result('a', 'A', asked))
+
+        def typed(source, asked):
+            kept = source.prompt('Typed', **HUMAN)
+            source.result('a', 'A', asked)
+            source.say('m2', text('Done'), parent=kept)
+
+        def between(source, asked):
+            first = source.result('a', 'A', source.say('m1', call('b', x=2), parent=asked))
+            source.prompt('Typed and left', **HUMAN)
+            source.say('m2', text('Done'), parent=source.result('b', 'B', first))
+
+        def together(source, asked):
+            both = source.result('a', 'A', source.say('m1', call('b', 'Skill', skill='tidy'), parent=asked))
+            source.rows[-1]['message']['content'].append({'type': 'tool_result', 'tool_use_id': 'b', 'content': 'Launching skill: tidy'})
+            source.hidden([text('How it is done')], isMeta=True, sourceToolUseID='b', turnCompanion=True, parentUuid=both)
+
+        def changed(source, asked):
+            made = source.say('m1', call('b', 'Edit', file_path='/work/b', old_string='', new_string='x'), parent=asked)
+            source.say('m1', call('c', 'Skill', skill='tidy'))
+            source.result('b', 'File created successfully at: /work/b', made, {
+                'type': 'create', 'filePath': '/work/b', 'content': 'x', 'structuredPatch': [], 'originalFile': None})
+            skill(source, 'c', source.rows[-2]['uuid'])
+
+        def early(source, asked):  # its row is stored before that of its call
+            source.result('a', 'A', asked)
+            source.result('b', 'B', f'u{len(source.rows) + 1}')
+            source.say('m2', call('b', x=2), parent=asked)
+        for shape in (left, typed, between, together, changed, early):
+            source = Stored()
+            source.prompt('Start', **HUMAN)
+            shape(source, source.say('m1', call('a', x=1)))
+            whole = source.rows
+            copied = [whole[i] for i in sorted(t.walk([t.entry(0, line) for line in source.lines()]).rows)]
+            # One of them up to a row from the call on, then the other up to such a row. Then each is read, which stores the rest.
+            for first, second in ((whole, copied), (copied, whole)):
+                for rows in product(range(2, len(first)), range(2, len(second) + 1)):
+                    with self.subTest(shape.__name__, fork_first=first is copied, rows=rows):
+                        self.renew()
+                        sessions = [(self.native, self.path, first)]
+                        sessions.append((native := str(uuid4()), self.path.with_name(f'{native}.jsonl'), second))
+                        for (self.native, self.path, source.rows), count in zip(sessions, rows):
+                            self.stored(source)
+                            self.sync(max_rows=count, max_batches=1)
+                        for self.native, self.path, source.rows in sessions:
+                            self.stored(source)
+                            self.same(source)
+                        self.assertEqual(plain(self.without_the_file()), plain(reader.read(source.lines()).turns))
+
+    def test_a_row_that_a_fork_left_out_keeps_its_place(self):
+        """Claude's forks copy all that is in context today. If one leaves a row out and is stored first, the original tells of
+        shared rows on both sides of its own. Once its file is gone, only the order that the reader gave says which came first."""
+        source = Stored()
+        source.prompt('Start', **HUMAN)
+        source.say('m1', text('One'))
+        only = source.say('m2', text('Two'))
+        source.say('m3', text('Three'))
+        original, whole = (self.native, self.path), source.rows
+        self.native = str(uuid4())
+        self.path = self.path.with_name(f'{self.native}.jsonl')
+        source.rows = [{**row, 'parentUuid': 'u1'} if row['parentUuid'] == only else row for row in whole if row['uuid'] != only]
+        self.stored(source)
+        self.same(source)
+        (self.native, self.path), source.rows = original, whole
+        self.stored(source)
+        self.sync()
+        self.assertEqual(plain(self.without_the_file()), plain(reader.read(source.lines()).turns))
 
     def test_a_call_that_a_copy_stored_itself_is_answered_by_a_row_it_shares(self):
         """A copy is stored in slices, and the original can be stored past one of them in between. Then the copy has a call of
