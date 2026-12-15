@@ -30,6 +30,10 @@ from multiverse.store import lock, read as read_json, write as write_json
 from multiverse.universe import agents
 from test_multiverse import BaseTest
 
+# How many random histories the write-and-copy chain test builds: more with the real waits, as the nightly job runs it,
+# and MV2_CHAIN_SEEDS=300 for a deep sweep. Read here, as a test's setup clears every MV2_ variable it was started with.
+CHAIN_SEEDS = int(os.environ.get('MV2_CHAIN_SEEDS') or (80 if os.environ.get('MV2_TEST_TIMINGS') == 'real' else 20))
+
 
 def _prompt_entry(text: str, *, ref: str | None = None, media: bytes | None = None) -> nt.Entry:
     parts: list[nt.Part] = [nt.TextPart(text=text)]
@@ -7744,12 +7748,11 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 ))
                 normalization.read_normalized(self.root, ag)
 
-        # Configurable seed count (default 80 in suite, run with MV2_CHAIN_SEEDS=300 for deep sweeps)
+        # CHAIN_SEEDS histories, the same ones every run,
         # across 4-hop write/copy chains with random slice boundaries (one call, max_batches=1, mixed),
         # random match orders (parent-unique-first, natural, shuffled), rewind-then-write (including tool
         # call unanswered state), mid-slice and post-hop ancestor patches/rewinds, and index rebuilds.
-        n_seeds = int(os.environ.get('MV2_CHAIN_SEEDS', '80'))
-        for seed in range(n_seeds):
+        for seed in range(CHAIN_SEEDS):
             rng = random.Random(f'parent-snapshot-sliced-{seed}')
             ag, cur_nid = self._make_agent()
             base_props = json.loads((ag / 'properties.json').read_text(encoding='utf-8'))
