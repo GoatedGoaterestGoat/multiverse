@@ -144,7 +144,7 @@ class ContainTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         named in the status with what went wrong and counted against the plugin, while the dashboard and a good
         screen keep working; fragile because attribution must work with no plugin frame in the traceback, relying
         on Textual internals (a5aa597). A callback queued on the screen behind its failing message still runs: Textual's
-        test pilot queues one and waits for it, for 30 seconds."""
+        test pilot queues one and waits for it, for 30 seconds. One of the plugin's own never does."""
         cases = (("fragile: compose bomb", (), "compose exploded"),
                  ("fragile: mount bomb", (), "mount exploded"),
                  ("fragile: key bomb", ("x",), "binding exploded"),
@@ -162,13 +162,17 @@ class ContainTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 with self.subTest(title):
                     d.app.set_status("")
                     await d.run_action(title)
-                    behind = asyncio.Event()
-                    if title == "fragile: handler bomb":  # land a callback right behind the message that fails
+                    behind, theirs = asyncio.Event(), []
+                    if title == "fragile: handler bomb":  # land callbacks right behind the message that fails
                         screen, post = d.screen, d.screen.post_message
+                        def plugins_own():
+                            theirs.append(True)
+                        plugins_own.__module__ = type(screen).__module__  # as if the plugin's code had queued it
                         def queue(message, screen=screen, post=post):
                             queued = post(message)
                             if type(message).__name__ == "Blast":
                                 screen.call_later(behind.set)
+                                screen.call_later(plugins_own)
                             return queued
                         screen.post_message = queue
                     if keys:
@@ -177,6 +181,7 @@ class ContainTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     await d.until(lambda: d.screen is base, f"{title} to be closed")
                     if title == "fragile: handler bomb":
                         await d.until(behind.is_set, "the callback queued behind the failing message")
+                        self.assertEqual(theirs, [], "the failed plugin's own callback ran")
                     self.assertTrue(d.status.startswith("fragile: ") and "failed" in d.status, d.status)
                     self.assertNotIn("object at 0x", d.status)
                     self.assertTrue(d.app.is_running)
