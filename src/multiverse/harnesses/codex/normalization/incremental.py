@@ -55,10 +55,14 @@ def _turns(batch):
 
 def _context(batch, previous, bodies, request):
     facts = batch.view.rows
-    header = header_fields(t.mapping(bodies[0].get('payload'))) if 0 in batch.new or batch.matched else previous.get('header', {})
+    root = batch.view.history[0]
+    headers = batch.state['headers'] = dict(previous.get('headers', {}))
+    header = headers.get(batch.ids[root], previous.get('header', {}) if not headers else {})
+    if root in batch.new or batch.matched:
+        header = header_fields(t.mapping(bodies[root].get('payload')))
     if not header and batch.written:
         header = {'history_mode': 'paginated', 'cwd': request.session.workspace}
-    batch.state['header'] = header
+    headers[batch.ids[root]] = batch.state['header'] = header
     ctx = Context(cwd=header.get('cwd') or '', provider=header.get('model_provider'),
                   account=header.get('creator_account_id') or request.account, thread_id=request.session.native_id,
                   non_prefixed_servers=request.mcp_servers)
@@ -77,7 +81,7 @@ def _context(batch, previous, bodies, request):
         elif fact.kind in _START + _END and i not in batch.new:
             bodies[i] = dict(type='event_msg', timestamp=fact.at,
                              payload=dict(type=fact.kind.partition('/')[2], turn_id=fact.native_turn))
-    batch.state['settings'] = settings
+    batch.state['settings'] = previous.get('settings', {}) | settings
     # The physical rows also include legacy inputs removed by rollback.
     # They must not trip the decoder's second-prompt guard.
     active = batch.view.history
@@ -138,38 +142,34 @@ def _inputs(batch, request, bodies, load, previous, reader):
                 proof = view.rows[echo]
                 echo = max(attempts.get(client, echo), identities.get((proof.native_turn, proof.user_item_id), echo))
             changed[i] = echo
-    batch.state['inputs'] = inputs
+    batch.state['inputs'] = previous.get('inputs', {}) | inputs
     return deliveries, changed
 
 
 def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, previous, inputs, matched_row_turns):
     """Lifecycle and sampling rows can arrive without an entry of their own."""
     facts = batch.view.rows
-    prior = previous.get('turns', {})
+    # Siblings can share task_started but have different first entries.
+    # Earlier checkpoints saved a single row ID per turn.
+    prior = {turn: [rows] if isinstance(rows, str) else rows
+             for turn, rows in previous.get('turns', {}).items()}
     known, fresh, touched = {}, {}, defaultdict(list)
     efforts, anchor_effort = {}, {}
-    # Codex can start the native task before emitting its instructions.
-    # The public preamble ends at the first prompt or command, irrespective
-    # of that task's ID. Keep its provenance separate from task metadata.
-    before_prompt = not batch.written
+    # A tip may stop before the first entry. The root header alone
+    # establishes the preamble's format, independent of the first task.
+    root = batch.view.history[0]
+    if not batch.written and root in batch.new:
+        yield NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+                                 source_harness='codex', source_format='codex-jsonl',
+                                 started_at=facts[root].at, caused_by_row=batch.ids[root])
     for i, turn in turns.items():
         rid = batch.ids[i]
-        if facts[i].label in ('prompt', 'command'):
-            before_prompt = False
-        if before_prompt and (prior.get('preamble') == rid or i in emitted):
-            before_prompt = False
-            if turn != 'preamble':
-                known['preamble'] = rid
-                if prior.get('preamble') != rid:
-                    yield NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
-                                             source_harness='codex', source_format='codex-jsonl',
-                                             caused_by_row=rid)
         if fields := batch.state['settings'].get(rid):
             efforts[turn] = fields['effort']
         if i in emitted:
             anchor_effort[i] = efforts.get(turn)
         copied = matched_row_turns.get(rid) == turn and turn not in known and facts[i].label != 'meta'
-        if prior.get(turn) == rid or copied:
+        if rid in prior.get(turn, ()) or copied:
             known[turn] = rid
         if i in emitted or i in batch.new:
             touched[turn].append(i)
@@ -179,7 +179,10 @@ def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, p
     # that might have been left behind by a rollback.
     for turn, i in fresh.items():
         known[turn] = batch.ids[i]
-    batch.state['turns'] = known
+    for turn, rid in known.items():
+        if rid not in prior.get(turn, ()):
+            prior[turn] = [*prior.get(turn, ()), rid]
+    batch.state['turns'] = prior
     for turn, indexes in touched.items():
         if turn not in known and turn not in written:
             continue
@@ -241,6 +244,7 @@ def normalize(request, *, reader=None):
             bodies[i] = media.mark_external_images(value) or {}
         loaded.update(missing)
 
+    root = batch.view.history[0]
     turns, written = _turns(batch)
     matched_row_turns = dict.fromkeys(batch.matched)
     if batch.matched:
@@ -251,16 +255,16 @@ def normalize(request, *, reader=None):
             matched_row_turns[batch.ids[i]] = 'preamble' if anchor is None else turns[anchor]
     needed = set(batch.new)
     if batch.matched:
-        # The store supplied matching row IDs but no adapter state. Rebuild
-        # join keys and settings, without emitting the copied entries again.
-        needed.update(i for i in range(batch.written, batch.first)
-                      if i == 0 or facts[i].kind == 'turn_context' or facts[i].call_id
-                      or facts[i].kind.startswith(('event_msg/', 'realtime_item')))
+        # Rebuild join keys and settings without emitting these entries again.
+        needed.update(i for i in batch.view.history if batch.written <= i < batch.first
+                      and (i == root or facts[i].kind == 'turn_context' or facts[i].call_id
+                           or facts[i].kind.startswith(('event_msg/', 'realtime_item'))))
     tick_turns = {turns.get(i) for i in batch.new if facts[i].kind == 'token_usage_record'}
     for i, turn in turns.items():
         if turn in tick_turns and facts[i].kind == 'token_usage_record':
             needed.add(i)
-    if batch.first > batch.written and facts[batch.first - 1].kind == 'inter_agent_communication_metadata':
+    if (batch.first > batch.written and facts[batch.first - 1].kind == 'inter_agent_communication_metadata'
+            and batch.first - 1 in batch.view.history):
         needed.add(batch.first - 1)
     load(needed)
     contexts, starts, _, usage = _context(batch, previous, bodies, request)
@@ -278,7 +282,7 @@ def normalize(request, *, reader=None):
 
     input_ids = {facts[i].ref for i in batch.view.history if facts[i].ref and batch.entries[i].role == 'user'}
     replay = previous.get('realtime', {})
-    seen = batch.state['realtime'] = {}
+    seen = {}
     for i in batch.view.history:
         rid = batch.ids[i]
         if i < batch.first and rid in replay:
@@ -335,17 +339,21 @@ def normalize(request, *, reader=None):
                 emitted.setdefault(i, [entry])
         if i in batch.new:
             native = batch.entries[i]
+            # A retained root keeps the preamble alive even when a cut
+            # removes every entry that used to belong to it.
+            row_turn = tid if entries or i == root else None
             records.append(NormalizedRowRecord(native_row=rid, native_id=request.session.native_id,
-                                               turn_id=tid if entries else None, entries=tuple(entries),
+                                               turn_id=row_turn, entries=tuple(entries),
                                                pending=tuple(pending), result_links=links,
                                                digest=native.digest, end_offset=native.offset + native.fact.size))
+    batch.state['realtime'] = replay | seen
     meta = tuple(_metadata(batch, turns, written, emitted, contexts, starts, usage, bodies,
                            previous, inputs, matched_row_turns))
-    header = t.mapping(bodies[0].get('payload')) if 0 in batch.new else {}
+    header = t.mapping(bodies[root].get('payload')) if root in batch.new else {}
     t.check(reader)
     return NormalizeIncrementalResult(
         rows=tuple(records), updates=tuple(updates), turns=meta, rewinds=batch.rewinds, matched_rows=batch.matched,
         matched_row_turns=matched_row_turns, state=batch.state, gap=batch.view.gap, summary=batch.view.summary,
-        has_more=batch.stop < len(batch.ids), lost=tuple(contexts[-1].lost),
+        has_more=batch.has_more, lost=tuple(contexts[-1].lost),
         cwd=t.string(header.get('cwd')), title=t.string(header.get('thread_name')),
         system=t.string(t.mapping(header.get('base_instructions')).get('text')))

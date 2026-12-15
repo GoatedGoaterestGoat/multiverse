@@ -57,9 +57,11 @@ def written_boundary(history, content, transcript):
             elif key and kind in OUTPUTS and not is_notification(item):
                 pending.pop(key, None)
     through = links[-1].native_row
-    state = dict(native_id=history.native_id, segments=[history.native_id], settings=settings, pending=pending,
+    state = dict(native_id=history.native_id, settings=settings, pending=pending,
+                 tails={history.native_id: [len(entries), through, entries[-1].digest, chain, offset]},
+                 branch={history.native_id: len(entries)},
                  through=through, digest=entries[-1].digest, chain=chain, end_offset=offset,
-                 header=header_fields(history.rows[0]['payload']))
+                 headers={links[0].native_row: header_fields(history.rows[0]['payload'])})
     # The watermark and tool lookup above count physical rows. Several
     # normalized parts can share a single native message and ordinal.
     if history.joined_entries:
@@ -77,6 +79,7 @@ class Window:
     first: int
     stop: int
     written: int
+    has_more: bool
     rewinds: tuple
     matched: tuple
     state: dict
@@ -98,6 +101,34 @@ def _receipts(request):
     return None
 
 
+def _mark(entries, ids, start, stop):
+    item = entries[stop - 1]
+    return [stop - start, ids[stop - 1], item.digest, item.chain, item.offset + item.fact.size]
+
+
+def _branch(starts, segments, ids, stop):
+    """Local lengths survive insertions or removals of other physical files."""
+    lengths = {}
+    end = stop - 1
+    while end is not None:
+        key = ids[end].partition(':')[0]
+        start = starts[key]
+        lengths[key] = end - start + 1
+        end = segments[start].cut
+    return lengths
+
+
+def _suffixes(lengths, retained, tails):
+    """Name a physical file's rows beyond the header cut, even if the file since disappeared."""
+    for key, count in lengths.items():
+        keep = retained.get(key, 0)
+        if count > keep:
+            size, last, *_ = tails[key]
+            start = int(last.partition(':')[2]) + 1 - size
+            for n in range(keep, count):
+                yield f'{key}:{start + n}'
+
+
 def window(request, reader):
     """Resume after a verified ID. Only a replacement header or rollback event can cut."""
     session = request.session
@@ -113,6 +144,7 @@ def window(request, reader):
     if len(entries) != len(view.rows) or any(e.fact.position != f.position for e, f in zip(entries, view.rows)):
         raise TranscriptRowsChanged()
     ids, starts = t.row_identities(segments, native, reader)
+    cuts = t.replacement_cuts(segments)
     if view.row_ids and ids != view.row_ids:
         raise TranscriptRowsChanged()
     previous = request.state or {}
@@ -120,44 +152,57 @@ def window(request, reader):
         raise TranscriptRowsChanged()
     through = previous.get('through') or request.written_through
     first, matched, rewinds = 0, (), ()
-    if through is not None:
-        if through in ids:
+    tails = dict(previous.get('tails', {}))
+    by_start = {segment.start: segment for segment in segments}
+    remaining = len(ids)
+    if tails:
+        first, remaining = len(ids), 0
+        # An active file can sort before a discarded sibling. Its append
+        # must be read without consuming the sibling a second time.
+        for key, start in starts.items():
+            end = start + len(by_start[start].entries)
+            mark = tails.get(key)
+            cursor = start
+            if mark:
+                cursor += mark[0]
+                if cursor > end or mark != _mark(entries, ids, start, cursor):
+                    return NormalizeIncrementalResult(unresolved=True)
+            if cursor < end:
+                first = min(first, cursor)
+                remaining = end
+    elif through is not None:
+        if through not in ids:
+            if selected_reset := next((s for s in segments if s.selected and s.start in cuts and s.cut is None), None):
+                first = selected_reset.start
+            else:
+                return NormalizeIncrementalResult(unresolved=True)
+        else:
             first = ids.index(through) + 1
+            # A single watermark in a later segment cannot prove whether
+            # an older reader stored the discarded suffix of an ancestor.
+            if first > len(segments[0].entries):
+                return NormalizeIncrementalResult(unresolved=True)
             last = entries[first - 1]
             if (previous.get('digest') not in (None, last.digest)
                     or previous.get('chain') not in (None, last.chain)
                     or previous.get('end_offset') not in (None, last.offset + last.fact.size)):
                 return NormalizeIncrementalResult(unresolved=True)
-        else:
-            # A cut may skip an intermediate rollout. Walk the verified file
-            # references until the first replacement outside the old lineage.
-            seen = previous.get('segments') or [native]
-            replacement = next((i for key, i in starts.items() if key not in seen and key != native
-                                and (entries[i].history_base or (not i and entries[i].ordinal == 0
-                                                                 and not entries[i].legacy))), None)
-            if replacement is None:
-                return NormalizeIncrementalResult(unresolved=True)
-            first = replacement
     elif request.known_rows:
         while first < len(ids) and ids[first] in request.known_rows:
             first += 1
         matched = tuple(ids[:first])
 
-    written = 0
-    if request.written_through:
-        if request.written_through in ids:
-            written = ids.index(request.written_through) + 1
-        else:
-            # A rewind into the written prefix leaves only its original segment.
-            written = next((i for key, i in starts.items() if key != native), 0)
-
+    selected = next((part for part in segments if part.selected), segments[-1])
+    active_stop = selected.start + len(selected.entries)
     receipts = _receipts(request)
-    if first == len(ids) and not matched and (
-            first == written or receipts == previous.get('receipts')):
-        # A verified written file may have no new rows to emit.
-        return NormalizeIncrementalResult(written_matched=bool(ids and request.written_through == ids[-1]))
-
     stop = len(ids)
+    if first == stop and not matched:
+        if through == ids[active_stop - 1] and (
+                through == request.written_through or receipts == previous.get('receipts')):
+            return NormalizeIncrementalResult(written_matched=through == request.written_through)
+        # A selection change or a late receipt can require an update without
+        # new rows. Project the selected branch, even if a sibling sorts last.
+        first = stop = active_stop
     if request.max_rows is not None:
         if request.max_rows < 1:
             raise ValueError('Codex incremental reads require a positive row limit')
@@ -167,23 +212,52 @@ def window(request, reader):
     for boundary in starts.values():
         if first < boundary < stop:
             stop = boundary
-    if first in starts.values() and through is not None:
-        rewinds = (_cut(native, ids, first - 1, entries, trigger=first),)
+    if matched and (first in cuts or (first < stop and entries[first].rollback)):
+        # The cut points into the copied rows. Commit their aliases first.
+        stop = first
     for i in range(first, stop):
         if entries[i].rollback:
             if i == first:
-                history = t.analyse(entries[:i + 1], reader=reader)[1]
-                rewinds = (_cut(native, ids, history[-2] if len(history) > 1 else -1, entries, trigger=i),)
                 stop = i + 1
             else:
                 stop = i
             break
+    more = stop < remaining or stop != active_stop
     # Future echoes, compactions and rollback events cannot affect an earlier batch.
-    if stop < len(ids) or request.view is not None:
-        facts, history, context, tip, gap, version = t.analyse(entries[:stop], reader=reader)
+    if stop < len(ids) or request.view is not None or len(segments) > 1:
+        facts, history, context, tip, gap, version = t.analyse_prefix(segments, entries, stop - 1, reader=reader)
         view = replace(view, rows=facts, row_ids=ids[:stop], history=history, context_from=context, tip=tip, gap=gap,
-                       history_version=version, text_hashes=view.text_hashes[:stop])
-    last = entries[stop - 1]
-    state = dict(native_id=native, receipts=receipts, through=ids[stop - 1], digest=last.digest, chain=last.chain,
-                 end_offset=last.offset + last.fact.size, segments=[k for k, i in starts.items() if i < stop])
-    return Window(view, entries, ids, first, stop, written, rewinds, matched, state)
+                       history_version=version, position_aliases=(), text_hashes=view.text_hashes[:stop])
+    if first < stop and first in cuts and through is not None:
+        # A preceding physical row can belong to an entirely different branch.
+        retained = cuts[first]
+        rewinds = (_cut(native, ids, retained if retained is not None else -1, entries, trigger=first),)
+    elif first < stop and entries[first].rollback:
+        retained = view.history[-2] if len(view.history) > 1 else -1
+        rewinds = (_cut(native, ids, retained, entries, trigger=first),)
+    root = view.history[0]
+    written = 0
+    if request.written_through and starts.get(native) == root and request.written_through in ids:
+        written = ids.index(request.written_through) + 1
+    branch = _branch(starts, by_start, ids, stop)
+    prior = previous.get('branch', {})
+    if prior and (cuts or len(tails) > 1):
+        # A header cut alone cannot revive an earlier sibling. Reconcile
+        # already stored ranges from the verified chains before appending.
+        kept = {key: min(count, first - starts[key]) for key, count in branch.items()}
+        restored = tuple(_suffixes(kept, prior, tails))
+        # A revived sibling can precede the cut target in the log. In that
+        # case a positional cut is not enough to take it off the history.
+        removed = tuple(_suffixes(prior, kept, tails)) if not rewinds or restored else ()
+        if restored or removed:
+            rewinds += (NormalizedRewind(source_native_id=native, off_rows=removed, on_rows=restored),)
+    if not tails:
+        for key, start in starts.items():
+            if start >= stop:
+                break
+            tails[key] = _mark(entries, ids, start, min(stop, start + len(by_start[start].entries)))
+    else:
+        key = ids[stop - 1].partition(':')[0]
+        tails[key] = _mark(entries, ids, starts[key], stop)
+    state = dict(native_id=native, receipts=receipts, through=ids[stop - 1], tails=tails, branch=branch)
+    return Window(view, entries, ids, first, stop, written, more, rewinds, matched, state)

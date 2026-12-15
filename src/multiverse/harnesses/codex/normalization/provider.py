@@ -162,7 +162,8 @@ def to_normalized(request, *, reader=None):
             selected[i] = (turn.id, cursors[offset] if cursors else None)
     first = min((positions[i] for i in selected if i in positions), default=0)
     prefix, inherited = _prefix(view, first)
-    needed = {0, *prefix, *selected}
+    root = view.history[0] if view.history else 0
+    needed = {root, *prefix, *selected}
     if inherited is not None:
         needed.add(inherited)
     # An attempt must be unique across the pinned history, independent of
@@ -173,7 +174,7 @@ def to_normalized(request, *, reader=None):
     values = transcripts.bodies(session, view, indexes, max_bytes=transcripts.BODY_LIMIT, reader=reader,
                                 echo_only=echo_only)
     bodies = dict(zip(indexes, values))
-    header = transcripts.mapping((bodies[0] or {}).get('payload'))
+    header = transcripts.mapping((bodies[root] or {}).get('payload'))
     delivered = set()
     if request.delivered_ids:
         edges = transcripts.delivery_candidates(view, bodies, reader=reader)

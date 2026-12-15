@@ -308,6 +308,29 @@ class CodexIncrementalStoreTest(BaseTest):
             self.assertEqual([e.group_id for e in direct.entries], [e.group_id for e in stored.entries])
             self.assertEqual([e.cursor for e in direct.entries], [next(iter(cursors), None)] * 2)
 
+    def test_empty_preamble_keeps_source_format_across_a_rewind(self):
+        """A header can be the only evidence for a preamble before the first prompt and after a cut."""
+        agent, _ = self._agent()
+        path, base = self.segment([])
+        db = self.select_rollout(path)
+
+        def check(*ids):
+            page = normalization.read_normalized(self.root, agent).transcript
+            self.assertEqual([(t.id, t.source_format) for t in page.turns],
+                             [(key, 'codex-jsonl') for key in ('preamble', *ids)])
+            self.assertFalse(page.turns[0].entries)
+
+        check()
+        self._append(path, [event('task_started', turn_id='t'),
+                            _prompt('go', item_id='u', turn_id='t', at='2026-12-13T10:00:02Z')])
+        check('u')
+        replacement, _ = self.segment([], rollout=str(uuid4()), base=base)
+        self._switch(db, self.native, replacement)
+        check()
+        reset, _ = self.segment([], rollout=str(uuid4()))
+        self._switch(db, self.native, reset)
+        check()
+
     def test_instructions_after_start_keep_preamble_provenance(self):
         """A task can start before its instructions without owning the public preamble."""
         agent_dir, _ = self._agent()
@@ -547,6 +570,80 @@ class CodexIncrementalStoreTest(BaseTest):
         self.assertFalse(first.entries[1].body.unanswered)
         self.assertFalse(read(before='u2')[-1].entries[1].body.unanswered)
         self.assertTrue(read(tip='a1')[-1].entries[1].body.unanswered)
+
+    def test_rewind_tips_keep_only_their_own_result_after_cold_and_warm_sync(self):
+        """A fork in the rollout files can leave several answers to one retained call, one per tip."""
+        agent, _ = self._agent()
+        call = calls.tool_call('list_agent_models', {}, 'call')
+        prefix = [
+            event('task_started', turn_id='t'),
+            _prompt('question', item_id='u', turn_id='t', at='2026-12-13T10:00:01Z'),
+            {'type': 'response_item', 'payload': call},
+        ]
+
+        def answer(text):
+            return [{'type': 'response_item', 'payload': calls.tool_output(call, text)},
+                    message(text, role='assistant', id=text), event('task_complete', turn_id='t')]
+
+        path, base = self.segment(prefix)
+        self._append(path, answer('old'))
+        branch, _ = self.segment(answer('replacement'), rollout=str(uuid4()), base=base)
+        db = self.select_rollout(branch)
+        original = normalization.native.adapter_hook
+
+        def direct(adapter, name):
+            return None if name == 'normalize_incremental' else original(adapter, name)
+
+        def check(tip, expected):
+            with self.subTest(tip=tip, expected=expected):
+                stored = normalization.read_normalized(self.root, agent, tip=tip).transcript
+                with patch.object(normalization.native, 'adapter_hook', direct):
+                    one_shot = normalization.read_normalized(self.root, agent, tip=tip).transcript
+                turn = stored.turns[-1]
+                self.assertEqual([e.body for e in turn.entries], [e.body for e in one_shot.turns[-1].entries])
+                self.assertEqual([e.kind for e in turn.entries], ['prompt', 'tool_call', 'tool_result', 'text'])
+                self.assertFalse(turn.entries[1].body.unanswered)
+                self.assertEqual(turn.entries[2].body.content[0].text, expected)
+
+        check(None, 'replacement')
+        check('old', 'old')
+        second, _ = self.segment(answer('newest'), rollout=str(uuid4()), base=base)
+        second = second.rename(second.with_name(second.name.replace('10-00-00', '10-01-00')))
+        self._switch(db, self.native, second)
+        check(None, 'newest')
+        check('replacement', 'replacement')
+        check('old', 'old')
+        check(None, 'newest')
+
+    def test_discarded_sibling_does_not_become_the_history_after_cleanup(self):
+        """SQLite can select a branch before the final physical file and change it without adding a row."""
+        agent, _ = self._agent()
+        _, base = self.segment([])
+        a, b = sorted((str(uuid4()), str(uuid4())))
+
+        def branch(name, key):
+            return self.segment([event('task_started', turn_id=name),
+                                 _prompt(name, item_id=name, turn_id=name, at='2026-12-13T10:00:01Z'),
+                                 event('task_complete', turn_id=name)], rollout=key, base=base)[0]
+
+        first, last = branch('selected', a), branch('discarded', b)
+        db = self.select_rollout(first)
+
+        def read():
+            return [t.id for t in normalization.read_normalized(self.root, agent).transcript.turns if t.entries]
+
+        self.assertEqual(read(), ['selected'])
+        self._switch(db, self.native, last)
+        self.assertEqual(read(), ['discarded'])
+        self._switch(db, self.native, first)
+        self.assertEqual(read(), ['selected'])
+        write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
+        write_json(agent / 'launches/launch-1/cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete', 'errors': [],
+            'completed_at': '2026-12-13T10:02:00Z', 'pid': 1})
+        for path in (first, last, self.path):
+            path.unlink()
+        self.assertEqual(read(), ['selected'])
 
     def test_delayed_turns_usage_mid_turn_rewind_and_idempotent_catch_up(self):
         """Delayed prompts, held-back scripts, late cross-turn usage, mid-turn rewinds and idempotent catch-up stay consistent with view-backed turn anchors."""
