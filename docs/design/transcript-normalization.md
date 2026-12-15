@@ -335,7 +335,7 @@ A version check of a harness covers, for this design:
 3. **Fixed wordings.** Every sentence a reader recognises: cancel, reject, block and timeout texts, result templates, omission notes.
 4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
 5. **Media.** Image size limits and accepted types.
-6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records.
+6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
 
 ## Limits
 
