@@ -110,6 +110,10 @@ class Session:
             return self.install()
         at = self.random.choice(prompts)
         if what == 'all':
+            if len(self.rows) % 3 == 0:  # a typed /compact a rewind left: the compaction after the next turn isn't its
+                self.row('m', live[-1], type='user', promptId=f'p{len(self.rows)}', message={'role': 'user', 'content': '/compact'})
+                self.turn()
+                live = self.live()
             if len(self.rows) % 2:  # typed: Claude stores the /compact row before the boundary, which links to the row before it
                 self.view.append((self.row('m', live[-1], type='user', promptId=f'p{len(self.rows)}',
                                            message={'role': 'user', 'content': '/compact'}), True))
