@@ -739,18 +739,41 @@ def _lost_turn_resume(loaded, turn, index, last=None):
     return _before_turn(loaded, groups, number)
 
 
+def _old_branch(loaded, index, ref, *, allow_prior=False):
+    """Prove a history prefix through the cursor's row or its discarded prior ref."""
+    old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=ref)
+    _validate_view(old)
+    if old.source.home != loaded.session.home:
+        return None
+    position = loaded.view.rows[index].position
+    prior = loaded.refs.get(ref) if allow_prior else None
+    prior_position = None
+    if prior is not None and prior < index and prior not in loaded.analysis.history_set:
+        prior_position = loaded.view.rows[prior].position
+    end = None
+    # Some providers answer a missing tip with the current branch. A prior
+    # ref that survived the cut cannot distinguish the two histories.
+    for place, i in enumerate(old.history, 1):
+        loaded.snapshot.reader._check_deadline()
+        if old.rows[i].position == position:
+            return old, old.history[:place]
+        if old.rows[i].position == prior_position:
+            end = place
+    return (old, old.history[:end]) if end is not None else None
+
+
 def _first_shortened(loaded, numbers, opener, last, *, stays):
     """Find the first shortened turn among those the old pages gave, if the old tip is readable."""
     ref = loaded.nearest[last] if last is not None else None
-    if ref is None:
+    branch = _old_branch(loaded, last, ref) if ref is not None else None
+    if branch is None:
         return None
-    old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=ref)
-    _validate_view(old)
+    old, history = branch
     if old.tip != ref:
         return None
     now, opening = {loaded.view.rows[i].position for i in loaded.view.history}, loaded.view.rows[opener].position
     unread, reached, found = set(), False, len(numbers)
-    for i, _, anchor in turn_anchors((i, old.rows[i].label) for i in old.history):
+    for i, _, anchor in turn_anchors((i, old.rows[i].label) for i in history):
         loaded.snapshot.reader._check_deadline()
         if reached and i == anchor:
             unread.add(anchor)  # a turn that began after the cursor's own
@@ -823,15 +846,13 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
         else:
             resume = None
             nearest = saved['r'] if saved else loaded.view.rows[index].ref
-            if nearest is not None:
-                old_view = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=nearest)
-                _validate_view(old_view)
-                # The provider can reconstruct the old branch, including preserved
-                # rows whose history order differs from their storage order.
-                old_positions = {old_view.rows[i].position for i in old_view.history}
-                common = [i for i in loaded.view.history if loaded.view.rows[i].position in old_positions]
-                if common:
-                    resume = _cursor(loaded, common[-1], history=True)
+            branch = _old_branch(loaded, index, nearest, allow_prior=True) if nearest is not None else None
+            if branch is not None:
+                old, old_history = branch
+                old_positions = {old.rows[i].position for i in old_history}
+                shared = next((i for i in reversed(loaded.view.history) if loaded.view.rows[i].position in old_positions), None)
+                if shared is not None:
+                    resume = _cursor(loaded, shared, history=True)
         raise Changed('diverged', resume, loaded.generation)
     return index
 

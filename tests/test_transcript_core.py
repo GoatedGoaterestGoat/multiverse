@@ -464,6 +464,39 @@ class TranscriptCoreTest(BaseTest):
             with self.subTest(bad), self.assertRaises(ValueError):
                 t.rows(self.root, self.directory, after=bad)
 
+    def test_diverged_row_resume_uses_only_the_proved_prefix(self):
+        """A missing or reused tip can return the current history, including rows the follower never saw."""
+        facts = self.set_rows(['prompt', 'response', 'prompt', 'response'])
+        view = self.provider.views[self.native_id]
+        for old_ref, replacement_ref, history, expected in (
+            ('r1', 'r3', (0, 2, 3), ['r0', 'r2', 'r3']),
+            ('r1', 'r1', (0, 2, 3), ['r0', 'r2', 'r1']),
+            (None, 'r3', (2, 0, 3), ['r2', 'r0', 'r3']),
+        ):
+            with self.subTest(old_ref=old_ref, replacement_ref=replacement_ref):
+                rows = (facts[0], replace(facts[1], ref=old_ref), facts[2], replace(facts[3], ref=replacement_ref))
+                self.provider.views[self.native_id] = replace(view, rows=rows, history=(0, 1), tip=old_ref or 'r0')
+                page = t.rows(self.root, self.directory, history=True, bodies=False)
+                self.provider.views[self.native_id] = replace(
+                    view, rows=rows, history=history, tip=replacement_ref, history_version=1)
+                with self.assertRaises(t.Changed) as changed:
+                    t.rows(self.root, self.directory, after=page.next, history=True, bodies=False)
+                self.assertEqual(changed.exception.reason, 'diverged')
+                self.assertIsNone(changed.exception.resume)
+                resumed = t.rows(self.root, self.directory, after=changed.exception.resume, history=True, bodies=False)
+                self.assertEqual([row.ref for row in resumed.rows], expected)
+
+        rows = (facts[0], facts[1], replace(facts[2], ref=None), facts[3])
+        self.provider.views[self.native_id] = replace(view, rows=rows, history=(0, 1, 2), tip='r1')
+        page = t.rows(self.root, self.directory, history=True, bodies=False)
+        self.provider.views[(self.native_id, 'r1')] = replace(view, rows=rows, history=(0, 1), tip='r1')
+        self.provider.views[self.native_id] = replace(view, rows=rows, history=(0, 3), history_version=1)
+        with self.assertRaises(t.Changed) as changed:
+            t.rows(self.root, self.directory, after=page.next, history=True, bodies=False)
+        self.assertEqual(changed.exception.reason, 'diverged')
+        resumed = t.rows(self.root, self.directory, after=changed.exception.resume, history=True, bodies=False)
+        self.assertEqual([row.ref for row in resumed.rows], ['r3'])
+
     def test_forward_turn_cursor_recovers_before_unseen_prompts_and_a_second_rewind(self):
         """A late command output must not make two unseen prompt turns count as read after a rewind."""
         self.set_rows(['prompt', 'command', 'prompt', 'response', 'prompt', 'response', 'command_output', 'response'])
@@ -630,6 +663,15 @@ class TranscriptCoreTest(BaseTest):
         self.assertEqual(cut.exception.reason, 'diverged')
         resumed = t.turns(self.root, self.directory, after=cut.exception.resume)
         self.assertEqual([(turn.id, turn.rows) for turn in resumed.turns], [('r0', 2), ('r2', 2), ('r6', 2)])
+
+        # The neighbouring ref survives the cut. A provider may answer with a
+        # history that holds it but cannot account for the missing last row.
+        fallback = replace(view, history=(0, 1, 2, 3, 4, 6, 7), tip='r4', history_version=1)
+        self.provider.views[self.native_id] = fallback
+        self.provider.views[(self.native_id, 'r4')] = fallback
+        with self.assertRaises(t.Changed) as unproved:
+            t.turns(self.root, self.directory, after=page.next)
+        self.assertEqual((unproved.exception.reason, unproved.exception.resume), ('diverged', None))
 
         self.provider.views[self.native_id] = replace(
             view, rows=(*view.rows[:5], *view.rows[6:]), history=tuple(range(7)))

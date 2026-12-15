@@ -98,13 +98,16 @@ use it is handled the same way.
 
 A place to resume is proved or not given. With none, read again from the
 start: the cursor's place is gone, and a guess could skip new rows without a
-sign. A harness that can give a new row an old row's ref sets
-`TranscriptSource.refs_reused`, and core then never looks a cursor's place up
-by ref. If the cursor's row is still stored, the resume is after the last row on
-the history that was stored before it, or before that row's turn when the turn
-goes on or lost rows. A forward turn read restarts when the stored prefix
-contains a command. The command can overlap a prompt turn whose later rows
-the rewind removed. A cursor whose row is gone from storage also has no resume.
+sign. When a provider looks up an old history by ref, core checks the stored
+row positions before using that history. For a prior ref to prove the branch,
+its stored row must be off the current history. A harness that can give a new row
+an old row's ref sets `TranscriptSource.refs_reused`, and core then never
+looks a cursor's place up by ref. If the cursor's row is still stored, the
+resume is after the last row on the history that was stored before it, or
+before that row's turn when the turn goes on or lost rows. A forward turn read
+restarts when the stored prefix contains a command. The command can overlap a
+prompt turn whose later rows the rewind removed. A cursor whose row is gone
+from storage also has no resume.
 
 ## Copies
 
