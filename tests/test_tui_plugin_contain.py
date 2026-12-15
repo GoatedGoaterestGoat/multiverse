@@ -1,4 +1,5 @@
 """A plugin screen that fails is closed and the failure named as the plugin's, wherever in the screen it fails."""
+import asyncio
 from pathlib import Path
 import sys
 import unittest
@@ -142,7 +143,8 @@ class ContainTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         render, markup, a renderable Textual cannot draw, a timer callback of Textual's own or its CSS is closed,
         named in the status with what went wrong and counted against the plugin, while the dashboard and a good
         screen keep working; fragile because attribution must work with no plugin frame in the traceback, relying
-        on Textual internals (a5aa597)."""
+        on Textual internals (a5aa597). A callback queued on the screen behind its failing message still runs: Textual's
+        test pilot queues one and waits for it, for 30 seconds."""
         cases = (("fragile: compose bomb", (), "compose exploded"),
                  ("fragile: mount bomb", (), "mount exploded"),
                  ("fragile: key bomb", ("x",), "binding exploded"),
@@ -160,10 +162,21 @@ class ContainTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 with self.subTest(title):
                     d.app.set_status("")
                     await d.run_action(title)
+                    behind = asyncio.Event()
+                    if title == "fragile: handler bomb":  # land a callback right behind the message that fails
+                        screen, post = d.screen, d.screen.post_message
+                        def queue(message, screen=screen, post=post):
+                            queued = post(message)
+                            if type(message).__name__ == "Blast":
+                                screen.call_later(behind.set)
+                            return queued
+                        screen.post_message = queue
                     if keys:
                         await d.press(*keys)
                     await d.until(lambda: d.app.is_running and message in d.status, f"{message} to be reported")
                     await d.until(lambda: d.screen is base, f"{title} to be closed")
+                    if title == "fragile: handler bomb":
+                        await d.until(behind.is_set, "the callback queued behind the failing message")
                     self.assertTrue(d.status.startswith("fragile: ") and "failed" in d.status, d.status)
                     self.assertNotIn("object at 0x", d.status)
                     self.assertTrue(d.app.is_running)
