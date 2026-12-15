@@ -2133,3 +2133,55 @@ class AgyProviderTests(PluginTestCase):
         db_bytes = next(item.content for item in written.files if item.path.endswith('.db'))
         back = norm_read.read_normalized_bytes(db_bytes, native_id=written.native_id).transcript
         self.assertEqual(back.cwd, '/tmp/fallback-workspace')
+
+    def test_written_empty_database_reads_as_empty_in_both_views(self):
+        """A valid 0-step written database reads as an empty conversation in both views rather than not written yet."""
+        source = n.NormalizedTranscript(
+            session_id='src-login-only',
+            cwd=str(self.work / 'project'),
+            turns=(n.Turn(id='t1', source_harness='claude', entries=(
+                n.Entry(body=n.UserCommand(name='login', model_saw=True)),
+            )),),
+        )
+        written = self.adapter.from_normalized(NormalizeWriteRequest(
+            transcript=source, cwd=str(self.work / 'project'), home=str(self.home),
+        ))
+        self.assertTrue(written.lost)
+        for item in written.files:
+            path = self.home / item.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(item.content)
+
+        worker = self.agent(
+            'empty-written', harness='agy', native_id=written.native_id,
+            native_session_home=str(self.home), native_session_provider='agy',
+        )
+        session = self._session(identity=written.native_id, directory=worker)
+        ordinary = self.adapter.transcript_view(session)
+        norm_view = self.adapter.normalization_view(session)
+        self.assertEqual((ordinary.source.state, ordinary.rows, ordinary.history), ('supported', (), ()))
+        self.assertEqual((norm_view.source.state, norm_view.rows, norm_view.history), ('supported', (), ()))
+        self.assertTrue(self.adapter.transcript_readable(session))
+        self.assertEqual(transcripts.turns(self.root, worker).turns, ())
+        self.assertEqual(normalization.read_normalized(self.root, worker).transcript.turns, ())
+
+        # A compact transcript.jsonl beside a 0-step database still takes precedence in ordinary view.
+        compact = self.home / 'brain' / written.native_id / '.system_generated' / 'logs' / 'transcript.jsonl'
+        compact.parent.mkdir(parents=True, exist_ok=True)
+        compact.write_text(json.dumps({
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': 'hello',
+        }) + '\n')
+        with_compact = self.adapter.transcript_view(session)
+        self.assertEqual((with_compact.source.state, len(with_compact.rows)), ('supported', 1))
+        compact.unlink()
+
+        # Once the database is removed, both views report absence as before.
+        (self.home / 'conversations' / f'{written.native_id}.db').unlink()
+        missing = self.adapter.transcript_view(session)
+        self.assertEqual((missing.source.state, missing.source.retry), ('unavailable', True))
+        self.assertIn('not written a transcript', missing.source.reason)
+        self.assertFalse(self.adapter.transcript_readable(session))
+        with self.assertRaises(transcripts.Retry) as ctx:
+            normalization.read_normalized(self.root, worker)
+        self.assertTrue(ctx.exception.native_absent)

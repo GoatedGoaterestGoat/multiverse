@@ -1125,13 +1125,18 @@ def view(session, *, tip: str | None = None, reader=None) -> AgyView:
         if handle is not None and info is not None and name is not None:
             return _view_from_jsonl(name, handle, info, home, canonical, tip=tip, enrich_from_db=True, reader=reader)
 
+        empty_db_view: AgyView | None = None
         with agy_db.open_database(home, canonical, reader=reader) as snapshot:
-            if snapshot is not None and snapshot.stamp.step_count > 0:
-                return _view_from_db(snapshot, home, canonical, tip=tip, reader=reader)
+            if snapshot is not None:
+                if snapshot.stamp.step_count > 0:
+                    return _view_from_db(snapshot, home, canonical, tip=tip, reader=reader)
+                empty_db_view = _view_from_db(snapshot, home, canonical, tip=tip, reader=reader)
 
         name, handle, info = _open_transcript_file(home, canonical, preferred_name='transcript.jsonl')
         if handle is not None and info is not None and name is not None:
             return _view_from_jsonl(name, handle, info, home, canonical, tip=tip, enrich_from_db=False, reader=reader)
+        if empty_db_view is not None:
+            return empty_db_view
     except (Unreadable, agy_db.Unreadable, agy_proto.InvalidProto) as error:
         return _empty('error', str(error), home=home, native_id=canonical)
     except OSError as error:
@@ -1403,14 +1408,17 @@ def readable(session, *, reader=None) -> bool | None:
             except (agy_db.UnsupportedSchema, agy_db.SnapshotTooLarge):
                 pass
             return True
+        has_empty_db = False
         with agy_db.open_database(home, canonical, reader=reader) as snapshot:
-            if snapshot is not None and snapshot.stamp.step_count > 0:
-                return True
+            if snapshot is not None:
+                if snapshot.stamp.step_count > 0:
+                    return True
+                has_empty_db = True
         _, handle, _ = _open_transcript_file(home, canonical, preferred_name='transcript.jsonl')
     except (Unreadable, agy_db.Unreadable):
         return None
     if handle is None:
-        return False
+        return has_empty_db
     handle.close()
     return True
 

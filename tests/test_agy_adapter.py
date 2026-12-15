@@ -2907,7 +2907,8 @@ class AgyAdapterUnitTest(BaseTest):
         agent_id, launch_id, conv1, conv2 = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
         agent_dir = self.root / 'state' / 'agents' / agent_id
         agent_dir.mkdir(parents=True)
-        home = self._create_saved_conversation(conv1)
+        home = agy_storage.agy_home()
+        (home / 'conversations').mkdir(parents=True, exist_ok=True)
         real_home = os.path.realpath(home)
         uni_id = read(self.root / 'universe.json')['id']
         write(agent_dir / 'properties.json', {
