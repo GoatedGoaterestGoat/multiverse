@@ -1343,27 +1343,6 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
 
     summarized = {} if summarized is None else summarized  # one walk for each boundary, however many are nested
 
-    def summarized_by(boundary):
-        """The rows that "Summarize from here" replaced: those of the history before it that come after the rows it kept.
-        The file doesn't show a rewind that no message followed, so they end where the live ones come closest to Claude's
-        count: at the end, or right before a message of the person's. The count is too high where Claude had shown a
-        call's progress, which it counts and never stores. Without one, they are all taken. Where they begin right after
-        an earlier compaction's anchor and a message hangs on that, a rewind may have left the rows it kept: the count tells."""
-        if boundary.ref not in summarized:
-            before = walk(entries[:order[boundary.ref]], None, labelled, check, summarized)
-            live, kept = in_context(entries, before), set(boundary.preserved)
-            rows = _in_session_order(entries, before.rows)
-            rows = rows[max((place for place, index in enumerate(rows, 1) if entries[index].ref in kept), default=0):]
-            said = [place for place, index in enumerate(rows) if labelled[index][0] in ('prompt', 'mid_turn', 'command')]
-            start = next((place for place in said if boundary.logical in anchors and entries[rows[place]].parent == boundary.logical), 0)
-            spans = [*((start, place) for place in said if place > start), (start, len(rows)), (0, len(rows))]
-            counts = {span: sum(index in live for index in rows[slice(*span)]) for span in spans}
-            wanted = counts[0, len(rows)] if boundary.summarized is None else boundary.summarized
-            start, end = min(spans, key=lambda span: (abs(counts[span] - wanted), -span[0], -span[1]))
-            taken = set(rows[start:end])
-            summarized[boundary.ref] = [entries[index].ref for index in before.rows if index in taken]
-        return summarized[boundary.ref]
-
     # A tip a later compaction kept (its kept reply, right after an idle or automatic compaction), or a rewind to a
     # kept prompt: the next row hangs on the kept row before it.
     current = (moved(tip) if tip in by_ref else None) or current
@@ -1387,7 +1366,7 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
                 hold(anchors[item.logical], 0)
         link = item.logical if item.kind == 'system/compact_boundary' else item.parent
         if not link and item.summarized is not None:  # "from here" at the first message: it kept no row to link to
-            link = next(reversed(summarized_by(item)), None)
+            link = next(reversed(summarized_by(entries, order[item.ref], labelled, check, summarized)), None)
         current = link and moved(link, item.ref) or link
     gap = current or None  # never stored, or already walked: the walk can't go on either way
     position = {ref: float(index) for ref, index in order.items()}
@@ -1433,7 +1412,7 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
         left_out = any(ends and ends[-1] in held.get(later.ref, ()) for later in boundaries if order[later.ref] > order[boundary.ref])
         if not boundary.kept_first or boundary.ref not in live or summaries.get(boundary.ref) not in live and not left_out:
             continue
-        back = summarized_by(boundary)
+        back = summarized_by(entries, order[boundary.ref], labelled, check, summarized)
         last = max(position[ref] for ref in (boundary.ref, *boundary.preserved) if ref in live)
         following = min((position[ref] for ref in seen if position[ref] > last), default=last + 1)
         for index, ref in enumerate(back, 1):
@@ -1442,16 +1421,11 @@ def walk(entries, tip=None, labelled=None, check=None, summarized=None):
         replaced.update(back)
     # The typed /compact row the boundary answers stays: the person typed it. One before an earlier boundary is that one's, and
     # the rewind list's two options answer none.
-    marks = [order[ref] for ref, item in by_ref.items() if item.kind == 'system/compact_boundary']
     for boundary in boundaries:
-        if boundary.ref not in seen or boundary.summarized is not None:
-            continue
-        before = order[boundary.ref]
-        after = max([order.get(boundary.logical, -1), *(mark for mark in marks if mark < before)])
-        typed = [index for index in range(after + 1, before) if labelled[index][0] == 'command'
-                 and entries[index].mark == 'compact' and entries[index].ref]
-        if typed:
-            seen.add(entries[typed[-1]].ref)
+        if boundary.ref in seen and boundary.summarized is None:
+            typed = typed_compact(entries, order[boundary.ref], labelled, order)
+            if typed is not None:
+                seen.add(typed)
     # A row without a ref (titles, modes, API request records, ...) belongs to the branch of the nearest row with a
     # ref before it in the file, and comes right after that row: stored order is conversation order.
     if check is not None:
@@ -1476,6 +1450,62 @@ def _latest_boundary(entries, history):
     stored last: an older one that it kept can come after it in the history."""
     marks = [i for i, index in enumerate(history.rows) if entries[index].kind == 'system/compact_boundary']
     return max(marks, key=history.rows.__getitem__, default=0)
+
+
+def summarized_by(entries, index, labelled, check=None, cache=None):
+    """The refs of the rows that "Summarize from here" replaced, for the boundary at `entries[index]`: those of the history
+    before it that come after the rows it kept. The file doesn't show a rewind that no message followed, so they end where the
+    live ones come closest to Claude's count: at the end, or right before a message of the person's. The count is too high
+    where Claude had shown a call's progress, which it counts and never stores. Without one, they are all taken. Where they
+    begin right after an earlier compaction's anchor and a message hangs on that, a rewind may have left the rows it kept: the
+    count tells. It reads only the rows up to the boundary, so it is fixed once the boundary is stored. `cache` keeps one walk
+    for each boundary, however many are nested."""
+    boundary = entries[index]
+    cache = {} if cache is None else cache
+    if boundary.ref not in cache:
+        before = walk(entries[:index], None, labelled, check, cache)
+        live, kept = in_context(entries, before), set(boundary.preserved)
+        rows = _in_session_order(entries, before.rows)
+        rows = rows[max((place for place, at in enumerate(rows, 1) if entries[at].ref in kept), default=0):]
+        said = [place for place, at in enumerate(rows) if labelled[at][0] in ('prompt', 'mid_turn', 'command')]
+        anchored = boundary.logical in _anchors(entries[:index], check)
+        start = next((place for place in said if anchored and entries[rows[place]].parent == boundary.logical), 0)
+        spans = [*((start, place) for place in said if place > start), (start, len(rows)), (0, len(rows))]
+        counts = {span: sum(at in live for at in rows[slice(*span)]) for span in spans}
+        wanted = counts[0, len(rows)] if boundary.summarized is None else boundary.summarized
+        start, end = min(spans, key=lambda span: (abs(counts[span] - wanted), -span[0], -span[1]))
+        taken = set(rows[start:end])
+        cache[boundary.ref] = [entries[at].ref for at in before.rows if at in taken]
+    return cache[boundary.ref]
+
+
+def typed_compact(entries, index, labelled, order=None):
+    """The ref of the typed /compact row that the boundary at `entries[index]` answers, or None: the last command row marked
+    compact between the boundary and the later of its logical parent and the boundary before it. A logical parent stored
+    after the boundary (an automatic compaction's) leaves none; with only the rows up to the boundary that can't be told
+    from one never stored. `order` is {ref: index} of `entries`, when the caller has it."""
+    boundary = entries[index]
+    if order is None:
+        order = {item.ref: at for at, item in enumerate(entries) if item.ref and not item.sidechain}
+    after = order.get(boundary.logical, -1)  # or the boundary before it, where that comes later
+    after = next((at for at in range(index - 1, after, -1) if entries[at].kind == 'system/compact_boundary'
+                  and entries[at].ref and not entries[at].sidechain), after)
+    typed = [at for at in range(after + 1, index) if labelled[at][0] == 'command' and entries[at].mark == 'compact'
+             and entries[at].ref]
+    return entries[typed[-1]].ref if typed else None
+
+
+def _anchors(entries, check=None):
+    """The refs that Claude's compactions in `entries` stand before their kept rows with: a boundary whose kept rows come
+    first, else its summary."""
+    tick = ticker(check)
+    by_ref, order = {}, {}
+    for at, item in enumerate(entries):
+        if tick is not None:
+            tick()
+        if item.ref and not item.sidechain:
+            by_ref[item.ref], order[item.ref] = item, at
+    return {ref if by_ref[ref].kept_first else note for ref, note in _summaries(by_ref, order).items()}
 
 
 def in_context(entries, history):

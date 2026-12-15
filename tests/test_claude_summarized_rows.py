@@ -85,6 +85,9 @@ class Session:
             return self.install()
         at = self.random.choice(prompts)
         if what == 'all':
+            if len(self.rows) % 2:  # typed: Claude stores the /compact row before the boundary, which links to the row before it
+                self.view.append((self.row('m', live[-1], type='user', promptId=f'p{len(self.rows)}',
+                                           message={'role': 'user', 'content': '/compact'}), True))
             return self.compact(live[-1], [], None, False)
         if what == 'up to' and at:
             return self.compact(live[at - 1], [ref for ref in live[at:] if ref[0] not in 'bs'], at, False)
@@ -196,6 +199,24 @@ class ClaudeSummarizedRowsTest(BaseTest):
                 history = t.walk(made, chance.choice([None, *refs]))
                 self.assertLessEqual(set(history.replaced), set(history.rows))
                 self.assertEqual(len(set(history.rows)), len(history.rows))
+
+    def test_what_a_compaction_brings_is_fixed_once_its_boundary_is_stored(self):
+        """The store keeps the rows a boundary brings when its row is written. A helper that looked past the boundary would
+        leave those stale, and nothing would show it."""
+        for seed in range(400):
+            session = Session(seed)
+            session.turn()
+            for _ in range(session.random.randint(2, 9)):
+                session.step()
+            rows = entries(session.rows)
+            labelled, order = t.labels(rows), {row.ref: at for at, row in enumerate(rows) if row.ref}
+            for at, boundary in enumerate(rows):
+                if boundary.kind != 'system/compact_boundary':
+                    continue
+                stored = rows[:at + 1]
+                with self.subTest(seed=seed, boundary=boundary.ref):
+                    self.assertEqual(t.summarized_by(stored, at, t.labels(stored)), t.summarized_by(rows, at, labelled))
+                    self.assertEqual(t.typed_compact(stored, at, t.labels(stored)), t.typed_compact(rows, at, labelled, order))
 
     def test_made_up_sessions_lose_no_message_but_the_ones_a_rewind_left(self):
         """Summaries of summaries, with rewinds between that the file doesn't always show, break the walk in ways reading it
