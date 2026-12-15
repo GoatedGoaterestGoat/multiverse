@@ -69,6 +69,31 @@ class Session:
             self.view = [(boundary, True), (summary, True), *(each for each in self.view[cut:] if each[0][0] not in 'bs' or not each[1])]
         self.behind.add(boundary if first else summary)  # a rewind to right behind one is in the table of cases
 
+    def fork(self):
+        """Claude's /branch or --fork-session (2.1.347, as claude-norm-check recorded it): the rows since the last boundary as
+        the session has them, under the same IDs. After "Summarize from here" the first kept row hangs on the boundary and
+        the summary on the last kept row; after any other compaction that kept rows, the first kept row hangs on the
+        summary and the row after the kept ones on the last of them. None where that compaction kept no rows, or rows
+        whose fork no one has recorded: an earlier compaction's, or not all of them still live."""
+        live = self.live()
+        found = {row['uuid']: dict(row) for row in self.rows if row.get('uuid') in live}
+        boundary = found.get(live[0], {})
+        keeps = (boundary.get('compactMetadata') or {}).get('preservedMessages') or {}
+        kept = keeps.get('uuids') or []
+        if not kept or any(ref[0] in 'bs' or ref not in found for ref in kept):
+            return None
+        summary = next(ref for ref in live if found[ref].get('isCompactSummary'))
+        if keeps['anchorUuid'] == live[0]:
+            found[kept[0]]['parentUuid'], found[summary]['parentUuid'] = live[0], kept[-1]
+        else:
+            found[kept[0]]['parentUuid'] = summary
+            after = live.index(kept[-1]) + 1
+            if after < len(live):
+                found[live[after]]['parentUuid'] = kept[-1]
+        forked = Session(0)
+        forked.rows, forked.view = [found[ref] for ref in live], [(ref, True) for ref in live]
+        return forked
+
     def install(self):
         """A plugin's compaction: no row of it is marked as a summary."""
         link, self.before, self.view = self.live()[-1], [*self.before, *(ref for ref, _ in self.view)], []
@@ -217,6 +242,47 @@ class ClaudeSummarizedRowsTest(BaseTest):
                 with self.subTest(seed=seed, boundary=boundary.ref):
                     self.assertEqual(t.summarized_by(stored, at, t.labels(stored)), t.summarized_by(rows, at, labelled))
                     self.assertEqual(t.typed_compact(stored, at, t.labels(stored)), t.typed_compact(rows, at, labelled, order))
+
+    def test_a_fork_after_claudes_own_compaction_reads_as_the_session_has_it(self):
+        """Any /branch after one of Claude's own compactions writes this shape. After "Summarize from here" the fork's
+        summary was lost and a gap reported, and at a kept row the history ran on past it; nothing else reads a fork."""
+        recorded = json.loads((FIXTURE.parent / 'forks-2.1.347.json').read_text())['forks']
+        for case, recording in recorded.items():
+            with self.subTest(case):
+                rows, original = entries(recording['fork']), entries(recording['original'])
+                order, both = [row.ref for row in rows], {row.ref for row in original}
+                history = t.walk(rows)
+                self.assertEqual(([rows[i].ref for i in history.rows], history.gap, history.summary),
+                                 (order, None, recording['summary']))
+                self.assertEqual(t.in_context(rows, history), set(history.rows))
+                # From the summary on, a read at a row both files have gives what the original gives there. Before it
+                # they needn't agree: the fork's boundary links on to its last kept row, which the fork stores after it.
+                for tip in order[order.index(recording['summary']):]:
+                    if tip in both:
+                        there = t.walk(original, tip)
+                        self.assertEqual([rows[i].ref for i in t.walk(rows, tip).rows],
+                                         [original[i].ref for i in there.rows if original[i].ref in order], tip)
+        forks = {True: 0, False: 0}  # after "Summarize from here", and after another compaction
+        for seed in range(2000):
+            session = Session(seed)
+            session.turn()
+            for _ in range(session.random.randint(2, 9)):
+                session.step()
+            forked = session.fork()
+            if forked is None:
+                continue
+            forks[forked.rows[0]['compactMetadata']['preservedMessages']['anchorUuid'] == forked.rows[0]['uuid']] += 1
+            # The original session, read at the same point, gives the fork's rows and the ones the fork doesn't have.
+            rows, original, order = entries(forked.rows), entries(session.rows), forked.live()
+            summary = next(ref for ref in order if ref[0] == 's')
+            for tip in [None, *order]:
+                with self.subTest(seed=seed, tip=tip):
+                    history, there = t.walk(rows, tip), t.walk(original, tip)
+                    self.assertEqual([rows[i].ref for i in history.rows if rows[i].ref],
+                                     [original[i].ref for i in there.rows if original[i].ref in order])
+                    if tip is None or order.index(tip) >= order.index(summary):
+                        self.assertEqual((history.gap, history.summary), (None, summary))
+        self.assertGreater(min(forks.values()), 30)
 
     def test_made_up_sessions_lose_no_message_but_the_ones_a_rewind_left(self):
         """Summaries of summaries, with rewinds between that the file doesn't always show, break the walk in ways reading it

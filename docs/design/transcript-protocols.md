@@ -347,7 +347,11 @@ result of a copied call stays with the copy.
   compaction here is a boundary with Claude's summary under it: directly, for a
   manual `/compact`, or under the attachment rows (the turn's instructions,
   session context and date) that a compaction run as a turn starts stores
-  between them, never under a message row.
+  between them, never under a message row. A fork (`--fork-session`, `/branch`)
+  is the one exception. It stores the rows since the last boundary in the order
+  the session has them: the kept rows come after their boundary, and after
+  "Summarize from here" the summary hangs on the last of them (2.1.347). That
+  summary is the boundary's too.
 - The typed `/compact` row stays on the history, although the boundary's link
   skips it. It is the last one typed after the previous boundary in the file, so
   one that an earlier compaction answered never comes back. The rewind list's

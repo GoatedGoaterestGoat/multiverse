@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 12
+ROW_DERIVATION = 13
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1264,8 +1264,9 @@ class History:
 def _summaries(by_ref, order):
     """{boundary ref: the summary Claude wrote for it}. Claude stores its summary under the boundary, or, for a
     compaction run as a turn starts, under the turn's attachment rows (instructions, session context, the date)
-    stored between them; a summary reached only through a message row is not that boundary's."""
-    found = {}
+    stored between them; a summary reached only through a message row is not that boundary's, except in a fork after
+    "Summarize from here", where it hangs on the last kept row."""
+    found, lasts = {}, None
     for ref in sorted((ref for ref, item in by_ref.items() if item.summary), key=order.get):
         link, passed = by_ref[ref].parent, set()
         while link in by_ref and by_ref[link].kind == 'attachment' and link not in passed:
@@ -1273,6 +1274,13 @@ def _summaries(by_ref, order):
             link = by_ref[link].parent
         if link in by_ref and by_ref[link].kind == 'system/compact_boundary':
             found.setdefault(link, ref)
+        else:
+            # A fork (--fork-session, /branch) stores the rows since the last boundary as the session has them: after
+            # "Summarize from here", the kept rows follow the boundary and the summary hangs on the last of them.
+            if lasts is None:
+                lasts = {item.preserved[-1]: key for key, item in by_ref.items() if item.kept_first and item.preserved}
+            if link in lasts:
+                found.setdefault(lasts[link], ref)
     return found
 
 
