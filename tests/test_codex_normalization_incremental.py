@@ -8,7 +8,9 @@ from uuid import uuid4
 from multiverse import normalized_transcript as n
 from multiverse.harnesses.codex import transcripts as t
 from multiverse.harnesses.codex.normalization import calls, cells, messages
-from multiverse.harnesses.types import NormalizeIncrementalRequest, NormalizeReadRequest, NormalizedTurnSlice, NormalizeWriteRequest
+from multiverse.harnesses.types import (
+    NormalizeIncrementalRequest, NormalizedResultLink, NormalizeReadRequest, NormalizedTurnSlice, NormalizeWriteRequest,
+)
 from test_codex_normalization_tool_stream import command, response
 import test_codex_transcript_reading as fixtures
 from test_codex_transcript_reading import message, event
@@ -190,12 +192,14 @@ class IncrementalTest(BaseTest):
         output = self.sync(max_rows=1)
         self.assertEqual([u.native_row for u in output.updates], [self.native + ':2', self.native + ':3'])
         self.assertEqual(output.updates[0].entry.body.tool, 'run_script')
+        self.assertEqual(output.updates[1].result_link, NormalizedResultLink(call_row=self.native + ':2'))
+        yielded = NormalizedResultLink(call_row=self.native + ':2', answers=True)
+        self.assertEqual(output.rows[0].result_links, {0: yielded})
         self.assertEqual([a.ref for a in output.rows[0].entries[0].body.detail.actions], ['nested'])
         after = self.sync()
-        update, answered = after.updates
-        self.assertEqual(answered.native_row, self.native + ':6')
-        self.assertEqual(answered.caused_by_row, self.native + ':8')
-        self.assertFalse(answered.entry.body.unanswered)
+        update, = after.updates
+        self.assertEqual(update.result_link, yielded)
+        self.assertEqual(after.rows[-1].result_links, {0: NormalizedResultLink(call_row=self.native + ':6', answers=True)})
         self.assertEqual(update.native_row, self.native + ':5')
         self.assertEqual(update.caused_by_row, self.native + ':7')
         self.assertEqual([a.ref for a in update.entry.body.detail.actions], ['nested', 'second'])
@@ -217,11 +221,21 @@ class IncrementalTest(BaseTest):
         self.assertTrue(first.rows[-1].entries[0].body.unanswered)
         self.assertNotIn('raw', json.dumps(first.state))
         second = self.sync()
-        answer, = second.updates
-        self.assertEqual((answer.turn_id, answer.entry.working_dir, answer.entry.body.unanswered), ('a', '/a', False))
-        self.assertEqual(answer.caused_by_row, self.native + ':11')
+        self.assertEqual(second.updates, ())
+        answer = second.rows[-2]
+        self.assertEqual((answer.turn_id, answer.entries[0].working_dir), ('b', '/b'))
+        self.assertEqual(answer.result_links, {0: NormalizedResultLink(call_row=self.native + ':5', answers=True)})
         self.assertEqual([(m.id, m.usage.input_tokens) for m in second.turns if m.usage], [('a', 23)])
         self.assertEqual([m.id for m in second.turns if m.end_state], ['a'])
+
+    def test_reused_call_id_links_to_each_physical_call(self):
+        """Reusing a call ID must not let a later answer complete an unrelated earlier call."""
+        call = calls.tool_call('exec_command', {'cmd': 'sleep 10'}, 'same')
+        yielded = 'Wall time: 0.1 seconds\nProcess running with session ID 8\nOutput:\n'
+        self.segment([response(call), response(call), response(calls.tool_output(call, yielded))])
+        result = self.sync()
+        self.assertEqual(result.updates, ())
+        self.assertEqual(result.rows[-1].result_links, {0: NormalizedResultLink(call_row=self.native + ':2', answers=True)})
 
     def test_delivery_receipt_can_follow_the_last_native_row(self):
         """A delayed receipt authenticates one echo, and a duplicate revokes that evidence."""
@@ -284,6 +298,9 @@ class IncrementalTest(BaseTest):
         self.assertEqual(after.rewinds[0].cut_after_row, before.rows[2].native_row)
         self.assertEqual(after.rewinds[0].cut_by_row, after.rows[0].native_row)
         self.assertFalse(self.sync().rewinds)
+        known = t.view(self.session).row_ids
+        copy = self.sync(state=None, known_rows=set(known))
+        self.assertEqual([copy.matched_row_turns[rid] for rid in known], ['preamble', 'preamble', 't', None, 't'])
 
     def test_active_row_ids_and_revisions_are_the_same_across_page_sizes(self):
         """One append can contain several reversible revisions of a yielded cell, command and usage."""
@@ -309,6 +326,23 @@ class IncrementalTest(BaseTest):
         pages = [self.sync(max_rows=1) for _ in view.rows]
         self.assertEqual(tuple(u for page in pages for u in page.updates), complete.updates)
 
+    def test_late_displays_and_notifications_do_not_revise_unchanged_entries(self):
+        """A slice boundary before a display or progress row must not manufacture a call or result revision."""
+        direct = calls.tool_call('exec_command', {'cmd': 'printf inner'}, 'direct')
+        script = cells.exec_call('script', 'notify("progress")')
+        self.segment([
+            event('task_started', turn_id='t'), response(direct),
+            response(calls.tool_output(direct, 'Wall time: 1 seconds\nProcess exited with code 0\nOutput:\ninner')),
+            event('item_completed', item=command('direct')),
+            response(script), response(cells.cell_output('script', outcome='running', cell_id='1')),
+            response(dict(calls.tool_output(script, 'progress'), name='exec')),
+        ])
+        whole = self.sync()
+        self.request = replace(self.request, state=None)
+        pages = [self.sync(max_rows=1) for _ in whole.rows]
+        self.assertEqual(tuple(u for page in pages for u in page.updates), whole.updates)
+        self.assertEqual(pages[-1].rows[0].result_links, {0: NormalizedResultLink(call_row=self.native + ':5')})
+
     def test_turn_abort_releases_incomplete_script(self):
         """A permanently interrupted cell must keep its unanswered call and completed inner actions."""
         self.segment([event('task_started', turn_id='t'), response(cells.exec_call('c', 'text(1)')),
@@ -317,6 +351,7 @@ class IncrementalTest(BaseTest):
         closed = self.sync()
         self.assertEqual([u.entry.body.tool for u in closed.updates], ['run_script', 'shell', 'shell'])
         self.assertTrue(closed.updates[0].entry.body.unanswered)
+        self.assertEqual(closed.updates[2].result_link, NormalizedResultLink(call_row=self.native + ':3', answers=True))
         self.assertTrue(all(u.caused_by_row == closed.rows[0].native_row for u in closed.updates))
 
     def test_first_prompt_after_written_task_start_keeps_its_own_end(self):
@@ -330,7 +365,7 @@ class IncrementalTest(BaseTest):
         self.assertEqual([(turn.id, turn.end_state) for turn in result.turns if turn.end_state], [('t2', 'finished')])
 
     def test_late_answer_to_written_call_uses_source_id(self):
-        """Closing an open foreign call may patch unanswered but must never translate its arguments back."""
+        """A late answer must identify the written call without translating its arguments back."""
         from multiverse import normalized_transcript as n
         from multiverse.harnesses.types import NormalizeWriteRequest
         call = n.ToolCall(call_id='original', arguments=n.ShellArgs(command='printf private'), unanswered=True)
@@ -352,9 +387,26 @@ class IncrementalTest(BaseTest):
         self.assertNotIn('printf private', json.dumps(sync.state))
         answer, = sync.rows[0].entries
         self.assertEqual((answer.body.tool, answer.body.call_id), ('shell', 'original'))
-        patch_call, = sync.updates
-        self.assertEqual((patch_call.native_row, patch_call.entry, patch_call.unanswered),
-                         (result.written.through, None, False))
+        self.assertEqual(sync.updates, ())
+        self.assertEqual(sync.rows[0].result_links, {0: NormalizedResultLink(call_row=result.written.through, answers=True)})
+
+    def test_matched_task_start_does_not_open_a_prompt(self):
+        """Matching a task start before its prompt must not invent an empty turn."""
+        rows = [event('task_started', turn_id='first')]
+        self.segment(rows)
+        known = t.view(self.session).row_ids
+        sync = self.sync(known_rows=set(known))
+        self.assertEqual(sync.matched_rows, known)
+        self.assertFalse(sync.turns)
+        self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
+
+        # Instructions after the start still belong to the preamble. A
+        # subsequent end event alone cannot turn them into a prompt.
+        self.segment([*rows, message('instructions', role='developer'), event('task_complete', turn_id='first')])
+        known = t.view(self.session).row_ids[:3]
+        sync = self.sync(state=None, known_rows=set(known))
+        self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
+        self.assertFalse(sync.turns)
 
     def test_copied_turn_realtime_input_and_late_end(self):
         """A copied prefix must seed model settings and deduplicate a second saved voice tail."""
@@ -365,8 +417,15 @@ class IncrementalTest(BaseTest):
                       message('first'), event('user_message', message='first'), voice, voice,
                       message('answer', role='assistant'), event('task_complete', turn_id='a')])
         known = t.view(self.session).row_ids[:6]
-        sync = self.sync(known_rows=frozenset(known))
+
+        class KnownRows:
+            def __contains__(self, key):
+                return key in known
+
+        sync = self.sync(known_rows=KnownRows())
         self.assertEqual(sync.matched_rows, known)
+        self.assertFalse(sync.row_order)
+        self.assertEqual([sync.matched_row_turns[rid] for rid in known], ['preamble'] * 3 + ['a'] * 3)
         self.assertFalse(sync.rows[0].entries)
         self.assertEqual(sync.rows[1].entries[0].working_dir, '/one')
         self.assertEqual([(m.source, m.end_state) for m in sync.turns], [(None, 'finished')])
@@ -390,6 +449,8 @@ class IncrementalTest(BaseTest):
         call, event_row = sync.rows[1:]
         self.assertFalse(event_row.entries)
         result = next(u for u in sync.updates if u.part_index == 1)
+        self.assertEqual(call.result_links, {1: NormalizedResultLink(call_row=call.native_row, answers=True)})
+        self.assertEqual(result.result_link, call.result_links[1])
         self.assertEqual((result.native_row, result.caused_by_row), (call.native_row, event_row.native_row))
         self.assertEqual(result.entry.body.detail.saved_paths, ('/work/cat.gif',))
 

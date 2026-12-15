@@ -5,10 +5,11 @@ from dataclasses import replace
 
 from multiverse import normalized_transcript as n
 
-from ...types import (NormalizedEntryUpdate, NormalizedRowRecord, NormalizedTurnMeta,
+from ...transcript_groups import turn_anchors
+from ...types import (NormalizedEntryUpdate, NormalizedResultLink, NormalizedRowRecord, NormalizedTurnMeta,
                       NormalizeIncrementalResult, TranscriptRowsChanged)
 from .. import transcripts as t
-from . import codecs, incremental_tools, media, reader as decode
+from . import cells, codecs, incremental_tools, media, reader as decode
 from .context import Context
 from .incremental_rows import header_fields, window
 
@@ -141,7 +142,7 @@ def _inputs(batch, request, bodies, load, previous, reader):
     return deliveries, changed
 
 
-def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, previous, inputs):
+def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, previous, inputs, matched_row_turns):
     """Lifecycle and sampling rows can arrive without an entry of their own."""
     facts = batch.view.rows
     prior = previous.get('turns', {})
@@ -167,7 +168,7 @@ def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, p
             efforts[turn] = fields['effort']
         if i in emitted:
             anchor_effort[i] = efforts.get(turn)
-        copied = batch.matched and i < batch.first and turn not in known and facts[i].label != 'meta'
+        copied = matched_row_turns.get(rid) == turn and turn not in known and facts[i].label != 'meta'
         if prior.get(turn) == rid or copied:
             known[turn] = rid
         if i in emitted or i in batch.new:
@@ -241,6 +242,13 @@ def normalize(request, *, reader=None):
         loaded.update(missing)
 
     turns, written = _turns(batch)
+    matched_row_turns = dict.fromkeys(batch.matched)
+    if batch.matched:
+        # A native task can start before its public prompt. Only the public
+        # opener determines which local turn owns a shared row.
+        labels = ((i, facts[i].label) for i in batch.view.history if i < batch.first)
+        for i, _, anchor in turn_anchors(labels):
+            matched_row_turns[batch.ids[i]] = 'preamble' if anchor is None else turns[anchor]
     needed = set(batch.new)
     if batch.matched:
         # The store supplied matching row IDs but no adapter state. Rebuild
@@ -257,13 +265,17 @@ def normalize(request, *, reader=None):
     load(needed)
     contexts, starts, _, usage = _context(batch, previous, bodies, request)
     conversation, handlers = codecs()
-    tools, revisions, patches = incremental_tools.project(batch, previous, bodies, load, contexts, handlers)
+    tools, revisions, owners = incremental_tools.project(batch, previous, bodies, load, contexts, handlers)
     delivered, inputs = _inputs(batch, request, bodies, load, previous, reader)
     load(inputs)
     records, updates, emitted = [], [], {}
-    for i, rid in patches.items():
-        updates.append(NormalizedEntryUpdate(native_row=rid, entry=None, unanswered=False,
-                                             caused_by_row=batch.ids[i]))
+
+    def result_link(i, body):
+        if isinstance(body, n.ToolResult):
+            # Hosted and standalone display pairs share one physical row.
+            return NormalizedResultLink(call_row=owners.get(i, batch.ids[i]),
+                                        answers=not cells.is_notification(bodies[i]['payload']))
+
     input_ids = {facts[i].ref for i in batch.view.history if facts[i].ref and batch.entries[i].role == 'user'}
     replay = previous.get('realtime', {})
     seen = batch.state['realtime'] = {}
@@ -289,7 +301,7 @@ def normalize(request, *, reader=None):
             items = decode._entries(bodies, i, tools, ctx, conversation, handlers, label=fact.label, source=source)
         turn = turns.get(i)
         tid = written.get(turn, turn)
-        entries, pending = [], []
+        entries, pending, links = [], [], {}
         for j, item in enumerate(items):
             if realtime and item.ref:
                 input_ids.add(item.ref)
@@ -305,6 +317,8 @@ def normalize(request, *, reader=None):
                     native_row=rid, entry=entry, part_index=j, turn_id=tid, caused_by_row=batch.ids[cause],
                     pending=isinstance(entry.body, n.ToolCall) and entry.body.unanswered))
             entries.append(entry)
+            if link := result_link(i, entry.body):
+                links[j] = link
             if isinstance(entry.body, n.ToolCall) and entry.body.unanswered:
                 pending.append(j)
         if entries:
@@ -317,20 +331,21 @@ def normalize(request, *, reader=None):
                                 working_dir=ctx.cwd or None)
                 updates.append(NormalizedEntryUpdate(
                     native_row=rid, entry=entry, part_index=j, turn_id=tid, caused_by_row=batch.ids[cause],
-                    pending=call and body.unanswered))
+                    pending=call and body.unanswered, result_link=result_link(i, body)))
                 emitted.setdefault(i, [entry])
         if i in batch.new:
             native = batch.entries[i]
             records.append(NormalizedRowRecord(native_row=rid, native_id=request.session.native_id,
                                                turn_id=tid if entries else None, entries=tuple(entries),
-                                               pending=tuple(pending),
+                                               pending=tuple(pending), result_links=links,
                                                digest=native.digest, end_offset=native.offset + native.fact.size))
-    meta = tuple(_metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, previous, inputs))
+    meta = tuple(_metadata(batch, turns, written, emitted, contexts, starts, usage, bodies,
+                           previous, inputs, matched_row_turns))
     header = t.mapping(bodies[0].get('payload')) if 0 in batch.new else {}
     t.check(reader)
     return NormalizeIncrementalResult(
         rows=tuple(records), updates=tuple(updates), turns=meta, rewinds=batch.rewinds, matched_rows=batch.matched,
-        state=batch.state, gap=batch.view.gap, summary=batch.view.summary,
+        matched_row_turns=matched_row_turns, state=batch.state, gap=batch.view.gap, summary=batch.view.summary,
         has_more=batch.stop < len(batch.ids), lost=tuple(contexts[-1].lost),
         cwd=t.string(header.get('cwd')), title=t.string(header.get('thread_name')),
         system=t.string(t.mapping(header.get('base_instructions')).get('text')))

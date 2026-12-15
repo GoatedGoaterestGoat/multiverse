@@ -15,7 +15,7 @@ from multiverse import harnesses
 from multiverse.harnesses.codex import transcript_state, transcripts as codex_transcripts
 from multiverse.harnesses.codex.normalization import calls, cells, display, messages
 from multiverse.harnesses.types import (
-    NormalizeIncrementalResult, NormalizeReadRequest, NormalizedRowRecord, NormalizedTurnMeta,
+    NormalizeIncrementalRequest, NormalizeIncrementalResult, NormalizeReadRequest, NormalizedRowRecord, NormalizedTurnMeta,
     NormalizedTurnSlice, SessionHandle,
 )
 from multiverse.runtime import normalization, normalized_store, normalized_sync, transcripts
@@ -235,6 +235,28 @@ class CodexIncrementalStoreTest(BaseTest):
             self.assertEqual((error.state, error.retry, str(error)), (state, retry, source.reason))
             self.assertEqual(normalized_sync._sync_agent_once(self.root, agent_dir), worker)
 
+    def test_copied_codex_prompt_reuses_one_stored_row_in_its_local_turn(self):
+        """A missing local turn silently falls back to storing the prompt twice."""
+        directory, native = self._agent()
+        self.segment([event('task_started', turn_id='local'), message('shared', id='p'),
+                      event('user_message', message='shared'), event('task_complete', turn_id='local')])
+        session = SessionHandle(directory.name, 'codex', str(self.work), native_id=native, home=str(self.home))
+        original = self.adapter.normalize_incremental(NormalizeIncrementalRequest(session=session))
+        source = replace(session, native_id=str(uuid4()))
+        seed = _SeedAdapter(NormalizeIncrementalResult(rows=tuple(
+            replace(row, native_id=None, turn_id='source' if row.entries else None) for row in original.rows)))
+        seed.name = seed.family = 'codex'
+        conv, _ = normalized_store.sync_session(self.root, directory, seed, source)
+        copied, _ = normalized_store.sync_session(self.root, directory, self.adapter, session)
+        self.assertEqual(copied, conv)
+        prompt = original.rows[2].native_row
+        log = directory / normalized_store.STORE_DIR / conv / 'log.jsonl'
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([r['native_id'] for r in records if r['op'] == 'row' and r['native_row'] == prompt],
+                         [source.native_id])
+        self.assertEqual([(r['native_id'], r['turn_id']) for r in records
+                          if r['op'] == 'alias' and r['alias_row'] == prompt], [(native, 'local')])
+
     def test_multipart_group_is_the_physical_row_in_direct_and_stored_reads(self):
         """A cursor can change between reads of the same parts without changing their group."""
         agent, nid = self._agent()
@@ -449,6 +471,52 @@ class CodexIncrementalStoreTest(BaseTest):
         reset_turns = normalization.read_normalized(self.root, agent_dir).transcript.turns
         self.assertEqual([t.id for t in reset_turns], ['preamble', 'uf'])
         self.assertEqual((reset_turns[0].entries, reset_turns[1].entries[0].body.parts[0].text), ((), 'after reset'))
+
+    def test_exec_notification_does_not_answer_an_aborted_call(self):
+        """A progress notification can be the only output when the user interrupts a script."""
+        agent_dir, nid = self._agent()
+        call = cells.exec_call('c', 'notify("progress")')
+        path, _ = self.segment([
+            event('task_started', turn_id='t'),
+            _prompt('go', item_id='u', turn_id='t', at='2026-12-13T10:00:02Z'),
+            _echo('go', thread_id=nid, turn_id='t', item_id='echo'),
+            {'type': 'response_item', 'payload': call},
+            {'type': 'response_item', 'payload': dict(calls.tool_output(call, 'progress'), name='exec')},
+            event('turn_aborted', turn_id='t'),
+        ])
+        self.select_rollout(path)
+        turn = normalization.read_normalized(self.root, agent_dir).transcript.turns[-1]
+        self.assertEqual([e.kind for e in turn.entries], ['prompt', 'tool_call', 'tool_result'])
+        self.assertTrue(turn.entries[1].body.unanswered)
+        self.assertEqual(turn.entries[2].body.content[0].text, 'progress')
+
+    def test_result_in_later_turn_answers_only_on_the_branch_with_that_result(self):
+        """Paging past a call leaves its answer active, but a tip before the answer cuts it off."""
+        agent_dir, nid = self._agent()
+        call = calls.tool_call('list_agent_models', {}, 'call')
+        path, _ = self.segment([
+            event('task_started', turn_id='a'),
+            _prompt('first', item_id='u1', turn_id='a', at='2026-12-13T10:00:02Z'),
+            _echo('first', thread_id=nid, turn_id='a', item_id='e1'),
+            {'type': 'response_item', 'payload': call},
+            message('waiting', role='assistant', id='a1'), event('task_complete', turn_id='a'),
+            event('task_started', turn_id='b'),
+            _prompt('next', item_id='u2', turn_id='b', at='2026-12-13T10:01:02Z'),
+            _echo('next', thread_id=nid, turn_id='b', item_id='e2'),
+            {'type': 'response_item', 'payload': calls.tool_output(call, 'ok')},
+            event('task_complete', turn_id='b'),
+        ])
+        self.select_rollout(path)
+
+        def read(**kwargs):
+            return normalization.read_normalized(self.root, agent_dir, **kwargs).transcript.turns
+
+        _, first, second = read()
+        self.assertEqual([e.kind for e in first.entries], ['prompt', 'tool_call', 'text'])
+        self.assertEqual([e.kind for e in second.entries], ['prompt', 'tool_result'])
+        self.assertFalse(first.entries[1].body.unanswered)
+        self.assertFalse(read(before='u2')[-1].entries[1].body.unanswered)
+        self.assertTrue(read(tip='a1')[-1].entries[1].body.unanswered)
 
     def test_delayed_turns_usage_mid_turn_rewind_and_idempotent_catch_up(self):
         """Delayed prompts, held-back scripts, late cross-turn usage, mid-turn rewinds and idempotent catch-up stay consistent with view-backed turn anchors."""
