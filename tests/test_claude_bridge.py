@@ -15,7 +15,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from multiverse import harnesses
-from multiverse.harnesses.claude import BRIDGE, MOD
+from multiverse.harnesses.claude import BRIDGE, MIN_BRIDGE_VERSION, MOD
 from multiverse.plugins import loader as plugin_loader, manifest as plugin_manifest
 from multiverse.harnesses.types import LaunchContext, Message, NativeEndpoint, NativeResult, SessionHandle
 from multiverse.store import read, write
@@ -277,6 +277,17 @@ class ClaudeBridgeTest(BaseTest):
                                          ('supported', 'claude-transcript'))
             old, _ = self.harness(None, version=(2, 1, 332), probe=True)  # plain, but its transcript still counts
             self.assertEqual(old['get_usage']['state'], 'supported')
+
+    def test_the_pages_name_the_oldest_claude_the_mod_runs_on(self):
+        """mv2 refresh copies the READMEs into every universe, and nothing else reads them: both kept the old minimum when it
+        last changed."""
+        root, oldest = Path(__file__).resolve().parents[1], '.'.join(map(str, MIN_BRIDGE_VERSION))
+        for template in ('base', 'Silicon23'):
+            with self.subTest(template):
+                page = root / 'src/multiverse/templates' / template / 'harnesses/claude/README.md'
+                self.assertIn(f'older than {oldest};', page.read_text())
+        self.assertRegex((root / 'docs/reference/compatibility.md').read_text(),
+                         rf'\| Claude bridge [^|]*\| Claude Code {re.escape(oldest)} \|')
 
     def test_steer_writes_one_tagged_frame_for_the_exact_session(self):
         """A steer writes one auth line and one user frame with priority next, the exact session_id, msg_id and tag; a
