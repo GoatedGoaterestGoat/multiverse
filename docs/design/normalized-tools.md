@@ -2,7 +2,7 @@
 
 The tool catalog of the [normalized transcript](transcript-normalization.md): one entry per normalized tool, with its arguments, its result and how each harness writes it. This is catalog version 1.
 
-The catalog was designed against Claude Code 2.1.337 to 2.1.346, Codex 0.174.0 and Antigravity CLI 1.5.25 to 1.5.29. A harness version check compares each harness's tool list with this page ([version checks](transcript-normalization.md#version-checks)).
+The catalog was designed against Claude Code 2.1.337 to 2.1.347, Codex 0.174.0 and Antigravity CLI 1.5.25 to 1.5.29. A harness version check compares each harness's tool list with this page ([version checks](transcript-normalization.md#version-checks)).
 
 ## Conventions
 
