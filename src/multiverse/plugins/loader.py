@@ -461,7 +461,7 @@ def _write_installed(path, data, key, entries):
     the file can't be read now)."""
     from ..store import lock, read_unblocked, write
     try:
-        with lock(path.with_name(f".{INSTALLED}.lock")):
+        with lock(path.with_name(f".{INSTALLED}.lock"), blocking=False):
             try:
                 data = read_unblocked(path)
             except FileNotFoundError:
@@ -1324,7 +1324,7 @@ def _remember_slow(directory, files, home=None):
                     return
             except (OSError, ValueError, AttributeError):
                 return
-        with lock(path.with_name(f".{LOAD_TIMEOUTS}.lock")):
+        with lock(path.with_name(f".{LOAD_TIMEOUTS}.lock"), blocking=False):
             try:
                 plugins = retry_missing(lambda: read(path)).get("plugins") or {}
             except (OSError, ValueError, AttributeError):

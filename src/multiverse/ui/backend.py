@@ -375,7 +375,10 @@ class LocalBackend:
 
     def unread(self, root, reference):
         """The agent's unread inbox messages, oldest first; reading them here leaves them unread for the agent."""
-        return inbox.unread(root, reference)
+        try:
+            return inbox.unread(root, reference, blocking=False)
+        except BlockingIOError:
+            raise ValueError("inbox lock is currently held; try again or run mv2 doctor") from None
 
     def live_pane(self, root, reference, harness):
         """The terminal as the inspector shows it: without the harness's own chrome, where it can say what that is."""

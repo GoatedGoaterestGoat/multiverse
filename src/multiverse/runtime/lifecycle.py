@@ -317,9 +317,10 @@ def listing_records(root, recursive=False, only=None, *, usage=True, observed_mi
                         observed_missing=observed_missing,
                         paused_native_id=properties.get('native_session_id') if paused else None,
                         paused_launch_id=paused.get('launch_id') if paused else None,
-                        paused_message_ids=paused_ids)
+                        paused_message_ids=paused_ids,
+                        blocking=False)
                 except (OSError, ValueError, TypeError, KeyError):
-                    delivery_problem, paused_count = None, 0  # Doctor reports ledger damage separately.
+                    delivery_problem, paused_count = None, 0  # Doctor reports ledger damage or a held inbox lock separately.
                 connection = ((facts.get('native_refusal') or {}).get('message') or relay_problem
                     or facts.get('binding_conflict') or identity_problem
                     or (native.connection_problem(scope, properties, facts, directory=path.parent)

@@ -308,9 +308,10 @@ def _states(agent_dir, *, observed_missing=None, budget=None):
     return states
 
 
-def delivery_problem(agent_dir, name, *, is_final=None, observed_missing=None):
+def delivery_problem(agent_dir, name, *, is_final=None, observed_missing=None, blocking=True):
     """Describe failed delivery in a real inbox, without native queries."""
-    problem, _ = delivery_indicators(agent_dir, name, is_final=is_final, observed_missing=observed_missing)
+    problem, _ = delivery_indicators(agent_dir, name, is_final=is_final, observed_missing=observed_missing,
+                                     blocking=blocking)
     return problem
 
 
@@ -343,12 +344,13 @@ def _accepted_queued(identifier, state, native_id, launch_id, held):
 
 
 def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None, observed_missing=None,
-                        paused_native_id=None, paused_launch_id=None, paused_message_ids=None):
+                        paused_native_id=None, paused_launch_id=None, paused_message_ids=None, blocking=True):
     """Count failures and accepted, unconfirmed receipts in the current paused queue in one inbox read.
 
     The caller supplies the scope only when the runtime snapshot says its queue is paused. A launch-scoped queue
     requires a receipt from that launch. A conversation-scoped native queue can survive resuming the same session.
     When the snapshot names its held submissions, an older acceptance cannot count towards the current pause.
+    With blocking=False, raises BlockingIOError when .inbox.lock is held so listings and UI refreshes never hang.
     """
     ledgers = tuple(agent_dir / entry for entry in ('inbox-state.json', 'native-delivery.json'))
     if observed_missing is None:
@@ -356,7 +358,7 @@ def delivery_indicators(agent_dir, name, *, is_final=None, wake_unavailable=None
     if (not any(path not in observed_missing and exists_replaced(path) for path in ledgers)
             and not (agent_dir / 'inbox-unsubmitted').exists()):
         return None, 0
-    with lock(agent_dir / '.inbox.lock'):
+    with lock(agent_dir / '.inbox.lock', create_parent=False, blocking=blocking):
         states = _states(agent_dir, observed_missing=observed_missing)
         failed = {identifier for identifier, state in states.items()
                   if state.get('submission_state') == 'failed' and not state.get('uncheckable_reported_at')
@@ -421,10 +423,10 @@ def record_unsubmitted(agent_dir, message_id, reason):
               {'schema': 1, 'message_id': message_id, 'at': now(), 'reason': reason, 'failed_inbox_copy': True})
 
 
-def inbox_problem(agent_dir, *, observed_missing=None):
+def inbox_problem(agent_dir, *, observed_missing=None, blocking=False):
     """Doctor reports damage without consuming or rewriting the message log."""
     try:
-        with lock(agent_dir / '.inbox.lock'):
+        with lock(agent_dir / '.inbox.lock', create_parent=False, blocking=blocking):
             if observed_missing is None:
                 observed_missing = missing_records(agent_dir / name for name in
                     ('inbox.cursor', 'inbox-state.json', 'native-delivery.json', 'inbox-read.json'))
@@ -434,6 +436,9 @@ def inbox_problem(agent_dir, *, observed_missing=None):
             if data and not data.endswith(b'\n'):
                 return (f"{agent_dir / 'inbox.jsonl'}: incomplete final line; sends cannot append. "
                         "Back up the file, then repair or remove only the incomplete tail; keep complete messages")
+    except BlockingIOError:
+        return (f"{agent_dir / '.inbox.lock'}: inbox lock is currently held "
+                "(another process may be reading, or an NFS lock may be stale)")
     except (OSError, ValueError, TypeError, KeyError) as error:
         return f"{agent_dir}: inbox cannot be read: {error}"
     return None

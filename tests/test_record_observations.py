@@ -713,3 +713,60 @@ class RecordObservationsTest(BaseTest):
             store.time.sleep = publish
             self.assertEqual(records.runtime(runtime, required=True), facts)
         self.assertEqual(len(sleeps), 2)
+
+    def test_held_inbox_and_cache_locks_never_block_listing_snapshot_or_doctor(self):
+        """A held or stale .inbox.lock (or plugin cache lock) must never hang TUI loading, listing, or doctor."""
+        from multiverse.plugins import loader, trust
+        from multiverse.tools import doctor
+
+        store.write(self.root / 'harnesses' / 'fixture' / 'harness.json',
+                    {'schema': 1, 'spawn': ['unused-fixture'],
+                     'resume': ['unused-fixture', '--resume', '{session_id}'],
+                     'resume_prompt_args': ['--prompt', '{prompt}']})
+        locked, _, _ = self.agent('locked')
+        peer, _, _ = self.agent('peer')
+        for directory in (locked, peer):
+            message = mailbox.append_message(directory, 'hello', None, delivery='follow-up')
+            mailbox.update_message(directory, message['id'], submission_state='failed', delivery_method='resume_prompt')
+
+        backend = LocalBackend()
+        cache_dir = trust.user_directory()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        installed_path = cache_dir / loader.INSTALLED
+        timeouts_path = cache_dir / loader.LOAD_TIMEOUTS
+
+        with store.lock(locked / '.inbox.lock'), \
+                store.lock(installed_path.with_name(f'.{loader.INSTALLED}.lock')), \
+                store.lock(timeouts_path.with_name(f'.{loader.LOAD_TIMEOUTS}.lock')), \
+                patch('multiverse.terminal.tmux.Tmux.snapshot', return_value=({}, None)):
+            with self.assertRaises(BlockingIOError):
+                mailbox.delivery_indicators(locked, 'locked', blocking=False)
+
+            listed = {row['name']: row for _, row in lifecycle.listing_records(self.root, usage=False)}
+            self.assertEqual(set(listed), {'locked', 'peer'})
+            self.assertIsNone(listed['locked']['delivery_problem'])
+            self.assertIsNotNone(listed['peer']['delivery_problem'])
+
+            snapshot = backend.snapshot(self.root)
+            self.assertEqual({row['name'] for row in snapshot['agents']}, {'locked', 'peer'})
+
+            with self.assertRaisesRegex(ValueError, 'inbox lock is currently held'):
+                backend.unread(self.root, locked.name)
+
+            problem = mailbox.inbox_problem(locked)
+            self.assertIsNotNone(problem)
+            self.assertIn('.inbox.lock', problem)
+
+            diag = doctor.run(self.root)
+            self.assertFalse(diag['ok'])
+            self.assertTrue(any('.inbox.lock' in item for item in diag['problems']), diag['problems'])
+
+            # Best-effort plugin cache writers skip rather than hang when their locks are held.
+            loader._write_installed(installed_path, {}, sys.executable, [{'signature': [], 'directories': [], 'origins': {}, 'used': 1}])
+            loader._remember_slow(self.work, [self.work / 'plugin.json'], home=cache_dir)
+
+        # Once the lock is released, listing and doctor observe the real state again.
+        with patch('multiverse.terminal.tmux.Tmux.snapshot', return_value=({}, None)):
+            listed = {row['name']: row for _, row in lifecycle.listing_records(self.root, usage=False)}
+            self.assertIsNotNone(listed['locked']['delivery_problem'])
+            self.assertIsNone(mailbox.inbox_problem(locked))
