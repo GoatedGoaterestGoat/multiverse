@@ -631,8 +631,10 @@ def is_subagent_callback(
     conv_id: str | None,
     payload: Mapping[str, object] | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    bound_conv: str | None = None,
 ) -> bool:
-    """True when a hook, statusLine or tool-shell callback belongs to a subagent rather than the root conversation."""
+    """True when a hook, statusLine or tool-shell callback belongs to a subagent rather than the active conversation."""
     roots: list[str] = []
     if isinstance(payload, Mapping):
         for key in ('rootConversationId', 'root_conversation_id'):
@@ -654,6 +656,13 @@ def is_subagent_callback(
                 roots.append(env_root)
     if not roots:
         return False
+    bound_id: str | None = None
+    if isinstance(bound_conv, str) and bound_conv.strip():
+        try:
+            bound_id = normalize_session_id(bound_conv.strip())
+        except ValueError:
+            bound_id = None
+    is_bound = bound_id is not None and conv_id == bound_id
     env_conv_id: str | None = None
     has_env_conv = False
     if env_root is not None and isinstance(env, Mapping):
@@ -669,10 +678,12 @@ def is_subagent_callback(
             root_id = normalize_session_id(raw_root)
         except ValueError:
             return True
-        if conv_id is None or root_id != conv_id:
+        if conv_id is None or (root_id != conv_id and not is_bound):
             return True
-        if env_root is not None and raw_root == env_root and has_env_conv and root_id != env_conv_id:
-            return True
+        if env_root is not None and raw_root == env_root and has_env_conv:
+            env_is_bound = bound_id is not None and env_conv_id == bound_id
+            if root_id != env_conv_id and not env_is_bound:
+                return True
     return False
 
 
@@ -701,7 +712,7 @@ def prepare_shell_callback(agent_dir: Path, launch_id: str, current_native_id: s
             conversation_id = normalize_session_id(raw_conv.strip())
         except ValueError:
             conversation_id = None
-    if is_subagent_callback(conversation_id, None, env):
+    if is_subagent_callback(conversation_id, None, env, bound_conv=current_native_id):
         return None
     if conversation_id is not None and current_native_id is not None and current_native_id != conversation_id:
         # Never rebind an already-bound conversation from an in-session tool shell.
@@ -3286,7 +3297,7 @@ def handle_statusline(payload: dict, env=None, *, agy_executable: str | None = N
                 effective_conv = normalize_session_id(raw_env_conv.strip())
             except ValueError:
                 effective_conv = None
-    if is_subagent_callback(effective_conv, payload, source):
+    if is_subagent_callback(effective_conv, payload, source, bound_conv=properties.get('native_session_id')):
         return _status_line_text(directory, properties, facts)
     if conv_id is not None:
         outcome = _observe_conversation(root, directory, launch_id, properties, conv_id, source)
@@ -3386,7 +3397,7 @@ def handle_hook(
             conv_id = normalize_session_id(raw_conv.strip())
         except ValueError:
             conv_id = None
-    if is_subagent_callback(conv_id, payload, source):
+    if is_subagent_callback(conv_id, payload, source, bound_conv=properties.get('native_session_id')):
         return default_response
 
     if event in ('PreToolUse', 'PostToolUse'):

@@ -7442,7 +7442,7 @@ class AgyAdapterUnitTest(BaseTest):
             agent_dir, msg_id, launch_id=launch_id, native_id=root_conv,
             route='hook-user-input', submitted_at=now(), text_sha256='hash', acknowledged=True,
         )
-        agy_bridge.enqueue_message(agent_dir, launch_id, msg_id, root_conv, 'Root-only follow-up', mode='follow-up')
+        agy_bridge.enqueue_message(agent_dir, launch_id, msg_id, root_conv, 'Root-only steer', mode='steer')
 
         base_env = {
             'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch_id,
@@ -7473,6 +7473,8 @@ class AgyAdapterUnitTest(BaseTest):
                         event, {**payload_fields, **extra_payload}, env=env, expected_launch_id=launch_id,
                     )
                     self.assertEqual(reply, expected_reply)
+                    if event == 'PreToolUse':
+                        self.assertFalse((launch_dir / agy_bridge.QUESTION_PENDING_FILE).exists())
 
         self.assertEqual(read(agent_dir / 'properties.json')['native_session_id'], root_conv)
         self.assertFalse((agent_dir / 'sessions.jsonl').exists())
@@ -7480,6 +7482,8 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertEqual(read(agent_dir / 'runtime.json')['status'], 'working')
         self.assertFalse((launch_dir / agy_bridge.QUESTION_PENDING_FILE).exists())
         self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, msg_id), 'queued')
+        # Unbound agent with missing conversationId and a root marker must still be treated as subagent (None != None).
+        self.assertTrue(agy_bridge.is_subagent_callback(None, {'rootConversationId': root_conv}, base_env, bound_conv=None))
 
         # 2. Subagent statusLine ticks must not switch sessions or change runtime.json status.
         for sl_payload, sl_env in (
@@ -7533,23 +7537,177 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertEqual(read(agent_dir / 'runtime.json')['status'], 'idle')
         # A matching root steer delivered on PreInvocation succeeds while subagent hooks never touched the queue.
-        steer_id = str(uuid4())
-        agy_bridge.write_receipt(
-            agent_dir, steer_id, launch_id=launch_id, native_id=root_conv,
-            route='hook-user-input', submitted_at=now(), text_sha256='hash2', acknowledged=True,
-        )
-        agy_bridge.enqueue_message(agent_dir, launch_id, steer_id, root_conv, 'Root steer', mode='steer')
         reply = agy_bridge.handle_hook(
             'PreInvocation',
             {'conversationId': root_conv, 'rootConversationId': root_conv, 'invocationNum': 0, 'initialNumSteps': 2},
             env=root_hook_env, expected_launch_id=launch_id,
         )
-        self.assertEqual(reply, {'injectSteps': [{'userMessage': 'Root steer'}]})
-        self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, steer_id), 'handed_off')
+        self.assertEqual(reply, {'injectSteps': [{'userMessage': 'Root-only steer'}]})
+        self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, msg_id), 'handed_off')
         # Genuine /clear on the root conversation (rootConversationId == next_root) still rebinds normally.
         agy_bridge.handle_hook(
             'SessionStart',
             {'conversationId': next_root, 'rootConversationId': next_root},
+            env={**base_env, 'ANTIGRAVITY_CONVERSATION_ID': next_root, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': next_root},
+            expected_launch_id=launch_id,
+        )
+        self.assertEqual(read(agent_dir / 'properties.json')['native_session_id'], next_root)
+        self.assertTrue((agent_dir / 'sessions.jsonl').exists())
+
+    def test_bound_subagent_conversation_still_receives_hooks_statusline_and_shell_callbacks(self):
+        """An agent already bound to a subagent conversation (stranded before upgrade and resumed) still carries the old
+        root ID on its own callbacks; filtering it out would silently drop steers, loop idle wake pings, and freeze
+        statusLine and shell_callback."""
+        old_root, child_conv, grandchild_conv, next_root = (str(uuid4()) for _ in range(4))
+        agent_id, launch_id = str(uuid4()), str(uuid4())
+        agent_dir = self.root / 'state' / 'agents' / agent_id
+        launch_dir = agent_dir / 'launches' / launch_id
+        launch_dir.mkdir(parents=True, exist_ok=True)
+        props = {
+            'id': agent_id, 'name': 'agy-stranded', 'harness': 'agy', 'workspace': str(self.work),
+            'native_session_provider': 'agy', 'native_session_id': child_conv,
+            'native_session_home': str(self.work / '.gemini' / 'antigravity-cli'),
+        }
+        write(agent_dir / 'properties.json', props)
+        write(agent_dir / 'runtime.json', {
+            'launch_id': launch_id, 'state': 'running', 'status': 'working',
+            'native_bridge': BRIDGE,
+            'control_endpoint': {'transport': 'unix-json', 'address': str(launch_dir / 'rpc.sock')},
+            'native_mode': {'policy': 'auto', 'mode': 'bridge', 'fallback_reason': None, 'bridge': BRIDGE},
+        })
+        write(launch_dir / 'request.json', {
+            'agent_id': agent_id, 'harness': 'agy', 'workspace': str(self.work), 'expected_native_id': child_conv,
+        })
+        agy_bridge.write_ls_info(
+            agent_dir, launch_id, '127.0.0.1:43210', 'tok-child-' + 'a' * 16, conversation_id=child_conv,
+        )
+        base_env = {
+            'MV2_UNIVERSE': str(self.root), 'MV2_AGENT_ID': agent_id, 'MV2_LAUNCH_ID': launch_id,
+            'HOME': str(self.work),
+        }
+        child_env = {
+            **base_env, 'ANTIGRAVITY_CONVERSATION_ID': child_conv, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': old_root,
+        }
+
+        # 1. Hooks on the bound child conversation observe the resumed session and inject a queued steer.
+        agy_bridge.handle_hook(
+            'SessionStart', {'conversationId': child_conv, 'rootConversationId': old_root},
+            env=base_env, expected_launch_id=launch_id,
+        )
+        self.assertTrue(agy_bridge._read_session_state(agent_dir, launch_id)['observed_expected'])
+        steer_id = str(uuid4())
+        agy_bridge.write_receipt(
+            agent_dir, steer_id, launch_id=launch_id, native_id=child_conv,
+            route='hook-user-input', submitted_at=now(), text_sha256='hash-steer', acknowledged=True,
+        )
+        agy_bridge.enqueue_message(agent_dir, launch_id, steer_id, child_conv, 'Bound child steer', mode='steer')
+        # Nested subagent, malformed root and payload/env disagreement must NOT steal the steer or rebind.
+        for bad_label, bad_payload, bad_env in (
+            ('grandchild-old-root', {'conversationId': grandchild_conv, 'rootConversationId': old_root}, base_env),
+            ('grandchild-child-root', {'conversationId': grandchild_conv, 'rootConversationId': child_conv}, base_env),
+            ('malformed-on-bound', {'conversationId': child_conv, 'rootConversationId': 'not-a-uuid'}, base_env),
+            ('env-mismatch-on-bound', {'conversationId': child_conv, 'rootConversationId': old_root}, {
+                **base_env, 'ANTIGRAVITY_CONVERSATION_ID': grandchild_conv, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': old_root,
+            }),
+        ):
+            with self.subTest(rejected=bad_label):
+                self.assertEqual(
+                    agy_bridge.handle_hook(
+                        'PreInvocation', {'invocationNum': 0, 'initialNumSteps': 2, **bad_payload},
+                        env=bad_env, expected_launch_id=launch_id,
+                    ),
+                    {},
+                )
+        self.assertEqual(read(agent_dir / 'properties.json')['native_session_id'], child_conv)
+        self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, steer_id), 'queued')
+
+        steer_reply = agy_bridge.handle_hook(
+            'PreInvocation',
+            {'conversationId': child_conv, 'rootConversationId': old_root, 'invocationNum': 0, 'initialNumSteps': 2},
+            env=base_env, expected_launch_id=launch_id,
+        )
+        self.assertEqual(steer_reply, {'injectSteps': [{'userMessage': 'Bound child steer'}]})
+        self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, steer_id), 'handed_off')
+
+        # 2. Idle follow-up: one wake ping, injected once at PreInvocation, and 3 later idle ticks send no more pings.
+        agy_bridge.handle_hook(
+            'Stop', {'conversationId': child_conv, 'rootConversationId': old_root, 'terminationReason': 'DONE'},
+            env=base_env, expected_launch_id=launch_id,
+        )
+        write(agent_dir / 'runtime.json', {**read(agent_dir / 'runtime.json'), 'status': 'idle'})
+        idle_id = str(uuid4())
+        agy_bridge.write_receipt(
+            agent_dir, idle_id, launch_id=launch_id, native_id=child_conv,
+            route='hook-user-input', submitted_at=now(), text_sha256='hash-idle', acknowledged=True,
+        )
+        agy_bridge.enqueue_message(agent_dir, launch_id, idle_id, child_conv, 'Bound child idle msg', mode='follow-up')
+        pings = []
+        with patch.object(agy_bridge, 'pin_loopback_endpoint', return_value='127.0.0.1:43210'), \
+             patch.object(
+                 agy_bridge.subprocess, 'run',
+                 side_effect=lambda argv, **kw: (pings.append(argv), subprocess.CompletedProcess(argv, 0, 'ok', ''))[1],
+             ), \
+             patch.object(agy_bridge, 'IDLE_FLUSH_GRACE_SECONDS', 0), \
+             patch.object(agy_bridge, 'SUBMITTING_TIMEOUT_SECONDS', 0):
+            self.assertTrue(agy_bridge._flush_idle_followup(agent_dir, launch_id, props, child_conv, agy_executable='agy'))
+            self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, idle_id), 'wake_pending')
+            wake_reply = agy_bridge.handle_hook(
+                'PreInvocation',
+                {'conversationId': child_conv, 'rootConversationId': old_root, 'invocationNum': 0, 'initialNumSteps': 3},
+                env=base_env, expected_launch_id=launch_id,
+            )
+            self.assertEqual(wake_reply, {'injectSteps': [{'userMessage': 'Bound child idle msg'}]})
+            self.assertEqual(agy_bridge.followup_state(agent_dir, launch_id, idle_id), 'handed_off')
+            # End the woken turn and run three more idle periods: no repeated pings.
+            write(agent_dir / 'runtime.json', {**read(agent_dir / 'runtime.json'), 'status': 'idle'})
+            for _ in range(3):
+                self.assertFalse(agy_bridge._flush_idle_followup(agent_dir, launch_id, props, child_conv, agy_executable='agy'))
+        self.assertEqual(len(pings), 1)
+
+        # 3. statusLine on the bound child conversation updates status while grandchild and malformed ticks are ignored.
+        write(agent_dir / 'runtime.json', {**read(agent_dir / 'runtime.json'), 'status': 'working'})
+        agy_bridge.handle_statusline(
+            {'conversation_id': grandchild_conv, 'rootConversationId': old_root, 'agent_state': 'idle'}, env=base_env,
+        )
+        agy_bridge.handle_statusline(
+            {'conversation_id': child_conv, 'rootConversationId': 'not-a-uuid', 'agent_state': 'idle'}, env=base_env,
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json')['status'], 'working')
+        agy_bridge.handle_statusline(
+            {'conversation_id': child_conv, 'rootConversationId': old_root, 'agent_state': 'idle'}, env=base_env,
+        )
+        self.assertEqual(read(agent_dir / 'runtime.json')['status'], 'idle')
+        agy_bridge.handle_statusline({'agent_state': 'working'}, env=child_env)
+        self.assertEqual(read(agent_dir / 'runtime.json')['status'], 'working')
+
+        # 4. shell_callback / prepare_shell_callback accept the bound child conversation and still reject grandchildren.
+        adapter = AgyAdapter.configured('agy', {})
+        bound_session = SessionHandle(
+            agent_id, 'agy', str(self.work), native_id=child_conv, session_file=str(agent_dir / 'session.jsonl'),
+            launch_id=launch_id, bridge=BRIDGE,
+            native_mode={'policy': 'auto', 'mode': 'bridge', 'fallback_reason': None, 'bridge': BRIDGE},
+        )
+        ls_new = {'ANTIGRAVITY_LS_ADDRESS': '127.0.0.1:43219', 'ANTIGRAVITY_CSRF_TOKEN': 'tok-refresh-' + 'c' * 16}
+        grandchild_shell_env = {
+            **ls_new, 'ANTIGRAVITY_CONVERSATION_ID': grandchild_conv, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': old_root,
+        }
+        self.assertIsNone(agy_bridge.prepare_shell_callback(agent_dir, launch_id, child_conv, BRIDGE, grandchild_shell_env))
+        self.assertIsNone(adapter.shell_callback(bound_session, grandchild_shell_env))
+        self.assertIsNone(agy_bridge.prepare_shell_callback(
+            agent_dir, launch_id, child_conv, BRIDGE,
+            {**ls_new, 'ANTIGRAVITY_CONVERSATION_ID': child_conv, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': 'bad-root'},
+        ))
+        child_shell_env = {
+            **ls_new, 'ANTIGRAVITY_CONVERSATION_ID': child_conv, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': old_root,
+        }
+        cb = adapter.shell_callback(bound_session, child_shell_env)
+        self.assertIsNotNone(cb)
+        self.assertEqual(cb.native_id, child_conv)
+        self.assertIn(agy_bridge.LS_FILE, cb.launch_files)
+
+        # 5. Genuine /clear on the bound child conversation still rebinds cleanly to the new root.
+        agy_bridge.handle_hook(
+            'SessionStart', {'conversationId': next_root, 'rootConversationId': next_root},
             env={**base_env, 'ANTIGRAVITY_CONVERSATION_ID': next_root, 'ANTIGRAVITY_ROOT_CONVERSATION_ID': next_root},
             expected_launch_id=launch_id,
         )
