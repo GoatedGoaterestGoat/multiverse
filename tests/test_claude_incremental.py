@@ -1144,16 +1144,22 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         claude.say('m1', text('Built'))
         source_usage = nt.TokenUsage(input_tokens=100, output_tokens=10)
 
-        def converted(harness):
+        def converted(harness, source='person'):
             reply = replace(said(1, nt.Text(parts=part('Built'))), model='gpt-6', effort='medium', usage=source_usage)
-            talk = (said(0, nt.Prompt(parts=part('Build'), source='person', started_turn=True), 'user'), reply)
-            return (nt.Turn(id='x:0', kind='prompt', source='person', source_harness=harness, started_at=at(0), model='gpt-6',
+            talk = (said(0, nt.Prompt(parts=part('Build'), source=source, started_turn=True), 'user'), reply)
+            return (nt.Turn(id='x:0', kind='prompt', source=source, source_harness=harness, started_at=at(0), model='gpt-6',
                             effort='medium', usage=source_usage, entries=talk),)
-        sources = {'codex': converted('codex'), 'agy': converted('agy'), 'claude': reader.read(claude.lines()).turns}
+        # mv2's message is read back as the person's where no delivery names it: what opened the turn must stay mv2's.
+        sources = {'codex': converted('codex'), 'agy': converted('agy'), 'codex from mv2': converted('codex', 'mv2'),
+                   'claude': reader.read(claude.lines()).turns}
 
         def facts(turns):
             turn, = (turn for turn in turns if turn.entries)  # the one turn, which the reply goes on in
             return turn.model, turn.effort, turn.usage, turn.source_harness
+
+        def opener(turns):
+            turn, = (turn for turn in turns if turn.entries)
+            return turn.kind, turn.source, turn.source_harness, turn.source_format, turn.started_at
 
         def reply_entry(turns):
             turn, = (turn for turn in turns if turn.entries)
@@ -1164,20 +1170,29 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 self.renew()
                 source, _ = self.written(turns)
                 self.stored(source)
-                self.assertEqual(facts(self.read().turns)[3], harness)
+                self.assertEqual(facts(self.read().turns)[3], harness.split()[0])
+                opened = opener(self.read().turns)
                 source.say('m0', text('And more'), parent=source.rows[-1]['uuid'])  # Claude goes on in the written turn
-                self.stored(source)
+                told, made = [], incremental.NormalizedTurnMeta
+                with patch.object(incremental, 'NormalizedTurnMeta', lambda **meta: told.append(meta) or made(**meta)):
+                    self.stored(source)
+                    stored = self.read().turns
+                # The store keeps a written turn's opening anyway; the reader doesn't tell it to change it either.
+                self.assertTrue(told)
+                self.assertFalse([meta for meta in told if meta.get('id') != 'preamble' and set(meta) & {
+                    'kind', 'source', 'started_at', 'source_harness', 'source_format'}])
                 whole = facts(reader.read(source.lines()).turns)
                 self.assertEqual(whole[:2], ('claude-haiku-5-5', 'high'))
                 # Claude's own written reply kept its usage, so the turn has both replies'; another harness's had none here.
                 self.assertEqual(whole[2].output_tokens, 6 if harness == 'claude' else 3)
-                stored = self.read().turns
                 self.assertEqual(facts(stored)[:3], whole[:3])
-                self.assertEqual(facts(stored)[3], harness)  # what opened the turn stays as written
+                self.assertEqual(facts(stored)[3], harness.split()[0])  # what opened the turn stays as written
                 if harness != 'claude':  # the other harness's reply keeps its own facts on its entry
                     self.assertEqual(reply_entry(stored), ('gpt-6', 'medium', source_usage))
+                self.assertEqual(opener(stored), opened)  # what opened the turn: its kind, source, format and start
                 gone = self.without_the_file()
                 self.assertEqual(facts(gone)[:3], whole[:3])
+                self.assertEqual(opener(gone), opened)
                 if harness != 'claude':
                     self.assertEqual(reply_entry(gone), ('gpt-6', 'medium', source_usage))
 
