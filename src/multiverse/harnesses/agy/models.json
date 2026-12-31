@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "agy": "1.6.6",
+  "agy": "1.6.7",
   "models": [
     {
       "id": "gemini-4-neon",

@@ -2678,9 +2678,9 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.6.6 checked version, the subscription models checked on 1.6.6 (including gemini-helium), and earlier models.
+        # 1.6.7 checked version, the subscription models checked on 1.6.7 (including gemini-helium), and earlier models.
         defaults = read(AgyAdapter.package / 'defaults.json')
-        self.assertEqual(defaults['checked_cli_version'], '1.6.6')
+        self.assertEqual(defaults['checked_cli_version'], '1.6.7')
         self.assertEqual(catalog.version, defaults['checked_cli_version'])
         # 1.5.30 added `none` to --effort: known catalog models stay strict, while raw args and account listing accept `none`.
         self.assertFalse(adapter.check_model('gemini-4-neon', effort='none', environment={}).ok)

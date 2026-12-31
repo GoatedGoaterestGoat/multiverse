@@ -1,0 +1,10 @@
+[
+ {
+  "name": "idle bridge",
+  "note": "real 1.6.7 idle screen with stacked footer and mv2 statusLine under the box: box and footer go",
+  "cli_version": "1.6.7",
+  "width": 80,
+  "text": "\n      ▄▀▀▄        Antigravity CLI 1.6.7\n     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)\n    ▀▀▀▀▀▀▀▀      Gemini Hydrogen (Medium)\n   ▄▀▀    ▀▀▄     /tmp/mv2-pane-167\n  ▄▀▀      ▀▀▄\n\n────────────────────────────────────────────────────────────\n> Run `\"$MV2_CLI\" report --phase working --summary p1`, then reply with only\n  OK_P1.\n\n○ Thought for 2.9s (Request directs executing a specific status report comm...)\n● Ran (\"$MV2_CLI\" report --phase working --summary p1) (ctrl+o to expand)\n\n  OK_P1\n\n────────────────────────────────────────────────────────────────────────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────────────────────────────────────────────────────────────────────────\n? for shortcuts                                  auto · Gemini Hydrogen · medium\nmv2:q1 · phase working · bridge\n\n\n\n",
+  "shown": "\n      ▄▀▀▄        Antigravity CLI 1.6.7\n     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)\n    ▀▀▀▀▀▀▀▀      Gemini Hydrogen (Medium)\n   ▄▀▀    ▀▀▄     /tmp/mv2-pane-167\n  ▄▀▀      ▀▀▄\n\n────────────────────────────────────────────────────────────\n> Run `\"$MV2_CLI\" report --phase working --summary p1`, then reply with only\n  OK_P1.\n\n○ Thought for 2.9s (Request directs executing a specific status report comm...)\n● Ran (\"$MV2_CLI\" report --phase working --summary p1) (ctrl+o to expand)\n\n  OK_P1"
+ }
+]
