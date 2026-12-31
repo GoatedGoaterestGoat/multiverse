@@ -1378,6 +1378,120 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertIn(f'mv2 -u {sub_root} migrate-transcripts --apply', sub_probs[0])
         self.assertIn(f'run mv2 -u {sub_root} migrate-transcripts to list all', sub_probs[5])
 
+    def test_read_detects_damaged_legacy_store_directly_without_unconvertible_record(self):
+        """Before mv2 update or migrate-transcripts ever writes unconvertible.json, a read whose harness file is absent detects a damaged normalized/ store directly (Cases 2/3/4) without importing store_migration, while treating missing normalized/ or empty normalized/ without conversations.json as absent."""
+        from contextlib import suppress
+        import shutil
+        import sys
+        import multiverse.runtime as mv_runtime
+
+        ad_pending = _FakeAdapter('claude', mode='absent')
+        ad_codex = _FakeAdapter('codex', mode='absent')
+        ad_codex.normalize_incremental = lambda req, *, reader=None: (_ for _ in ()).throw(
+            TranscriptUnavailable('codex file is gone', retry=False, native_absent=True)
+        )
+        for kind in ('corrupt_json', 'unreadable_dir', 'symlink_dir', 'symlink_file', 'bad_schema'):
+            if kind == 'unreadable_dir' and os.geteuid() == 0:
+                continue
+            for mode_case in ('stopped', 'running_doubtful', 'running_fresh', 'codex_absent'):
+                with self.subTest(kind=kind, mode=mode_case):
+                    harness = 'codex' if mode_case == 'codex_absent' else 'claude'
+                    state = 'stopped' if mode_case in ('stopped', 'codex_absent') else 'running'
+                    ag, _ = self._make_agent(harness=harness, state=state)
+                    if mode_case == 'stopped':
+                        write_json(ag / 'runtime.json', {'schema': 1, 'launch_id': 'launch-1', 'state': 'stopped'})
+                        cdir = ag / 'launches' / 'launch-1'
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        write_json(cdir / 'cleanup.json', {
+                            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+                        })
+                    elif mode_case == 'running_fresh':
+                        props = read_json(ag / 'properties.json')
+                        write_json(ag / 'properties.json', {**props, 'native_fresh_pending': True})
+                    norm_dir = ag / 'normalized'
+                    try:
+                        if kind == 'corrupt_json':
+                            norm_dir.mkdir(parents=True, exist_ok=True)
+                            (norm_dir / 'conversations.json').write_text('[1,', encoding='utf-8')
+                        elif kind == 'bad_schema':
+                            norm_dir.mkdir(parents=True, exist_ok=True)
+                            write_json(norm_dir / 'conversations.json', {'schema': 99, 'sessions': []})
+                        elif kind == 'unreadable_dir':
+                            norm_dir.mkdir(parents=True, exist_ok=True)
+                            (norm_dir / 'conversations.json').write_text('{"schema":1,"sessions":{}}', encoding='utf-8')
+                            os.chmod(norm_dir, 0o000)
+                        elif kind == 'symlink_dir':
+                            outside = self.work / f'outside-win-dir-{uuid4()}'
+                            outside.mkdir(parents=True, exist_ok=True)
+                            norm_dir.symlink_to(outside)
+                        elif kind == 'symlink_file':
+                            norm_dir.mkdir(parents=True, exist_ok=True)
+                            outside_f = self.work / f'outside-win-file-{uuid4()}.json'
+                            write_json(outside_f, {'schema': 1, 'sessions': {}})
+                            (norm_dir / 'conversations.json').symlink_to(outside_f)
+
+                        # Crucial: NO unconvertible.json exists yet (pre-update window), and store_migration must NOT be imported.
+                        self.assertFalse((ag / 'normalized-2' / 'unconvertible.json').exists())
+                        saved_mod = sys.modules.pop('multiverse.runtime.store_migration', None)
+                        had_attr = hasattr(mv_runtime, 'store_migration')
+                        if had_attr:
+                            delattr(mv_runtime, 'store_migration')
+                        try:
+                            adapter = ad_codex if harness == 'codex' else ad_pending
+                            with patch('multiverse.harnesses.load', return_value=adapter):
+                                if mode_case in ('stopped', 'codex_absent'):
+                                    with self.assertRaises(transcripts.Unavailable) as ctx:
+                                        normalization.read_normalized(self.root, ag)
+                                    self.assertNotIsInstance(ctx.exception, transcripts.Retry)
+                                    self.assertFalse(ctx.exception.retry)
+                                    self.assertEqual(
+                                        str(ctx.exception),
+                                        "mv2 can't read the older transcript store in this universe, so it can't tell whether "
+                                        "that store kept this conversation, and the harness has no file for it. "
+                                        "`mv2 doctor` says what's wrong with the store.",
+                                    )
+                                elif mode_case == 'running_doubtful':
+                                    with self.assertRaises(transcripts.Retry) as ctx:
+                                        normalization.read_normalized(self.root, ag)
+                                    self.assertTrue(ctx.exception.retry)
+                                    self.assertEqual(
+                                        str(ctx.exception),
+                                        "The harness has no file for this conversation yet, and mv2 can't read the older "
+                                        "transcript store in this universe to tell whether that store kept it. "
+                                        "`mv2 doctor` says what's wrong with the store.",
+                                    )
+                                else:
+                                    with self.assertRaises(transcripts.Retry) as ctx:
+                                        normalization.read_normalized(self.root, ag)
+                                    self.assertTrue(ctx.exception.retry)
+                                    self.assertNotIn('older transcript store', str(ctx.exception))
+                                    self.assertNotIn('mv2 doctor', str(ctx.exception))
+                            self.assertNotIn('multiverse.runtime.store_migration', sys.modules)
+                            self.assertFalse(hasattr(mv_runtime, 'store_migration'))
+                        finally:
+                            if saved_mod is not None:
+                                sys.modules['multiverse.runtime.store_migration'] = saved_mod
+                                if had_attr:
+                                    setattr(mv_runtime, 'store_migration', saved_mod)
+                    finally:
+                        if kind == 'unreadable_dir' and norm_dir.exists():
+                            with suppress(OSError):
+                                os.chmod(norm_dir, 0o700)
+                        if norm_dir.is_symlink():
+                            norm_dir.unlink()
+                        elif norm_dir.exists():
+                            shutil.rmtree(norm_dir, ignore_errors=True)
+                        shutil.rmtree(ag, ignore_errors=True)
+
+        # Empty normalized/ directory without conversations.json is treated as absent (matching _load_v1_registry).
+        ag_empty, _ = self._make_agent(harness='claude', state='stopped')
+        (ag_empty / 'normalized').mkdir(parents=True, exist_ok=True)
+        with patch('multiverse.harnesses.load', return_value=ad_pending):
+            with self.assertRaises(transcripts.Unavailable) as ctx_empty:
+                normalization.read_normalized(self.root, ag_empty)
+            self.assertNotIn('older transcript store', str(ctx_empty.exception))
+
 
 if __name__ == '__main__':
     unittest.main()

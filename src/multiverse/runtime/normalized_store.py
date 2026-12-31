@@ -66,6 +66,16 @@ _LEGACY_STORE_GONE_MESSAGE = (
     'An earlier version of mv2 stored this conversation, and its harness file is gone. '
     'mv2 no longer reads that store; run mv2 migrate-transcripts --apply to convert it.'
 )
+_LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE = (
+    "mv2 can't read the older transcript store in this universe, so it can't tell whether "
+    "that store kept this conversation, and the harness has no file for it. "
+    "`mv2 doctor` says what's wrong with the store."
+)
+_LEGACY_STORE_WILDCARD_PENDING_MESSAGE = (
+    "The harness has no file for this conversation yet, and mv2 can't read the older "
+    "transcript store in this universe to tell whether that store kept it. "
+    "`mv2 doctor` says what's wrong with the store."
+)
 STORE_SCHEMA = 2
 NORM_CURSOR_PREFIX = 'mv2-norm-v2:'
 _LEGACY_NORM_CURSOR_PREFIX = 'mv2-norm-v1:'
@@ -8822,43 +8832,44 @@ def _legacy_store_gone_error_if_any(
     *,
     pending: bool = False,
 ) -> transcripts.Unavailable | None:
-    """Return a legacy-store error when `normalized/` holds `native_id` or `unconvertible.json` records active damage."""
-    if _legacy_store_has_session(agent_dir, harness, native_id):
+    """Return a legacy-store error when `normalized/` holds `native_id` or cannot be read."""
+    state = _legacy_store_has_session(agent_dir, harness, native_id)
+    if state == 'found':
         return _legacy_store_gone_error(agent_dir, harness, native_id)
-    try:
-        st = os.lstat(agent_dir / STORE_DIR / 'unconvertible.json')
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    if pending and _is_pending_fresh_launch(agent_dir):
-        return None
-    try:
-        from . import store_migration
-    except ImportError:
-        return None
-    if store_migration.legacy_store_unconvertible_reason(agent_dir, harness, native_id) is not None:
-        return store_migration.legacy_store_gone_error(agent_dir, harness, native_id, pending=pending)
+    if state == 'damaged':
+        if pending and _is_pending_fresh_launch(agent_dir):
+            return None
+        if pending:
+            return transcripts.Retry(_LEGACY_STORE_WILDCARD_PENDING_MESSAGE, native_absent=True)
+        return transcripts.Unavailable(
+            _LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE, state='unavailable', retry=False, native_absent=True,
+        )
     return None
 
 
-def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> bool:
-    """Bounded, fail-silent, O_NOFOLLOW lookup of `(harness, native_id)` in legacy `normalized/conversations.json`."""
+def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> str:
+    """Bounded, fail-silent, O_NOFOLLOW probe of legacy `normalized/conversations.json`: `'found'`, `'damaged'`, or `'absent'`."""
     if not isinstance(native_id, str) or not native_id:
-        return False
+        return 'absent'
     dir_fd = -1
     file_fd = -1
     try:
         dir_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
-        dir_fd = os.open(os.fspath(agent_dir / _LEGACY_STORE_DIR), dir_flags)
-        file_fd = os.open(
-            'conversations.json',
-            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
-            dir_fd=dir_fd,
-        )
+        try:
+            dir_fd = os.open(os.fspath(agent_dir / _LEGACY_STORE_DIR), dir_flags)
+        except FileNotFoundError:
+            return 'absent'
+        try:
+            file_fd = os.open(
+                'conversations.json',
+                os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            return 'absent'
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_LEGACY_REGISTRY_BYTES:
-            return False
+            return 'damaged'
         chunks: list[bytes] = []
         total = 0
         while total <= _MAX_LEGACY_REGISTRY_BYTES:
@@ -8868,22 +8879,24 @@ def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> 
             chunks.append(chunk)
             total += len(chunk)
         if total > _MAX_LEGACY_REGISTRY_BYTES:
-            return False
+            return 'damaged'
         data = json.loads(b''.join(chunks).decode('utf-8'))
-        if not isinstance(data, Mapping):
-            return False
+        if not isinstance(data, Mapping) or data.get('schema') != 1:
+            return 'damaged'
         sessions = data.get('sessions')
-        if not isinstance(sessions, Mapping):
-            return False
+        if not isinstance(sessions, Mapping) or any(
+            not isinstance(key, str) or ':' not in key or not isinstance(val, str) or not val
+            for key, val in sessions.items()
+        ):
+            return 'damaged'
         direct = sessions.get(_session_key(harness, native_id))
         if isinstance(direct, str) and direct:
-            return True
-        return any(
-            isinstance(key, str) and key.partition(':')[2] == native_id and isinstance(val, str) and val
-            for key, val in sessions.items()
-        )
+            return 'found'
+        if any(key.partition(':')[2] == native_id for key in sessions):
+            return 'found'
+        return 'absent'
     except Exception:
-        return False
+        return 'damaged'
     finally:
         if file_fd >= 0:
             with suppress(OSError):
