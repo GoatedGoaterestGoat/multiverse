@@ -56,7 +56,8 @@ class Schedule:
 class ScheduleTable:
     def __init__(self):
         self._all = {}
-        self._carried = False  # whether the last row since the compaction carries jobs
+        self._carried = set()  # the jobs that the last row since the compaction carries
+        self._stopped = set()  # the jobs a row of Claude's says ended, as when the person stopped them at exit
 
     def add(self, schedule_id, *, harness, at, prompt, delay=None, cron=None, recurring=None, firings=None, job_id=None):
         """A schedule made at `at`: after `delay` seconds, or by a `cron` expression, at most `firings` times.
@@ -139,7 +140,7 @@ class ScheduleTable:
 
     def compacted(self):
         """The conversation was compacted here. Claude no longer finds the calls before this point, nor the rows."""
-        self._carried = False
+        self._carried = set()
         for each in self._all.values():
             each.in_sight = False
 
@@ -157,6 +158,7 @@ class ScheduleTable:
         for job_id in _items(row.get('ended')):
             if isinstance(job_id, str) and job_id in jobs:
                 jobs[job_id].ended = True
+                self._stopped.add(job_id)
 
     def row(self, at):
         """The `session_cron_carry` attachment that a written session needs at this point, or None. It is needed after each
@@ -168,7 +170,10 @@ class ScheduleTable:
         ended = [each.job_id for each in self._all.values()
                  if each.form == CRON and each.in_sight and each.ended and not each.deleted
                  and (at - each.made_at < each.life if each.recurring else each.due is None or each.due + 60_000 > at)]
+        # One an earlier row carried that a row of Claude's says has ended since is named too, as Claude names one it got back
+        # from a row. Nothing says Claude names one whose own deletion or firing is in sight, so those stay as they were.
+        ended += [job for job in sorted(self._carried & self._stopped) if job not in ended]
         if not tasks and not ended and not self._carried:
             return None
-        self._carried = bool(tasks)
+        self._carried = {task['id'] for task in tasks}
         return {'type': 'session_cron_carry', 'tasks': tasks, **({'ended': ended} if ended else {})}

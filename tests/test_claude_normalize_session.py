@@ -556,6 +556,63 @@ class ClaudeSessionTest(unittest.TestCase):
         carried = [row['attachment'] for row in built if row['type'] == 'attachment']
         self.assertEqual([[task['id'] for task in row['tasks']] for row in carried], [['keep']] * 2)
 
+    def test_a_job_claude_stopped_at_exit_stays_stopped_when_written(self):
+        """Claude writes a job the person stopped on leaving into its carry's `ended`, and doesn't start it again on resume.
+        A written session that dropped that would have Claude start it again from its call, live in 2.1.358."""
+        made = {'cron': '*/1 * * * *', 'prompt': 'Check', 'recurring': True}
+
+        def create(s, id, reply):
+            parent = s.say(reply, call(f'c{id}', 'CronCreate', **made))
+            said = schedule.RESULTS['CronCreate'][1](made, schedule.Job(id, 'Every minute', True, expires_after_ms=7 * 86_400_000))
+            s.result(f'c{id}', said.content, parent, said.structured)
+
+        def session(after_compaction, again=None):
+            s = Stored()
+            s.prompt('Go', **HUMAN)
+            create(s, 'j1', 'm1')
+            s.say('m2', text('Done'))
+            task = {'id': 'j1', 'cron': made['cron'], 'prompt': 'Check', 'createdAt': 1, 'recurring': True}
+            if after_compaction == 'plugin':  # a plugin's install keeps no named rows; Claude's carry comes after it
+                s.add('system', subtype='compact_boundary', compactMetadata={'trigger': 'manual', 'preTokens': 9},
+                      logicalParentUuid=f'u{len(s.rows) - 1}', parentUuid=None)
+                s.prompt('A summary of what came before.')
+                s.say('m3', text('Understood.'), copied=True)
+            elif after_compaction:
+                s.compact()
+            if after_compaction:  # Claude got the job back from a carry: it names it in both
+                s.attach('session_cron_carry', tasks=[task])
+                s.attach('session_cron_carry', tasks=[task], ended=['j1'])
+            else:
+                s.attach('session_cron_carry', tasks=[], ended=['j1'])
+            if again is not None:  # made again after it was stopped: the later call wins
+                s.prompt('Again', **HUMAN)
+                create(s, again, 'm4')
+            return s
+
+        def pending(lines):
+            ctx = Context()
+            read, place = reader.Reader(ctx=ctx), 0
+            for line in lines:
+                item = transcripts.entry(place, line)
+                place += item.size
+                read.feed(item, json.loads(line))
+            return read, [job.schedule_id for job in ctx.schedules.pending(ctx.at)]
+
+        for after_compaction in (False, True, 'plugin'):
+            with self.subTest(after_compaction=after_compaction):
+                read, jobs = pending(session(after_compaction).lines())
+                self.assertEqual(jobs, [])
+                built, _ = writer.write(read.transcript(), cwd='/new', version='2.1.358')
+                carried = [row['attachment'] for row in built if row.get('attachment', {}).get('type') == 'session_cron_carry']
+                self.assertEqual({key: value for key, value in carried[-1].items() if key != 'type'}, {'tasks': [], 'ended': ['j1']})
+                self.assertEqual(pending(json.dumps(row).encode() + b'\n' for row in built)[1], [])
+            for again in ('j2',):  # Claude's job IDs are random, so one made again has a new one
+                with self.subTest(after_compaction=after_compaction, again=again):
+                    read, jobs = pending(session(after_compaction, again).lines())
+                    self.assertEqual(jobs, [again])
+                    built, _ = writer.write(read.transcript(), cwd='/new', version='2.1.358')
+                    self.assertEqual(pending(json.dumps(row).encode() + b'\n' for row in built)[1], [again])
+
     def test_a_message_names_its_sender_also_without_a_relation(self):
         """Antigravity doesn't say how the sender of an agent's message is related. Claude names a sender only in an envelope, so
         without one the model can't tell who wrote it, or that another agent did."""

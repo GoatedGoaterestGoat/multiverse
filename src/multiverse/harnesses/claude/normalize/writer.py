@@ -332,6 +332,10 @@ class _Writer:
     def _session_context(self, entry, body, native, place):
         if not self.own:  # another harness's session is not this one
             return
+        if body.kind == 'schedules' and 'carry' in native:
+            # Claude's carry can say a job ended, as when the person stopped it at exit. Without that, Claude would start
+            # it again from its call; the session's own carry now says so where Claude needs it.
+            self.schedules.read_row(native['carry'])
         if 'attachment' in native:
             self._restore(entry, native, native.get('texts') or ([] if body.text is None else [body.text]))
         elif body.kind == 'command':

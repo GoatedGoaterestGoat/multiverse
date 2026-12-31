@@ -840,7 +840,9 @@ class Reader:
             return
         if kind == 'session_cron_carry':
             self._schedules.read_row(stored)
-            self._add(nt.SessionContext(kind='schedules'), row, native={'marks': {}})
+            # What it says goes with it, so that a written session still knows a job that Claude stopped.
+            said = {key: stored[key] for key in ('tasks', 'ended') if key in stored}
+            self._add(nt.SessionContext(kind='schedules'), row, native={'marks': {}, **({'carry': said} if said else {})})
             return
         if kind in UNSENT:
             if kind == 'prompt_snapshot' and isinstance(stored.get('systemPrompt'), list):
