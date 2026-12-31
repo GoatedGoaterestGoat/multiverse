@@ -191,11 +191,6 @@ def _nonblocking_store_lock(store_dir: Path, *, create: bool = False):
                 os.close(dir_fd)
 
 
-def _fstat_token(fd: int) -> str:
-    st = os.fstat(fd)
-    return f'd:{st.st_mode}:{st.st_uid}:{st.st_gid}:{st.st_ino}:{st.st_ctime_ns}'
-
-
 def _stat_token(dir_fd: int, name: str) -> str:
     try:
         st = os.lstat(name, dir_fd=dir_fd)
@@ -212,11 +207,10 @@ def legacy_fingerprint(agent_dir: Path, v1_conv_id: str | None = None) -> str | 
     conv_fd = -1
     try:
         dir_fd = _open_dir_nofollow(agent_dir / LEGACY_DIR)
-        parts = [_fstat_token(dir_fd), _stat_token(dir_fd, 'conversations.json')]
+        parts = [_stat_token(dir_fd, 'conversations.json')]
         if v1_conv_id and _CONV_ID_RE.match(v1_conv_id):
             try:
                 conv_fd = _open_subdir_nofollow(dir_fd, v1_conv_id)
-                parts.append(_fstat_token(conv_fd))
                 parts.append(_stat_token(conv_fd, 'position.json'))
                 parts.append(_stat_token(conv_fd, 'log.jsonl'))
             except OSError:

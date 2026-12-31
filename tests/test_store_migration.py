@@ -991,10 +991,13 @@ class StoreMigrationTests(unittest.TestCase):
                         self.assertTrue(any('mv2 migrate-transcripts --apply' in p for p in probs), probs)
                         self.assertFalse(any('will not fix them' in p for p in probs), probs)
 
-                        # 4. Next mv2 update converts it cleanly and clears the stale unconvertible record.
+                        # 4. Next mv2 update converts it cleanly and clears the stale unconvertible record (including '*').
                         upd2 = store_migration.after_update([self.root])
                         self.assertEqual(upd2['converted'], 1)
                         self.assertEqual(upd2['unconvertible'], 0)
+                        unconv_after = read_json(ag / 'normalized-2' / 'unconvertible.json')['sessions']
+                        self.assertNotIn(f'claude:{nid}', unconv_after)
+                        self.assertNotIn('*', unconv_after)
                         page = normalization.read_normalized(self.root, ag)
                         self.assertEqual([t.id for t in page.transcript.turns], ['r1'])
                 finally:
@@ -1002,6 +1005,23 @@ class StoreMigrationTests(unittest.TestCase):
                         os.chmod(broken_path, restore_mode)
                     except OSError:
                         pass
+
+        # A session-keyed unconvertible entry recorded with fingerprint=None (e.g. legacy dir briefly unreadable)
+        # is also invalidated by _active_unconvertible_entry once normalized/ is readable.
+        ag_nf, nid_nf = self._make_agent(harness='claude')
+        cid_nf = _write_v1_conversation(
+            ag_nf, harness='claude',
+            sessions_spec={nid_nf: {'row_count': 1, 'turn_count': 1, 'first_row': 'r1', 'last_row': 'r1', 'last_row_seq': 1}},
+            log_records=[
+                {'op': 'turn_ord', 'native_id': nid_nf, 'ord': 0, 'turn_id': 'r1', 'rs': 1},
+                {'op': 'row', 'native_id': nid_nf, 'native_row': 'r1', 'row_seq': 1, 'turn_id': 'r1', 'boundary_seq': 1, 'seqs': [1]},
+                {'op': 'entry', 'seq': 1, 'row_seq': 1, 'turn_id': 'r1', 'native_id': nid_nf, 'native_row': 'r1', 'part_index': 0, 'entry': _prompt_entry('ok', ref='r1')},
+            ],
+        )
+        store_migration._record_unconvertible(
+            ag_nf, f'claude:{nid_nf}', v1_conv_id=cid_nf, reason='briefly unreadable', fingerprint=None,
+        )
+        self.assertIsNone(store_migration._active_unconvertible_entry(ag_nf, f'claude:{nid_nf}'))
 
 
 if __name__ == '__main__':
