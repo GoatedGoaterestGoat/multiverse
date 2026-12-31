@@ -297,6 +297,35 @@ class ClaudeSessionTest(unittest.TestCase):
         carried = [row['attachment'] for row in built if row.get('attachment', {}).get('type') == 'session_cron_carry']
         self.assertEqual([task['id'] for task in carried[-1]['tasks']], jobs[1:])
 
+    def test_a_wakeup_whose_prompt_is_the_loop_command_is_written_as_claude_stores_it(self):
+        """Claude stores such a wake-up as the row that says it fired, the /loop command, and the command's hidden prompt.
+        Written with the command first, the firing and its prompt read as part of the turn before, and the turn is lost."""
+        s = Stored()
+        s.prompt('<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                 '<command-args>Look</command-args>', origin={'kind': 'human'}, promptSource='typed')
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True)
+        s.say('m1', text('Waiting'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                     isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        s.prompts += 1
+        s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+              turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                               '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        s.say('m2', text('Looked'))
+        read = reader.read(s.lines())
+        built = writer.write(read, cwd='/new')[0]
+        again = reader.read(rows.encode(built).splitlines(keepends=True))
+        self.assertEqual(kinds(again), kinds(read))
+        self.assertEqual(len(again.turns), 2)
+        self.assertEqual(sent(built), sent(s.rows))
+        order = lambda made: [row.get('subtype') or ('hidden' if row.get('isMeta') else 'command') for row in made
+                              if row['type'] in ('system', 'user')][-3:]
+        self.assertEqual(order(built), order(s.rows[:-1]))  # the firing, the command, its prompt
+        command, prompt = [row for row in built if row['type'] == 'user'][-2:]
+        self.assertEqual(prompt['promptId'], command['promptId'])  # one prompt, as Claude has it
+
     def test_only_its_own_firing_ends_a_wakeup(self):
         """Claude's rows name no wake-up, so its firing is taken for that of the one pending. A job's firing without a name, and one
         that a compaction stored again, ended it as well, and the next wake-up then replaced nothing."""

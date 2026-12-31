@@ -77,6 +77,7 @@ class _Writer:
     def __init__(self, transcript, session, ctx):
         self.transcript, self.session, self.ctx = transcript, session, ctx
         self.schedules, self.scope, self.turn = ctx.schedules, None, None
+        self.fired = None  # the firing written before the command it ran, as Claude stores a /loop wake-up
         self.last = None  # the time of the last entry, in milliseconds
         self.told = {entry.body.task_id for turn in transcript.turns for entry in turn.entries
                      if isinstance(entry.body, nt.TaskNotice) and not entry.abandoned}  # the tasks with a notice
@@ -363,8 +364,14 @@ class _Writer:
                 'content': said if body.output is None else f'{said}\n{body.output}', 'level': 'notice'})
             return
         if self.own and 'rows' in native:
+            # A /loop wake-up whose prompt is the command: Claude stores the firing, then the command, then its prompt.
+            after = self.turn.entries[self.turn.entries.index(entry) + 1:][:1] if entry in self.turn.entries else []
+            fire = kept(after[0].native).get('fire') if after and isinstance(after[0].body, nt.ScheduledPrompt) else None
+            if fire and self.own and not self.scope.within:
+                self.session.system('scheduled_task_fire', at=after[0].body.fired_at or at, marks=fire)
+                self.fired = id(after[0])
             for row in native['rows']:
-                self._command_row(entry, body, row)
+                self._command_row(entry, body, row, opens=bool(fire))
             return
         ran = entries.Command(body.name, body.args)
         if body.expansion is not None:
@@ -376,7 +383,7 @@ class _Writer:
         for text in (entries.render_command(ran), *output):
             session.note(text, at=at, marks=LOCAL)
 
-    def _command_row(self, entry, body, row):
+    def _command_row(self, entry, body, row, opens=False):
         kind, marks = row['row'], self._marks(row)
         if kind == 'unseen':
             self.session.system('informational', at=entry.at, marks={'content': row['text'], 'level': 'notice'})
@@ -396,7 +403,7 @@ class _Writer:
             self.session.system('local_command', at=entry.at, marks={**marks, 'content': text})
         elif kind == 'caveat':
             self._heading(text, entry, marks, row)
-        elif kind == 'typed' or kind == 'name' and body.expansion is not None:
+        elif kind == 'typed' or kind == 'name' and (body.expansion is not None or opens):
             self.session.prompt(text, at=entry.at, marks=marks)
         else:
             self.session.note(text, at=entry.at, marks=marks)
@@ -430,6 +437,10 @@ class _Writer:
                     'prompt': body.prompt, 'taskId': schedule, **({'taskKind': 'loop', 'cronKind': 'loop'} if timer else {})}
             marks = {**FIRED, 'scheduledTaskId': schedule}
             fire, marks = ({key: value for key, value in each.items() if value is not None} for each in (fire, marks))
+        if self.fired == id(entry):  # its firing and its command are written: the prompt goes under the command
+            self.fired = None
+            self.session.note(body.prompt, at=entry.at, marks=marks)
+            return
         if fire:
             self.session.system('scheduled_task_fire', at=body.fired_at or entry.at, marks=fire)
         self.session.prompt(body.prompt, at=entry.at, marks=marks)
