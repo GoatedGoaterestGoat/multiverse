@@ -893,16 +893,43 @@ class StoreMigrationTests(unittest.TestCase):
         ad = _FakeAdapter('claude', mode='absent')
         with patch('multiverse.harnesses.load', return_value=ad), \
              patch.object(store_migration, '_convert_v1_to_v2_staged', side_effect=_spy_convert), \
+             patch.object(store_migration.normalized_index, 'rebuild_index',
+                          side_effect=AssertionError('in-loop deadline must stop before rebuild_index')), \
              patch.object(store_migration.time, 'monotonic', side_effect=_expiring_monotonic):
             upd = store_migration.after_update([self.root], deadline=base + 5.0)
         self.assertTrue(state['in_replay'])
         self.assertGreaterEqual(state['replay_checks'], 3)
         self.assertTrue(upd['timed_out'])
         self.assertEqual(upd['converted'], 0)
+        self.assertEqual(upd['unconvertible'], 0)
+        self.assertFalse((ag / 'normalized-2' / 'unconvertible.json').exists())
         # Staging removed, normalized-2/conversations.json untouched, normalized/ content hashes unchanged.
         self.assertFalse((ag / 'normalized-2' / 'conversations.json').exists())
         leftover = [p.name for p in (ag / 'normalized-2').iterdir()] if (ag / 'normalized-2').exists() else []
         self.assertEqual([n for n in leftover if n.startswith('.migrate-')], [])
+        self.assertEqual(v1_before, _dir_content_hashes(ag / 'normalized'))
+
+        # A timeout inside _snapshot_v1_conversation's log-read loop must also report timed_out, never unconvertible.json.
+        snap_state = {'in_read_loop': False}
+        orig_open_reg = store_migration.normalized_index.open_regular_at
+
+        def _spy_open_reg(dir_fd, name, flags, *args, **kwargs):
+            if name == 'log.jsonl':
+                snap_state['in_read_loop'] = True
+            return orig_open_reg(dir_fd, name, flags, *args, **kwargs)
+
+        def _snap_expiring_monotonic():
+            return base + 10.0 if snap_state['in_read_loop'] else base
+
+        with patch('multiverse.harnesses.load', return_value=ad), \
+             patch.object(store_migration.normalized_index, 'open_regular_at', side_effect=_spy_open_reg), \
+             patch.object(store_migration.time, 'monotonic', side_effect=_snap_expiring_monotonic):
+            snap_upd = store_migration.after_update([self.root], deadline=base + 5.0)
+        self.assertTrue(snap_state['in_read_loop'])
+        self.assertTrue(snap_upd['timed_out'])
+        self.assertEqual(snap_upd['converted'], 0)
+        self.assertEqual(snap_upd['unconvertible'], 0)
+        self.assertFalse((ag / 'normalized-2' / 'unconvertible.json').exists())
         self.assertEqual(v1_before, _dir_content_hashes(ag / 'normalized'))
         # Doctor surfaces the incomplete update pass.
         with patch('multiverse.harnesses.load', return_value=ad):
