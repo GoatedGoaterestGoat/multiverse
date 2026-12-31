@@ -503,6 +503,33 @@ class ClaudeTranscriptReadingTest(BaseTest):
         self.assertEqual(len(parsed), 1)  # the index was taken over: only the new row was parsed
         self.assertEqual([row.label for row in view.rows], ['prompt', 'injected', 'mid_turn'])
 
+    def test_a_turn_that_leaves_the_history_after_summarize_from_here_raises_history_version(self):
+        """"Summarize up to here", then "Summarize from here" at the message right behind its summary: the turn the
+        first compaction kept leaves the history, and a follower's cursor past it isn't told (a stated limit in the
+        plugin guide). history_version rising is what the guide offers instead, so it must rise here.
+        claude-norm-check's session 79, made-up."""
+        def said(ref, parent, prompt, **more):
+            return {'type': 'user', 'uuid': ref, 'parentUuid': parent, 'sessionId': self.native, 'promptId': prompt,
+                    'message': {'role': 'user', 'content': 'Text.'}, **more}
+
+        def boundary(ref, logical, kept, anchor, **more):
+            return {'type': 'system', 'subtype': 'compact_boundary', 'uuid': ref, 'parentUuid': None, 'sessionId': self.native,
+                    'logicalParentUuid': logical, 'compactMetadata': {'trigger': 'manual', 'preTokens': 9, **more,
+                    'preservedMessages': {'anchorUuid': anchor, 'uuids': kept, 'allUuids': kept}}}
+        summary = {'isCompactSummary': True, 'isVisibleInTranscriptOnly': True}
+        rows = [said('u8', None, 'p3', origin={'kind': 'plugin'}),
+                boundary('u60', 'u8', ['u8'], 'u61'), said('u61', 'u60', 'p5', **summary),
+                said('u63', 'u61', 'p6', origin={'kind': 'human'}),
+                boundary('u78', 'u61', ['u60', 'u61'], 'u78', messagesSummarized=1), said('u79', 'u78', 'p6', **summary)]
+        self.write(rows[:4])
+        index, before = self.read()
+        refs = lambda analysis: [index.entries[i].ref for i in analysis.history.rows]
+        self.assertIn('u8', refs(before))
+        self.write(rows)
+        index, after = self.read()
+        self.assertNotIn('u8', refs(after))  # neither kept nor replaced by the second compaction
+        self.assertGreater(after.version, before.version)
+
     def test_a_read_past_its_deadline_starts_no_further_step_keeps_nothing_and_its_retry_reads_it_all(self):
         """A turn event's read has 0.5 s and a cold index of a large transcript takes tens of seconds: one deadline must
         stop every step that can block or grow, wherever the time runs out, and leave nothing partial behind, or a
