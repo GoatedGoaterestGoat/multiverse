@@ -95,7 +95,12 @@ def _merge(base, mine, theirs, path, notes, *, defaults=None, whole=WHOLE):
                            defaults=d if isinstance(d, dict) else None, whole=whole)
         elif b is MISSING and d is not MISSING and _same(m, d):
             value = t
-            notes.append((here, "removed" if t is MISSING else "changed"))
+            if t is MISSING:
+                notes.append((here, "removed"))
+            elif not isinstance(d, (dict, list)) and not isinstance(t, (dict, list)):
+                notes.append((here, "changed", (d, t)))
+            else:
+                notes.append((here, "changed"))
         else:
             value = m
             notes.append((here, "kept"))
@@ -127,8 +132,16 @@ def _rebase(theirs, base, conflicts):
     return result
 
 
+def _format_note(note):
+    label = ".".join(note[0])
+    if len(note) == 3:
+        old, new = note[2]
+        return f"{label} ({json.dumps(old)} -> {json.dumps(new)})"
+    return label
+
+
 def _keys(notes, *kinds):
-    return ", ".join(".".join(path) for path, kind in notes if kind in kinds)
+    return ", ".join(_format_note(note) for note in notes if note[1] in kinds)
 
 
 def _dump(value):
