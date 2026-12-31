@@ -651,10 +651,17 @@ launch suggests, work in an mv2 that has no checkout.
 
 ### Versioning
 
-- `api.VERSION` is `(1, 27)` today. Adding something raises the minor version.
+- `api.VERSION` is `(1, 28)` today. Adding something raises the minor version.
   1.26 adds renaming and retiring agents ([design](rename-retire.md#plugin-api-and-journal));
   1.27 adds normalized transcripts, in-memory session conversion and normalized
   turns in one-shot runs ([design](transcript-normalization.md#the-plugin-api)).
+  1.28 adds `mv.updated`, a plugin's one-time step after each `mv2 update`, and
+  marks a change of data: Claude's turns follow Claude's grouping. Prompts
+  Claude answers in one turn are one turn, whether they were queued prompts,
+  mv2's messages or a task's notices, and a scheduled task's firing is a turn
+  of its own ([turns](transcript-protocols.md#turns)). So a plugin that keeps
+  turn IDs or counts sees a conversation's turns regroup once. A plugin that
+  depends on it checks `api.VERSION`.
   Removing or changing something raises the major version.
 - A plugin written for a newer minor version than this mv2 has is reported as
   "needs plugin API 1.N; update mv2", even when its manifest uses fields,

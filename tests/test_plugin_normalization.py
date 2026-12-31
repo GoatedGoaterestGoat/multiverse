@@ -51,7 +51,7 @@ class PluginNormalizationTests(PluginTestCase):
         props["native_session_home"] = str(store)
         write_json(props_path, props)
 
-        self.assertEqual(api.VERSION, (1, 27))
+        self.assertGreaterEqual(api.VERSION, (1, 27))
         self.assertFalse(hasattr(api, "NORMALIZATION_API_VERSION"))
         self.assertEqual(self.mv_obs.access(self.root), "observe")
         adapter = FakeNormalizerAdapter(store)
