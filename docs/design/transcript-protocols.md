@@ -127,7 +127,7 @@ turns need: which rows are real prompts.
 | Label | Means |
 | --- | --- |
 | `prompt` | Starts a turn. `source` says who: `human`, `plugin` (mv2's deliveries), `peer`, `task-notification`, `auto-continuation`. A prompt mv2 puts on Claude's command line, such as a spawn's `--task`, is `human`: Claude stores it as typed |
-| `mid_turn` | Joins the running turn: a steer, or a prompt typed while the model works |
+| `mid_turn` | Joins the running turn: a steer, a prompt typed while the model works, or one the harness answers together with the turn's prompt |
 | `tool_result` | A tool's result |
 | `command` | Starts a slash command; core makes it a turn of its own |
 | `command_output` | That command's echo or output, and the note a local command stores for the model under its output (`/context`'s report, `/rename`'s) |
@@ -146,6 +146,17 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   `origin` fall back to a new `promptId` with text or image content.
 - A `mid_turn` message is a `queued_command` attachment with `commandMode`
   `prompt`. With `commandMode` `task-notification` it is `injected`.
+- A prompt row is also `mid_turn` when Claude gives it the same
+  `turnPosition` as the running turn's latest prompt and it hangs on that
+  prompt through `injected` and `meta` rows only: Claude answers them in one
+  turn. Prompts queued together do this since 2.1.358, and background-task
+  notifications delivered together since 2.1.310. A reply, a tool result, a
+  command, a compaction or an interruption between them keeps them apart, and so
+  does a missing link, as for prompts typed after a rewind that share a position.
+  The version before this one read each such prompt as a turn of its own. The
+  joined turn keeps the first prompt's ID, so a turn ID saved for a later prompt
+  names no turn any more, and a plugin that follows turns gets `diverged` once,
+  with a resume before the joined turn.
 - A `command` is a typed slash command (a new `promptId`, no `origin`), or the
   `<command-name>` or `system/local_command` row that starts one. Where Claude
   stores a local command as user rows, its first row is a meta caveat
@@ -514,9 +525,12 @@ it, and core never matches a delivery by its text.
 **Inputs taken in together.** A harness can take several stored inputs in at
 once, such as ones queued behind a turn. Each is still named as the turns
 above group its row, and none is merged into another: an input whose row opens
-a turn gets its own `turn.started`, with its own `ref` and, for an mv2
-message, its own `message`, and one whose row joins a turn gets `turn.joined`.
-A turn that the next input's turn follows before any reply of its own ends
+a turn gets its own `turn.started`, and one whose row joins a turn gets
+`turn.joined`, each with its own `ref` and, for an mv2 message, its own
+`message`. Which of the two it is follows the harness: where it answers the
+inputs in one turn, as Claude does, the later ones join the first one's turn.
+Where it answers each in a turn of its own, a turn that the next input's turn
+follows before any reply of its own ends
 `finished`, since a later prompt turn is stored, with `ref` its last stored
 row, usually its input's own. It holds no reply, so its `finished` doesn't
 mean its input was answered: the reply to them all is in the last one's turn,

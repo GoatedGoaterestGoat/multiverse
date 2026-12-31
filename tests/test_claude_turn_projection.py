@@ -486,6 +486,74 @@ class ClaudeTurnProjectionTest(BaseTest):
                          (steer_id, next(row.cursor for row in page.rows if row.ref == steer['uuid'])))
         self.assert_reader_turn_events(published, {following['uuid']: followup_id})
 
+    def test_prompts_claude_answers_in_one_turn_start_it_once_and_join_it(self):
+        """Claude answers prompts queued together in one turn (2.1.358), as it does a batch of task notices: one start,
+        a join with its own message for each later prompt, one end. Only a shared turnPosition and the link tell them
+        from prompts Claude answers one by one, and read wrong the first turn holds a prompt with no reply."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Say ALPHA')
+        reminder = fixture.add('attachment', attachment={'type': 'total_tokens_reminder'})
+        first['turnPosition'] = {'promptIndex': 4, 'turnIndex': 5}
+        self.append(first, reminder)
+        wire, message = self.stored_attempt('follow-up')
+        published, journal = self.capture()
+
+        with patch.object(events, 'subscribers', return_value=['fixture']), \
+                patch.object(prompt_events, '_journal_event', side_effect=journal):
+            self.report(self.native, TurnsStored(through=reminder['uuid'], starting=True))
+            # The second report proves its row as an append, from the label state saved past the reminder.
+            second = fixture.prompt('Then BETA', source='plugin')
+            second['turnPosition'] = {'promptIndex': 4, 'turnIndex': 5}
+            self.append(second)
+            self.report(self.native, TurnsStored(through=second['uuid'], since=reminder['uuid'],
+                                                 attempts={second['uuid']: wire}))
+            reply, end = fixture.response('ALPHA BETA'), fixture.turn_end()
+            self.append(reply, end)
+            self.report(self.native, TurnsStored(through=end['uuid'], since=second['uuid'], ending='finished'))
+
+        self.assertEqual([(kind, data['turn']) for kind, data in published],
+                         [('turn.started', first['uuid']), ('turn.joined', first['uuid']), ('turn.ended', first['uuid'])])
+        page = transcripts.rows(self.root, self.agent, bodies=False)
+        joined = published[1][1]
+        self.assertEqual((joined['message'], joined['source'], joined['ref']),
+                         (message, 'mv2', next(row.cursor for row in page.rows if row.ref == second['uuid'])))
+        self.assert_reader_turn_events(published)
+
+    def test_a_turn_follower_ends_with_the_merged_turn_after_the_reader_change(self):
+        """A plugin that followed turns before ROW_DERIVATION 14 kept such a pair as two turns, the first with no reply.
+        By the guide's steps (diverged, read back to the resume, drop the turns kept after it, read on) it ends with
+        what a fresh read gives. If the resume lay after the first turn, it would keep that turn without the joined
+        prompt and nothing would tell it."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Say ALPHA')
+        fixture.add('attachment', attachment={'type': 'total_tokens_reminder'})
+        second = fixture.prompt('Then BETA')
+        for row in (first, second):
+            row['turnPosition'] = {'promptIndex': 4, 'turnIndex': 5}
+        fixture.response('ALPHA BETA')
+        fixture.turn_end()
+        self.append(*fixture.rows)
+        prompts = lambda page: [turn.id for turn in page.turns if turn.kind != 'preamble']
+        with patch.object(claude, 'ROW_DERIVATION', 13), patch.object(claude, '_position', return_value=()):
+            old = transcripts.turns(self.root, self.agent)  # as the reader before this change grouped them
+        kept = prompts(old)
+        self.assertEqual(kept, [first['uuid'], second['uuid']])
+        claude._transcripts.clear()
+        with self.assertRaises(transcripts.Changed) as changed:
+            transcripts.turns(self.root, self.agent, after=old.next)
+        self.assertEqual(changed.exception.reason, 'diverged')
+        back = prompts(transcripts.turns(self.root, self.agent, before=changed.exception.resume))
+        kept = kept[:kept.index(back[-1]) + 1] if back else []
+        kept += prompts(transcripts.turns(self.root, self.agent, after=changed.exception.resume))
+        fresh = transcripts.turns(self.root, self.agent)
+        self.assertEqual(kept, prompts(fresh))
+        self.assertEqual([(turn.id, turn.finished) for turn in fresh.turns if turn.kind != 'preamble'], [(first['uuid'], True)])
+        # The merged turn keeps the first prompt's ID and holds the second; the second's old turn ID names no turn.
+        self.assertEqual([row.label for row in transcripts.turn(self.root, self.agent, first['uuid']).rows],
+                         ['prompt', 'injected', 'mid_turn', 'response', 'meta'])
+        with self.assertRaisesRegex(ValueError, 'Unknown transcript turn'):
+            transcripts.turn(self.root, self.agent, second['uuid'])
+
     def test_stored_report_fallback_keeps_order_and_consumes_the_report(self):
         """A fallback must not replay its opener or prevent later rows from resolving its turn."""
         for mode, hook in (('none', False), ('one', False), ('two', False),

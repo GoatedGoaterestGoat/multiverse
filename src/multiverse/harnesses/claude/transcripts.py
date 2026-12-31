@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 13
+ROW_DERIVATION = 14
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1007,12 +1007,13 @@ class Entry:
     mark: str = ''                  # which marker head starts with, all labelling reads (_mark): kept without the text
     kept_first: bool = False        # a boundary whose preserved rows come before Claude's summary, not after it
     summarized: int | None = None   # a boundary from the rewind list: how many messages Claude says it summarized
+    position: tuple = ()            # a prompt's turnPosition, (promptIndex, turnIndex): where Claude puts it among its turns
 
 
 # The saved row index's sections: every field but head, which it keeps no text of (ROW_STORE).
 _ROW_FIELDS = tuple(field.name for field in dataclasses.fields(Entry) if field.name != 'head')
 _HEAD = [field.name for field in dataclasses.fields(Entry)].index('head')
-_TUPLES = frozenset(field.name for field in dataclasses.fields(Entry) if field.name in ('answers', 'calls', 'preserved'))
+_TUPLES = frozenset(field.name for field in dataclasses.fields(Entry) if field.name in ('answers', 'calls', 'preserved', 'position'))
 
 
 def _text(content):
@@ -1077,7 +1078,14 @@ def _fields(offset, line, digest, chain, row):
         string(row['perTurnEffort'] if 'perTurnEffort' in row else row.get('effort')) if row.get('type') == 'assistant' else None,
         string(row.get('sessionId')), 'sessionId' in row, _mark(head),
         string(row.get('uuid')) is not None and keeps.get('anchorUuid') == row['uuid'],
-        summarized if type(summarized) is int else None)
+        summarized if type(summarized) is int else None, _position(row.get('turnPosition')))
+
+
+def _position(value):
+    """turnPosition as (promptIndex, turnIndex), or () where a row has none of that shape (Claude before 2.1.285)."""
+    if isinstance(value, dict) and type(value.get('promptIndex')) is int and type(value.get('turnIndex')) is int:
+        return value['promptIndex'], value['turnIndex']
+    return ()
 
 
 def _head(row, content, attachment):
@@ -1113,18 +1121,21 @@ CAVEAT = '<local-command-caveat>'  # the first of the user rows Claude stores a 
 class LabelState:
     """What labels' rules carry from one row to the next: the promptIds seen, the latest typed command's promptId, the
     (promptId, ref) of the local command a caveat opened, the refs of command output rows, whether a compaction's span
-    is open, and the promptId of Claude's own command in it. `scalars` is what a saved row index keeps of it; the
-    rest is the rows' own saved fields (their promptIds, and which are command output)."""
-    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span')
+    is open, the promptId of Claude's own command in it, and the running turn's position with the refs that hang on
+    its latest prompt through injected and meta rows only. `scalars` is what a saved row index keeps of it; the rest
+    is the rows' own saved fields (their promptIds, and which are command output)."""
+    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span', 'turn', 'joinable')
 
-    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False):
+    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False, turn=(),
+                 joinable=None):
         self.seen = set() if seen is None else seen
         self.outputs = set() if outputs is None else outputs
         self.command, self.caveat, self.opened, self.span = command, caveat, opened, span
+        self.turn, self.joinable = turn, set() if joinable is None else joinable
 
     def scalars(self):
         return {'command': self.command, 'caveat': list(self.caveat) if self.caveat else None, 'opened': self.opened,
-                'span': self.span}
+                'span': self.span, 'turn': list(self.turn), 'joinable': sorted(self.joinable)}
 
 
 def label_row(item, state):
@@ -1136,6 +1147,7 @@ def label_row(item, state):
     if item.kind == 'system/compact_boundary':
         label, state.span = 'compaction', True
         state.caveat = state.opened = None  # nothing before the boundary pairs with what the compaction stored
+        state.turn, state.joinable = (), set()  # nor joins a turn begun before it, whose position Claude carries across
     elif state.span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
                          or item.tool_result and item.tool_use_result):
         state.span = False  # the first real row ends what a compaction stored
@@ -1199,6 +1211,18 @@ def label_row(item, state):
         label = 'command_output' if item.mark in ('output', 'caveat') else 'command'  # a system caveat is output
     elif item.kind == 'assistant':
         label = 'compaction' if state.span else 'response'
+    if label == 'prompt':
+        # Prompts Claude answers in one turn: queued together (2.1.358), or background tasks' notices delivered
+        # together (2.1.310). They share the running turn's position, and each hangs on the one before through injected
+        # and meta rows only; a reply, a command, a compaction, an interruption or a turn's end between keeps them apart.
+        if item.position and item.position == state.turn and item.parent in state.joinable:
+            label = 'mid_turn'
+        else:
+            state.turn = item.position
+        state.joinable = {item.ref} if item.ref else set()
+    elif (label in ('injected', 'meta') and item.ref and item.parent in state.joinable
+          and item.mark != 'interrupted' and item.kind != 'system/turn_duration'):
+        state.joinable.add(item.ref)
     if item.prompt_id:
         state.seen.add(item.prompt_id)
     if label == 'command_output' and item.ref:

@@ -71,8 +71,10 @@ def _state_shape(state):
     """Whether a saved labelling state (LabelState.scalars) has its shape."""
     def text(value):
         return value is None or type(value) is str
-    return (isinstance(state, dict) and set(state) == {'command', 'caveat', 'opened', 'span'}
+    return (isinstance(state, dict) and set(state) == {'command', 'caveat', 'opened', 'span', 'turn', 'joinable'}
             and text(state['command']) and text(state['opened']) and type(state['span']) is bool
+            and isinstance(state['turn'], list) and len(state['turn']) in (0, 2) and all(type(n) is int for n in state['turn'])
+            and isinstance(state['joinable'], list) and all(type(ref) is str for ref in state['joinable'])
             and (state['caveat'] is None or isinstance(state['caveat'], list) and len(state['caveat']) == 2
                  and all(text(value) for value in state['caveat'])))
 
@@ -87,7 +89,8 @@ def _saved_state(stream, sections, columns, header, base, check):
     outputs = {refs[i] for i in range(base) if refs[i] and codes[labels[i]] == 'command_output'}
     return rows.LabelState(seen=seen, outputs=outputs, command=scalars['command'],
                            caveat=tuple(scalars['caveat']) if scalars['caveat'] else None,
-                           opened=scalars['opened'], span=scalars['span'])
+                           opened=scalars['opened'], span=scalars['span'], turn=tuple(scalars['turn']),
+                           joinable=set(scalars['joinable']))
 
 
 def _column(stream, sections, name, count, check):

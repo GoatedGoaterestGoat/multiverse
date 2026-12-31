@@ -480,6 +480,29 @@ class ClaudeTranscriptReadingTest(BaseTest):
             header = json.loads(file.read_bytes().split(b'\n', 1)[0])
             self.assertEqual((header['offset'], header['prefix']), (len(data), hashlib.sha256(data).hexdigest()))
 
+    def test_a_new_process_joins_a_prompt_to_one_in_the_saved_index(self):
+        """Taking over the saved index between two prompts Claude answers in one turn: the first prompt's position
+        comes back from the index, the second's from its fresh row, and a difference in shape would make them two
+        turns with nothing to show it."""
+        said = lambda ref, parent, prompt: {'type': 'user', 'uuid': ref, 'parentUuid': parent, 'sessionId': self.native,
+                                            'promptId': prompt, 'origin': {'kind': 'human'},
+                                            'turnPosition': {'promptIndex': 4, 'turnIndex': 5},
+                                            'message': {'role': 'user', 'content': 'Go on.'}}
+        rows = [said('q1', None, 'pa'), {'type': 'attachment', 'uuid': 'q2', 'parentUuid': 'q1', 'sessionId': self.native,
+                                          'attachment': {'type': 'total_tokens_reminder'}}]
+        self.write(rows)
+        adapter, store = self.adapter(), Path(self.session().session_file).parent / t.ROW_STORE
+        t._transcripts.clear()
+        adapter.transcript_view(self.session())
+        self.assertTrue(list(store.iterdir()))
+        self.write([*rows, said('q3', 'q2', 'pb')])
+        t._transcripts.clear()
+        real, parsed = t.entry, []
+        with patch.object(t, 'entry', lambda *a, **k: parsed.append(1) or real(*a, **k)):
+            view = adapter.transcript_view(self.session())
+        self.assertEqual(len(parsed), 1)  # the index was taken over: only the new row was parsed
+        self.assertEqual([row.label for row in view.rows], ['prompt', 'injected', 'mid_turn'])
+
     def test_a_read_past_its_deadline_starts_no_further_step_keeps_nothing_and_its_retry_reads_it_all(self):
         """A turn event's read has 0.5 s and a cold index of a large transcript takes tens of seconds: one deadline must
         stop every step that can block or grow, wherever the time runs out, and leave nothing partial behind, or a
@@ -955,6 +978,41 @@ class ClaudeTranscriptReadingTest(BaseTest):
                                                                       'message': {'role': 'user', 'content': '<command-name>/reload-plugins</command-name>'}},
              ('compaction', None)),
             ('a title', {'type': 'ai-title', 'aiTitle': 'x'}, ('meta', None)),
+            # Prompts Claude answers in one turn (2.1.358, two typed during /compact): the same turnPosition, and the
+            # second hangs on the first through injected and meta rows only. The second joins the first's turn.
+            ('a prompt queued during /compact', {'type': 'user', 'uuid': 'j1', 'parentUuid': 'y2', 'promptId': 'pj1', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 4, 'turnIndex': 5}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('its reminder', {'type': 'attachment', 'uuid': 'j2', 'parentUuid': 'j1', 'attachment': {'type': 'total_tokens_reminder'}},
+             ('injected', None)),
+            ('a queue row between', {'type': 'queue-operation'}, ('meta', None)),
+            ('one queued with it', {'type': 'user', 'uuid': 'j3', 'parentUuid': 'j2', 'promptId': 'pj3', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 4, 'turnIndex': 5}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('mid_turn', 'human')),
+            ('the one reply', {'type': 'assistant', 'uuid': 'j4', 'parentUuid': 'j3', 'message': {'id': 'm9', 'content': [],
+                              'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            ('its end', {'type': 'system', 'subtype': 'turn_duration', 'uuid': 'j5', 'parentUuid': 'j4'}, ('meta', None)),
+            # 2.1.347 answered each: the next one has its own position, after the reply.
+            ('the next, answered on its own', {'type': 'user', 'uuid': 'j6', 'parentUuid': 'j5', 'promptId': 'pj6', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 5, 'turnIndex': 6}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            # The same position, but an interruption, a turn end or no link at all (a rewind) between keeps them apart.
+            ('a prompt, then an Esc', {'type': 'user', 'uuid': 'j7', 'parentUuid': 'j6', 'promptId': 'pj7', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 6, 'turnIndex': 7}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('the interruption', {'type': 'user', 'uuid': 'j8', 'parentUuid': 'j7', 'message': {'role': 'user', 'content': [
+                {'type': 'text', 'text': '[Request interrupted by user]'}]}}, ('injected', None)),
+            ('the same position under it', {'type': 'user', 'uuid': 'j9', 'parentUuid': 'j8', 'promptId': 'pj9', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 6, 'turnIndex': 7}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('a prompt that ended with no reply', {'type': 'user', 'uuid': 'j10', 'parentUuid': 'j9', 'promptId': 'pj10', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 7, 'turnIndex': 8}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('its end, with no reply', {'type': 'system', 'subtype': 'turn_duration', 'uuid': 'j11', 'parentUuid': 'j10'}, ('meta', None)),
+            ('the same position after that end', {'type': 'user', 'uuid': 'j12', 'parentUuid': 'j11', 'promptId': 'pj12', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 7, 'turnIndex': 8}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('a prompt rewound', {'type': 'user', 'uuid': 'j13', 'parentUuid': 'j12', 'promptId': 'pj13', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 8, 'turnIndex': 9}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('another in its place, the same position', {'type': 'user', 'uuid': 'j14', 'parentUuid': 'j12', 'promptId': 'pj14', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 8, 'turnIndex': 9}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            # Background tasks' notices delivered together (2.1.310): one turn too.
+            ('a task notice', {'type': 'user', 'uuid': 'j15', 'parentUuid': 'j14', 'promptId': 'pj15', 'origin': {'kind': 'task-notification'}, 'turnPosition': {'promptIndex': 9, 'turnIndex': 10}, 'message': {'role': 'user', 'content': 'done'}}, ('prompt', 'task-notification')),
+            ('another, delivered with it', {'type': 'user', 'uuid': 'j16', 'parentUuid': 'j15', 'promptId': 'pj16', 'origin': {'kind': 'task-notification'}, 'turnPosition': {'promptIndex': 9, 'turnIndex': 10}, 'message': {'role': 'user', 'content': 'done'}}, ('mid_turn', 'task-notification')),
+            ('a third', {'type': 'user', 'uuid': 'j17', 'parentUuid': 'j16', 'promptId': 'pj17', 'origin': {'kind': 'task-notification'}, 'turnPosition': {'promptIndex': 9, 'turnIndex': 10}, 'message': {'role': 'user', 'content': 'done'}}, ('mid_turn', 'task-notification')),
+            # Linked the same way but with a position of its own, or with none (Claude before 2.1.285): answered on its own.
+            ('a prompt', {'type': 'user', 'uuid': 'j18', 'parentUuid': 'j17', 'promptId': 'pj18', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 10, 'turnIndex': 11}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('one under it, its own position', {'type': 'user', 'uuid': 'j19', 'parentUuid': 'j18', 'promptId': 'pj19', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 11, 'turnIndex': 12}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('one under that, with no position', {'type': 'user', 'uuid': 'j20', 'parentUuid': 'j19', 'promptId': 'pj20', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            # The same position, but hanging on the first prompt through its reply: answered on its own.
+            ('a prompt answered', {'type': 'user', 'uuid': 'j21', 'parentUuid': 'j20', 'promptId': 'pj21', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 12, 'turnIndex': 13}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('its reply', {'type': 'assistant', 'uuid': 'j22', 'parentUuid': 'j21', 'message': {'id': 'm10', 'content': [],
+                          'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            ('the same position under that reply', {'type': 'user', 'uuid': 'j23', 'parentUuid': 'j22', 'promptId': 'pj23', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 12, 'turnIndex': 13}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
         ]
         self.write([row for _, row, _ in rows])
         index, analysis = self.read()
@@ -962,7 +1020,18 @@ class ClaudeTranscriptReadingTest(BaseTest):
             with self.subTest(name):
                 self.assertEqual(got, expected)
         ends = [name for (name, _, _), item in zip(rows, index.entries) if t.ends_turn(item)]
-        self.assertEqual(ends, ['interruption', 'turn end'])  # an Esc usually writes no turn_duration
+        # an Esc usually writes no turn_duration
+        self.assertEqual(ends, ['interruption', 'turn end', 'its end', 'the interruption', 'its end, with no reply'])
+        # Claude carries a turn's position across a compaction: a file cleaned up to the boundary labels as the whole does.
+        cut = next(i for i, (name, _, _) in enumerate(rows) if name == 'its boundary')
+        self.assertEqual(t.labels(index.entries[cut:]), list(analysis.labels[cut:]))
+        across = [{'type': 'user', 'uuid': 'k1', 'promptId': 'k', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 3, 'turnIndex': 4},
+                   'message': {'role': 'user', 'content': 'Before'}},
+                  {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'k2', 'logicalParentUuid': 'k1'},
+                  {'type': 'user', 'uuid': 'k3', 'parentUuid': 'k1', 'promptId': 'l', 'origin': {'kind': 'human'},
+                   'turnPosition': {'promptIndex': 3, 'turnIndex': 4}, 'message': {'role': 'user', 'content': 'After'}}]
+        entries = [t.entry(0, (json.dumps(row) + '\n').encode()) for row in across]
+        self.assertEqual(t.labels(entries)[2], ('prompt', 'human'))  # a turn begun before a boundary takes nothing after it
 
     def test_the_history_follows_claudes_links(self):
         """The history decides which rows a plugin reads as the conversation; fragile because Claude's links are
