@@ -413,15 +413,26 @@ class _Writer:
             return
         if self.own and 'rows' in native:
             # A /loop wake-up whose prompt is the command: Claude stores the firing, then the command, then its prompt.
-            after = self.turn.entries[self.turn.entries.index(entry) + 1:][:1] if entry in self.turn.entries else []
-            fire = kept(after[0].native).get('fire') if after and isinstance(after[0].body, nt.ScheduledPrompt) else None
-            if fire and self.own:
-                self.session.system('scheduled_task_fire', at=after[0].body.fired_at or at, marks=fire)
-                self.fired = id(after[0])
+            after = self._ran(entry)
+            fire = after is not None and kept(after.native).get('fire')
+            if fire:
+                fire, marks = self._firing(after, after.body, kept(after.native))
+                self.session.system('scheduled_task_fire', at=after.body.fired_at or at, marks=fire)
+                self.fired = (id(after), marks)
             for row in native['rows']:
                 self._command_row(entry, body, row, opens=bool(fire))
             return
         ran = entries.Command(body.name, body.args)
+        if (after := self._ran(entry)) is not None and not self.own:
+            # Another harness's /loop wake-up whose prompt is the command, written as Claude stores one: else the prompt
+            # under the firing would open a turn of its own and leave the command alone.
+            fire, marks = self._firing(after, after.body, kept(after.native))
+            self.session.system('scheduled_task_fire', at=after.body.fired_at or at, marks=fire)
+            self.fired = (id(after), marks)
+            session.prompt(entries.render_command(replace(ran, form='expands')), at=at, marks={
+                **({'scheduledTaskId': marks['scheduledTaskId']} if 'scheduledTaskId' in marks else {}),
+                'turnOrigin': 'scheduled', **({'wakeupSource': 'loop_wakeup'} if fire.get('taskKind') == 'loop' else {})})
+            return
         if body.expansion is not None:
             session.prompt(entries.render_command(replace(ran, form='expands')), at=at, marks=TYPED)
             session.note(body.expansion, at=at, marks=HIDDEN)
@@ -472,7 +483,28 @@ class _Writer:
             said = entries.ShellOutput(body.output or '', body.stderr or '', body.exit_code)
             self.session.note(entries.render_shell_output(said), at=entry.at, marks=more[0])
 
+    def _ran(self, entry):
+        """The scheduled prompt right after a command in its turn: the command is a /loop wake-up's, and its firing comes first.
+        Not among what a compaction kept, which is written in the order it was kept."""
+        if self.scope.within:
+            return None
+        refs = [each.ref for each in self.turn.entries]
+        place = refs.index(entry.ref) if entry.ref in refs else None
+        after = self.turn.entries[place + 1] if place is not None and place + 1 < len(refs) else None
+        return after if after is not None and isinstance(after.body, nt.ScheduledPrompt) else None
+
     def _scheduled_prompt(self, entry, body, native, place):
+        if self.fired is not None and self.fired[0] == id(entry):  # its firing and its command are written: under the command
+            marks, self.fired = self.fired[1], None
+            self.session.note(body.prompt, at=entry.at, marks=marks)
+            return
+        fire, marks = self._firing(entry, body, native)
+        if fire:
+            self.session.system('scheduled_task_fire', at=body.fired_at or entry.at, marks=fire)
+        self.session.prompt(body.prompt, at=entry.at, marks=marks)
+
+    def _firing(self, entry, body, native):
+        """A scheduled prompt's firing row and its own marks, as Claude stores them. Told once: it ends the schedule's wait."""
         timer, schedule = body.kind != 'cron', body.schedule_id
         # What a compaction kept has fired before, and is no second firing.
         made = self.schedules.get(schedule) if self.scope.within else self.schedules.fired(schedule, self.ctx.at, wakeup=timer)
@@ -485,13 +517,7 @@ class _Writer:
                     'prompt': body.prompt, 'taskId': schedule, **({'taskKind': 'loop', 'cronKind': 'loop'} if timer else {})}
             marks = {**FIRED, 'scheduledTaskId': schedule}
             fire, marks = ({key: value for key, value in each.items() if value is not None} for each in (fire, marks))
-        if self.fired == id(entry):  # its firing and its command are written: the prompt goes under the command
-            self.fired = None
-            self.session.note(body.prompt, at=entry.at, marks=marks)
-            return
-        if fire:
-            self.session.system('scheduled_task_fire', at=body.fired_at or entry.at, marks=fire)
-        self.session.prompt(body.prompt, at=entry.at, marks=marks)
+        return fire, marks
 
     # Compactions and the ends of turns.
 

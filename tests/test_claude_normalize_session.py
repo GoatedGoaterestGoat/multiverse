@@ -529,6 +529,17 @@ class ClaudeSessionTest(unittest.TestCase):
         self.assertEqual(order(built), order(s.rows[:-1]))  # the firing, the command, its prompt
         command, prompt = [row for row in built if row['type'] == 'user'][-2:]
         self.assertEqual(prompt['promptId'], command['promptId'])  # one prompt, as Claude has it
+        for harness in ('codex', 'agy'):  # such a wake-up in another harness's turn: the same rows, from the entries alone
+            other = replace(read, turns=tuple(replace(turn, source_harness=harness, entries=tuple(
+                replace(entry, native=None) for entry in turn.entries)) for turn in read.turns))
+            with self.subTest(harness):
+                built = writer.write(other, cwd='/new')[0]
+                again = reader.read(rows.encode(built).splitlines(keepends=True))
+                self.assertEqual([[entry.kind for entry in turn.entries][:2] for turn in again.turns],
+                                 [['user_command', 'text'], ['user_command', 'scheduled_prompt']])
+                self.assertEqual(order(built), ['scheduled_task_fire', 'command', 'hidden'])
+                command, prompt = [row for row in built if row['type'] == 'user'][-2:]
+                self.assertEqual((prompt['promptId'], command['turnOrigin']), (command['promptId'], 'scheduled'))
 
     def test_a_written_compaction_names_the_rows_it_kept_as_written(self):
         """A compaction of Claude's own names the rows it kept (preservedMessages, preservedSegment). The writer writes
