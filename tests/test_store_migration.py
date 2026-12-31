@@ -1199,6 +1199,47 @@ class StoreMigrationTests(unittest.TestCase):
                         if had_attr:
                             setattr(mv_runtime, 'store_migration', saved_mod)
 
+    def test_session_home_fallback_requires_matching_harness(self):
+        """An earlier v1 session without a per-session home claim must not fall back to another harness's native_session_home (which would falsely classify it as absent)."""
+        ag_cross, _ = self._make_agent(harness='codex', state='stopped')
+        old_claude_nid = str(uuid4())
+        _write_v1_conversation(
+            ag_cross, harness='claude',
+            sessions_spec={old_claude_nid: {'row_count': 1, 'turn_count': 1, 'first_row': 'r1', 'last_row': 'r1', 'last_row_seq': 1}},
+            log_records=[
+                {'op': 'turn_ord', 'native_id': old_claude_nid, 'ord': 0, 'turn_id': 'r1', 'rs': 1},
+                {'op': 'row', 'native_id': old_claude_nid, 'native_row': 'r1', 'row_seq': 1, 'turn_id': 'r1', 'boundary_seq': 1, 'seqs': [1]},
+                {'op': 'entry', 'seq': 1, 'row_seq': 1, 'turn_id': 'r1', 'native_id': old_claude_nid, 'native_row': 'r1', 'part_index': 0, 'entry': _prompt_entry('cross', ref='r1')},
+            ],
+        )
+        ad_claude = _FakeAdapter('claude', mode='absent')
+        ad_codex = _FakeAdapter('codex', mode='absent')
+
+        def _load(_root, name):
+            return ad_claude if name == 'claude' else ad_codex
+
+        with patch('multiverse.harnesses.load', side_effect=_load):
+            res = store_migration.migrate_scope(self.root, apply=True)
+            self.assertEqual(res['converted'], 0)
+            self.assertFalse((ag_cross / 'normalized-2' / 'conversations.json').exists())
+
+        # Same harness DOES fall back to properties['native_session_home'] and converts cleanly.
+        ag_same, _ = self._make_agent(harness='claude', state='stopped')
+        old_same_nid = str(uuid4())
+        _write_v1_conversation(
+            ag_same, harness='claude',
+            sessions_spec={old_same_nid: {'row_count': 1, 'turn_count': 1, 'first_row': 'r1', 'last_row': 'r1', 'last_row_seq': 1}},
+            log_records=[
+                {'op': 'turn_ord', 'native_id': old_same_nid, 'ord': 0, 'turn_id': 'r1', 'rs': 1},
+                {'op': 'row', 'native_id': old_same_nid, 'native_row': 'r1', 'row_seq': 1, 'turn_id': 'r1', 'boundary_seq': 1, 'seqs': [1]},
+                {'op': 'entry', 'seq': 1, 'row_seq': 1, 'turn_id': 'r1', 'native_id': old_same_nid, 'native_row': 'r1', 'part_index': 0, 'entry': _prompt_entry('same', ref='r1')},
+            ],
+        )
+        with patch('multiverse.harnesses.load', side_effect=_load):
+            res_same = store_migration.migrate_scope(self.root, apply=True)
+            self.assertEqual(res_same['converted'], 1)
+            self.assertTrue((ag_same / 'normalized-2' / 'conversations.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

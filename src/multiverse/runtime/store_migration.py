@@ -325,9 +325,11 @@ def _agent_is_busy(agent_dir: Path, properties: Mapping[str, Any], target_native
 
 
 def _session_home_for(
+    root: Path,
     agent_dir: Path,
     properties: Mapping[str, Any],
     lineage_rows: Sequence[Mapping[str, Any]],
+    harness: str,
     adapter,
     native_id: str,
 ) -> str | None:
@@ -348,10 +350,23 @@ def _session_home_for(
     homes = {h for nid, h in claims if nid == native_id and isinstance(h, str) and Path(h).is_absolute()}
     if len(homes) == 1:
         return homes.pop()
-    # Earlier session with no per-session claim: fall back to current agent's recorded home when same harness.
-    home = properties.get('native_session_home')
-    if isinstance(home, str) and home and Path(home).is_absolute():
-        return home
+    # Earlier session with no per-session claim: fall back to current agent's recorded home only when same harness.
+    prop_harness = properties.get('harness')
+    prop_provider = properties.get('native_session_provider')
+    adapter_family = getattr(adapter, 'family', None)
+    same_harness = (
+        prop_harness == harness
+        or (isinstance(prop_provider, str) and prop_provider in (harness, adapter_family))
+    )
+    if not same_harness and isinstance(prop_harness, str) and prop_harness and adapter_family:
+        try:
+            same_harness = getattr(harnesses.load(root, prop_harness), 'family', None) == adapter_family
+        except Exception:
+            same_harness = False
+    if same_harness:
+        home = properties.get('native_session_home')
+        if isinstance(home, str) and home and Path(home).is_absolute():
+            return home
     return None
 
 
@@ -373,7 +388,7 @@ def _probe_native_absence(
         adapter = harnesses.load(root, harness)
     except Exception as error:
         return 'unreadable', f'harness {harness!r} could not be loaded: {error}'
-    home = _session_home_for(agent_dir, properties, lineage_rows, adapter, native_id)
+    home = _session_home_for(root, agent_dir, properties, lineage_rows, harness, adapter, native_id)
     if not home:
         return 'unreadable', 'no recorded harness home for this session'
     if not Path(home).exists():
