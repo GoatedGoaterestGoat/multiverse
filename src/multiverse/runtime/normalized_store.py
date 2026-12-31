@@ -6877,15 +6877,33 @@ def _read_view_backed(
                         rewinds, _is_cause_active, has_rotate=has_rotate,
                         view_has_idless_preamble=False, reader=snapshot.reader,
                     )
+                    turn_aliases = sess_pos.get('turn_aliases') or {}
+                    if turn_aliases:
+                        eff_groups = []
+                        for turn_item, row_indexes in groups:
+                            aliased_tid = turn_aliases.get(turn_item.id)
+                            if aliased_tid:
+                                stored_tids = {
+                                    r.get('t')
+                                    for i in row_indexes
+                                    if (rid := _view_row_id(loaded.view, i)) is not None
+                                    for r in idx.get_all(normalized_index.row_key(native_id, rid))
+                                    if r.get('t') is not None
+                                }
+                                if aliased_tid in stored_tids and turn_item.id not in stored_tids:
+                                    turn_item = replace(turn_item, id=aliased_tid)
+                            eff_groups.append((turn_item, row_indexes))
+                    else:
+                        eff_groups = groups
                     # Suppress a rowless vanished 'preamble' only when the view's opening 'preamble' group
                     # survives _build_combined_view_turns (untouched by partial_by_view_row, or retaining a
                     # named row not owned by a non-preamble stored turn); anonymous-only remainders on a
                     # touched group ([mode, cp1] or [cp1, mode]) are discarded there, so the stored preamble returns.
-                    if (groups and groups[0][0].id == 'preamble'
+                    if (eff_groups and eff_groups[0][0].id == 'preamble'
                             and any(vtid == 'preamble' and not vrows for _, vtid, vrows in vanished_specs)):
                         touched = False
                         rem_named: list[str] = []
-                        for i in groups[0][1]:
+                        for i in eff_groups[0][1]:
                             rid = _view_row_id(loaded.view, i)
                             if rid is None:
                                 continue
@@ -6908,7 +6926,7 @@ def _read_view_backed(
                     if not use_combined:
                         try:
                             boundary = transcripts._turn_boundary(
-                                loaded, groups, cursor_arg, before=before is not None)
+                                loaded, eff_groups, cursor_arg, before=before is not None)
                         except transcripts.Changed as error:
                             saved = transcripts._turn_anchor(cursor_arg)
                             if (before is not None or not saved or 't' not in saved
@@ -6918,9 +6936,9 @@ def _read_view_backed(
                             use_combined = True
                     if use_combined:
                         combined, combined_rseqs = _build_combined_view_turns(
-                            idx, native_id, groups, loaded.view, vanished_specs, partial_by_view_row)
+                            idx, native_id, eff_groups, loaded.view, vanished_specs, partial_by_view_row)
                         boundary = _resolve_combined_boundary(
-                            loaded, groups, combined, combined_rseqs, cursor_arg,
+                            loaded, eff_groups, combined, combined_rseqs, cursor_arg,
                             before=before is not None,
                             idx=idx, native_id=native_id, rewinds=rewinds,
                             history_row_ids=history_row_ids, all_view_row_ids=all_view_row_ids,
@@ -6934,11 +6952,11 @@ def _read_view_backed(
                     else:
                         combined = None
                         slice_groups = (
-                            groups[max(0, boundary - limit):boundary] if before is not None
-                            else groups[boundary:boundary + limit]
+                            eff_groups[max(0, boundary - limit):boundary] if before is not None
+                            else eff_groups[boundary:boundary + limit]
                         )
                         window = [('view', g[0], g[1]) for g in slice_groups]
-                        total_count = len(groups)
+                        total_count = len(eff_groups)
 
                     missing = _find_missing_selected_rows(idx, native_id, loaded.view, window)
                     if not missing:
@@ -8313,7 +8331,7 @@ def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> 
         dir_fd = os.open(os.fspath(agent_dir / _LEGACY_STORE_DIR), dir_flags)
         file_fd = os.open(
             'conversations.json',
-            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0),
+            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
             dir_fd=dir_fd,
         )
         st = os.fstat(file_fd)
@@ -8338,9 +8356,8 @@ def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> 
         direct = sessions.get(_session_key(harness, native_id))
         if isinstance(direct, str) and direct:
             return True
-        suffix = f':{native_id}'
         return any(
-            isinstance(key, str) and key.endswith(suffix) and isinstance(val, str) and val
+            isinstance(key, str) and key.partition(':')[2] == native_id and isinstance(val, str) and val
             for key, val in sessions.items()
         )
     except Exception:

@@ -15008,8 +15008,10 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 normalization.read_normalized(self.root, ag_clr)
         self.assertTrue(ctx_clr.exception.retry)
 
-        # 4. Damaged JSON, oversized (> 1 MiB), symlinked file, and symlinked normalized/ dir -> fail-silent fallback to Retry.
-        for kind in ('malformed', 'oversized', 'symlink_file', 'symlink_dir'):
+        # 4. Damaged JSON, oversized (> 1 MiB), symlinked file/dir, FIFO, and suffix-only key collision -> fail-silent fallback to Retry.
+        for kind in ('malformed', 'oversized', 'symlink_file', 'symlink_dir', 'fifo', 'suffix_mismatch'):
+            if kind == 'fifo' and not hasattr(os, 'mkfifo'):
+                continue
             with self.subTest(bad_registry=kind):
                 ag_b, nid_b = self._make_agent(harness='claude', runtime_extra={'state': 'running'})
                 norm_dir = ag_b / 'normalized'
@@ -15032,6 +15034,17 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     outside_dir = self.work / f'outside-dir-{nid_b}'
                     write_json(outside_dir / 'conversations.json', {'schema': 1, 'sessions': {f'claude:{nid_b}': 'c1'}})
                     norm_dir.symlink_to(outside_dir)
+                elif kind == 'fifo':
+                    norm_dir.mkdir(parents=True, exist_ok=True)
+                    os.mkfifo(norm_dir / 'conversations.json')
+                elif kind == 'suffix_mismatch':
+                    write_json(norm_dir / 'conversations.json', {
+                        'schema': 1,
+                        'sessions': {
+                            f'claude:prefix-{nid_b}': 'c1',
+                            f'claude:prefix:{nid_b}': 'c2',
+                        },
+                    })
                 ad_b = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
                 ad_b.normalize_incremental = lambda req, *, reader=None: (_ for _ in ()).throw(
                     TranscriptUnavailable('not written yet', retry=True, native_absent=True)
@@ -15040,6 +15053,291 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     with self.assertRaises(transcripts.Retry) as ctx_b:
                         normalization.read_normalized(self.root, ag_b)
                 self.assertTrue(ctx_b.exception.retry)
+
+    def test_view_backed_read_honors_turn_aliases_without_merging_retained_prefix(self):
+        """A post-write turn whose native ID collides with a retained prefix turn (0-step Antigravity->Antigravity, or Claude/Codex) must stay separate with its own end_state in both view-backed and store-only reads and paginate across file deletion."""
+        from dataclasses import replace as dc_replace
+        from multiverse.harnesses.agy import AgyAdapter, db as agy_db, proto as agy_proto
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        # 1. Real 0-step Antigravity -> Antigravity .db collision + both-direction cursors across .db deletion.
+        agy_home = self.work.resolve() / 'agy-collision-home'
+        agy_home.mkdir(parents=True, exist_ok=True)
+        agy_adapter = AgyAdapter.configured('agy', {})
+        conv_src, traj_src = str(uuid4()), str(uuid4())
+        step_type = agy_proto.CortexStepType
+        step_status = agy_proto.CortexStepStatus
+        slash_step = agy_db.StepRow.from_step(
+            0,
+            agy_proto.CortexStep.build(
+                type=step_type.USER_INPUT,
+                status=step_status.DONE,
+                metadata={
+                    'created_at': {'seconds': 100},
+                    'source': agy_proto.CortexStepSource.USER_EXPLICIT,
+                },
+                user_input={
+                    'user_response': '/goal',
+                    'items': [{'item': {'slash_command': {'info': {'name': 'goal'}}}}],
+                },
+            ),
+        )
+        meta_base = agy_db.TrajectoryMeta(traj_src, conv_src, trajectory_type=4)
+        src_db = agy_home / 'conversations' / f'{conv_src}.db'
+        src_db.parent.mkdir(parents=True, exist_ok=True)
+        src_db.write_bytes(agy_db.write_database(meta_base, [slash_step]))
+
+        ag_agy, _ = self._make_agent(harness='agy', runtime_extra={'state': 'stopped'})
+        props_agy = read_json(ag_agy / 'properties.json')
+        write_json(ag_agy / 'properties.json', {
+            **props_agy,
+            'native_session_id': conv_src,
+            'native_session_home': str(agy_home),
+            'native_session_provider': 'agy',
+        })
+        cdir_agy = ag_agy / 'launches' / 'launch-1'
+        cdir_agy.mkdir(parents=True, exist_ok=True)
+        write_json(cdir_agy / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+
+        src_page = normalization.read_normalized(self.root, ag_agy)
+        self.assertEqual([t.id for t in src_page.transcript.turns], ['step-0'])
+        built = normalization.write_normalized(self.root, agy_adapter, src_page.transcript, home=str(agy_home))
+        self.assertEqual(built.written.rows if built.written else (), ())
+        conv_w = built.native_id
+        for f in built.files:
+            dest = agy_home / f.path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(f.content)
+        normalized_store.record_written_session(
+            ag_agy, source_harness='agy', source_native_id=conv_src, target_harness='agy', write_result=built,
+        )
+        with agy_db.open_database(agy_home, conv_w) as snap:
+            traj_w = snap.trajectory_meta().trajectory_id
+        write_json(ag_agy / 'properties.json', {
+            **read_json(ag_agy / 'properties.json'),
+            'native_session_id': conv_w,
+        })
+        w_rows = [
+            agy_db.StepRow.from_step(
+                0,
+                agy_proto.CortexStep.build(
+                    type=step_type.USER_INPUT,
+                    status=step_status.DONE,
+                    metadata={'created_at': {'seconds': 200}, 'source': agy_proto.CortexStepSource.USER_EXPLICIT},
+                    user_input={'user_response': 'after write', 'items': [{'text': 'after write'}]},
+                ),
+            ),
+            agy_db.StepRow.from_step(
+                1,
+                agy_proto.CortexStep.build(
+                    type=step_type.PLANNER_RESPONSE,
+                    status=step_status.DONE,
+                    metadata={'created_at': {'seconds': 201}, 'source': agy_proto.CortexStepSource.MODEL},
+                    planner_response={'response': 'done after write'},
+                ),
+            ),
+        ]
+        (agy_home / 'conversations' / f'{conv_w}.db').write_bytes(
+            agy_db.write_database(dc_replace(meta_base, trajectory_id=traj_w, cascade_id=conv_w), w_rows),
+        )
+
+        view_page = normalization.read_normalized(self.root, ag_agy)
+        expected_ids = [('step-0', None), (f'{conv_w}:step-0', 'finished')]
+        self.assertEqual([(t.id, t.end_state) for t in view_page.transcript.turns], expected_ids)
+
+        # Capture cursors for both turns in both directions while .db is present.
+        p1_fwd = normalization.read_normalized(self.root, ag_agy, limit=1)
+        self.assertEqual([t.id for t in p1_fwd.transcript.turns], ['step-0'])
+        self.assertIsNotNone(p1_fwd.next)
+        p2_fwd = normalization.read_normalized(self.root, ag_agy, after=p1_fwd.next, limit=1)
+        self.assertEqual([(t.id, t.end_state) for t in p2_fwd.transcript.turns], [(f'{conv_w}:step-0', 'finished')])
+        self.assertIsNotNone(p2_fwd.previous)
+        self.assertIsNotNone(p2_fwd.next)
+        p1_bwd = normalization.read_normalized(self.root, ag_agy, before=p2_fwd.previous, limit=1)
+        self.assertEqual([t.id for t in p1_bwd.transcript.turns], ['step-0'])
+
+        # Remove .db: store-only read matches view-backed, and both cursors paginate cleanly in both directions.
+        (agy_home / 'conversations' / f'{conv_w}.db').unlink()
+        gone_page = normalization.read_normalized(self.root, ag_agy)
+        self.assertEqual([(t.id, t.end_state) for t in gone_page.transcript.turns], expected_ids)
+        self.assertEqual(
+            [(t.id, t.end_state) for t in normalization.read_normalized(self.root, ag_agy, after=p1_fwd.next, limit=1).transcript.turns],
+            [(f'{conv_w}:step-0', 'finished')],
+        )
+        self.assertEqual(
+            [t.id for t in normalization.read_normalized(self.root, ag_agy, before=p2_fwd.previous, limit=1).transcript.turns],
+            ['step-0'],
+        )
+        self.assertEqual(
+            [t.id for t in normalization.read_normalized(self.root, ag_agy, after=p2_fwd.next, limit=1).transcript.turns],
+            [],
+        )
+        self.assertEqual(
+            [(t.id, t.end_state) for t in normalization.read_normalized(self.root, ag_agy, before=p2_fwd.next, limit=1).transcript.turns],
+            [(f'{conv_w}:step-0', 'finished')],
+        )
+
+        # 2. Claude and Codex: retained prefix turn vs post-write turn with colliding ID (including preamble on Claude).
+        for harness, colliding_tid, kind in (
+            ('claude', 'u1', 'prompt'),
+            ('claude', 'preamble', 'preamble'),
+            ('codex', 't1', 'prompt'),
+        ):
+            with self.subTest(harness=harness, colliding_tid=colliding_tid):
+                ag, nid_src = self._make_agent(harness=harness, runtime_extra={'state': 'stopped'})
+                cdir = ag / 'launches' / 'launch-1'
+                cdir.mkdir(parents=True, exist_ok=True)
+                write_json(cdir / 'cleanup.json', {
+                    'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                    'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+                })
+                nid_w = str(uuid4())
+                ad = FakeIncrementalAdapter(self.work / 'native-home', family=harness)
+                src_row = 'src-r0'
+                w_row = colliding_tid if kind == 'prompt' else 'w-pre-0'
+                views: dict[str, list[tuple[str, str]]] = {
+                    nid_src: [(src_row, 'prompt' if kind == 'prompt' else 'assistant')],
+                    nid_w: [(w_row, 'prompt' if kind == 'prompt' else 'assistant')],
+                }
+                absent: set[str] = set()
+
+                def _make_view(session, *args, _views=views, _absent=absent, _ad=ad, **kwargs):
+                    if session.native_id in _absent:
+                        raise transcripts.Unavailable('gone', native_absent=True)
+                    spec = _views[session.native_id]
+                    facts = tuple(
+                        RowFact(
+                            position=f'{session.native_id}:{i}',
+                            ref=r,
+                            kind='user' if l == 'prompt' else 'assistant',
+                            label=l,
+                        )
+                        for i, (r, l) in enumerate(spec)
+                    )
+                    return TranscriptView(
+                        source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                        rows=facts,
+                        history=tuple(range(len(spec))),
+                        context_from=0,
+                        tip=spec[-1][0],
+                        gap=None,
+                        history_version=0,
+                    )
+
+                ad.transcript_view = _make_view
+                ad.queue(nid_src, NormalizeIncrementalResult(
+                    turns=(NormalizedTurnMeta(id=colliding_tid, kind=kind, source='person' if kind == 'prompt' else 'harness'),),
+                    rows=(NormalizedRowRecord(
+                        native_row=src_row,
+                        turn_id=colliding_tid,
+                        entries=(_prompt_entry('carried', ref=src_row) if kind == 'prompt' else _text_entry('carried-pre', ref=src_row),),
+                    ),),
+                    state={'b': 1},
+                ))
+                with patch('multiverse.harnesses.load', return_value=ad):
+                    normalization.read_normalized(self.root, ag)
+                    normalized_store.record_written_session(
+                        ag,
+                        source_harness=harness,
+                        source_native_id=nid_src,
+                        target_harness=harness,
+                        write_result=NormalizeWriteResult(
+                            native_id=nid_w,
+                            files=(),
+                            written=NormalizedWriteBoundary(rows=()),
+                        ),
+                    )
+                    props = read_json(ag / 'properties.json')
+                    write_json(ag / 'properties.json', {**props, 'native_session_id': nid_w})
+                    ad.queue(nid_w, NormalizeIncrementalResult(
+                        turns=(NormalizedTurnMeta(
+                            id=colliding_tid,
+                            kind=kind,
+                            source='person' if kind == 'prompt' else 'harness',
+                            end_state='finished',
+                            caused_by_row=w_row,
+                        ),),
+                        rows=(NormalizedRowRecord(
+                            native_row=w_row,
+                            turn_id=colliding_tid,
+                            entries=(_prompt_entry('own', ref=w_row) if kind == 'prompt' else _text_entry('own-pre', ref=w_row),),
+                        ),),
+                        state={'b': 1},
+                    ))
+                    p_view = normalization.read_normalized(self.root, ag)
+                    absent.add(nid_w)
+                    p_gone = normalization.read_normalized(self.root, ag)
+                expected = [(colliding_tid, None), (f'{nid_w}:{colliding_tid}', 'finished')]
+                self.assertEqual([(t.id, t.end_state) for t in p_view.transcript.turns], expected)
+                self.assertEqual([(t.id, t.end_state) for t in p_gone.transcript.turns], expected)
+
+        # 3. Mixed-group guard: a view group holding one row stored under turn_item.id ('w0') and one under aliased_tid stays unremapped.
+        ag_m, nid_m_src = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir_m = ag_m / 'launches' / 'launch-1'
+        cdir_m.mkdir(parents=True, exist_ok=True)
+        write_json(cdir_m / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        nid_m_w = str(uuid4())
+        ad_m = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        views_m: dict[str, list[tuple[str, str]]] = {
+            nid_m_src: [('w0', 'prompt')],
+            nid_m_w: [('w0', 'prompt'), ('w1', 'reply')],
+        }
+
+        def _view_m(session, *args, **kwargs):
+            spec = views_m[session.native_id]
+            facts = tuple(
+                RowFact(position=f'{session.native_id}:{i}', ref=r, kind='user' if l == 'prompt' else 'assistant', label=l)
+                for i, (r, l) in enumerate(spec)
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad_m.home), format='fixture'),
+                rows=facts, history=tuple(range(len(spec))), context_from=0, tip=spec[-1][0], gap=None, history_version=0,
+            )
+
+        ad_m.transcript_view = _view_m
+        ad_m.queue(nid_m_src, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='w0', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='w0', turn_id='w0', entries=(_prompt_entry('src-0', ref='w0'),)),),
+            state={'b': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_m):
+            normalization.read_normalized(self.root, ag_m)
+            normalized_store.record_written_session(
+                ag_m,
+                source_harness='claude',
+                source_native_id=nid_m_src,
+                target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_m_w,
+                    files=(),
+                    written=NormalizedWriteBoundary(
+                        through='w0',
+                        rows=(WrittenRowLink(native_row='w0', turn_index=0, entry_index=0, turn_id='w0', turn_ref='w0', turn_kind='prompt'),),
+                    ),
+                ),
+            )
+            write_json(ag_m / 'properties.json', {**read_json(ag_m / 'properties.json'), 'native_session_id': nid_m_w})
+            # Inject turn_aliases['w0'] -> f'{nid_m_w}:w0' and remove 'w0' from written_turns so w1 stores under aliased_tid while w0 stays under 'w0'.
+            pos_path = next((ag_m / 'normalized-2').rglob('position.json'))
+            pos_data = read_json(pos_path)
+            s_entry = pos_data['sessions'][f'claude:{nid_m_w}']
+            s_entry['written_turns'] = {}
+            s_entry['turn_aliases'] = {'w0': f'{nid_m_w}:w0'}
+            write_json(pos_path, pos_data)
+            ad_m.queue(nid_m_w, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='w0', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='w1', turn_id='w0', entries=(_text_entry('post-1', ref='w1'),)),),
+                state={'b': 1},
+            ))
+            p_mixed = normalization.read_normalized(self.root, ag_m)
+        # Mixed group holds w0 (t='w0') and w1 (t=f'{nid_m_w}:w0') and must stay unremapped ('w0').
+        self.assertEqual([t.id for t in p_mixed.transcript.turns], ['w0'])
 
 
     def test_unshared_session_excluded_from_known_rows_and_sticky_across_batches(self):
