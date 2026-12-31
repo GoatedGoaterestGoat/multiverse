@@ -56,6 +56,18 @@ class _DeferredError(Exception):
     """Agent is busy or live in a turn; retry later without marking unconvertible."""
 
 
+class _BudgetExceeded(Exception):
+    """Per-run time budget expired mid-conversation; staging is discarded cleanly."""
+
+
+_DEADLINE_CHECK_STRIDE = 256
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _BudgetExceeded('time budget reached during conversion')
+
+
 # ---------------------------------------------------------------------------
 # Safe no-follow, non-blocking file helpers
 # ---------------------------------------------------------------------------
@@ -601,8 +613,14 @@ def _collect_media_refs(obj: Any, out: set[str]) -> None:
                 _collect_media_refs(item, out)
 
 
-def _snapshot_v1_conversation(agent_dir: Path, v1_conv_id: str) -> tuple[dict[str, Any], bytes, dict[str, bytes]]:
+def _snapshot_v1_conversation(
+    agent_dir: Path,
+    v1_conv_id: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any], bytes, dict[str, bytes]]:
     """Snapshot v1 `position.json`, committed `log.jsonl` bytes up to `log_offset`, and media under non-blocking lock."""
+    _check_deadline(deadline)
     if not _CONV_ID_RE.match(v1_conv_id):
         raise _UnconvertibleError(f'invalid v1 conversation ID: {v1_conv_id!r}')
     with _nonblocking_store_lock(agent_dir / LEGACY_DIR, create=False) as v1_fd:
@@ -639,13 +657,14 @@ def _snapshot_v1_conversation(agent_dir: Path, v1_conv_id: str) -> tuple[dict[st
                     chunks: list[bytes] = []
                     remaining = log_offset
                     while remaining > 0:
+                        _check_deadline(deadline)
                         chunk = os.read(log_fd, min(remaining, 1024 * 1024))
                         if not chunk:
                             raise _UnconvertibleError('unexpected EOF reading v1 log.jsonl')
                         chunks.append(chunk)
                         remaining -= len(chunk)
                     log_bytes = b''.join(chunks)
-                except _UnconvertibleError:
+                except (_UnconvertibleError, _BudgetExceeded):
                     raise
                 except Exception as error:
                     raise _UnconvertibleError(f'unreadable v1 log.jsonl: {error}') from None
@@ -656,6 +675,7 @@ def _snapshot_v1_conversation(agent_dir: Path, v1_conv_id: str) -> tuple[dict[st
                 media_fd = -1
             if media_fd >= 0:
                 for name in os.listdir(media_fd):
+                    _check_deadline(deadline)
                     if not _SHA256_RE.match(name):
                         continue
                     try:
@@ -684,8 +704,11 @@ def _convert_v1_to_v2_staged(
     v1_media_blobs: Mapping[str, bytes],
     harness: str,
     native_id: str,
+    *,
+    deadline: float | None = None,
 ) -> list[str]:
     """Replay committed v1 log for `(harness, native_id)` into a self-contained `unshared: True` v2 folder."""
+    _check_deadline(deadline)
     skey = normalized_store._session_key(harness, native_id)
     v1_sess = (v1_pos.get('sessions') or {}).get(skey)
     if not isinstance(v1_sess, dict):
@@ -714,7 +737,9 @@ def _convert_v1_to_v2_staged(
     has_native_read = False
 
     off = 0
-    for raw_line in v1_log_bytes.splitlines(keepends=True):
+    for line_idx, raw_line in enumerate(v1_log_bytes.splitlines(keepends=True)):
+        if line_idx % _DEADLINE_CHECK_STRIDE == 0:
+            _check_deadline(deadline)
         line_len = len(raw_line)
         stripped = raw_line.strip()
         if not stripped:
@@ -874,7 +899,9 @@ def _convert_v1_to_v2_staged(
     # Each row item: {'row': nrow, 'row_seq': int, 'turn_id': str|None, 'written_ord': int|None, 'entries': list[dict]}
     # Each entry dict: {'part': int, 'data': dict, 'orig_seq': int|None, 'caused_by_row': str|None, 'late': bool}
     resolved_rows: dict[str, dict[str, Any]] = {}
-    for nrow, (rseq, tid, wo) in sorted(own_row_meta.items(), key=lambda kv: (kv[1][0], kv[0])):
+    for row_idx, (nrow, (rseq, tid, wo)) in enumerate(sorted(own_row_meta.items(), key=lambda kv: (kv[1][0], kv[0]))):
+        if row_idx % _DEADLINE_CHECK_STRIDE == 0:
+            _check_deadline(deadline)
         row_entries: list[dict[str, Any]] = []
         if nrow in (entries_by_sess.get(native_id) or {}):
             for erec in entries_by_sess[native_id][nrow]:
@@ -1023,7 +1050,9 @@ def _convert_v1_to_v2_staged(
 
     # 5. Process media blobs (verify SHA-256 or degrade to unavailable text part).
     copied_media: dict[str, bytes] = {}
-    for rinfo in resolved_rows.values():
+    for row_idx, rinfo in enumerate(resolved_rows.values()):
+        if row_idx % _DEADLINE_CHECK_STRIDE == 0:
+            _check_deadline(deadline)
         for ent in rinfo['entries']:
             ent['data'] = _process_entry_media(ent['data'], v1_media_blobs, copied_media, degraded)
 
@@ -1077,7 +1106,9 @@ def _convert_v1_to_v2_staged(
     compaction_entry_loc: dict[tuple[str, int | None], tuple[int, int, int]] = {}  # (nrow, orig_seq) -> (new_seq, o, l)
     session_ord = 0
     max_row_seq = 0
-    for rinfo in ordered_rows:
+    for row_idx, rinfo in enumerate(ordered_rows):
+        if row_idx % _DEADLINE_CHECK_STRIDE == 0:
+            _check_deadline(deadline)
         session_ord += 1
         nrow = rinfo['row']
         rseq = rinfo['row_seq']
@@ -1222,10 +1253,12 @@ def _convert_v1_to_v2_staged(
         media_fd = _ensure_private_dir_at(staged_fd, 'media')
         try:
             for digest, blob in copied_media.items():
+                _check_deadline(deadline)
                 _write_private_atomic_at(media_fd, digest, blob)
         finally:
             os.close(media_fd)
 
+    _check_deadline(deadline)
     full_log_bytes = b''.join(log_lines)
     _write_private_atomic_at(staged_fd, 'log.jsonl', full_log_bytes)
 
@@ -1270,7 +1303,12 @@ def _convert_v1_to_v2_staged(
         staged_fd, 'position.json',
         json.dumps(v2_pos, ensure_ascii=True, separators=(',', ':')).encode('utf-8'),
     )
-    idx = normalized_index.rebuild_index(staged_fd, log_gen, len(full_log_bytes))
+    _check_deadline(deadline)
+    idx_reader = transcripts.ReadExecutor(deadline=deadline, _validate=lambda: None) if deadline is not None else None
+    try:
+        idx = normalized_index.rebuild_index(staged_fd, log_gen, len(full_log_bytes), reader=idx_reader)
+    except transcripts._ReadDeadline:
+        raise _BudgetExceeded('time budget reached while indexing converted conversation') from None
     idx.close()
     return degraded
 
@@ -1487,7 +1525,10 @@ def _process_agent(
                 continue
             # Lightly verify v1 position.json / log_offset in dry-run so doctor/dry-run separates damaged stores.
             try:
-                _snapshot_v1_conversation(agent_dir, v1_cid)
+                _snapshot_v1_conversation(agent_dir, v1_cid, deadline=deadline)
+            except _BudgetExceeded:
+                report['timed_out'] = True
+                break
             except _DeferredError as derr:
                 report['deferred'].append({'session': skey, 'reason': str(derr)})
                 continue
@@ -1503,7 +1544,10 @@ def _process_agent(
             report['deferred'].append({'session': skey, 'reason': busy_reason})
             continue
         try:
-            v1_pos, v1_log_bytes, v1_media_blobs = _snapshot_v1_conversation(agent_dir, v1_cid)
+            v1_pos, v1_log_bytes, v1_media_blobs = _snapshot_v1_conversation(agent_dir, v1_cid, deadline=deadline)
+        except _BudgetExceeded:
+            report['timed_out'] = True
+            break
         except _DeferredError as derr:
             report['deferred'].append({'session': skey, 'reason': str(derr)})
             continue
@@ -1525,6 +1569,7 @@ def _process_agent(
             staged_fd = _ensure_private_dir_at(parent_fd, staging_name)
             degraded = _convert_v1_to_v2_staged(
                 staged_fd, new_conv_id, v1_cid, v1_pos, v1_log_bytes, v1_media_blobs, harness, native_id,
+                deadline=deadline,
             )
             os.close(staged_fd)
             staged_fd = -1
@@ -1551,6 +1596,9 @@ def _process_agent(
                     'session': skey, 'from_conv_id': v1_cid, 'to_conv_id': new_conv_id,
                     **({'degraded': degraded} if degraded else {}),
                 })
+        except _BudgetExceeded:
+            report['timed_out'] = True
+            break
         except _DeferredError as derr:
             report['deferred'].append({'session': skey, 'reason': str(derr)})
         except _UnconvertibleError as uerr:
@@ -1654,8 +1702,11 @@ def migrate_tree(
 def after_update(scopes: Sequence[Path], *, deadline: float | None = None) -> dict[str, Any]:
     """Run bounded v1->v2 conversion during `mv2 update` (`plugins migrate --apply`).
 
-    Never raises or changes migrate's exit code. Persists any unexpected error or timeout
-    under `state/migrations/transcript-store-v2.json` so `mv2 doctor` always surfaces it.
+    Enforces `deadline` (default `SECONDS` = 60 s) both between conversations and inside each
+    conversation's snapshot, replay, media, and index-rebuild loops, discarding any unfinished
+    staging folder cleanly on timeout. Never raises or changes migrate's exit code. Persists
+    any unexpected error or timeout under `state/migrations/transcript-store-v2.json` so
+    `mv2 doctor` always surfaces it.
     """
     budget = time.monotonic() + SECONDS if deadline is None else deadline
     totals = {'converted': 0, 'deferred': 0, 'unconvertible': 0, 'timed_out': False, 'errors': []}

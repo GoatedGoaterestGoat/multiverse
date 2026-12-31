@@ -30,6 +30,20 @@ from multiverse.tools import doctor, migrate_transcripts, plugins as plugins_too
 from multiverse.universe import templates
 
 
+def _dir_content_hashes(root: Path) -> dict[str, tuple[str, str]]:
+    """Map every relative path under `root` to its entry kind and full SHA-256 content hash."""
+    out: dict[str, tuple[str, str]] = {}
+    for p in sorted(root.rglob('*')):
+        rel = str(p.relative_to(root))
+        if p.is_symlink():
+            out[rel] = ('symlink', os.readlink(p))
+        elif p.is_dir():
+            out[rel] = ('dir', '')
+        else:
+            out[rel] = ('file', hashlib.sha256(p.read_bytes()).hexdigest())
+    return out
+
+
 def _prompt_entry(text: str, *, ref: str) -> dict:
     return {
         'kind': 'prompt',
@@ -301,7 +315,7 @@ class StoreMigrationTests(unittest.TestCase):
                     }},
                     log_records=log_recs, rewinds=rewinds, media={img_sha: img_bytes},
                 )
-                v1_before = {str(p.relative_to(ag / 'normalized')): p.read_bytes() for p in sorted((ag / 'normalized').rglob('*')) if p.is_file()}
+                v1_before = _dir_content_hashes(ag / 'normalized')
 
                 ad = _FakeAdapter(harness, mode='absent')
                 with patch('multiverse.harnesses.load', return_value=ad):
@@ -309,14 +323,14 @@ class StoreMigrationTests(unittest.TestCase):
                     dry = store_migration.migrate_scope(self.root, apply=False)
                     self.assertEqual(dry['would_convert'], 1)
                     self.assertFalse((ag / 'normalized-2').exists())
+                    self.assertEqual(v1_before, _dir_content_hashes(ag / 'normalized'))
                     # Apply converts cleanly.
                     res = store_migration.migrate_scope(self.root, apply=True)
                     self.assertEqual(res['converted'], 1)
                     self.assertEqual(res['unconvertible'], 0)
 
-                    # normalized/ is byte-for-byte unchanged.
-                    v1_after = {str(p.relative_to(ag / 'normalized')): p.read_bytes() for p in sorted((ag / 'normalized').rglob('*')) if p.is_file()}
-                    self.assertEqual(v1_before, v1_after)
+                    # normalized/ tree (every entry path and SHA-256 file content) is untouched.
+                    self.assertEqual(v1_before, _dir_content_hashes(ag / 'normalized'))
 
                     # Read whole, paged forward, and paged backward.
                     whole = normalization.read_normalized(self.root, ag)
@@ -841,6 +855,67 @@ class StoreMigrationTests(unittest.TestCase):
             res_p = store_migration.migrate_scope(self.root, apply=True)
             self.assertEqual(res_p['converted'], 0)
             self.assertFalse((ag_pres / 'normalized-2' / 'conversations.json').exists())
+
+    def test_deadline_inside_single_conversation_stops_cleanly_and_leaves_no_staging(self):
+        """An expired deadline inside a single conversation's replay aborts cleanly, removes staging, keeps normalized/ content hashes unchanged, records incomplete update status for doctor, and succeeds on rerun."""
+        ag, nid = self._make_agent(harness='claude')
+        log_recs = []
+        for i in range(1, 300):
+            rname = f'r{i}'
+            log_recs.append({'op': 'turn_ord', 'native_id': nid, 'ord': i - 1, 'turn_id': rname, 'rs': i})
+            log_recs.append({'op': 'row', 'native_id': nid, 'native_row': rname, 'row_seq': i, 'turn_id': rname, 'boundary_seq': i, 'seqs': [i]})
+            log_recs.append({'op': 'entry', 'seq': i, 'row_seq': i, 'turn_id': rname, 'native_id': nid, 'native_row': rname, 'part_index': 0, 'entry': _prompt_entry(f'msg {i}', ref=rname)})
+        _write_v1_conversation(
+            ag, harness='claude',
+            sessions_spec={nid: {'row_count': 299, 'turn_count': 299, 'first_row': 'r1', 'last_row': 'r299', 'last_row_seq': 299}},
+            log_records=log_recs,
+        )
+        v1_before = _dir_content_hashes(ag / 'normalized')
+
+        # Advance the clock only after _convert_v1_to_v2_staged has entered and created its staging folder,
+        # so we prove mid-conversation interruption (not between-conversation timeout).
+        real_monotonic = time.monotonic
+        base = real_monotonic()
+        state = {'in_replay': False, 'replay_checks': 0}
+        orig_convert = store_migration._convert_v1_to_v2_staged
+
+        def _spy_convert(*args, **kwargs):
+            state['in_replay'] = True
+            return orig_convert(*args, **kwargs)
+
+        def _expiring_monotonic():
+            if state['in_replay']:
+                state['replay_checks'] += 1
+                if state['replay_checks'] >= 3:
+                    return base + 10.0
+            return base
+
+        ad = _FakeAdapter('claude', mode='absent')
+        with patch('multiverse.harnesses.load', return_value=ad), \
+             patch.object(store_migration, '_convert_v1_to_v2_staged', side_effect=_spy_convert), \
+             patch.object(store_migration.time, 'monotonic', side_effect=_expiring_monotonic):
+            upd = store_migration.after_update([self.root], deadline=base + 5.0)
+        self.assertTrue(state['in_replay'])
+        self.assertGreaterEqual(state['replay_checks'], 3)
+        self.assertTrue(upd['timed_out'])
+        self.assertEqual(upd['converted'], 0)
+        # Staging removed, normalized-2/conversations.json untouched, normalized/ content hashes unchanged.
+        self.assertFalse((ag / 'normalized-2' / 'conversations.json').exists())
+        leftover = [p.name for p in (ag / 'normalized-2').iterdir()] if (ag / 'normalized-2').exists() else []
+        self.assertEqual([n for n in leftover if n.startswith('.migrate-')], [])
+        self.assertEqual(v1_before, _dir_content_hashes(ag / 'normalized'))
+        # Doctor surfaces the incomplete update pass.
+        with patch('multiverse.harnesses.load', return_value=ad):
+            probs = store_migration.doctor_problems(self.root, self.root)
+            self.assertTrue(any('did not finish during the last update' in p for p in probs), probs)
+            # A rerun with normal budget completes cleanly and clears the incomplete marker.
+            res = store_migration.migrate_tree(self.root, apply=True)
+            self.assertEqual(res['converted'], 1)
+            self.assertFalse(res['timed_out'])
+            self.assertEqual(v1_before, _dir_content_hashes(ag / 'normalized'))
+            self.assertFalse((self.root / store_migration.UPDATE_STATUS_FILE).exists())
+            page = normalization.read_normalized(self.root, ag, limit=500)
+            self.assertEqual(len(page.transcript.turns), 299)
 
 
 if __name__ == '__main__':
