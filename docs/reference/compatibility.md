@@ -23,7 +23,7 @@ mv2's requirements and the harness versions it was checked against are listed he
 
 The [Codex 0.180.0 audit](../design/harness-adapters.md#codex-01800-compatibility-audit) covers bridge delivery and queue reporting, observed model and effort, initial bridge MCP settings, and private runs. The 0.177.4 entry above remains the latest complete release check. The bundled Codex catalog defaults to GPT-6.3-Astra. The base and Silicon23 templates explicitly select GPT-6.2-Sol. Silicon23 offers GPT-6.3-Astra under the name Astra. The plain startup observer recognizes the bordered composer when the active cursor and footer confirm it is ready.
 
-Startup-screen checks are retained for 0.163.0, 0.164.0, 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 and 0.177.4.
+Startup-screen checks are qualified for 0.163.0, 0.164.0, 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.177.4 and 0.180.0. Codex can launch on other releases with startup-screen observation disabled.
 
 Connected Codex terminals can use native `/btw` when their client and daemon support ephemeral forks. The relay checks the request and reply on every release. The full-access side chat passed on 0.180.0. Codex can refuse a workspace-write side chat when the fork does not confirm the saved grants or workspace.
 
