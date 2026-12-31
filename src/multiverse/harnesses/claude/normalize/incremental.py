@@ -33,7 +33,8 @@ LATEST = 32  # how many rows the state names, to find the place again in a file 
 OPEN = 4  # at how many compactions it says which turns were open: a rewind can go back to before the latest
 TITLES = {'custom-title': 'customTitle', 'ai-title': 'aiTitle'}  # the first one found counts
 SNAPSHOT, FIRED = 'prompt_snapshot', 'system/scheduled_task_fire'
-ENDS = ('ended_at', 'end_state', 'end_reason')  # what a later row can say of a turn that mv2 wrote
+ENDS = ('ended_at', 'end_state', 'end_reason')  # what a written row can say of a turn that mv2 wrote
+LATER = (*ENDS, 'model', 'effort', 'usage')  # and a row after the written part, a reply that goes on in it
 
 _known = WeakKeyDictionary()  # the _Rows of a transcript's index
 
@@ -325,6 +326,7 @@ class _Run:
         self.updates, self.turns, self.tracked, self.lost, self.cwd = [], [], [], (), None
         self._entries = {}  # a row of the run: its entries
         self._facts = {}  # a turn: what the store knows of it
+        self._later = set()  # the written turns that a row after the written part has told of
         self._compactions = {}  # a compaction: the first row of the run that it kept
         self.open = {}  # a compaction of the run: what was open there
 
@@ -429,8 +431,12 @@ class _Run:
                    if key != 'id' and value is not None and value != (before or {}).get(key)}
         clear = [key for key, value in (before or {}).items() if value is not None and now.get(key) is None]
         if self.rows.refs.get(name, self.written + 1) <= self.written:
-            changed = {key: value for key, value in changed.items() if key in ENDS}
-            clear = [key for key in clear if key in ENDS]
+            told = LATER if i > self.written else ENDS  # what opened the turn stays as written
+            if i > self.written and turn not in self._later:  # what the written rows said of these was never told
+                self._later.add(turn)
+                changed |= {key: now[key] for key in LATER[len(ENDS):] if now.get(key) is not None}
+            changed = {key: value for key, value in changed.items() if key in told}
+            clear = [key for key in clear if key in told]
         elif before is None:
             changed |= {'source_harness': 'claude', 'source_format': FORMAT}
         if name and (changed or clear):

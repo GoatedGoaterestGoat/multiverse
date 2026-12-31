@@ -1123,14 +1123,63 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.say('m1', text('More done'))
         self.assertEqual([[kind for kind, _ in turn] for turn in stored()[3:]], [['prompt', 'text']])
         self.assertEqual(stored()[:3], whole)
+        # Claude's reply went on in the second turn, so that turn has its model now; the others keep the other harness's.
         self.assertEqual([(turn.source_harness, turn.model, turn.ended_at, turn.end_state) for turn in self.read().turns], [
-            ('codex', 'gpt-6', at(5), 'finished'), ('codex', 'gpt-6', None, 'finished'),
+            ('codex', 'gpt-6', at(5), 'finished'), ('codex', 'claude-haiku-5-5', None, 'finished'),
             ('codex', 'gpt-6', at(len(source.rows) - 4), 'finished'), ('claude', 'claude-haiku-5-5', None, None)])
         test = next(row for row in source.rows if row['type'] == 'user' and 'Test' in json.dumps(row['message']))
         source.prompt('Test more', **HUMAN)
         source.rows[-1]['parentUuid'] = test['parentUuid']
         found = stored()
         self.assertEqual((found[0], [kind for kind, _ in found[1]], len(found)), (whole[0], ['prompt'], 2))
+
+    def test_a_reply_after_the_written_part_tells_the_written_turn_its_model_and_usage(self):
+        """A reply of Claude's after the written part can go on in a turn mv2 wrote, as when the conversation goes on from a
+        turn that had no end. The direct read then gives the turn that reply's model and effort, and the usage of the turn's
+        rows: the written replies' and the new one's. The written session's own stored read said only the end. A converted
+        turn WITH its reply from the other harness, that Claude then goes on in, reads Claude's model and the new reply's
+        usage alone, as the file does; the converted reply keeps its own model and usage on its entry."""
+        claude = Stored()
+        claude.prompt('Build', **HUMAN)
+        claude.say('m1', text('Built'))
+        source_usage = nt.TokenUsage(input_tokens=100, output_tokens=10)
+
+        def converted(harness):
+            reply = replace(said(1, nt.Text(parts=part('Built'))), model='gpt-6', effort='medium', usage=source_usage)
+            talk = (said(0, nt.Prompt(parts=part('Build'), source='person', started_turn=True), 'user'), reply)
+            return (nt.Turn(id='x:0', kind='prompt', source='person', source_harness=harness, started_at=at(0), model='gpt-6',
+                            effort='medium', usage=source_usage, entries=talk),)
+        sources = {'codex': converted('codex'), 'agy': converted('agy'), 'claude': reader.read(claude.lines()).turns}
+
+        def facts(turns):
+            turn, = (turn for turn in turns if turn.entries)  # the one turn, which the reply goes on in
+            return turn.model, turn.effort, turn.usage, turn.source_harness
+
+        def reply_entry(turns):
+            turn, = (turn for turn in turns if turn.entries)
+            return next((entry.model, entry.effort, entry.usage) for entry in turn.entries if entry.kind == 'text')
+
+        for harness, turns in sources.items():
+            with self.subTest(source=harness):
+                self.renew()
+                source, _ = self.written(turns)
+                self.stored(source)
+                self.assertEqual(facts(self.read().turns)[3], harness)
+                source.say('m0', text('And more'), parent=source.rows[-1]['uuid'])  # Claude goes on in the written turn
+                self.stored(source)
+                whole = facts(reader.read(source.lines()).turns)
+                self.assertEqual(whole[:2], ('claude-haiku-5-5', 'high'))
+                # Claude's own written reply kept its usage, so the turn has both replies'; another harness's had none here.
+                self.assertEqual(whole[2].output_tokens, 6 if harness == 'claude' else 3)
+                stored = self.read().turns
+                self.assertEqual(facts(stored)[:3], whole[:3])
+                self.assertEqual(facts(stored)[3], harness)  # what opened the turn stays as written
+                if harness != 'claude':  # the other harness's reply keeps its own facts on its entry
+                    self.assertEqual(reply_entry(stored), ('gpt-6', 'medium', source_usage))
+                gone = self.without_the_file()
+                self.assertEqual(facts(gone)[:3], whole[:3])
+                if harness != 'claude':
+                    self.assertEqual(reply_entry(gone), ('gpt-6', 'medium', source_usage))
 
     def test_a_turn_claude_answered_two_prompts_in_stays_one_in_a_written_session(self):
         """The stored read of a written session takes each row's turn from Claude's labels of the written file. Without
