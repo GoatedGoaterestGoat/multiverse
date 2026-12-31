@@ -7,7 +7,7 @@ It builds on the [transcript protocols](transcript-protocols.md), which read a t
 ## Scope
 
 - **Harnesses:** Claude Code, Codex and Antigravity CLI. Pi reports normalization unavailable until it gets its own implementation.
-- **Designed against:** Claude Code 2.1.337 to 2.1.347, Codex 0.174.0, Antigravity CLI 1.5.25 to 1.5.29.
+- **Designed against:** Claude Code 2.1.337 to 2.1.358, Codex 0.174.0 to 0.180.0, Antigravity CLI 1.5.25 to 1.6.6.
 - **Reading:** a native transcript, whole or in part, into the normalized form.
 - **Writing:** a normalized transcript into a session the target harness can resume, returned as files.
 - **Storing:** mv2 keeps a normalized transcript for every agent.
@@ -337,7 +337,7 @@ A version check of a harness covers, for this design:
    Also still to record: Claude's notes from the desktop app on resume, which 2.1.358 marks `desktopMessageCard` and sends as one line, not as the person's message. They need a session of the desktop app.
 4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
 5. **Media.** Image size limits and accepted types. For Codex, check whether `rollout_image_blobs` is on by default and which fields can refer to external images, including replay originals and display items.
-6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
+6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30 and 1.6.6). A database with no steps is read as an empty conversation, and a missing one as not written yet.
 7. **Rules known only from live runs**, which no program text would show changing. Run them again. For Claude: a worktree that `ExitWorktree` removed has deleted its branch when the record has `removed: true`, a `worktreeBranch` and no `removalNote`, and the text doesn't say the branch was kept (observed on 2.1.358).
 8. **Mixed MCP results.** For Codex, check whether `mcp_direct_call_mixed_output` is on by default and whether the rollout identifies the structured result separately from the content blocks.
 
