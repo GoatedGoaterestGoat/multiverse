@@ -1310,6 +1310,16 @@ class TranscriptCoreTest(BaseTest):
                     p4 = read_fn(c4)
                     self.assertEqual(get_ids(p4), [])
 
+                # An older-version cursor standing BEFORE a turn (e='before') resolves quietly without diverged.
+                b2_raw = t._unpack(t._cursor(loaded, loaded.refs['u2'], history=True, side='before', turn='u2', edge='before'), t.CURSOR_PREFIX)
+                b2_raw.pop('v', None)
+                b2_no_v = t._pack(t.CURSOR_PREFIX, b2_raw)
+                b2_low_v = t._pack(t.CURSOR_PREFIX, {**b2_raw, 'v': claude_transcripts.ROW_DERIVATION - 1})
+                for label, bcur in (('before-2-no-v', b2_no_v), ('before-2-lower-v', b2_low_v)):
+                    with self.subTest(mode=mode, case=label):
+                        pb = read_fn(bcur)
+                        self.assertEqual(get_ids(pb), ['u2', 'u4'])
+
             # 2. Same-version Claude cursor on a running turn that grows: NO diverged.
             jpath_run = proj / f'{nid}.jsonl'
             run_recs = [
