@@ -18,10 +18,19 @@ UNMANAGED = {"universe.json", MANIFEST, "state", "trash", "subverses"}
 MISSING = object()
 
 
-def mergeable(path):
-    """Settings a refresh merges key by key instead of as a whole file: each harness's harness.json."""
+def is_harness_file(path):
     parts = Path(path).parts
     return len(parts) == 3 and parts[0] == "harnesses" and parts[2] == "harness.json"
+
+
+def is_plugin_settings_file(path):
+    parts = Path(path).parts
+    return len(parts) == 2 and parts[0] == "plugin-settings" and parts[1].endswith(".json") and len(parts[1]) > 5
+
+
+def mergeable(path):
+    """Settings a refresh merges key by key instead of as a whole file: harness.json and plugin-settings/*.json."""
+    return is_harness_file(path) or is_plugin_settings_file(path)
 
 
 # Merged as one value, never key by key: a model subset is one choice, and combining two (an alias in one, its
@@ -65,13 +74,15 @@ def _same(a, b):
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
-def _merge(base, mine, theirs, path, notes):
-    """Three-way merge of JSON objects, recursing into objects; lists, WHOLE paths and other values are whole
+def _merge(base, mine, theirs, path, notes, *, defaults=None, whole=WHOLE):
+    """Three-way merge of JSON objects, recursing into objects; lists, `whole` paths and other values are whole
     values. A key only the template changed is taken, one only the universe changed is kept, and one both
-    changed keeps the universe's value and is noted as kept."""
+    changed keeps the universe's value and is noted as kept. When `defaults` is given (for plugin settings) and
+    the old template left a key unset, a local value matching the plugin's own default is treated as unedited."""
     result = {}
     for key in [*mine, *(key for key in theirs if key not in mine)]:
         b, m, t = base.get(key, MISSING), mine.get(key, MISSING), theirs.get(key, MISSING)
+        d = defaults.get(key, MISSING) if isinstance(defaults, dict) else MISSING
         here = (*path, key)
         if _same(m, t) or _same(t, b):
             value = m
@@ -79,8 +90,12 @@ def _merge(base, mine, theirs, path, notes):
             value = t
             notes.append((here, "added" if m is MISSING else "removed" if t is MISSING else "changed"))
         elif (isinstance(m, dict) and isinstance(t, dict) and (b is MISSING or isinstance(b, dict))
-              and here not in WHOLE):
-            value = _merge({} if b is MISSING else b, m, t, here, notes)
+              and here not in whole):
+            value = _merge({} if b is MISSING else b, m, t, here, notes,
+                           defaults=d if isinstance(d, dict) else None, whole=whole)
+        elif b is MISSING and d is not MISSING and _same(m, d):
+            value = t
+            notes.append((here, "removed" if t is MISSING else "changed"))
         else:
             value = m
             notes.append((here, "kept"))
@@ -121,7 +136,7 @@ def _dump(value):
 
 
 def _base_for(path, recorded, bases):
-    """The text a harness file's recorded fingerprint names: its saved base, else the version an earlier mv2's
+    """The text a mergeable file's recorded fingerprint names: its saved base, else the version an earlier mv2's
     bundled template shipped (a universe from before bases were saved). None when neither matches, such as a
     template of your own: mv2 then can't tell a key you deleted from one the template added, so it merges
     nothing."""
@@ -130,17 +145,21 @@ def _base_for(path, recorded, bases):
     saved = bases.get(path)
     if isinstance(saved, str) and _text_fingerprint(saved) == recorded:
         return saved
-    return shipped_harnesses.TEXTS.get(recorded)
+    table = shipped_harnesses.PLUGIN_SETTINGS_TEXTS if is_plugin_settings_file(path) else shipped_harnesses.TEXTS
+    return table.get(recorded)
 
 
-def _merge_change(change, mine_text, theirs_text, base_text):
-    """Turn a harness file's conflict into a three-way merge from the text it is based on, where all three are
+def _merge_change(change, mine_text, theirs_text, base_text, *, defaults=None, whole=WHOLE):
+    """Turn a mergeable file's conflict into a three-way merge from the text it is based on, where all three are
     JSON objects. The plan carries the base this refresh leaves (_base), which apply records."""
     mine, theirs, base = _object(mine_text), _object(theirs_text), _object(base_text)
     if mine is None or theirs is None or base is None:
         return
+    if (isinstance(defaults, dict) and "schema" in defaults and "schema" in mine
+            and defaults["schema"] != mine["schema"]):
+        defaults = None
     notes = []
-    merged = _merge(base, mine, theirs, (), notes)
+    merged = _merge(base, mine, theirs, (), notes, defaults=defaults, whole=whole)
     taken, kept = [n for n in notes if n[1] != "kept"], [n for n in notes if n[1] == "kept"]
     words = "; ".join(filter(None, (
         f"adds {_keys(taken, 'added')}" if _keys(taken, "added") else "",
@@ -261,9 +280,54 @@ def _event(root, kind, data):
         pass
 
 
-def unusable_merge(path, text):
-    """Why a merged harness file couldn't be used, or None: it must load as its harness and its model settings
-    must hold (a default inside the subset), or every launch with it would be refused."""
+_TRUSTED_PLUGIN_STATES = ("off", "on", "loaded", "unusable", "safe-mode")
+
+
+def _trusted_plugin_manifest(root, path):
+    """Manifest of the installed, trusted plugin named by `plugin-settings/NAME.json`, or None. Reads files only."""
+    try:
+        from ..plugins import loader
+        name = Path(path).stem
+        for entry in loader.entries(root):
+            if entry.name == name and entry.manifest is not None and entry.state in _TRUSTED_PLUGIN_STATES:
+                return entry.manifest
+    except Exception:
+        return None
+    return None
+
+
+def _plugin_defaults(root, path):
+    """A plugin's declared default settings object for `plugin-settings/NAME.json`, or None. Never runs plugin code."""
+    manifest = _trusted_plugin_manifest(root, path)
+    if manifest is None:
+        return None
+    try:
+        from ..plugins import settings as plugin_settings
+        return plugin_settings.defaults_of(manifest)
+    except Exception:
+        return None
+
+
+def unusable_merge(path, text, *, root=None):
+    """Why a merged settings file couldn't be used, or None: a harness file must load and pass model checks, and
+    a plugin settings file must satisfy the trusted plugin's settings schema when installed."""
+    if is_plugin_settings_file(path):
+        data = _object(text)
+        if data is None:
+            return "not a JSON object"
+        manifest = _trusted_plugin_manifest(root, path) if root is not None else None
+        if manifest is None or manifest.settings is None:
+            return None
+        try:
+            from ..plugins import settings as plugin_settings
+            if data.get("schema") != manifest.settings.version:
+                return f"schema must be {manifest.settings.version}"
+            schema = plugin_settings.schema_of(manifest)
+            if schema is not None:
+                plugin_settings.validate({k: v for k, v in data.items() if k != "schema"}, schema)
+        except ValueError as error:
+            return str(error)
+        return None
     from .. import harnesses
     from ..runtime import model_choices
     from ..runtime.run_environment import launch
@@ -322,7 +386,7 @@ def refresh_fixes(root, text, *, plan=None):
                 continue
             if action == "merge":
                 merged_text = change.get("_text")
-                if not isinstance(merged_text, str) or unusable_merge(relative, merged_text) is not None:
+                if not isinstance(merged_text, str) or unusable_merge(relative, merged_text, root=root_path) is not None:
                     continue
             matched.append((pos, relative))
         return [relative for _, relative in sorted(matched)]
@@ -418,10 +482,14 @@ def refresh_plan(root, template=None, take=()):
             action, reason = "conflict", "edited locally and changed in the template"
         # _mine: the file this plan was made from, so apply never writes over a later edit.
         change = {"path": path, "action": action, "reason": reason, "_mine": mine}
-        # A harness file you edited, whose template changed, merges from the text its recorded fingerprint names.
-        # Without that (no install record, or no known text) it stays a whole-file conflict or unknown.
+        # A mergeable settings file you edited, whose template changed, merges from the text its recorded
+        # fingerprint names. Without that (no install record, or no known text) it stays a whole-file conflict.
         if mergeable(path) and action == "conflict" and (base := _base_for(path, before, bases)) is not None:
-            _merge_change(change, _text(local[path]), _text(upstream[path]), base)
+            _merge_change(
+                change, _text(local[path]), _text(upstream[path]), base,
+                defaults=_plugin_defaults(root, path) if is_plugin_settings_file(path) else None,
+                whole=WHOLE if is_harness_file(path) else (),
+            )
         changes.append(change)
     return {"universe": str(root), "name": meta.get("name"), "template": str(name),
             "source": str(source), "has_manifest": manifest is not None,

@@ -2086,7 +2086,8 @@ class ResolveTest(PluginTestCase):
                 self.assertNotIn("refresh --apply", str(caught.exception))
 
         with self.subTest("locally edited conflicting file is omitted from refresh hint"):
-            write(comp_path, {"schema": 2, "harnesses": {"claude": {"default": {"budget": 999}}}})
+            write(comp_path, {"schema": 2, "harnesses": {"claude": {
+                "builder": {"model": "claude-opus-5-5"}, "default": {"budget": 999}}}})
             plan_only_comp = harness.LaunchPlan(broken={"compaction": f"{comp_path}: bad setting"})
             with self.assertRaises(harness.BrokenPlugins) as caught:
                 harness.refuse_broken(plan_only_comp, scope)

@@ -77,7 +77,8 @@ def run(root=None, *, apply=False, diff=False, take=(), template=None, recursive
         with lock(scope / ".refresh.lock"):
             plan = templates.refresh_plan(scope, template, relative if scope == root else ())
             for change in plan["changes"]:
-                why = templates.unusable_merge(change["path"], change["_text"]) if change["action"] == "merge" else None
+                why = (templates.unusable_merge(change["path"], change["_text"], root=scope)
+                       if change["action"] == "merge" else None)
                 if why:  # never published: the universe's file stays, as a conflict that says why
                     for key in ("_text", "_advance", "_base"):
                         change.pop(key, None)
