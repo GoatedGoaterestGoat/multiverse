@@ -15783,6 +15783,150 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertTrue(probes[nid_f]['r2'])
             self.assertEqual([nid for _, nid in probes[nid_f]['r2_owners']['r2']], [nid_a])
 
+    def test_written_row_cannot_overwrite_written_turn_model_or_usage_while_post_write_reply_can(self):
+        """A written row offering model, effort, or usage for a written turn must be refused by the store guard, while a later post-write reply row in that same turn updates them in both view-backed and store-only reads."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid_s = self._make_agent(harness='codex', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        nid_w = str(uuid4())
+        home = self.work / 'native-home'
+        ad_s = FakeIncrementalAdapter(home, family='codex')
+        ad_w = FakeIncrementalAdapter(home, family='claude')
+        views: dict[str, list[tuple[str, str]]] = {
+            nid_s: [('s0', 'prompt'), ('s1', 'reply')],
+            nid_w: [('w0', 'prompt'), ('w1', 'reply')],
+        }
+        absent: set[str] = set()
+
+        def _make_view(session, *args, **kwargs):
+            if session.native_id in absent:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            spec = views[session.native_id]
+            facts = tuple(
+                RowFact(
+                    position=f'{session.native_id}:{i}',
+                    ref=r,
+                    kind='user' if l == 'prompt' else 'assistant',
+                    label=l,
+                )
+                for i, (r, l) in enumerate(spec)
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(home), format='fixture'),
+                rows=facts,
+                history=tuple(range(len(spec))),
+                context_from=0,
+                tip=spec[-1][0],
+                gap=None,
+                history_version=0,
+            )
+
+        ad_s.transcript_view = _make_view
+        ad_w.transcript_view = _make_view
+        orig_usage = nt.TokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+        ad_s.queue(nid_s, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(
+                id='s0', kind='prompt', source='person',
+                source_harness='codex', source_format='codex-jsonl',
+                model='gpt-6', effort='high', usage=orig_usage, caused_by_row='s1',
+            ),),
+            rows=(
+                NormalizedRowRecord(native_row='s0', turn_id='s0', entries=(_prompt_entry('start', ref='s0'),)),
+                NormalizedRowRecord(native_row='s1', turn_id='s0', entries=(_text_entry('src reply', ref='s1'),)),
+            ),
+            state={'b': 1},
+        ))
+
+        def _load_adapter(_root, name):
+            return ad_s if name == 'codex' else ad_w
+
+        with patch('multiverse.harnesses.load', side_effect=_load_adapter):
+            normalization.read_normalized(self.root, ag)
+            normalized_store.record_written_session(
+                ag,
+                source_harness='codex',
+                source_native_id=nid_s,
+                target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w,
+                    files=(),
+                    written=NormalizedWriteBoundary(
+                        through='w1',
+                        rows=(
+                            WrittenRowLink(native_row='w0', turn_index=0, entry_index=0, turn_id='s0', turn_ref='w0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='w1', turn_index=0, entry_index=1, turn_id='s0', turn_ref='w0', turn_kind='prompt'),
+                        ),
+                    ),
+                ),
+            )
+            props = read_json(ag / 'properties.json')
+            write_json(ag / 'properties.json', {
+                **props, 'harness': 'claude', 'native_session_id': nid_w, 'native_session_provider': 'claude',
+            })
+
+            # 1. Written row w1 (and cause-less metadata) offering model/effort/usage/end_state for written turn w0 must be refused.
+            bad_usage = nt.TokenUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+            ad_w.queue(nid_w, NormalizeIncrementalResult(
+                turns=(
+                    NormalizedTurnMeta(
+                        id='w0', model='wrong-written-model', effort='low', usage=bad_usage,
+                        end_state='interrupted', caused_by_row='w1',
+                    ),
+                    NormalizedTurnMeta(
+                        id='w0', model='wrong-causeless-model', effort='minimal', usage=bad_usage,
+                        caused_by_row=None,
+                    ),
+                ),
+                written_matched=True,
+                state={'b': 1},
+            ))
+            p_view_1 = normalization.read_normalized(self.root, ag)
+            absent.add(nid_w)
+            p_gone_1 = normalization.read_normalized(self.root, ag)
+            absent.discard(nid_w)
+            for label, page in (('view-before', p_view_1), ('gone-before', p_gone_1)):
+                with self.subTest(stage=label):
+                    self.assertEqual(len(page.transcript.turns), 1)
+                    t = page.transcript.turns[0]
+                    self.assertEqual(t.model, 'gpt-6')
+                    self.assertEqual(t.effort, 'high')
+                    self.assertEqual(t.usage, orig_usage)
+                    self.assertIsNone(t.end_state)
+                    self.assertEqual(t.source_harness, 'codex')
+                    self.assertEqual(t.source_format, 'codex-jsonl')
+
+            # 2. A post-write reply row w2 joining written turn w0 updates model/effort/usage/end_state while keeping opener source metadata.
+            later_usage = nt.TokenUsage(input_tokens=3, output_tokens=4, total_tokens=7)
+            views[nid_w].append(('w2', 'reply'))
+            ad_w.queue(nid_w, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(
+                    id='w0', model='claude-haiku-5-5', effort='medium', usage=later_usage,
+                    end_state='finished', caused_by_row='w2',
+                ),),
+                rows=(NormalizedRowRecord(native_row='w2', turn_id='w0', entries=(_text_entry('later reply', ref='w2'),)),),
+                written_matched=True,
+                state={'b': 2},
+            ))
+            p_view_2 = normalization.read_normalized(self.root, ag)
+            absent.add(nid_w)
+            p_gone_2 = normalization.read_normalized(self.root, ag)
+            for label, page in (('view-after', p_view_2), ('gone-after', p_gone_2)):
+                with self.subTest(stage=label):
+                    self.assertEqual(len(page.transcript.turns), 1)
+                    t = page.transcript.turns[0]
+                    self.assertEqual(t.model, 'claude-haiku-5-5')
+                    self.assertEqual(t.effort, 'medium')
+                    self.assertEqual(t.usage, later_usage)
+                    self.assertEqual(t.end_state, 'finished')
+                    self.assertEqual(t.source_harness, 'codex')
+                    self.assertEqual(t.source_format, 'codex-jsonl')
+
 
 if __name__ == '__main__':
     unittest.main()
