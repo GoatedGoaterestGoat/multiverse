@@ -263,6 +263,10 @@ class Session:
 
     # The session.
 
+    def last(self):
+        """The latest row written, such as a boundary that is named only once what it kept is written."""
+        return self._rows[-1]
+
     def rows(self):
         """Every row, checked: the API's pairing rules hold in each stretch between compactions."""
         self._close()

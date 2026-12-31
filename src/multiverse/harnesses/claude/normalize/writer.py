@@ -48,6 +48,41 @@ def write(transcript, *, cwd, model=None, session_id=None, version=None, memory_
     return rows, lost
 
 
+def _rename(boundary, source, kept, rows, sources):
+    """The rows a compaction of Claude's own kept are written under new IDs: its boundary names those, as Claude's own
+    does. Claude finds the kept rows by these names when it resumes, and so do labels and the walk; names that are not
+    in the file keep nothing. The summary stands for the anchor, the boundary for one that named itself."""
+    written, every, at = {}, {}, {about: number for number, about in reversed(list(enumerate(sources)))}
+    summary = next((row['uuid'] for row in rows[rows.index(boundary) + 1:] if row.get('isCompactSummary')), None)
+    for ref, about in kept:
+        number = at.get(about)
+        if ref is None or number is None:
+            continue
+        mine = [row for row, each in zip(rows[number:], sources[number:]) if each == about]
+        written.setdefault(ref, next((row['uuid'] for row in mine if row['type'] in ('user', 'assistant')), mine[0]['uuid']))
+        every.setdefault(ref, [row['uuid'] for row in mine])  # with a firing or a turn's end written for it
+    name = lambda ref: written.get(ref) or (boundary['uuid'] if ref == source else summary)
+    metadata = dict(boundary['compactMetadata'])
+    if (messages := metadata.get('preservedMessages')) is not None:
+        messages = dict(messages)
+        for key in ('uuids', 'allUuids'):  # every row written for what it kept, as Claude names its system rows there too
+            if key in messages:
+                messages[key] = [uuid for ref in dict.fromkeys(messages[key]) if ref in every for uuid in every[ref]]
+        if messages.get('anchorUuid') is not None:
+            messages['anchorUuid'] = name(messages['anchorUuid'])
+        metadata['preservedMessages'] = messages
+    if (segment := metadata.get('preservedSegment')) is not None:
+        names = (metadata.get('preservedMessages') or {}).get('uuids') or []
+        segment = dict(segment)
+        for key, place in (('headUuid', 0), ('tailUuid', -1)):
+            if key in segment:
+                segment[key] = names[place] if names else None
+        if segment.get('anchorUuid') is not None:
+            segment['anchorUuid'] = name(segment['anchorUuid'])
+        metadata['preservedSegment'] = {key: value for key, value in segment.items() if value is not None}
+    boundary['compactMetadata'] = metadata
+
+
 def linked(transcript, *, cwd, model=None, session_id=None, version=None, memory_dir=None, now=None):
     """The same, and a third value: `(row, source)` pairs in the order of the rows, where `row` is a row's name and `source`
     the indexes `(turn, entry, kept)` of what it was written from. `entry` is None for a row about the turn, `kept` for one
@@ -75,6 +110,7 @@ class _Scope:
 
 class _Writer:
     def __init__(self, transcript, session, ctx):
+        self.renamed = []  # (boundary row, its source ref, the source refs and places of what it kept): named at the end
         self.transcript, self.session, self.ctx = transcript, session, ctx
         self.schedules, self.scope, self.turn = ctx.schedules, None, None
         self.fired = None  # the firing written before the command it ran, as Claude stores a /loop wake-up
@@ -89,7 +125,10 @@ class _Writer:
         said = _in_order(self.transcript.turns)
         self._walk(said, [places.get(id(entry), (turns[id(turn)], None, None)) for turn, entry in said])
         self._carry(None)
-        return self.session.rows()
+        rows = self.session.rows()
+        for boundary, source, kept in self.renamed:
+            _rename(boundary, source, kept, rows, self.session.sources)
+        return rows
 
     def _carry(self, at):
         """The row that tells Claude which scheduled jobs go on, where it needs one."""
@@ -460,6 +499,7 @@ class _Writer:
             # 0 is what Claude itself puts in where the count is missing, and it shows none then.
             metadata = {'trigger': 'manual' if body.trigger == 'person' else 'auto', 'preTokens': 0}
         self.session.boundary(metadata, at=entry.at, marks=self._marks(native))
+        boundary = self.session.last()
         if said is not None:
             self._summary(entry, text, said)
             text = None
@@ -477,6 +517,9 @@ class _Writer:
         turn, about = self.turn, self.session.about
         kept_at = [(*about[:2], number) if about is not None else None for number in range(len(body.kept))]
         self._walk([(turn, each) for each in body.kept], kept_at, within=True)
+        named = boundary.get('compactMetadata') or {}
+        if self.own and about is not None and (named.get('preservedMessages') or named.get('preservedSegment')):
+            self.renamed.append((boundary, entry.ref, [(each.ref, at) for each, at in zip(body.kept, kept_at)]))
         self.turn, self.ctx.harness, self.session.about = turn, _harness(turn), about
         self.last = _milliseconds(entry.at) or self.last
         self.schedules.compacted()

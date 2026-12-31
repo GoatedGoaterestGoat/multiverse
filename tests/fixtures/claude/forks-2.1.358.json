@@ -1,0 +1,5015 @@
+{
+"claude": "2.1.358 (Claude Code)",
+"forks": {
+"after \"Summarize from here\"": {
+"--fork-session": {
+"original": [
+{
+"uuid": "r0",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r1",
+"parentUuid": "r0",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r2",
+"parentUuid": "r1",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r3",
+"parentUuid": "r2",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r4",
+"parentUuid": "r3",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r5",
+"parentUuid": "r4",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r6",
+"parentUuid": "r5",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r7",
+"parentUuid": "r6",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r8",
+"parentUuid": "r7",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r9",
+"parentUuid": "r8",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r10",
+"parentUuid": "r9",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r11",
+"parentUuid": "r10",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r12",
+"parentUuid": "r11",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r13",
+"parentUuid": "r12",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r14",
+"parentUuid": "r13",
+"type": "assistant"
+},
+{
+"uuid": "r15",
+"parentUuid": "r14",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r16",
+"parentUuid": "r15",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r17",
+"parentUuid": "r16",
+"type": "user"
+},
+{
+"uuid": "r18",
+"parentUuid": "r17",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r19",
+"parentUuid": "r18",
+"type": "assistant"
+},
+{
+"uuid": "r20",
+"parentUuid": "r19",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r21",
+"parentUuid": "r20",
+"type": "user"
+},
+{
+"uuid": "r22",
+"parentUuid": "r21",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r23",
+"parentUuid": "r22",
+"type": "assistant"
+},
+{
+"uuid": "r24",
+"parentUuid": "r23",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r25",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r16",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r25",
+"uuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+],
+"allUuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r26",
+"parentUuid": "r25",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r27",
+"parentUuid": "r26",
+"type": "user"
+},
+{
+"uuid": "r28",
+"parentUuid": "r27",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r29",
+"parentUuid": "r28",
+"type": "assistant"
+},
+{
+"uuid": "r30",
+"parentUuid": "r29",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+}
+],
+"fork": [
+{
+"uuid": "r25",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r16",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r25",
+"uuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+],
+"allUuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r0",
+"parentUuid": "r25",
+"type": "user"
+},
+{
+"uuid": "r1",
+"parentUuid": "r0",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r2",
+"parentUuid": "r1",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r3",
+"parentUuid": "r2",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r4",
+"parentUuid": "r3",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r5",
+"parentUuid": "r4",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r6",
+"parentUuid": "r5",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r7",
+"parentUuid": "r6",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r8",
+"parentUuid": "r7",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r9",
+"parentUuid": "r8",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r10",
+"parentUuid": "r9",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r11",
+"parentUuid": "r10",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r12",
+"parentUuid": "r11",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r13",
+"parentUuid": "r12",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r14",
+"parentUuid": "r13",
+"type": "assistant"
+},
+{
+"uuid": "r15",
+"parentUuid": "r14",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r16",
+"parentUuid": "r15",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r26",
+"parentUuid": "r16",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r27",
+"parentUuid": "r26",
+"type": "user"
+},
+{
+"uuid": "r28",
+"parentUuid": "r27",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r29",
+"parentUuid": "r28",
+"type": "assistant"
+},
+{
+"uuid": "r30",
+"parentUuid": "r29",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r31",
+"parentUuid": "r30",
+"type": "user"
+},
+{
+"uuid": "r32",
+"parentUuid": "r31",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r33",
+"parentUuid": "r32",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r34",
+"parentUuid": "r33",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r35",
+"parentUuid": "r34",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r36",
+"parentUuid": "r35",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r37",
+"parentUuid": "r36",
+"type": "assistant"
+}
+]
+},
+"/branch": {
+"original": [
+{
+"uuid": "r0",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r1",
+"parentUuid": "r0",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r2",
+"parentUuid": "r1",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r3",
+"parentUuid": "r2",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r4",
+"parentUuid": "r3",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r5",
+"parentUuid": "r4",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r6",
+"parentUuid": "r5",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r7",
+"parentUuid": "r6",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r8",
+"parentUuid": "r7",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r9",
+"parentUuid": "r8",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r10",
+"parentUuid": "r9",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r11",
+"parentUuid": "r10",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r12",
+"parentUuid": "r11",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r13",
+"parentUuid": "r12",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r14",
+"parentUuid": "r13",
+"type": "assistant"
+},
+{
+"uuid": "r15",
+"parentUuid": "r14",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r16",
+"parentUuid": "r15",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r17",
+"parentUuid": "r16",
+"type": "user"
+},
+{
+"uuid": "r18",
+"parentUuid": "r17",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r19",
+"parentUuid": "r18",
+"type": "assistant"
+},
+{
+"uuid": "r20",
+"parentUuid": "r19",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r21",
+"parentUuid": "r20",
+"type": "user"
+},
+{
+"uuid": "r22",
+"parentUuid": "r21",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r23",
+"parentUuid": "r22",
+"type": "assistant"
+},
+{
+"uuid": "r24",
+"parentUuid": "r23",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r25",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r16",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r25",
+"uuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+],
+"allUuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r26",
+"parentUuid": "r25",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r27",
+"parentUuid": "r26",
+"type": "user"
+},
+{
+"uuid": "r28",
+"parentUuid": "r27",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r29",
+"parentUuid": "r28",
+"type": "assistant"
+},
+{
+"uuid": "r30",
+"parentUuid": "r29",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+}
+],
+"fork": [
+{
+"uuid": "r25",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r16",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r25",
+"uuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+],
+"allUuids": [
+"r0",
+"r1",
+"r2",
+"r3",
+"r4",
+"r5",
+"r6",
+"r7",
+"r8",
+"r9",
+"r10",
+"r11",
+"r12",
+"r13",
+"r14",
+"r15",
+"r16"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r0",
+"parentUuid": "r25",
+"type": "user"
+},
+{
+"uuid": "r1",
+"parentUuid": "r0",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r2",
+"parentUuid": "r1",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r3",
+"parentUuid": "r2",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r4",
+"parentUuid": "r3",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r5",
+"parentUuid": "r4",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r6",
+"parentUuid": "r5",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r7",
+"parentUuid": "r6",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r8",
+"parentUuid": "r7",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r9",
+"parentUuid": "r8",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r10",
+"parentUuid": "r9",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r11",
+"parentUuid": "r10",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r12",
+"parentUuid": "r11",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r13",
+"parentUuid": "r12",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r14",
+"parentUuid": "r13",
+"type": "assistant"
+},
+{
+"uuid": "r15",
+"parentUuid": "r14",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r16",
+"parentUuid": "r15",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r26",
+"parentUuid": "r16",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r27",
+"parentUuid": "r26",
+"type": "user"
+},
+{
+"uuid": "r28",
+"parentUuid": "r27",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r29",
+"parentUuid": "r28",
+"type": "assistant"
+},
+{
+"uuid": "r30",
+"parentUuid": "r29",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r38",
+"parentUuid": "r30",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+},
+{
+"uuid": "r39",
+"parentUuid": "r38",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+}
+]
+}
+},
+"after \"Summarize up to here\"": {
+"--fork-session": {
+"original": [
+{
+"uuid": "r40",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r41",
+"parentUuid": "r40",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r42",
+"parentUuid": "r41",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r43",
+"parentUuid": "r42",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r44",
+"parentUuid": "r43",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r45",
+"parentUuid": "r44",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r46",
+"parentUuid": "r45",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r47",
+"parentUuid": "r46",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r48",
+"parentUuid": "r47",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r49",
+"parentUuid": "r48",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r50",
+"parentUuid": "r49",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r51",
+"parentUuid": "r50",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r52",
+"parentUuid": "r51",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r53",
+"parentUuid": "r52",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r54",
+"parentUuid": "r53",
+"type": "assistant"
+},
+{
+"uuid": "r55",
+"parentUuid": "r54",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r56",
+"parentUuid": "r55",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r57",
+"parentUuid": "r56",
+"type": "user"
+},
+{
+"uuid": "r58",
+"parentUuid": "r57",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r59",
+"parentUuid": "r58",
+"type": "assistant"
+},
+{
+"uuid": "r60",
+"parentUuid": "r59",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r61",
+"parentUuid": "r60",
+"type": "user"
+},
+{
+"uuid": "r62",
+"parentUuid": "r61",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r63",
+"parentUuid": "r62",
+"type": "assistant"
+},
+{
+"uuid": "r64",
+"parentUuid": "r63",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r65",
+"parentUuid": "r64",
+"type": "user"
+},
+{
+"uuid": "r66",
+"parentUuid": "r65",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r67",
+"parentUuid": "r66",
+"type": "assistant"
+},
+{
+"uuid": "r68",
+"parentUuid": "r67",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r69",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r60",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r70",
+"uuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+],
+"allUuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r70",
+"parentUuid": "r69",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r71",
+"parentUuid": "r70",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r72",
+"parentUuid": "r71",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r73",
+"parentUuid": "r72",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r74",
+"parentUuid": "r73",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r75",
+"parentUuid": "r74",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r76",
+"parentUuid": "r75",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r77",
+"parentUuid": "r76",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r78",
+"parentUuid": "r77",
+"type": "user"
+},
+{
+"uuid": "r79",
+"parentUuid": "r78",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r80",
+"parentUuid": "r79",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r81",
+"parentUuid": "r80",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r82",
+"parentUuid": "r81",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r83",
+"parentUuid": "r82",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r84",
+"parentUuid": "r83",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r85",
+"parentUuid": "r84",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r86",
+"parentUuid": "r85",
+"type": "assistant"
+},
+{
+"uuid": "r87",
+"parentUuid": "r86",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r88",
+"parentUuid": "r87",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+}
+],
+"fork": [
+{
+"uuid": "r69",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r60",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r70",
+"uuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+],
+"allUuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r70",
+"parentUuid": "r69",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r61",
+"parentUuid": "r70",
+"type": "user"
+},
+{
+"uuid": "r62",
+"parentUuid": "r61",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r63",
+"parentUuid": "r62",
+"type": "assistant"
+},
+{
+"uuid": "r64",
+"parentUuid": "r63",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r65",
+"parentUuid": "r64",
+"type": "user"
+},
+{
+"uuid": "r66",
+"parentUuid": "r65",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r67",
+"parentUuid": "r66",
+"type": "assistant"
+},
+{
+"uuid": "r68",
+"parentUuid": "r67",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r71",
+"parentUuid": "r68",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r72",
+"parentUuid": "r71",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r73",
+"parentUuid": "r72",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r74",
+"parentUuid": "r73",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r75",
+"parentUuid": "r74",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r76",
+"parentUuid": "r75",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r77",
+"parentUuid": "r76",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r78",
+"parentUuid": "r77",
+"type": "user"
+},
+{
+"uuid": "r79",
+"parentUuid": "r78",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r80",
+"parentUuid": "r79",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r81",
+"parentUuid": "r80",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r82",
+"parentUuid": "r81",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r83",
+"parentUuid": "r82",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r84",
+"parentUuid": "r83",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r85",
+"parentUuid": "r84",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r86",
+"parentUuid": "r85",
+"type": "assistant"
+},
+{
+"uuid": "r87",
+"parentUuid": "r86",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r88",
+"parentUuid": "r87",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r89",
+"parentUuid": "r88",
+"type": "user"
+},
+{
+"uuid": "r90",
+"parentUuid": "r89",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r91",
+"parentUuid": "r90",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r92",
+"parentUuid": "r91",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r93",
+"parentUuid": "r92",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r94",
+"parentUuid": "r93",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r95",
+"parentUuid": "r94",
+"type": "assistant"
+}
+]
+},
+"/branch": {
+"original": [
+{
+"uuid": "r40",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r41",
+"parentUuid": "r40",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r42",
+"parentUuid": "r41",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r43",
+"parentUuid": "r42",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r44",
+"parentUuid": "r43",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r45",
+"parentUuid": "r44",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r46",
+"parentUuid": "r45",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r47",
+"parentUuid": "r46",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r48",
+"parentUuid": "r47",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r49",
+"parentUuid": "r48",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r50",
+"parentUuid": "r49",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r51",
+"parentUuid": "r50",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r52",
+"parentUuid": "r51",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r53",
+"parentUuid": "r52",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r54",
+"parentUuid": "r53",
+"type": "assistant"
+},
+{
+"uuid": "r55",
+"parentUuid": "r54",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r56",
+"parentUuid": "r55",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r57",
+"parentUuid": "r56",
+"type": "user"
+},
+{
+"uuid": "r58",
+"parentUuid": "r57",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r59",
+"parentUuid": "r58",
+"type": "assistant"
+},
+{
+"uuid": "r60",
+"parentUuid": "r59",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r61",
+"parentUuid": "r60",
+"type": "user"
+},
+{
+"uuid": "r62",
+"parentUuid": "r61",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r63",
+"parentUuid": "r62",
+"type": "assistant"
+},
+{
+"uuid": "r64",
+"parentUuid": "r63",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r65",
+"parentUuid": "r64",
+"type": "user"
+},
+{
+"uuid": "r66",
+"parentUuid": "r65",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r67",
+"parentUuid": "r66",
+"type": "assistant"
+},
+{
+"uuid": "r68",
+"parentUuid": "r67",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r69",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r60",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r70",
+"uuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+],
+"allUuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r70",
+"parentUuid": "r69",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r71",
+"parentUuid": "r70",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r72",
+"parentUuid": "r71",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r73",
+"parentUuid": "r72",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r74",
+"parentUuid": "r73",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r75",
+"parentUuid": "r74",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r76",
+"parentUuid": "r75",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r77",
+"parentUuid": "r76",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r78",
+"parentUuid": "r77",
+"type": "user"
+},
+{
+"uuid": "r79",
+"parentUuid": "r78",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r80",
+"parentUuid": "r79",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r81",
+"parentUuid": "r80",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r82",
+"parentUuid": "r81",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r83",
+"parentUuid": "r82",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r84",
+"parentUuid": "r83",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r85",
+"parentUuid": "r84",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r86",
+"parentUuid": "r85",
+"type": "assistant"
+},
+{
+"uuid": "r87",
+"parentUuid": "r86",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r88",
+"parentUuid": "r87",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+}
+],
+"fork": [
+{
+"uuid": "r69",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"isMeta": false,
+"logicalParentUuid": "r60",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r70",
+"uuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+],
+"allUuids": [
+"r61",
+"r62",
+"r63",
+"r64",
+"r65",
+"r66",
+"r67",
+"r68"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"messagesSummarized",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r70",
+"parentUuid": "r69",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r61",
+"parentUuid": "r70",
+"type": "user"
+},
+{
+"uuid": "r62",
+"parentUuid": "r61",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r63",
+"parentUuid": "r62",
+"type": "assistant"
+},
+{
+"uuid": "r64",
+"parentUuid": "r63",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r65",
+"parentUuid": "r64",
+"type": "user"
+},
+{
+"uuid": "r66",
+"parentUuid": "r65",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r67",
+"parentUuid": "r66",
+"type": "assistant"
+},
+{
+"uuid": "r68",
+"parentUuid": "r67",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r71",
+"parentUuid": "r68",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r72",
+"parentUuid": "r71",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r73",
+"parentUuid": "r72",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r74",
+"parentUuid": "r73",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r75",
+"parentUuid": "r74",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r76",
+"parentUuid": "r75",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r77",
+"parentUuid": "r76",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r78",
+"parentUuid": "r77",
+"type": "user"
+},
+{
+"uuid": "r79",
+"parentUuid": "r78",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r80",
+"parentUuid": "r79",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r81",
+"parentUuid": "r80",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r82",
+"parentUuid": "r81",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r83",
+"parentUuid": "r82",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r84",
+"parentUuid": "r83",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r85",
+"parentUuid": "r84",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r86",
+"parentUuid": "r85",
+"type": "assistant"
+},
+{
+"uuid": "r87",
+"parentUuid": "r86",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r88",
+"parentUuid": "r87",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r96",
+"parentUuid": "r88",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+},
+{
+"uuid": "r97",
+"parentUuid": "r96",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+}
+]
+}
+},
+"after a plain /compact": {
+"--fork-session": {
+"original": [
+{
+"uuid": "r98",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r99",
+"parentUuid": "r98",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r100",
+"parentUuid": "r99",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r101",
+"parentUuid": "r100",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r102",
+"parentUuid": "r101",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r103",
+"parentUuid": "r102",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r104",
+"parentUuid": "r103",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r105",
+"parentUuid": "r104",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r106",
+"parentUuid": "r105",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r107",
+"parentUuid": "r106",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r108",
+"parentUuid": "r107",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r109",
+"parentUuid": "r108",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r110",
+"parentUuid": "r109",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r111",
+"parentUuid": "r110",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r112",
+"parentUuid": "r111",
+"type": "assistant"
+},
+{
+"uuid": "r113",
+"parentUuid": "r112",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r114",
+"parentUuid": "r113",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r115",
+"parentUuid": "r114",
+"type": "user"
+},
+{
+"uuid": "r116",
+"parentUuid": "r115",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r117",
+"parentUuid": "r116",
+"type": "assistant"
+},
+{
+"uuid": "r118",
+"parentUuid": "r117",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r119",
+"parentUuid": "r118",
+"type": "user"
+},
+{
+"uuid": "r120",
+"parentUuid": "r119",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r121",
+"parentUuid": "r120",
+"type": "assistant"
+},
+{
+"uuid": "r122",
+"parentUuid": "r121",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r123",
+"parentUuid": "r122",
+"type": "user"
+},
+{
+"uuid": "r124",
+"parentUuid": "r123",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r125",
+"parentUuid": "r124",
+"type": "assistant"
+},
+{
+"uuid": "r126",
+"parentUuid": "r125",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r127",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r126",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r128",
+"uuids": [
+"r125",
+"r126"
+],
+"allUuids": [
+"r125",
+"r126"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r128",
+"parentUuid": "r127",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r129",
+"parentUuid": "r128",
+"type": "user",
+"isMeta": true
+},
+{
+"uuid": "r130",
+"parentUuid": "r129",
+"type": "user"
+},
+{
+"uuid": "r131",
+"parentUuid": "r130",
+"type": "user"
+},
+{
+"uuid": "r132",
+"parentUuid": "r131",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r133",
+"parentUuid": "r132",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r134",
+"parentUuid": "r133",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r135",
+"parentUuid": "r134",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r136",
+"parentUuid": "r135",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r137",
+"parentUuid": "r136",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r138",
+"parentUuid": "r137",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r139",
+"parentUuid": "r138",
+"type": "user"
+},
+{
+"uuid": "r140",
+"parentUuid": "r139",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r141",
+"parentUuid": "r140",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r142",
+"parentUuid": "r141",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r143",
+"parentUuid": "r142",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r144",
+"parentUuid": "r143",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r145",
+"parentUuid": "r144",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r146",
+"parentUuid": "r145",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r147",
+"parentUuid": "r146",
+"type": "assistant"
+},
+{
+"uuid": "r148",
+"parentUuid": "r147",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r149",
+"parentUuid": "r148",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+}
+],
+"fork": [
+{
+"uuid": "r127",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r126",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r128",
+"uuids": [
+"r125",
+"r126"
+],
+"allUuids": [
+"r125",
+"r126"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r128",
+"parentUuid": "r127",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r125",
+"parentUuid": "r128",
+"type": "assistant"
+},
+{
+"uuid": "r126",
+"parentUuid": "r125",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r129",
+"parentUuid": "r126",
+"type": "user",
+"isMeta": true
+},
+{
+"uuid": "r130",
+"parentUuid": "r129",
+"type": "user"
+},
+{
+"uuid": "r131",
+"parentUuid": "r130",
+"type": "user"
+},
+{
+"uuid": "r132",
+"parentUuid": "r131",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r133",
+"parentUuid": "r132",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r134",
+"parentUuid": "r133",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r135",
+"parentUuid": "r134",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r136",
+"parentUuid": "r135",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r137",
+"parentUuid": "r136",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r138",
+"parentUuid": "r137",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r139",
+"parentUuid": "r138",
+"type": "user"
+},
+{
+"uuid": "r140",
+"parentUuid": "r139",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r141",
+"parentUuid": "r140",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r142",
+"parentUuid": "r141",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r143",
+"parentUuid": "r142",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r144",
+"parentUuid": "r143",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r145",
+"parentUuid": "r144",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r146",
+"parentUuid": "r145",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r147",
+"parentUuid": "r146",
+"type": "assistant"
+},
+{
+"uuid": "r148",
+"parentUuid": "r147",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r149",
+"parentUuid": "r148",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r150",
+"parentUuid": "r149",
+"type": "user"
+},
+{
+"uuid": "r151",
+"parentUuid": "r150",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r152",
+"parentUuid": "r151",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r153",
+"parentUuid": "r152",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r154",
+"parentUuid": "r153",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r155",
+"parentUuid": "r154",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r156",
+"parentUuid": "r155",
+"type": "assistant"
+}
+]
+},
+"/branch": {
+"original": [
+{
+"uuid": "r98",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r99",
+"parentUuid": "r98",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r100",
+"parentUuid": "r99",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r101",
+"parentUuid": "r100",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r102",
+"parentUuid": "r101",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r103",
+"parentUuid": "r102",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r104",
+"parentUuid": "r103",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r105",
+"parentUuid": "r104",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r106",
+"parentUuid": "r105",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r107",
+"parentUuid": "r106",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r108",
+"parentUuid": "r107",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r109",
+"parentUuid": "r108",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r110",
+"parentUuid": "r109",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r111",
+"parentUuid": "r110",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r112",
+"parentUuid": "r111",
+"type": "assistant"
+},
+{
+"uuid": "r113",
+"parentUuid": "r112",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r114",
+"parentUuid": "r113",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r115",
+"parentUuid": "r114",
+"type": "user"
+},
+{
+"uuid": "r116",
+"parentUuid": "r115",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r117",
+"parentUuid": "r116",
+"type": "assistant"
+},
+{
+"uuid": "r118",
+"parentUuid": "r117",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r119",
+"parentUuid": "r118",
+"type": "user"
+},
+{
+"uuid": "r120",
+"parentUuid": "r119",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r121",
+"parentUuid": "r120",
+"type": "assistant"
+},
+{
+"uuid": "r122",
+"parentUuid": "r121",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r123",
+"parentUuid": "r122",
+"type": "user"
+},
+{
+"uuid": "r124",
+"parentUuid": "r123",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r125",
+"parentUuid": "r124",
+"type": "assistant"
+},
+{
+"uuid": "r126",
+"parentUuid": "r125",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r127",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r126",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r128",
+"uuids": [
+"r125",
+"r126"
+],
+"allUuids": [
+"r125",
+"r126"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r128",
+"parentUuid": "r127",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r129",
+"parentUuid": "r128",
+"type": "user",
+"isMeta": true
+},
+{
+"uuid": "r130",
+"parentUuid": "r129",
+"type": "user"
+},
+{
+"uuid": "r131",
+"parentUuid": "r130",
+"type": "user"
+},
+{
+"uuid": "r132",
+"parentUuid": "r131",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r133",
+"parentUuid": "r132",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r134",
+"parentUuid": "r133",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r135",
+"parentUuid": "r134",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r136",
+"parentUuid": "r135",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r137",
+"parentUuid": "r136",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r138",
+"parentUuid": "r137",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r139",
+"parentUuid": "r138",
+"type": "user"
+},
+{
+"uuid": "r140",
+"parentUuid": "r139",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r141",
+"parentUuid": "r140",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r142",
+"parentUuid": "r141",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r143",
+"parentUuid": "r142",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r144",
+"parentUuid": "r143",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r145",
+"parentUuid": "r144",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r146",
+"parentUuid": "r145",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r147",
+"parentUuid": "r146",
+"type": "assistant"
+},
+{
+"uuid": "r148",
+"parentUuid": "r147",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r149",
+"parentUuid": "r148",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+}
+],
+"fork": [
+{
+"uuid": "r127",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r126",
+"compactMetadata": {
+"trigger": "manual",
+"preservedMessages": {
+"anchorUuid": "r128",
+"uuids": [
+"r125",
+"r126"
+],
+"allUuids": [
+"r125",
+"r126"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"trigger"
+]
+}
+},
+{
+"uuid": "r128",
+"parentUuid": "r127",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r125",
+"parentUuid": "r128",
+"type": "assistant"
+},
+{
+"uuid": "r126",
+"parentUuid": "r125",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r129",
+"parentUuid": "r126",
+"type": "user",
+"isMeta": true
+},
+{
+"uuid": "r130",
+"parentUuid": "r129",
+"type": "user"
+},
+{
+"uuid": "r131",
+"parentUuid": "r130",
+"type": "user"
+},
+{
+"uuid": "r132",
+"parentUuid": "r131",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r133",
+"parentUuid": "r132",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r134",
+"parentUuid": "r133",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r135",
+"parentUuid": "r134",
+"type": "attachment",
+"attachment": {
+"type": "mcp_instructions_delta"
+}
+},
+{
+"uuid": "r136",
+"parentUuid": "r135",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r137",
+"parentUuid": "r136",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r138",
+"parentUuid": "r137",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r139",
+"parentUuid": "r138",
+"type": "user"
+},
+{
+"uuid": "r140",
+"parentUuid": "r139",
+"type": "attachment",
+"attachment": {
+"type": "auto_mode"
+}
+},
+{
+"uuid": "r141",
+"parentUuid": "r140",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r142",
+"parentUuid": "r141",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r143",
+"parentUuid": "r142",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r144",
+"parentUuid": "r143",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r145",
+"parentUuid": "r144",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r146",
+"parentUuid": "r145",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r147",
+"parentUuid": "r146",
+"type": "assistant"
+},
+{
+"uuid": "r148",
+"parentUuid": "r147",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r149",
+"parentUuid": "r148",
+"type": "system",
+"subtype": "turn_duration",
+"isMeta": false
+},
+{
+"uuid": "r157",
+"parentUuid": "r149",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+},
+{
+"uuid": "r158",
+"parentUuid": "r157",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+}
+]
+}
+},
+"after an automatic compaction": {
+"--fork-session": {
+"original": [
+{
+"uuid": "r159",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r160",
+"parentUuid": "r159",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r161",
+"parentUuid": "r160",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r162",
+"parentUuid": "r161",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r163",
+"parentUuid": "r162",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r164",
+"parentUuid": "r163",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r165",
+"parentUuid": "r164",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r166",
+"parentUuid": "r165",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r167",
+"parentUuid": "r166",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r168",
+"parentUuid": "r167",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r169",
+"parentUuid": "r168",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r170",
+"parentUuid": "r169",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r171",
+"parentUuid": "r170",
+"type": "assistant"
+},
+{
+"uuid": "r172",
+"parentUuid": "r171",
+"type": "user"
+},
+{
+"uuid": "r173",
+"parentUuid": "r172",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r174",
+"parentUuid": "r173",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r175",
+"parentUuid": "r174",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_record"
+}
+},
+{
+"uuid": "r176",
+"parentUuid": "r175",
+"type": "assistant"
+},
+{
+"uuid": "r177",
+"parentUuid": "r176",
+"type": "user"
+},
+{
+"uuid": "r178",
+"parentUuid": "r177",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r179",
+"parentUuid": "r178",
+"type": "assistant"
+},
+{
+"uuid": "r180",
+"parentUuid": "r179",
+"type": "user"
+},
+{
+"uuid": "r181",
+"parentUuid": "r180",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r182",
+"parentUuid": "r181",
+"type": "assistant"
+},
+{
+"uuid": "r183",
+"parentUuid": "r182",
+"type": "user"
+},
+{
+"uuid": "r184",
+"parentUuid": "r183",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r185",
+"parentUuid": "r184",
+"type": "assistant"
+},
+{
+"uuid": "r186",
+"parentUuid": "r185",
+"type": "user"
+},
+{
+"uuid": "r187",
+"parentUuid": "r186",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r188",
+"parentUuid": "r187",
+"type": "assistant"
+},
+{
+"uuid": "r189",
+"parentUuid": "r188",
+"type": "assistant"
+},
+{
+"uuid": "r190",
+"parentUuid": "r189",
+"type": "user"
+},
+{
+"uuid": "r191",
+"parentUuid": "r190",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r192",
+"parentUuid": "r191",
+"type": "assistant"
+},
+{
+"uuid": "r193",
+"parentUuid": "r192",
+"type": "assistant"
+},
+{
+"uuid": "r194",
+"parentUuid": "r193",
+"type": "user"
+},
+{
+"uuid": "r195",
+"parentUuid": "r194",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r196",
+"parentUuid": "r195",
+"type": "assistant"
+},
+{
+"uuid": "r197",
+"parentUuid": "r196",
+"type": "user"
+},
+{
+"uuid": "r198",
+"parentUuid": "r197",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r199",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r198",
+"compactMetadata": {
+"trigger": "auto",
+"preservedMessages": {
+"anchorUuid": "r200",
+"uuids": [
+"r196",
+"r197",
+"r198"
+],
+"allUuids": [
+"r196",
+"r197",
+"r198"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"runningTurnPrompt",
+"trigger"
+]
+}
+},
+{
+"uuid": "r201",
+"parentUuid": "r199",
+"type": "attachment",
+"attachment": {
+"type": "compact_file_reference"
+}
+},
+{
+"uuid": "r202",
+"parentUuid": "r201",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r203",
+"parentUuid": "r202",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r204",
+"parentUuid": "r203",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r200",
+"parentUuid": "r204",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r205",
+"parentUuid": "r200",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r206",
+"parentUuid": "r205",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r207",
+"parentUuid": "r206",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r208",
+"parentUuid": "r207",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r209",
+"parentUuid": "r208",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r210",
+"parentUuid": "r209",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r211",
+"parentUuid": "r210",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r212",
+"parentUuid": "r211",
+"type": "assistant"
+},
+{
+"uuid": "r213",
+"parentUuid": "r212",
+"type": "user"
+},
+{
+"uuid": "r214",
+"parentUuid": "r213",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r215",
+"parentUuid": "r214",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r216",
+"parentUuid": "r215",
+"type": "assistant"
+},
+{
+"uuid": "r217",
+"parentUuid": "r216",
+"type": "user"
+},
+{
+"uuid": "r218",
+"parentUuid": "r217",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r219",
+"parentUuid": "r218",
+"type": "assistant"
+}
+],
+"fork": [
+{
+"uuid": "r199",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r198",
+"compactMetadata": {
+"trigger": "auto",
+"preservedMessages": {
+"anchorUuid": "r200",
+"uuids": [
+"r196",
+"r197",
+"r198"
+],
+"allUuids": [
+"r196",
+"r197",
+"r198"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"runningTurnPrompt",
+"trigger"
+]
+}
+},
+{
+"uuid": "r201",
+"parentUuid": "r199",
+"type": "attachment",
+"attachment": {
+"type": "compact_file_reference"
+}
+},
+{
+"uuid": "r202",
+"parentUuid": "r201",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r203",
+"parentUuid": "r202",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r204",
+"parentUuid": "r203",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r200",
+"parentUuid": "r204",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r196",
+"parentUuid": "r200",
+"type": "assistant"
+},
+{
+"uuid": "r197",
+"parentUuid": "r196",
+"type": "user"
+},
+{
+"uuid": "r198",
+"parentUuid": "r197",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r205",
+"parentUuid": "r198",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r206",
+"parentUuid": "r205",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r207",
+"parentUuid": "r206",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r208",
+"parentUuid": "r207",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r209",
+"parentUuid": "r208",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r210",
+"parentUuid": "r209",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r211",
+"parentUuid": "r210",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r212",
+"parentUuid": "r211",
+"type": "assistant"
+},
+{
+"uuid": "r213",
+"parentUuid": "r212",
+"type": "user"
+},
+{
+"uuid": "r214",
+"parentUuid": "r213",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r215",
+"parentUuid": "r214",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r216",
+"parentUuid": "r215",
+"type": "assistant"
+},
+{
+"uuid": "r217",
+"parentUuid": "r216",
+"type": "user"
+},
+{
+"uuid": "r218",
+"parentUuid": "r217",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r219",
+"parentUuid": "r218",
+"type": "assistant"
+},
+{
+"uuid": "r220",
+"parentUuid": "r219",
+"type": "user"
+},
+{
+"uuid": "r221",
+"parentUuid": "r220",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r222",
+"parentUuid": "r221",
+"type": "assistant"
+}
+]
+},
+"/branch": {
+"original": [
+{
+"uuid": "r159",
+"parentUuid": null,
+"type": "user"
+},
+{
+"uuid": "r160",
+"parentUuid": "r159",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r161",
+"parentUuid": "r160",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r162",
+"parentUuid": "r161",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r163",
+"parentUuid": "r162",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r164",
+"parentUuid": "r163",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r165",
+"parentUuid": "r164",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r166",
+"parentUuid": "r165",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r167",
+"parentUuid": "r166",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r168",
+"parentUuid": "r167",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r169",
+"parentUuid": "r168",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r170",
+"parentUuid": "r169",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r171",
+"parentUuid": "r170",
+"type": "assistant"
+},
+{
+"uuid": "r172",
+"parentUuid": "r171",
+"type": "user"
+},
+{
+"uuid": "r173",
+"parentUuid": "r172",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r174",
+"parentUuid": "r173",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r175",
+"parentUuid": "r174",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_record"
+}
+},
+{
+"uuid": "r176",
+"parentUuid": "r175",
+"type": "assistant"
+},
+{
+"uuid": "r177",
+"parentUuid": "r176",
+"type": "user"
+},
+{
+"uuid": "r178",
+"parentUuid": "r177",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r179",
+"parentUuid": "r178",
+"type": "assistant"
+},
+{
+"uuid": "r180",
+"parentUuid": "r179",
+"type": "user"
+},
+{
+"uuid": "r181",
+"parentUuid": "r180",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r182",
+"parentUuid": "r181",
+"type": "assistant"
+},
+{
+"uuid": "r183",
+"parentUuid": "r182",
+"type": "user"
+},
+{
+"uuid": "r184",
+"parentUuid": "r183",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r185",
+"parentUuid": "r184",
+"type": "assistant"
+},
+{
+"uuid": "r186",
+"parentUuid": "r185",
+"type": "user"
+},
+{
+"uuid": "r187",
+"parentUuid": "r186",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r188",
+"parentUuid": "r187",
+"type": "assistant"
+},
+{
+"uuid": "r189",
+"parentUuid": "r188",
+"type": "assistant"
+},
+{
+"uuid": "r190",
+"parentUuid": "r189",
+"type": "user"
+},
+{
+"uuid": "r191",
+"parentUuid": "r190",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r192",
+"parentUuid": "r191",
+"type": "assistant"
+},
+{
+"uuid": "r193",
+"parentUuid": "r192",
+"type": "assistant"
+},
+{
+"uuid": "r194",
+"parentUuid": "r193",
+"type": "user"
+},
+{
+"uuid": "r195",
+"parentUuid": "r194",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r196",
+"parentUuid": "r195",
+"type": "assistant"
+},
+{
+"uuid": "r197",
+"parentUuid": "r196",
+"type": "user"
+},
+{
+"uuid": "r198",
+"parentUuid": "r197",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r199",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r198",
+"compactMetadata": {
+"trigger": "auto",
+"preservedMessages": {
+"anchorUuid": "r200",
+"uuids": [
+"r196",
+"r197",
+"r198"
+],
+"allUuids": [
+"r196",
+"r197",
+"r198"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"runningTurnPrompt",
+"trigger"
+]
+}
+},
+{
+"uuid": "r201",
+"parentUuid": "r199",
+"type": "attachment",
+"attachment": {
+"type": "compact_file_reference"
+}
+},
+{
+"uuid": "r202",
+"parentUuid": "r201",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r203",
+"parentUuid": "r202",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r204",
+"parentUuid": "r203",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r200",
+"parentUuid": "r204",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r205",
+"parentUuid": "r200",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r206",
+"parentUuid": "r205",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r207",
+"parentUuid": "r206",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r208",
+"parentUuid": "r207",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r209",
+"parentUuid": "r208",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r210",
+"parentUuid": "r209",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r211",
+"parentUuid": "r210",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r212",
+"parentUuid": "r211",
+"type": "assistant"
+},
+{
+"uuid": "r213",
+"parentUuid": "r212",
+"type": "user"
+},
+{
+"uuid": "r214",
+"parentUuid": "r213",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r215",
+"parentUuid": "r214",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r216",
+"parentUuid": "r215",
+"type": "assistant"
+},
+{
+"uuid": "r217",
+"parentUuid": "r216",
+"type": "user"
+},
+{
+"uuid": "r218",
+"parentUuid": "r217",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r219",
+"parentUuid": "r218",
+"type": "assistant"
+}
+],
+"fork": [
+{
+"uuid": "r199",
+"parentUuid": null,
+"type": "system",
+"subtype": "compact_boundary",
+"logicalParentUuid": "r198",
+"compactMetadata": {
+"trigger": "auto",
+"preservedMessages": {
+"anchorUuid": "r200",
+"uuids": [
+"r196",
+"r197",
+"r198"
+],
+"allUuids": [
+"r196",
+"r197",
+"r198"
+]
+},
+"keys": [
+"cumulativeDroppedTokens",
+"durationMs",
+"postTokens",
+"preCompactOrganizations",
+"preCompactOrganizationsCoverStart",
+"preTokens",
+"preservedMessages",
+"preservedSegment",
+"runningTurnPrompt",
+"trigger"
+]
+}
+},
+{
+"uuid": "r201",
+"parentUuid": "r199",
+"type": "attachment",
+"attachment": {
+"type": "compact_file_reference"
+}
+},
+{
+"uuid": "r202",
+"parentUuid": "r201",
+"type": "attachment",
+"attachment": {
+"type": "session_context"
+}
+},
+{
+"uuid": "r203",
+"parentUuid": "r202",
+"type": "attachment",
+"attachment": {
+"type": "date"
+}
+},
+{
+"uuid": "r204",
+"parentUuid": "r203",
+"type": "attachment",
+"attachment": {
+"type": "remote_session_change"
+}
+},
+{
+"uuid": "r200",
+"parentUuid": "r204",
+"type": "user",
+"isCompactSummary": true
+},
+{
+"uuid": "r196",
+"parentUuid": "r200",
+"type": "assistant"
+},
+{
+"uuid": "r197",
+"parentUuid": "r196",
+"type": "user"
+},
+{
+"uuid": "r198",
+"parentUuid": "r197",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r205",
+"parentUuid": "r198",
+"type": "attachment",
+"attachment": {
+"type": "deferred_tools_delta"
+}
+},
+{
+"uuid": "r206",
+"parentUuid": "r205",
+"type": "attachment",
+"attachment": {
+"type": "agent_listing_delta"
+}
+},
+{
+"uuid": "r207",
+"parentUuid": "r206",
+"type": "attachment",
+"attachment": {
+"type": "skill_listing"
+}
+},
+{
+"uuid": "r208",
+"parentUuid": "r207",
+"type": "attachment",
+"attachment": {
+"type": "environment"
+}
+},
+{
+"uuid": "r209",
+"parentUuid": "r208",
+"type": "attachment",
+"attachment": {
+"type": "model"
+}
+},
+{
+"uuid": "r210",
+"parentUuid": "r209",
+"type": "attachment",
+"attachment": {
+"type": "credential_org"
+}
+},
+{
+"uuid": "r211",
+"parentUuid": "r210",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r212",
+"parentUuid": "r211",
+"type": "assistant"
+},
+{
+"uuid": "r213",
+"parentUuid": "r212",
+"type": "user"
+},
+{
+"uuid": "r214",
+"parentUuid": "r213",
+"type": "attachment",
+"attachment": {
+"type": "prompt_snapshot"
+}
+},
+{
+"uuid": "r215",
+"parentUuid": "r214",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r216",
+"parentUuid": "r215",
+"type": "assistant"
+},
+{
+"uuid": "r217",
+"parentUuid": "r216",
+"type": "user"
+},
+{
+"uuid": "r218",
+"parentUuid": "r217",
+"type": "attachment",
+"attachment": {
+"type": "total_tokens_reminder"
+}
+},
+{
+"uuid": "r219",
+"parentUuid": "r218",
+"type": "assistant"
+},
+{
+"uuid": "r223",
+"parentUuid": "r219",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+},
+{
+"uuid": "r224",
+"parentUuid": "r223",
+"type": "system",
+"subtype": "local_command",
+"isMeta": false
+}
+]
+}
+}
+}
+}

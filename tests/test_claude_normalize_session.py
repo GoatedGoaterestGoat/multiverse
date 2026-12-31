@@ -326,6 +326,55 @@ class ClaudeSessionTest(unittest.TestCase):
         command, prompt = [row for row in built if row['type'] == 'user'][-2:]
         self.assertEqual(prompt['promptId'], command['promptId'])  # one prompt, as Claude has it
 
+    def test_a_written_compaction_names_the_rows_it_kept_as_written(self):
+        """A compaction of Claude's own names the rows it kept (preservedMessages, preservedSegment). The writer writes
+        them under new IDs, and copied as they were the names were the source's: none was in the written file, so the
+        boundary kept nothing for labels, mv2's walk or Claude's resume. Claude's own recordings of the four compactions
+        that keep rows, and their forks, on 2.1.347 and on 2.1.358 (whose rows have no text, so a stand-in is given)."""
+        fixtures = __file__.rpartition('/')[0] + '/fixtures/claude'
+        def filled(row):
+            row = {'sessionId': 's', 'timestamp': '2026-12-14T00:00:00Z', **row}
+            if row['type'] == 'user' and 'message' not in row:
+                row['message'] = {'role': 'user', 'content': 'Earlier' if row.get('isCompactSummary') else 'x'}
+            if row['type'] == 'assistant' and 'message' not in row:
+                row['message'] = {'id': f'm{row["uuid"]}', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'y'}]}
+            return row
+        sessions = [(f'2.1.347 {case}', side, recording[side])
+                    for case, recording in json.loads(open(f'{fixtures}/forks-2.1.347.json').read())['forks'].items()
+                    for side in ('original', 'fork')]
+        sessions += [(f'2.1.358 {case} {how}', side, made[side])
+                     for case, ways in json.loads(open(f'{fixtures}/forks-2.1.358.json').read())['forks'].items()
+                     for how, made in ways.items() for side in ('original', 'fork')]
+        segment = 0
+        for case, side, recorded in sessions:
+            source = [filled(row) for row in recorded]
+            boundary = [row for row in source if row.get('subtype') == 'compact_boundary'][-1]
+            kept = boundary['compactMetadata']['preservedMessages']['uuids']
+            if side == 'original' and 'preservedSegment' not in boundary['compactMetadata']:  # as Claude 2.1.316 on writes it
+                boundary['compactMetadata']['preservedSegment'] = {
+                    'headUuid': kept[0], 'anchorUuid': boundary['compactMetadata']['preservedMessages']['anchorUuid'],
+                    'tailUuid': kept[-1]}
+            read = reader.read([json.dumps(row).encode() + b'\n' for row in source])
+            built = writer.write(read, cwd='/new', version='2.1.358')[0]
+            names = {row['uuid'] for row in built}
+            with self.subTest(case=case, side=side):
+                for written in (row for row in built if row.get('subtype') == 'compact_boundary'):
+                    metadata = written['compactMetadata']
+                    messages, kept_segment = metadata.get('preservedMessages', {}), metadata.get('preservedSegment', {})
+                    named = [*messages.get('uuids', ()), *messages.get('allUuids', ()), messages.get('anchorUuid'),
+                             *kept_segment.values()]
+                    self.assertLessEqual({name for name in named if name}, names)
+                    segment += bool(kept_segment)
+                # The session context a 2.1.358 "from here" or automatic compaction kept reads back placed otherwise, as it
+                # did before names were mapped: an older fault of its own.
+                if side == 'original' and not (case.startswith('2.1.358') and ('from here' in case or 'automatic' in case)):
+                    again = reader.read(rows.encode(built).splitlines(keepends=True))
+                    keeps = lambda transcript: [[each.kind for each in entry.body.kept] for turn in transcript.turns
+                                                for entry in turn.entries if entry.kind == 'compaction']
+                    self.assertEqual(keeps(again), keeps(read))
+                    self.assertTrue(any(keeps(again)))
+        self.assertTrue(segment)
+
     def test_a_wakeup_a_compaction_kept_stays_in_the_order_it_was_kept(self):
         """What a compaction kept is written as it reads there: inside the kept rows the command form's firing is not moved
         in front of its command. Moved, those rows would no longer be the ones the compaction names."""

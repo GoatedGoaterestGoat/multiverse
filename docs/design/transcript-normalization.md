@@ -166,7 +166,7 @@ A compaction: `trigger` (person, harness, plugin), `instructions`, `summary`, `c
 
 - **The whole history is kept.** Entries from before a compaction stay in the normalized transcript, as they stay in every harness's own file.
 - **A message a compaction kept is in context through `kept`.** Its original, from before the compaction, is out of context like its neighbours, and so is the turn that holds it.
-- **A writer reproduces the compaction** in its harness's own form at the same point, after the older entries. The resuming model then sees what the source model saw.
+- **A writer reproduces the compaction** in its harness's own form at the same point, after the older entries. The resuming model then sees what the source model saw. Where the harness names the rows a compaction kept, as Claude's boundary does, it names the rows the writer wrote for them.
 - **A compaction may have no summary of its own.** A plugin's compaction, such as mv2's tree compaction, installs summaries and compacted turns as ordinary rows. They are the `kept` entries, and the compaction is written as them alone. Original turns keep their IDs across it.
 - **A summary that follows what was kept,** as after Claude's "Summarize from here", is the last of the `kept` entries, with no `summary` of its own, so every writer keeps the order. On Antigravity, tool results still go directly after their calls and in the order of the calls, and `lost` says so: anywhere else, its model would see neither the result nor the call.
 - **A Codex server-side compaction has no readable summary.** It is restored as stored for the same account. Elsewhere it is a compaction whose summary says the summary is unavailable, with `lost`. The older history is not expanded in its place.
