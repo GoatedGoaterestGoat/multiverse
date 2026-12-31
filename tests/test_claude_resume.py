@@ -232,8 +232,11 @@ class ClaudeResumeLaunchTest(TerminalBase):
             lifecycle.start(self.root, resume=agent['id'], socket_path=self.socket)
             facts = running(directory)
             path = started(directory)
-            for key in ('runner_pid', 'pid'):
-                os.kill(facts[key], 9)
+            os.kill(facts['runner_pid'], 9)
+            try:
+                os.kill(facts['pid'], 9)
+            except ProcessLookupError:
+                pass  # with its runner gone, its pane closes, and Claude can exit on its own first
             self.assertTrue(path.exists())
             until(lambda: subprocess.run(['ps', '-o', 'stat=', '-p', str(facts['pid'])], capture_output=True, text=True).stdout.strip()[:1] in ('', 'Z'))
             ended()
