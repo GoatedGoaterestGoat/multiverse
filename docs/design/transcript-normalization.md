@@ -7,7 +7,7 @@ It builds on the [transcript protocols](transcript-protocols.md), which read a t
 ## Scope
 
 - **Harnesses:** Claude Code, Codex and Antigravity CLI. Pi reports normalization unavailable until it gets its own implementation.
-- **Designed against:** Claude Code 2.1.337 to 2.1.358, Codex 0.174.0 to 0.180.0, Antigravity CLI 1.5.25 to 1.6.6.
+- **Designed against:** Claude Code 2.1.337 to 2.1.358, Codex 0.174.0 to 0.180.0, Antigravity CLI 1.5.25 to 1.6.7.
 - **Reading:** a native transcript, whole or in part, into the normalized form.
 - **Writing:** a normalized transcript into a session the target harness can resume, returned as files.
 - **Storing:** mv2 keeps a normalized transcript for every agent.
