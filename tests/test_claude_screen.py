@@ -67,6 +67,36 @@ LOWER_CASE = """─────────────────────�
 """
 
 
+# Claude Code 2.1.358's trust dialog: a shorter text, and its title is now a question.
+SHORT_TRUST = """────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ /work/new
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+"""
+
+# Claude Code 2.1.358 asks this once per machine where Chrome has its extension, before any session starts.
+CHROME = """────────────────────────────────────────────────────────────────────────────────
+  Claude in Chrome extension detected
+
+  Claude will use your Chrome browser by default — navigating sites, filling
+  forms, and capturing screenshots in your existing session.
+
+  Browser actions still go through Claude's regular permission prompts before
+  they run. Turn browser tools off for future sessions with /chrome.
+
+  ❯ No, keep browser tools off
+    Yes, use my browser
+
+  enter to confirm · n to keep browser tools off
+"""
+
 class ClaudeScreenTest(unittest.TestCase):
     def test_a_startup_prompt_is_named_and_a_dialog_inside_the_session_is_not_one(self):
         """mv2 reads a launch's screen to say it waits at a prompt only the person can answer: calling a tool's
@@ -75,6 +105,7 @@ class ClaudeScreenTest(unittest.TestCase):
         found = {item['name']: item['text'] for item in json.loads(SCREENS.read_text())}
         found['add-dir dialog'], found['hooked trust dialog'] = ADD_DIR, HOOKED
         found['lower-case trust dialog'] = LOWER_CASE
+        found['question trust dialog'], found['chrome dialog'] = SHORT_TRUST, CHROME
         # Output above the dialog's own rule, another section of the screen, never names it.
         found['trust dialog under another section'] = '─' * 50 + '\n  Boot checks\n  /work/old\n' + found['trust dialog']
         found['trust dialog under another selection'] = ('─' * 50 + '\n  Earlier selection:\n  /work/old\n  ❯ Previous choice\n'
@@ -83,6 +114,8 @@ class ClaudeScreenTest(unittest.TestCase):
                    'add-dir dialog': {'title': 'Adding a new directory', 'detail': '/work/agent'},
                    'hooked trust dialog': {'title': 'Accessing workspace', 'detail': '/work/hooked'},
                    'lower-case trust dialog': {'title': 'Accessing workspace', 'detail': '/work/new'},
+                   'question trust dialog': {'title': 'Trust this folder?', 'detail': '/work/new'},
+                   'chrome dialog': {'title': 'Claude in Chrome extension detected', 'detail': None},
                    'trust dialog under another section': {'title': 'Accessing workspace',
                                                           'detail': '/private/tmp/mv2-pane-try'},
                    'trust dialog under another selection': {'title': 'Accessing workspace',

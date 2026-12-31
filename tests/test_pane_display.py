@@ -25,6 +25,7 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("claude", FIXTURES / "claude/screens-2.1.337.json"),
            ("claude", FIXTURES / "claude/screens-2.1.346.json"),
            ("claude", FIXTURES / "claude/screens-2.1.347.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.358.json"),
            ("codex", FIXTURES / "codex/screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.166.0.json"),

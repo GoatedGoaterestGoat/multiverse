@@ -1471,8 +1471,11 @@ Claude implements both hooks from its screen (`harnesses/claude/screen.py`), sin
 Claude runs a plugin's calls only once a session has started. A startup prompt is a selection list (one row marked
 `❯`) with an "enter to confirm" footer (capitalized before Claude 2.1.341) and no input box, named by the first line
 under the rule that opens the block ending in that footer (output above it, another section of the screen, never names it): the folder-trust
-question ("Accessing workspace", with the folder), its variant for a folder whose settings declare hooks, and the
-`--add-dir` question ("Adding a new directory"). A dialog inside a session (a tool's approval, a question, `/model`)
+question ("Accessing workspace", with the folder, titled "Trust this folder?" from 2.1.358), its variant for a folder
+whose settings declare hooks, the `--add-dir` question ("Adding a new directory"), and from 2.1.358 "Claude in Chrome
+extension detected". Claude asks that one where Chrome has its extension, after folder trust, at a new session and a
+resume alike, in every permission mode but bypass, until it is answered once on the machine; `--no-chrome` skips it
+(run on 2.1.358). A dialog inside a session (a tool's approval, a question, `/model`)
 has another footer, and the plugin reports those itself. Claude has started once its input box shows: a rule, a row
 starting `❯` (or `!` in shell mode), and another rule within a draft's rows.
 
@@ -1762,7 +1765,7 @@ nothing on the person's behalf. A harness with its own launch recipe (schema 1)
 passes exactly the flags its recipe names.
 
 `claude/launch.py` reads the definition's flags as Claude's own parser does, from
-the unexpanded `args` and mode arguments, with Claude 2.1.347's option table and
+the unexpanded `args` and mode arguments, with Claude 2.1.358's option table and
 most of its hidden options.
 mv2's command comes from its recipe alone, and the kept flags follow it, so order
 decides nothing. A flag the table lacks is passed on. If it is the last word, the
@@ -1962,8 +1965,10 @@ force already:
 | `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "Claude's file and web tools, such as Read, Edit, Write, WebFetch, and WebSearch, run outside the sandbox". These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
 | `Read`, or an MCP tool | passes | docs: the same sentence, and "Local MCP servers" are listed among what runs with your access |
 
-Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores that
-parameter" (`dangerouslyDisableSandbox`). The sandbox covers `Bash`, `PowerShell` and
+Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores the
+`dangerouslyDisableSandbox` parameter when the value in effect comes from user settings,
+`--settings`, or managed settings. By default, the same applies when the value in effect comes from a project or local
+file." The sandbox covers `Bash`, `PowerShell` and
 `Monitor` commands. The quotes are from Claude's pages on
 [sandboxing](https://code.claude.com/docs/en/sandbox-reference), its
 [setup](https://code.claude.com/docs/en/sandbox-setup), the
@@ -2532,7 +2537,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.347; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.358; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "claude_code": "2.1.347",
+  "claude_code": "2.1.358",
   "models": [
     {
       "id": "claude-3-5-haiku",
@@ -325,6 +325,46 @@
       ]
     },
     {
+      "id": "claude-sonnet-5-6",
+      "name": "Sonnet 5.6",
+      "family": "sonnet",
+      "provider_ids": {
+        "first_party": "claude-sonnet-5-6",
+        "bedrock": "us.anthropic.claude-sonnet-5-6",
+        "vertex": "claude-sonnet-5-6",
+        "foundry": "claude-sonnet-5-6",
+        "anthropic_aws": "claude-sonnet-5-6",
+        "anthropic_google_cloud": "claude-sonnet-5-6",
+        "mantle": "anthropic.claude-sonnet-5-6",
+        "gateway": "claude-sonnet-5-6"
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "medium",
+      "inputs": [
+        "text",
+        "image"
+      ],
+      "context_window": 1000000,
+      "long_context_window": null,
+      "max_output_tokens": 128000,
+      "default": false,
+      "picker": [
+        "anthropic_aws",
+        "bedrock",
+        "first_party",
+        "foundry",
+        "gateway",
+        "mantle",
+        "vertex"
+      ]
+    },
+    {
       "id": "claude-opus-4-0",
       "name": "Opus 4",
       "family": "opus",
@@ -599,6 +639,46 @@
       "context_window": 1000000,
       "long_context_window": 1000000,
       "max_output_tokens": 128000,
+      "default": false,
+      "picker": [
+        "anthropic_aws",
+        "bedrock",
+        "first_party",
+        "foundry",
+        "gateway",
+        "mantle",
+        "vertex"
+      ]
+    },
+    {
+      "id": "claude-opus-5-6",
+      "name": "Opus 5.6",
+      "family": "opus",
+      "provider_ids": {
+        "first_party": "claude-opus-5-6",
+        "bedrock": "us.anthropic.claude-opus-5-6",
+        "vertex": "claude-opus-5-6",
+        "foundry": "claude-opus-5-6",
+        "anthropic_aws": "claude-opus-5-6",
+        "anthropic_google_cloud": "claude-opus-5-6",
+        "mantle": "anthropic.claude-opus-5-6",
+        "gateway": "claude-opus-5-6"
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "medium",
+      "inputs": [
+        "text",
+        "image"
+      ],
+      "context_window": 1000000,
+      "long_context_window": null,
+      "max_output_tokens": 128000,
       "default": true,
       "picker": [
         "anthropic_aws",
@@ -829,24 +909,24 @@
   ],
   "aliases": {
     "opus": {
-      "default": "claude-opus-5-5",
+      "default": "claude-opus-5-6",
       "per_provider": {
-        "bedrock": "claude-opus-5-5",
-        "vertex": "claude-opus-5-5",
-        "foundry": "claude-opus-5-5",
-        "mantle": "claude-opus-5-5",
-        "anthropic_aws": "claude-opus-5-5",
+        "bedrock": "claude-opus-5-6",
+        "vertex": "claude-opus-5-6",
+        "foundry": "claude-opus-5-6",
+        "mantle": "claude-opus-5-6",
+        "anthropic_aws": "claude-opus-5-6",
         "gateway": "claude-opus-4-7"
       }
     },
     "sonnet": {
-      "default": "claude-sonnet-5-5",
+      "default": "claude-sonnet-5-6",
       "per_provider": {
-        "bedrock": "claude-sonnet-4-5",
-        "vertex": "claude-sonnet-5-5",
-        "foundry": "claude-sonnet-5-5",
-        "mantle": "claude-sonnet-5",
-        "anthropic_aws": "claude-sonnet-4-6",
+        "bedrock": "claude-sonnet-5-6",
+        "vertex": "claude-sonnet-5-6",
+        "foundry": "claude-sonnet-5-6",
+        "mantle": "claude-sonnet-5-6",
+        "anthropic_aws": "claude-sonnet-5-6",
         "gateway": "claude-sonnet-4-6"
       }
     },

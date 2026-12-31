@@ -114,7 +114,7 @@ class ObservedModelTest(PluginTestCase):
             rows = {row['name']: row for row in list_agents.cli_run(self.root, json=True)}
             row = rows['recorded']
             self.assertEqual((row['model'], row['effort'], row['model_name'], row.get('observed_model_name')),
-                             ('opus', 'high', 'Opus 5.5', 'Observed locally'))
+                             ('opus', 'high', 'Opus 5.6', 'Observed locally'))
             self.assertIsNone(rows['unset']['usage']['value']['model'])
             self.assertIsNone(rows['unset']['observed_model_name'])
             later = lifecycle.row_usage(row)

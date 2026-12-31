@@ -136,7 +136,7 @@ class ModelChoicesTest(BaseTest):
                    {'claude-private': {'efforts': []}}, {'claude-private': {}, ' claude-private ': {}},
                    *({'claude-private': {'efforts': [level]}}
                      for level in ('very high', ' high', 'very\thigh', 'default', '\x1bhigh')),
-                   {'sonnet': {}, 'claude-sonnet-5-5': {}},
+                   {'sonnet': {}, 'claude-sonnet-5-6': {}},
                    {'sonnet': {'efforts': []}}, {'sonnet': {'efforts': ['low', 'low']}},
                    {'sonnet': {'efforts': 'low'}},
                    {'sonnet': {'efforts': ['low'], 'default_effort': 'high'}},

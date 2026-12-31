@@ -116,8 +116,8 @@ class BaseTemplateTest(unittest.TestCase):
         import os
         from multiverse import harnesses
         environment = dict(os.environ)
-        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6",
-                                "claude-haiku-5-5"},
+        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5",
+                                "claude-sonnet-5-6", "claude-sonnet-4-6", "claude-haiku-5-5"},
                               ("fable", "opus", "sonnet", "haiku"), "claude-opus-4-7"),
                    "codex": ({"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}, (), "gpt-6-sol"),
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
