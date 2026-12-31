@@ -920,7 +920,9 @@ class Plugin:
         time.monotonic() value; mv2 stops waiting there, so do one small piece at a time, never wait on a lock other
         work may hold long, and leave what's left for the plugin's next use. Whether there is anything to do is the
         plugin's to decide. What it prints goes to stderr, since updaters read stdout as JSON: a program it starts
-        must not write to stdout either. Needs "updated" in plugin.json's extends. Usable as a decorator."""
+        must not write to stdout either. A step that raises or doesn't finish is named by mv2 doctor there until
+        it succeeds; mv2 plugins migrate --apply runs it again. Needs "updated" in plugin.json's extends. Usable
+        as a decorator."""
         if "updated" not in self._loaded.manifest.extends:
             raise Error(f'{self.name} registers an update step but its plugin.json does not list "updated" in '
                         '"extends"')

@@ -356,6 +356,10 @@ class UpdatedTest(PluginTestCase):
             _, said = migrate(apply=True)
             (self.root / "fail").unlink()
             self.assertIn("stepper's update step failed", said)
+            step = lambda root: [problem for problem in plugins.problems(root) if "update step" in problem]
+            [problem] = step(self.root)  # mv2 doctor names it until it succeeds: a normal update hides stderr
+            self.assertIn("failed here (ValueError: cannot convert here)", problem)
+            self.assertIn("plugins migrate --apply", problem)
         with self.subTest("its time is bounded: mv2 stops waiting at the deadline and calls nothing after it"):
             (self.root / "hang").write_text("")
             self.enable("stepper", root=child)
@@ -369,6 +373,8 @@ class UpdatedTest(PluginTestCase):
             self.assertTrue((self.root / "released").exists())
             self.assertIn("late", said)
             (self.root / "hang").unlink()
+            self.assertIn("didn't finish here", step(self.root)[0])
+            self.assertIn("didn't finish here", step(child)[0])  # not reached in that update either
         with self.subTest("the command's stdout is only its JSON, whatever a step prints, and the step runs last"):
             order = []
             with mock.patch.object(plugins, "after_update", side_effect=lambda scopes: order.append("steps") or []), \
@@ -382,6 +388,20 @@ class UpdatedTest(PluginTestCase):
                                   "--apply", "--json"], capture_output=True, text=True, env=env, timeout=120)
             self.assertEqual(json.loads(run.stdout)["universe"], str(self.root), run.stderr)
             self.assertIn("converted", run.stderr)
+            self.assertEqual(step(self.root), [])  # it succeeded here: doctor stops naming it
+            self.assertEqual(len(step(child)), 1)
+            self.enable("stepper", False, root=child)
+            self.assertEqual(step(child), [])  # turned off there: nothing to finish
+            (self.root / "hang").write_text("")  # a step that outlives its budget: the guard stays, and the JSON,
+            (self.root / "release").unlink()     # printed by the main thread after it, still reaches stdout
+            (self.root / "released").unlink()
+            code = ("import sys; from multiverse import plugins, cli; plugins.UPDATE_SECONDS = 0.5; "
+                    "cli.main()")
+            run = subprocess.run([sys.executable, "-c", code, "-u", str(self.root), "plugins", "migrate", "--apply",
+                                  "--json"], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(json.loads(run.stdout)["universe"], str(self.root), run.stderr)
+            self.assertIn("reached its time budget", run.stderr)
+            (self.root / "hang").unlink()
 
     def test_registering_the_step_needs_updated_in_extends(self):
         """mv.updated without "updated" in plugin.json would be loaded for nothing: core only loads the plugins that
