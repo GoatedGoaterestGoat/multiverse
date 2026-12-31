@@ -326,6 +326,41 @@ class ClaudeSessionTest(unittest.TestCase):
         command, prompt = [row for row in built if row['type'] == 'user'][-2:]
         self.assertEqual(prompt['promptId'], command['promptId'])  # one prompt, as Claude has it
 
+    def test_a_wakeup_a_compaction_kept_stays_in_the_order_it_was_kept(self):
+        """What a compaction kept is written as it reads there: inside the kept rows the command form's firing is not moved
+        in front of its command. Moved, those rows would no longer be the ones the compaction names."""
+        s = Stored()
+        s.prompt('<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                 '<command-args>Look</command-args>', origin={'kind': 'human'}, promptSource='typed')
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True)
+        s.say('m1', text('Waiting'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                     isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        s.prompts += 1
+        command = s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+                        turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                                         '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        hidden = s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        said = s.say('m2', text('Looked'))
+        s.compact()  # it keeps the wake-up's command, its prompt and the reply
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'anchorUuid': command, 'uuids': [command, hidden, said],
+                                                             'allUuids': [command, hidden, said]}
+        s.hidden('Earlier work', isCompactSummary=True)
+        s.prompt('On', origin={'kind': 'human'}, promptSource='typed')
+        s.say('m3', text('Ok'))
+        read = reader.read(s.lines())
+        built = writer.write(read, cwd='/new')[0]
+        again = reader.read(rows.encode(built).splitlines(keepends=True))
+        self.assertEqual((len(again.turns), kinds(again)), (len(read.turns), kinds(read)))
+        kept = lambda transcript: [[entry.kind for entry in each.body.kept] for turn in transcript.turns
+                                   for each in turn.entries if each.kind == 'compaction']
+        self.assertEqual(kept(again), kept(read))
+        boundary = next(index for index, row in enumerate(built) if row.get('subtype') == 'compact_boundary')
+        written = [row.get('subtype') or ('hidden' if row.get('isMeta') else 'command') for row in built[boundary + 1:]
+                   if row['type'] in ('system', 'user') and not row.get('isCompactSummary')][:3]
+        self.assertEqual(written, ['command', 'scheduled_task_fire', 'hidden'])
+
     def test_only_its_own_firing_ends_a_wakeup(self):
         """Claude's rows name no wake-up, so its firing is taken for that of the one pending. A job's firing without a name, and one
         that a compaction stored again, ended it as well, and the next wake-up then replaced nothing."""

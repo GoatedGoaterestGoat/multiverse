@@ -369,7 +369,7 @@ class _Writer:
             # A /loop wake-up whose prompt is the command: Claude stores the firing, then the command, then its prompt.
             after = self.turn.entries[self.turn.entries.index(entry) + 1:][:1] if entry in self.turn.entries else []
             fire = kept(after[0].native).get('fire') if after and isinstance(after[0].body, nt.ScheduledPrompt) else None
-            if fire and self.own and not self.scope.within:
+            if fire and self.own:
                 self.session.system('scheduled_task_fire', at=after[0].body.fired_at or at, marks=fire)
                 self.fired = id(after[0])
             for row in native['rows']:
