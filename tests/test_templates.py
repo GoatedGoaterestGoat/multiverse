@@ -230,7 +230,8 @@ class Silicon23CompactionTest(unittest.TestCase):
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
     def test_claude_gets_the_templates_budget_and_everything_else_the_plugins_defaults(self):
         """The plugin ignores a key it doesn't know, so a misspelled key takes effect as nothing, with only a settings
-        note to say why. Sonnet 4.6, the fallback both templates named, is the plugin's own default since 2026-12-06."""
+        note to say why. Sonnet 4.6, the fallback both templates named, is the plugin's own default since 2026-12-06.
+        Silicon23 builds on Sonnet 5.5 by its ID (the user, 2026-12-31): Claude Code 2.1.354 made `sonnet` Sonnet 5.6."""
         support = plugin_module(COMPACTION, "support")
         used = {}
         for template, source in (("base", "base"), ("Silicon23", "Silicon23")):
@@ -245,7 +246,8 @@ class Silicon23CompactionTest(unittest.TestCase):
         (defaults, others), (claude, same) = used["base"], used["Silicon23"]
         self.assertFalse((templates.TEMPLATES / "base" / SETTINGS).exists())  # base: the plugin's own defaults
         self.assertEqual((defaults.default.budget, defaults.builder.fallback_model), (0, "claude-sonnet-4-6"))
-        self.assertEqual(claude, replace(defaults, default=replace(defaults.default, budget=150000)))
+        self.assertEqual(claude, replace(defaults, default=replace(defaults.default, budget=150000),
+                                         builder=replace(defaults.builder, model="claude-sonnet-5-5")))
         self.assertEqual(same, others)
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")

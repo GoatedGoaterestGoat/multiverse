@@ -2,6 +2,9 @@
   "schema": 2,
   "harnesses": {
     "claude": {
+      "builder": {
+        "model": "claude-sonnet-5-5"
+      },
       "default": {
         "budget": 150000
       }
