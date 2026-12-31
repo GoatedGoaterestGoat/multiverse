@@ -113,7 +113,7 @@ class BaseTemplateTest(unittest.TestCase):
                 elif harness == "agy":
                     for model, expected in (("gemini-4-neon", "Neon"), ("gemini-4-carbon", "Carbon"), ("gemini-4-argon", "Argon"),
                                             ("gemini-4-hydrogen", "Hydrogen"), ("gemini-3.8-flash", "Flash"),
-                                            ("gemini-4-neon-xhigh", "Gemini 4 Neon (xhigh)")):
+                                            ("gemini-4-neon-xhigh", "Gemini Neon (xhigh)")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
 
     def test_claude_readmes_name_the_checked_claude_code(self):

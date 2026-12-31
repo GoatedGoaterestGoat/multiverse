@@ -21,13 +21,16 @@ ADDITIVE_SETTINGS = frozenset((
 
 KNOWN_EFFORTS = frozenset(('none', 'low', 'medium', 'high', 'xhigh', 'max'))
 
-# Antigravity CLI 1.5.21 flags (Go flag package accepts both `--name` and `-name`).
+# Antigravity CLI 1.6.6 flags (Go flag package accepts both `--name` and `-name`).
 _BOOL_FLAGS: Mapping[str, str] = {
     'c': 'continue',
     'continue': 'continue',
     'dangerously-skip-permissions': 'bypass',
     'sandbox': 'sandbox',
     'remote-agent': 'remote_agent',
+    'hub': 'hub',
+    'server': 'server',
+    'no-server': 'no_server',
     'h': 'exit_flag',
     'help': 'exit_flag',
     'v': 'exit_flag',
@@ -49,6 +52,7 @@ _VALUE_FLAGS: Mapping[str, str] = {
     'print': 'print',
     'p': 'print',
     'prompt': 'print',
+    'hub-port': 'hub_port',
     'add-dir': 'keep_value',
     'agent': 'keep_value',
     'input-format': 'keep_value',
@@ -186,6 +190,7 @@ class ParsedLaunchArgs:
     model_from_args: bool
     effort_from_args: bool
     sandbox_on: bool
+    no_server: bool = False
 
 
 def _model_and_effort(model: str | None, effort: str | None) -> tuple[str | None, str | None]:
@@ -220,6 +225,7 @@ def parse_explicit_arguments(
     raw_effort_source: str | None = None
     bypass = False
     explicit_sandbox: bool | None = None
+    no_server = False
 
     mode_key = f'{mode}_args'
     for array_name, tokens in (('args', arguments.args), (mode_key, arguments.mode_args)):
@@ -245,7 +251,7 @@ def parse_explicit_arguments(
                     f'settings.{array_name}. Remove it so it cannot consume or break mv2 launch flags.'
                 )
 
-            if kind in ('continue', 'bypass', 'sandbox', 'remote_agent', 'exit_flag', 'keep_bool'):
+            if kind in ('continue', 'bypass', 'sandbox', 'remote_agent', 'hub', 'server', 'no_server', 'exit_flag', 'keep_bool'):
                 bool_val = True if inline_val is None else _parse_bool_value(inline_val, flag=flag_display, source=src)
                 if kind == 'continue':
                     if bool_val:
@@ -266,6 +272,29 @@ def parse_explicit_arguments(
                         )
                     idx += 1
                     continue
+                if kind == 'hub':
+                    if bool_val:
+                        raise LaunchRefused(
+                            f'{src}: remove {flag_display} from settings.{array_name}; --hub serves the Web UI '
+                            'instead of the interactive terminal session mv2 tracks.'
+                        )
+                    idx += 1
+                    continue
+                if kind == 'server':
+                    if bool_val:
+                        raise LaunchRefused(
+                            f'{src}: remove {flag_display} from settings.{array_name}; --server attaches to a '
+                            'shared CLI server that breaks per-launch isolation.'
+                        )
+                    idx += 1
+                    continue
+                if kind == 'no_server':
+                    if not bool_val:
+                        raise LaunchRefused(
+                            f'{src}: remove {flag_display} from settings.{array_name}; disabling --no-server '
+                            'allows attaching to a shared CLI server that breaks per-launch isolation.'
+                        )
+                    no_server = True
                 if kind == 'exit_flag':
                     raise LaunchRefused(
                         f'{src}: remove {flag_display} from settings.{array_name}; it exits instead of starting an agent.'
@@ -299,6 +328,11 @@ def parse_explicit_arguments(
             if kind == 'print':
                 raise LaunchRefused(
                     f'{src}: remove {flag_display} from settings.{array_name}; persistent mv2 sessions run interactively.'
+                )
+            if kind == 'hub_port':
+                raise LaunchRefused(
+                    f'{src}: remove {flag_display} from settings.{array_name}; --hub-port is for the Web UI '
+                    'instead of the interactive terminal session mv2 tracks.'
                 )
             if kind == 'conversation':
                 if mode != 'resume':
@@ -485,6 +519,7 @@ def parse_explicit_arguments(
         model_from_args=model_from_args,
         effort_from_args=effort_from_args,
         sandbox_on=sandbox_on,
+        no_server=no_server,
     )
 
 
@@ -725,6 +760,7 @@ def sandbox_enabled_for_argv(argv: Sequence[str]) -> bool:
     """
     bypass = False
     explicit_sandbox: bool | None = None
+    no_server = False
     for arg in argv[1:]:
         if arg == '--':
             break

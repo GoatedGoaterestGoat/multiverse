@@ -2628,8 +2628,12 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertEqual(catalog.source, 'table')
         self.assertTrue(catalog.free_form)
         by_id = {item.id: item for item in catalog.models}
-        self.assertEqual(by_id['gemini-4-neon'].name, 'Gemini 4 Neon')
+        self.assertEqual(by_id['gemini-4-neon'].name, 'Gemini Neon')
         self.assertEqual(by_id['gemini-4-neon'].efforts, ('low', 'medium', 'high', 'xhigh'))
+        self.assertEqual(by_id['gemini-4-carbon'].name, 'Gemini Carbon')
+        self.assertEqual(by_id['gemini-4-hydrogen'].name, 'Gemini Hydrogen')
+        self.assertEqual(by_id['gemini-helium'].name, 'Gemini Helium')
+        self.assertEqual(by_id['gemini-helium'].efforts, ('low', 'medium', 'high', 'xhigh'))
         self.assertEqual(by_id['gemini-3.8-flash'].name, 'Gemini 3.8 Flash')
         self.assertEqual(by_id['gemini-3.8-flash'].efforts, ('low', 'medium', 'high'))
         self.assertEqual(by_id['gemini-pro-orchestrator-neon'].efforts, ())
@@ -2674,9 +2678,9 @@ class AgyAdapterUnitTest(BaseTest):
         )
         self.assertIn('--effort=-weird', dash_cmd.argv)
         self.assertNotIn('-weird', dash_cmd.argv)
-        # 1.5.30 checked version, the subscription models checked on 1.5.30, and the non-subscription models from 1.5.18.
+        # 1.6.6 checked version, the subscription models checked on 1.6.6 (including gemini-helium), and earlier models.
         defaults = read(AgyAdapter.package / 'defaults.json')
-        self.assertEqual(defaults['checked_cli_version'], '1.5.30')
+        self.assertEqual(defaults['checked_cli_version'], '1.6.6')
         self.assertEqual(catalog.version, defaults['checked_cli_version'])
         # 1.5.30 added `none` to --effort: known catalog models stay strict, while raw args and account listing accept `none`.
         self.assertFalse(adapter.check_model('gemini-4-neon', effort='none', environment={}).ok)
@@ -2696,9 +2700,9 @@ class AgyAdapterUnitTest(BaseTest):
         self.assertIn('gemini-pro-orchestrator', by_id)
         self.assertIn('gemini-pro-orchestrator-argon', by_id)
 
-        # Running transcript with suffixed model splits into (model, effort) so base shows "Gemini 4 Neon (xhigh)"
+        # Running transcript with suffixed model splits into (model, effort) so base shows "Gemini Neon (xhigh)"
         # and Silicon23 shows "Neon (xhigh)".
-        for template_name, expected_label in (('base', 'Gemini 4 Neon (xhigh)'), ('Silicon23', 'Neon (xhigh)')):
+        for template_name, expected_label in (('base', 'Gemini Neon (xhigh)'), ('Silicon23', 'Neon (xhigh)')):
             with self.subTest(template=template_name):
                 scope = templates.create(self.work / f'tpl-{template_name}', template_name, template_name, self.work)
                 conv_id = str(uuid4())
@@ -6691,6 +6695,10 @@ class AgyAdapterUnitTest(BaseTest):
                 (['-p', 'one-shot'], '-p'),
                 (['--prompt', 'one-shot'], '--prompt'),
                 (['--remote-agent'], '--remote-agent'),
+                (['--hub'], '--hub'),
+                (['--hub-port', '4400'], '--hub-port'),
+                (['--server'], '--server'),
+                (['--no-server=false'], '--no-server'),
                 (['--'], '--'),
                 (['stray-positional'], 'positional'),
                 (['--unknown-future-flag'], 'unsupported or ambiguous'),
@@ -6735,6 +6743,107 @@ class AgyAdapterUnitTest(BaseTest):
                     res_cmd = res_adapter.resume(res_sess, LaunchContext('resume', values, environment=env))
                     self.assertEqual(res_cmd.argv.count('--conversation'), 1)
                     self.assertNotIn('-r', res_cmd.argv)
+
+            # Explicit --hub=false and --server=false drop as no-ops; --no-server passes through once on spawn and resume.
+            configure(args=['--hub=false', '--server=false', '--no-server'])
+            ns_adapter = harnesses.load(self.root, 'agy-flags')
+            ns_spawn = ns_adapter.spawn(LaunchContext('spawn', values, environment=env))
+            self.assertEqual(ns_spawn.argv.count('--no-server'), 1)
+            self.assertNotIn('--hub=false', ns_spawn.argv)
+            self.assertNotIn('--server=false', ns_spawn.argv)
+            ns_sess = SessionHandle(started['id'], 'agy-flags', str(ws), native_id=conv_id,
+                                    home=os.path.realpath(agy_dir))
+            ns_resume = ns_adapter.resume(ns_sess, LaunchContext('resume', values, environment=env))
+            self.assertEqual(ns_resume.argv.count('--no-server'), 1)
+            self.assertNotIn('--hub=false', ns_resume.argv)
+            self.assertNotIn('--server=false', ns_resume.argv)
+            self.assertEqual(doctor.run(self.root)['problems'], [])
+
+            # 2b. Shared-server isolation: auto --no-server on 1.6.0+, none on 1.5.30, explicit --no-server reaches
+            #     argv on every version, explicit sharedServer settings refused, personal sharedServer refused when
+            #     CLI version is unreadable without --no-server.
+            with patch.object(agy, 'agy_version', return_value=(1, 6, 0)):
+                for bridge_mode in (True, False):
+                    configure(inbox_bridge=bridge_mode)
+                    ad = harnesses.load(self.root, 'agy-flags')
+                    sp_cmd = ad.spawn(LaunchContext('spawn', self._values(task='hi'), environment=env))
+                    self.assertEqual(sp_cmd.argv.count('--no-server'), 1)
+                    self.assertEqual(sp_cmd.argv[-1], '--prompt-interactive=hi')
+                    self.assertLess(sp_cmd.argv.index('--no-server'), len(sp_cmd.argv) - 1)
+                    rs_cmd = ad.resume(
+                        ns_sess,
+                        LaunchContext('resume', self._values(task='wake'), environment=env, resume_prompt='wake'),
+                    )
+                    self.assertEqual(rs_cmd.argv.count('--no-server'), 1)
+                    self.assertEqual(rs_cmd.argv[-1], '--prompt-interactive=wake')
+                    self.assertLess(rs_cmd.argv.index('--no-server'), len(rs_cmd.argv) - 1)
+                # Explicit --no-server in args deduplicates cleanly (no duplicate --no-server).
+                configure(args=['--no-server'])
+                ad_dedup = harnesses.load(self.root, 'agy-flags')
+                dedup_cmd = ad_dedup.spawn(LaunchContext('spawn', values, environment=env))
+                self.assertEqual(dedup_cmd.argv.count('--no-server'), 1)
+
+            with patch.object(agy, 'agy_version', return_value=(1, 6, 6)):
+                (agy_dir / 'settings.json').write_text(json.dumps({
+                    'trustedWorkspaces': [os.path.realpath(ws)],
+                    'sharedServer': 'auto-start',
+                }))
+                configure()
+                ad_166 = harnesses.load(self.root, 'agy-flags')
+                cmd_166 = ad_166.spawn(LaunchContext('spawn', self._values(task='hi'), environment=env))
+                self.assertEqual(cmd_166.argv.count('--no-server'), 1)
+                self.assertEqual(cmd_166.argv[-1], '--prompt-interactive=hi')
+                self.assertEqual(doctor.run(self.root)['problems'], [])
+
+            # On 1.5.30, mv2 does NOT auto-add --no-server, while explicit --no-server still reaches argv.
+            (agy_dir / 'settings.json').write_text(json.dumps({'trustedWorkspaces': [os.path.realpath(ws)]}))
+            with patch.object(agy, 'agy_version', return_value=(1, 5, 30)):
+                configure()
+                ad_1530 = harnesses.load(self.root, 'agy-flags')
+                self.assertNotIn('--no-server', ad_1530.spawn(LaunchContext('spawn', values, environment=env)).argv)
+                self.assertNotIn('--no-server', ad_1530.resume(ns_sess, LaunchContext('resume', values, environment=env)).argv)
+                configure(args=['--no-server'])
+                ad_1530_exp = harnesses.load(self.root, 'agy-flags')
+                self.assertEqual(ad_1530_exp.spawn(LaunchContext('spawn', values, environment=env)).argv.count('--no-server'), 1)
+
+            # Explicit native_settings and --settings sharedServer (attach / auto-start) refused in launch & doctor.
+            for mode_val in ('attach', 'auto-start'):
+                configure(native_settings={'sharedServer': mode_val})
+                ad_ss = harnesses.load(self.root, 'agy-flags')
+                with self.assertRaisesRegex(LaunchRefused, 'sharedServer'):
+                    ad_ss.spawn(LaunchContext('spawn', values, environment=env))
+                self.assertTrue(any('sharedServer' in p for p in doctor.run(self.root)['problems']))
+            ss_file = ws / 'shared-server-settings.json'
+            ss_file.write_text(json.dumps({'sharedServer': 'auto-start'}))
+            configure(args=['--settings', str(ss_file)])
+            ad_ss_file = harnesses.load(self.root, 'agy-flags')
+            with self.assertRaisesRegex(LaunchRefused, 'sharedServer'):
+                ad_ss_file.spawn(LaunchContext('spawn', values, environment=env))
+            self.assertTrue(any('sharedServer' in p for p in doctor.run(self.root)['problems']))
+            # Explicit sharedServer="off" is allowed.
+            configure(native_settings={'sharedServer': 'off'})
+            self.assertEqual(doctor.run(self.root)['problems'], [])
+
+            # Personal sharedServer (attach / auto-start) refused when agy_version is None without --no-server;
+            # allowed when --no-server is passed explicitly.
+            for mode_val in ('attach', 'auto-start'):
+                (agy_dir / 'settings.json').write_text(json.dumps({
+                    'trustedWorkspaces': [os.path.realpath(ws)],
+                    'sharedServer': mode_val,
+                }))
+                with patch.object(agy, 'agy_version', return_value=None):
+                    configure(inbox_bridge=False)
+                    ad_unver = harnesses.load(self.root, 'agy-flags')
+                    with self.assertRaisesRegex(LaunchRefused, 'sharedServer'):
+                        ad_unver.spawn(LaunchContext('spawn', values, environment=env))
+                    self.assertTrue(any('sharedServer' in p for p in doctor.run(self.root)['problems']))
+                    configure(inbox_bridge=False, args=['--no-server'])
+                    ad_unver_ns = harnesses.load(self.root, 'agy-flags')
+                    cmd_unver_ns = ad_unver_ns.spawn(LaunchContext('spawn', values, environment=env))
+                    self.assertEqual(cmd_unver_ns.argv.count('--no-server'), 1)
+                    agy_flags_probs = [p for p in doctor.run(self.root)['problems'] if 'agy-flags/harness.json' in p]
+                    self.assertEqual(agy_flags_probs, [])
+            (agy_dir / 'settings.json').write_text(json.dumps({'trustedWorkspaces': [os.path.realpath(ws)]}))
 
             # 3. Trust-aware task refusal: untrusted workspace refuses raw --prompt-interactive (pointing to --task)
             #    AND refuses mv2 spawn --task on workspace trust.
