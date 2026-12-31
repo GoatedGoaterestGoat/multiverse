@@ -191,14 +191,19 @@ def _nonblocking_store_lock(store_dir: Path, *, create: bool = False):
                 os.close(dir_fd)
 
 
+def _fstat_token(fd: int) -> str:
+    st = os.fstat(fd)
+    return f'd:{st.st_mode}:{st.st_uid}:{st.st_gid}:{st.st_ino}:{st.st_ctime_ns}'
+
+
 def _stat_token(dir_fd: int, name: str) -> str:
     try:
         st = os.lstat(name, dir_fd=dir_fd)
     except OSError:
         return 'missing'
     if stat.S_ISLNK(st.st_mode):
-        return 'symlink'
-    return f'{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'
+        return f'symlink:{st.st_ino}:{st.st_ctime_ns}'
+    return f'{st.st_mode}:{st.st_uid}:{st.st_gid}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}'
 
 
 def legacy_fingerprint(agent_dir: Path, v1_conv_id: str | None = None) -> str | None:
@@ -207,10 +212,11 @@ def legacy_fingerprint(agent_dir: Path, v1_conv_id: str | None = None) -> str | 
     conv_fd = -1
     try:
         dir_fd = _open_dir_nofollow(agent_dir / LEGACY_DIR)
-        parts = [_stat_token(dir_fd, 'conversations.json')]
+        parts = [_fstat_token(dir_fd), _stat_token(dir_fd, 'conversations.json')]
         if v1_conv_id and _CONV_ID_RE.match(v1_conv_id):
             try:
                 conv_fd = _open_subdir_nofollow(dir_fd, v1_conv_id)
+                parts.append(_fstat_token(conv_fd))
                 parts.append(_stat_token(conv_fd, 'position.json'))
                 parts.append(_stat_token(conv_fd, 'log.jsonl'))
             except OSError:
@@ -281,19 +287,18 @@ def _active_unconvertible_entry(agent_dir: Path, skey: str) -> dict[str, Any] | 
     if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str):
         return None
     fp = entry.get('fingerprint')
-    if fp is not None:
-        current_fp = legacy_fingerprint(agent_dir, entry.get('conv_id'))
-        if current_fp != fp:
-            return None
+    if legacy_fingerprint(agent_dir, entry.get('conv_id')) != fp:
+        return None
     return entry
 
 
 def _clear_unconvertible_entry(store_fd: int, agent_dir: Path, skey: str) -> None:
     data = _load_unconvertible(agent_dir)
     sessions_map = dict(data.get('sessions') or {})
-    if skey not in sessions_map:
+    if skey not in sessions_map and '*' not in sessions_map:
         return
     sessions_map.pop(skey, None)
+    sessions_map.pop('*', None)
     payload = json.dumps({'schema': 1, 'sessions': sessions_map}, sort_keys=True, indent=2).encode('utf-8')
     with suppress(OSError):
         _write_private_atomic_at(store_fd, UNCONVERTIBLE_FILE, payload)
@@ -2071,7 +2076,7 @@ def legacy_store_unconvertible_reason(agent_dir: Path, harness: str, native_id: 
         rec = entries.get('*')
     if isinstance(rec, Mapping) and isinstance(rec.get('reason'), str) and rec['reason']:
         fp = rec.get('fingerprint')
-        if fp is not None and legacy_fingerprint(agent_dir, rec.get('conv_id')) != fp:
+        if legacy_fingerprint(agent_dir, rec.get('conv_id')) != fp:
             return None
         return rec['reason']
     return None

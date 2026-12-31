@@ -944,6 +944,65 @@ class StoreMigrationTests(unittest.TestCase):
             page = normalization.read_normalized(self.root, ag, limit=500)
             self.assertEqual(len(page.transcript.turns), 299)
 
+    def test_repaired_unconvertible_store_invalidates_fingerprint_across_read_doctor_dry_run_and_update(self):
+        """Fixing permissions on a damaged v1 log or normalized/ directory invalidates cached unconvertible.json across reads, doctor, dry run, and mv2 update."""
+        if os.geteuid() == 0:
+            self.skipTest('chmod 000 does not deny root')
+        ad = _FakeAdapter('claude', mode='absent')
+        for target in ('log_file', 'legacy_dir'):
+            with self.subTest(target=target):
+                ag, nid = self._make_agent(harness='claude')
+                cid = _write_v1_conversation(
+                    ag, harness='claude',
+                    sessions_spec={nid: {'row_count': 1, 'turn_count': 1, 'first_row': 'r1', 'last_row': 'r1', 'last_row_seq': 1}},
+                    log_records=[
+                        {'op': 'turn_ord', 'native_id': nid, 'ord': 0, 'turn_id': 'r1', 'rs': 1},
+                        {'op': 'row', 'native_id': nid, 'native_row': 'r1', 'row_seq': 1, 'turn_id': 'r1', 'boundary_seq': 1, 'seqs': [1]},
+                        {'op': 'entry', 'seq': 1, 'row_seq': 1, 'turn_id': 'r1', 'native_id': nid, 'native_row': 'r1', 'part_index': 0, 'entry': _prompt_entry('repaired prompt', ref='r1')},
+                    ],
+                )
+                broken_path = (ag / 'normalized' / cid / 'log.jsonl') if target == 'log_file' else (ag / 'normalized')
+                restore_mode = 0o600 if target == 'log_file' else 0o700
+                try:
+                    os.chmod(broken_path, 0)
+                    with patch('multiverse.harnesses.load', return_value=ad):
+                        upd1 = store_migration.after_update([self.root])
+                        self.assertEqual(upd1['converted'], 0)
+                        self.assertEqual(upd1['unconvertible'], 1)
+                        self.assertTrue((ag / 'normalized-2' / 'unconvertible.json').exists())
+
+                    # Repair permissions without changing size, inode, or mtime.
+                    os.chmod(broken_path, restore_mode)
+                    with patch('multiverse.harnesses.load', return_value=ad):
+                        # 1. Read no longer reports stale "damaged" / "Permission denied"; it names migrate-transcripts --apply.
+                        with self.assertRaises(transcripts.Unavailable) as err:
+                            normalization.read_normalized(self.root, ag)
+                        self.assertIn('mv2 migrate-transcripts --apply', str(err.exception))
+                        self.assertNotIn('damaged', str(err.exception))
+
+                        # 2. Dry run lists it under would_convert, not unconvertible.
+                        dry = store_migration.migrate_scope(self.root, apply=False)
+                        ag_dry = next(a for a in dry['agents'] if a['agent'] == ag.name)
+                        self.assertEqual(len(ag_dry['would_convert']), 1)
+                        self.assertEqual(ag_dry['unconvertible'], [])
+
+                        # 3. Doctor reports it as eligible for migrate-transcripts --apply, not damaged.
+                        probs = store_migration.doctor_problems(self.root, self.root)
+                        self.assertTrue(any('mv2 migrate-transcripts --apply' in p for p in probs), probs)
+                        self.assertFalse(any('will not fix them' in p for p in probs), probs)
+
+                        # 4. Next mv2 update converts it cleanly and clears the stale unconvertible record.
+                        upd2 = store_migration.after_update([self.root])
+                        self.assertEqual(upd2['converted'], 1)
+                        self.assertEqual(upd2['unconvertible'], 0)
+                        page = normalization.read_normalized(self.root, ag)
+                        self.assertEqual([t.id for t in page.transcript.turns], ['r1'])
+                finally:
+                    try:
+                        os.chmod(broken_path, restore_mode)
+                    except OSError:
+                        pass
+
 
 if __name__ == '__main__':
     unittest.main()
