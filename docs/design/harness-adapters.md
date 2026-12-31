@@ -1058,6 +1058,20 @@ Codex home. The private runner's app-server accepts its configuration overrides
 on 0.177.4. A version check must requalify any of these paths if Codex rejects a
 needed key, changes which layer wins, or restricts app-server overrides.
 
+### Codex 0.180.0 compatibility audit
+
+The [official release](https://github.com/openai/codex/releases/tag/rust-v0.180.0) pins source `cc8ab2ea5654`. The macOS arm64 package matches the published asset digest and the installed binary. The bundled model source is byte-identical to 0.177.4. It changes no models, efforts or template choices.
+
+The isolated bridge checks passed shared startup and resume, idle recovery, steering, queued delivery and FIFO continuation. The connected spawn check confirmed that the relay sends plugin MCP settings with explicit overrides applied. Its argument list carries no duplicate MCP config for matching 0.177.4 or 0.180.0 clients and daemons. Plain fallback retains its complete MCP config.
+
+Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd, and the `/btw` fixture failed the TUI's fork permission or directory check. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. Startup-screen, side conversation, navigation and waiting-prompt gates remain at their earlier releases.
+
+The `-c` switch remains deprecated. The frozen list drops `features.incremental_tools_legacy_gcp`. The direct stdio app-server now validates legacy keys. Only Boolean feature overrides on the default Unix listener retain the compatibility exemption. The existing private-run keys pass validation. This release also sends an authenticated feature-gate bootstrap request even with analytics exposure logging off. The 0.180.0 private runner disables `statsig_gates`. Its isolated fixture verifies that each turn sends only its Responses request and declares zero tools. The planned binary release must match the private server greeting.
+
+The native rollout probe confirmed the same rewind and fork history-base contract, including forks from the inherited prefix of a rewound thread. Turn pages gained an `itemsRevision` field. Default image records remain inline. The experimental `rollout_image_blobs` setting writes image references and placeholder media in the rollout. Private native replay refuses copied rows with external images to avoid sending the placeholder.
+
+Codex adds `/persistent` and allows some settings and navigation actions while a turn is running. mv2 still requires an idle primary and empty queue for a conversation switch. The built-in dispatcher has no per-launch custom slash registration. Native queue deletion targets one submission ID. Interruption pauses queue drainage, and focus holds mv2 delivery.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other

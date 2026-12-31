@@ -18,7 +18,7 @@ from .plugins import codex_version, server_version
 from .storage import session_home
 
 FORMAT = 'codex-jsonl'
-VERSIONS = {(0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4)}
+VERSIONS = {(0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4), (0, 180, 0)}
 SAFE_ENV = frozenset(('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR'))
 # Source audit: spec_plan.rs, app-server/extensions.rs and native model metadata.
 # stable_environment_tools was removed; it deliberately is not the tools switch.
@@ -61,19 +61,23 @@ def login_home(environment):
     return home
 
 
-def options(spec, environment):
-    binary = executable(spec, environment)
+def checked_version(binary):
     if binary is None:
-        return RunOptions(supported=False, reason='Codex is not installed on the selected PATH')
+        raise RunFailure('unavailable', 'Codex is not installed on the selected PATH')
     version = codex_version(binary, str(Path(binary).parent))
     if version not in VERSIONS:
-        return RunOptions(supported=False, reason='Codex one-shot runs need a checked zero-tools release; '
-                          f'{".".join(map(str, version)) if version else "this version"} has not been checked',
-                          code='unchecked')
+        raise RunFailure('unavailable', 'Codex one-shot runs need a checked zero-tools release; '
+                         f'{".".join(map(str, version)) if version else "this version"} has not been checked',
+                         code='unchecked')
+    return version
+
+
+def options(spec, environment):
     try:
+        checked_version(executable(spec, environment))
         login_home(environment)
     except RunFailure as error:
-        return RunOptions(supported=False, reason=error.reason)
+        return RunOptions(supported=False, reason=error.reason, code=error.code)
     from multiverse.normalized_transcript import SCHEMA_VERSION
     return RunOptions(supported=True, images=True, formats=(FORMAT,),
                       normalized_schemas=(SCHEMA_VERSION,), normalized_media=True)
@@ -125,10 +129,9 @@ def environment(source, private):
 
 
 def plan(spec, request, *, source, directory):
-    supported = options(spec, source)
-    if not supported.supported:
-        raise RunFailure('unavailable', supported.reason, code=supported.code)
-    binary, home = executable(spec, source), login_home(source)
+    binary = executable(spec, source)
+    version = checked_version(binary)
+    home = login_home(source)
     model, effort = model_info(request.model, request.effort)
     private = directory.path / 'private'
     cwd = private / 'work'
@@ -145,6 +148,9 @@ def plan(spec, request, *, source, directory):
         raise RunFailure('too_long', 'The private Codex history copies exceed 32 MiB')
     catalogue_path = private / 'catalogue.json'
     values = configuration(model=request.model, catalogue_path=catalogue_path, retries=request.transport_retries)
+    if version == (0, 180, 0):
+        # Analytics off suppresses exposure logging, while this feature starts authenticated bootstrap.
+        values['features.statsig_gates'] = False
     files = [RunFile(path='private/catalogue.json', content=json.dumps({'models': [model]}).encode()),
              RunFile(path='private/codex/config.toml', content=b'check_for_update_on_startup = false\n'),
              RunFile(path='private/codex/app-server-daemon/settings.json',
@@ -169,7 +175,7 @@ def plan(spec, request, *, source, directory):
             return fallback_path, fallback.lost
         return rollout, replay.lost
     def dialogue(channel):
-        return answer(channel, request, cwd=cwd, rollout=rollout, effort=effort,
+        return answer(channel, request, version=version, cwd=cwd, rollout=rollout, effort=effort,
                       lost=replay.lost, select_history=select_history)
     return RunPlan(command=CommandSpec(command(binary, values), tuple(source), environment=environment(source, private)),
                    files=tuple(files), disposable=('private',),
@@ -238,11 +244,11 @@ class Dialogue:
                 raise RunFailure('unavailable', 'Codex emitted too many setup events')
 
 
-def answer(channel, request, *, cwd, rollout=None, effort=None, lost=(), select_history=None):
+def answer(channel, request, *, version, cwd, rollout=None, effort=None, lost=(), select_history=None):
     dialogue = Dialogue(channel)
     initialized = dialogue.request('initialize', {'clientInfo': {'name': 'multiverse-run', 'version': '1'},
                                                  'capabilities': {'experimentalApi': True}}, unavailable=True)
-    if server_version(initialized.get('userAgent')) not in VERSIONS:
+    if version not in VERSIONS or server_version(initialized.get('userAgent')) != version:
         raise RunFailure('unavailable', 'The private Codex version has not passed the zero-tools check', code='unchecked')
     dialogue.notify('initialized')
     account = dialogue.request('account/read', {'refreshToken': False}, unavailable=True)

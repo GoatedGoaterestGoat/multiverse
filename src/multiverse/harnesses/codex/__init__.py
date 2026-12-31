@@ -458,7 +458,7 @@ class CodexAdapter(ConfiguredAdapter):
                             daemon=daemon_version, final=context.executor is not None, harness_name=self.name)
         command = additions.apply(command)
         rpc_mcp = set()
-        if context.mode == 'spawn' and cli_version == daemon_version == (0, 177, 4):
+        if context.mode == 'spawn' and cli_version == daemon_version and cli_version in ((0, 177, 4), (0, 180, 0)):
             # This TUI's LaunchOverrides omits mcp_servers. The final plan
             # supplies these exact operands through the initial thread/start.
             rpc_mcp = {f'{key}={toml_value(value)}'

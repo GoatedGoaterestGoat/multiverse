@@ -60,11 +60,29 @@ class CodexAskTests(BaseTest):
 
         channel = UncheckedGreeting()
         executor.run_once.side_effect = lambda adapter, session, prepare: run.answer(
-            channel, prepare(), cwd=self.work)
+            channel, prepare(), version=(0, 166, 0), cwd=self.work)
         with self.subTest(gate='private greeting'):
             result = self.adapter.ask(self.session, 'question', executor)
             self.assertEqual((result.state, getattr(result, 'code', None)), ('unavailable', 'unchecked'))
             self.assertEqual([frame['method'] for frame in channel.sent], ['initialize'])
+
+    def test_ask_refuses_external_image_before_starting_private_codex(self):
+        """The snapshot must carry the native image envelope into private-run admission."""
+        self.write([{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                    'content': [{'type': 'input_text', 'text': 'fixture'},
+                                {'type': 'input_image', 'image_url': 'data:image/png;base64,AA=='}]},
+                    'images': [{'pointer': '/payload/content/1/image_url', 'digest': '1' * 64,
+                                'prefix': 'data:image/png;base64,', 'dimensions': [32, 32]}]}])
+        executor = Mock()
+        executor.run_once.side_effect = lambda adapter, session, prepare: runs.run_once(
+            adapter, prepare(), root=self.root, plugin='core-ask', environment={})
+        with patch.object(run, 'executable', return_value='/fixture/codex'), \
+                patch.object(run, 'codex_version', return_value=(0, 180, 0)), \
+                patch.object(run, 'login_home', return_value=self.home), patch.object(runs, '_execute') as execute:
+            result = self.adapter.ask(self.session, 'question', executor)
+        self.assertEqual(result.state, 'unavailable')
+        self.assertIn('images stored outside its rollout', result.reason)
+        execute.assert_not_called()
 
     def test_codex_ask_codes_do_not_depend_on_diagnostic_words(self):
         """An unavailable saved snapshot or login can resemble a version refusal without proving one."""

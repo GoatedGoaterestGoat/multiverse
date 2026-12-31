@@ -44,7 +44,7 @@ command = "this-mcp-command-must-never-start"
             'id_token': token, 'access_token': token, 'refresh_token': 'test-refresh', 'account_id': 'test-account'},
             'last_refresh': datetime.now(timezone.utc).isoformat()}))
         (Path.home() / 'AGENTS.md').write_text('DISCOVERY_MUST_NOT_APPEAR')
-        captured = []
+        captured, posts = [], []
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
             def log_message(self, *args):
@@ -64,6 +64,10 @@ command = "this-mcp-command-must-never-start"
                 self.end_headers()
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers['Content-Length']))
+                posts.append(self.path)
+                if self.path != '/responses':
+                    self.send_error(404)
+                    return
                 captured.append(json.loads(raw))
                 message = {'id': 'msg_answer', 'type': 'message', 'role': 'assistant', 'status': 'completed',
                            'content': [{'type': 'output_text', 'text': 'PRIVATE_OK', 'annotations': []}]}
@@ -124,6 +128,7 @@ command = "this-mcp-command-must-never-start"
                 self.assertEqual(reply.text, 'PRIVATE_OK')
                 self.assertEqual(reply.usage['input'], 33)
                 self.assertFalse(list(runs.base().rglob('run.json')))
+        self.assertEqual(posts, ['/responses'] * len(requests))
         self.assertEqual(len(captured), len(requests))
         if astra:
             self.assertEqual(captured[-1]['model'], 'gpt-6.3-astra')
