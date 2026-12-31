@@ -364,7 +364,7 @@ A version check of a harness covers, for this design:
 ## Limits
 
 - After a harness clean-up, a plugin that follows a stored conversation can keep the old end of a turn that a rewind cut, without being told.
-- A paginated Codex fork that refers to its parent's history cannot be read yet, so it has no stored transcript. mv2 reads only the conversation an agent is recorded as owning. If you fork a Codex conversation after rewinding it, mv2 may report `Codex rollout storage cannot be read consistently` instead of naming the fork.
+- mv2 refuses a paginated Codex fork that refers to its parent's history, even after a rewind. It returns no history and doesn't open the parent's files.
 - An image that Codex stored outside its rollout file, which it does only with an option that is off by default, is read as missing.
 - Codex gives the model no error flag for an MCP tool that reported an error.
 - With a Codex option that is off by default, a tool's structured result shaped like a content item is read as that item.

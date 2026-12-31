@@ -193,6 +193,43 @@ class CodexIncrementalStoreTest(BaseTest):
         parent_path.write_bytes(b'not owned by the child')
         self._write_fork(child, parent)
         session = SessionHandle(agent_dir.name, 'codex', str(self.work), native_id=child, home=str(self.home))
+        self._assert_fork_refusal(agent_dir, session)
+
+        missing = self.path.with_stem(f'{self.path.stem}_{uuid4()}')
+        db = self.select_rollout(missing)
+        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
+        self._switch(db, child, self.path)
+        self._write_fork(child, parent, physical=str(uuid4()))
+        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
+
+    def test_fork_after_parent_revert_requires_matching_cuts(self):
+        """A replacement rollout has a different ID from the fork parent, even on healthy storage."""
+        agent_dir, child = self._agent()
+        parent, physical = str(uuid4()), str(uuid4())
+        parent_path = self.path.with_name(self.path.name.replace(child, f'{parent}_{physical}'))
+        parent_path.write_bytes(b'not owned by the child')
+        session = SessionHandle(agent_dir.name, 'codex', str(self.work), native_id=child, home=str(self.home))
+
+        def write(*, logical=parent, base=physical, cut=21, ordinal=21, size=27391):
+            header = {'id': child, 'history_mode': 'paginated', 'forked_from_id': logical,
+                      'forked_from_ordinal_exclusive': cut,
+                      'history_base': {'thread_id': base, 'end_ordinal_exclusive': 21, 'end_byte_offset': size}}
+            self.path.write_text(json.dumps(dict(type='session_meta', ordinal=ordinal, payload=header)) + '\n')
+
+        write()
+        self._assert_fork_refusal(agent_dir, session)
+        for change in ({'cut': 20}, {'cut': 21.0}, {'ordinal': 20}, {'size': 0}, {'base': child.upper()},
+                       {'logical': None}, {'logical': child.upper()}, {'logical': 'invalid'}, {'base': 'invalid'}):
+            with self.subTest(change=change):
+                write(**change)
+                self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
+
+        write(base=physical.upper())
+        cyclic = self.path.rename(self.path.with_stem(f'{self.path.stem}_{physical}'))
+        self.select_rollout(cyclic)
+        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
+
+    def _assert_fork_refusal(self, agent_dir, session):
         with patch.object(codex_transcripts, 'open_rollout', wraps=codex_transcripts.open_rollout) as opened, \
                 patch.object(codex_transcripts, '_header', wraps=codex_transcripts._header) as headers:
             view = self.adapter.transcript_view(session)
@@ -209,13 +246,6 @@ class CodexIncrementalStoreTest(BaseTest):
             for call in opened.call_args_list + headers.call_args_list:
                 self.assertEqual(call.args[0], self.path)
         self.assertFalse(list((agent_dir / normalized_store.STORE_DIR).glob('*/position.json')))
-
-        missing = self.path.with_stem(f'{self.path.stem}_{uuid4()}')
-        db = self.select_rollout(missing)
-        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
-        self._switch(db, child, self.path)
-        self._write_fork(child, parent, physical=str(uuid4()))
-        self.assertEqual(self.adapter.transcript_view(session).source.state, 'error')
 
     def test_incremental_refusal_preserves_native_state_and_retry(self):
         """An invalid base is a stable read error, while an unwritten rollout can still appear."""
