@@ -356,7 +356,10 @@ def _worded(record, name):
     The text is the one of the same cause, with no claim the record doesn't make. So a call that nobody knows the fate of
     gets the one text that says so. Claude counts a plugin's check as a hook."""
     if record.kind == 'rejected':
-        return ('rejected_with_feedback', {'feedback': record.feedback}, {}) if record.feedback else ('rejected', {}, {})
+        # Claude ends a rejection with its note on memory, with the person's words or without (2.1.358)
+        if record.feedback:
+            return 'rejected_with_feedback', {'feedback': record.feedback, 'note': True}, {}
+        return 'rejected', {'note': True}, {}
     if record.kind == 'blocked':
         marks = {'permissionDecision': _HOOK} if record.by in ('hook', 'plugin') else {}
         if not record.reason:
@@ -368,8 +371,8 @@ def _worded(record, name):
         if record.started is None:
             return 'stopped', {}, {}
         if record.started:  # Esc stores the text of a rejection, which tells the model that nothing was done
-            return 'stopped_running', {}, {'toolCallEnded': 'stopped_during_run'}
-        return 'rejected', {}, {'toolCallEnded': 'stopped_before_run'}
+            return 'stopped_running', {'note': True}, {'toolCallEnded': 'stopped_during_run'}
+        return 'rejected', {'note': True}, {'toolCallEnded': 'stopped_before_run'}
     if record.by == 'plugin':
         return 'plugin_cancelled', {}, {}
     if record.by == 'safety':

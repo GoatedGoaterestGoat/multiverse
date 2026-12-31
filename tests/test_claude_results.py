@@ -105,6 +105,14 @@ class InterruptionTests(unittest.TestCase):
             self.assertEqual('It may have run in part or in full' in made.content, said)
         self.assertNotIn('NOT written', made.content)  # nobody knows, so it says neither
 
+    def test_a_written_rejection_ends_as_claudes_own_does(self):
+        """The writer writes the installed Claude's form. Its rejections, with the person's words or without, and its text for a
+        call stopped while running end with the note on memory (2.1.358), and nothing else shows a text without it."""
+        for given, note in ((Interruption('rejected', 'user'), True), (Interruption('cancelled', 'user', started=True), True),
+                            (Interruption('rejected', 'user', feedback='use the copy'), True)):
+            with self.subTest(given=given):
+                self.assertEqual(results.render_interruption(given, 'Bash').content.endswith(results.REJECT_NOTE), note)
+
     def test_a_call_nobody_knows_the_fate_of_gets_the_text_that_says_so(self):
         """"The user stopped it" and "stopped while running" are claims, and the next model acts on them."""
         for by in (None, 'harness'):

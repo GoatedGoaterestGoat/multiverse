@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from multiverse import normalized_transcript as nt
+from multiverse.harnesses.claude import REJECT_NOTE
 from multiverse.harnesses.claude.normalize import registry
 from multiverse.harnesses.claude.normalize.context import Context, Task
 from multiverse.harnesses.claude.normalize.names import MCP, MCP_AUTHENTICATE, canonical
@@ -260,7 +261,7 @@ class ToolConversionTest(unittest.TestCase):
         (step,), _ = write(nt.PlanModeArgs(action='exit', plan='Do it.'), nt.PlanModeDetail(outcome='rejected'),
                            harness='agy', content=text('Smaller steps.'))
         self.assertEqual((step.name, step.result.is_error), ('ExitPlanMode', True))
-        self.assertTrue(step.result.content.endswith('the user said:\nSmaller steps.'))
+        self.assertTrue(step.result.content.endswith('the user said:\nSmaller steps.' + REJECT_NOTE))
 
     def test_a_skill_holds_the_text_that_claude_hides_in_a_later_row(self):
         """The result is one line. The reader reads it at once and again when the row comes, and another harness gets only what is
