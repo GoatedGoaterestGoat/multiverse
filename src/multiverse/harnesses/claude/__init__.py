@@ -192,10 +192,11 @@ SNAPSHOT_FLAG_VERSION = (2, 1, 267)
 _versions = {}
 
 
-def claude_version(executable):
+def claude_version(executable, timeout=10):
     """The (major, minor, patch) of this Claude Code binary, or None when it cannot be told.
 
-    Asked once per binary (an upgrade installs a new binary path), never fatal.
+    Asked once per binary (an upgrade installs a new binary path), never fatal. An answer that took longer than `timeout`
+    seconds (10 by default) is None, and asked again next time.
     """
     path = shutil.which(executable)
     if path is None:
@@ -204,7 +205,7 @@ def claude_version(executable):
     if key not in _versions:
         try:
             output = subprocess.run([path, '--version'], stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=10).stdout
+                                    capture_output=True, text=True, timeout=timeout).stdout
         except (OSError, subprocess.SubprocessError):
             return None
         found = re.search(r'(\d+)\.(\d+)\.(\d+)', output)
@@ -2479,7 +2480,7 @@ class ClaudeAdapter(ConfiguredAdapter):
             if not checked.ok:
                 raise ValueError(checked.reason or f'{model} cannot be used here')
             model = checked.model or model
-        return provider.write(request, model)
+        return provider.write(request, model, executable=self._run_executable(request.environment))
 
     def models(self, *, environment):
         """The models offered on the provider a launch with `environment` uses, from mv2's table (models.py)."""

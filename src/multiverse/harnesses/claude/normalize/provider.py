@@ -75,6 +75,13 @@ def _size(value):
     return sum(_size(getattr(value, each.name)) for each in fields(value)) if is_dataclass(value) else 8
 
 
+def _installed(executable):
+    """The version of the Claude at `executable`, as `2.1.358`, or None when it can't be read in time."""
+    from .. import claude_version
+    found = claude_version(executable, timeout=VERSION_WAIT) if executable else None
+    return '.'.join(map(str, found)) if found else None
+
+
 def _turns(content):
     """The name of each row of a session file: the turn it is in, with the ID and the kind that the transcript view will
     give that turn. Claude's labels decide both: the row that opens a turn is its ID, and the label of that row its kind.
@@ -89,9 +96,14 @@ def _turns(content):
             (i, labels[i][0]) for i in transcripts.walk(items, labelled=labels).rows)}
 
 
-def write(request, model=None):
+# How long a write waits to learn the installed Claude's version before it goes on without one.
+VERSION_WAIT = 2
+
+
+def write(request, model=None, executable=None):
     """The session file of `request`, for a Claude that runs `model`. `settings` can name the Claude `version` that its
-    rows say they are from, and the `memory_dir`, when that isn't Claude's own for the folder."""
+    rows say they are from, and the `memory_dir`, when that isn't Claude's own for the folder. With no `version` it is
+    written for `executable`, the Claude the target agent is launched with, when its version can be read."""
     cwd = request.cwd or request.transcript.cwd
     if not cwd:
         raise ValueError('A Claude session needs a folder: pass cwd')
@@ -103,7 +115,7 @@ def write(request, model=None):
     folder = f'projects/{transcripts.project_key(cwd)}'
     home = request.home or transcripts.claude_home(request.environment)
     rows, lost, sources = writer.linked(
-        request.transcript, cwd=cwd, model=model, session_id=native_id, version=settings.get('version'),
+        request.transcript, cwd=cwd, model=model, session_id=native_id, version=settings.get('version') or _installed(executable),
         now=request.now, memory_dir=settings.get('memory_dir') or os.path.join(home, folder, 'memory'))
     if request.transcript.title:
         rows = [*rows, {'type': 'ai-title', 'aiTitle': request.transcript.title, 'sessionId': native_id}]

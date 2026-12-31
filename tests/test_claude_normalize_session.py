@@ -2,11 +2,15 @@
 import base64
 from dataclasses import replace
 import json
+import os
 import re
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from multiverse import normalized_transcript as nt
 from multiverse.harnesses.claude import transcripts
+from multiverse.harnesses.types import NormalizeWriteRequest
 from multiverse.harnesses.claude.normalize import entries, provider, reader, rows, writer
 from multiverse.harnesses.claude.normalize.context import Context, keep
 from multiverse.harnesses.claude.normalize.tools import schedule
@@ -308,6 +312,69 @@ class ClaudeSessionTest(unittest.TestCase):
         for version in (None, '2.1.284'):  # a Claude that stores none, or one not named: written as before
             made = writer.write(read, cwd='/new', version=version)[0]
             self.assertFalse(any('turnPosition' in row for row in made))
+
+    def test_a_session_is_written_for_the_installed_claude_unless_one_is_named(self):
+        """With no version named, the written session follows the Claude the agent runs: its turn numbers, and the version
+        on its rows, which our reader takes for a restart where a later Claude goes on."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Gone'))
+        request = NormalizeWriteRequest(transcript=reader.read(s.lines()), cwd='/new', native_id='0b0c5e5e-1d4e-4f5a-8a1b-2c3d4e5f6a7b')
+
+        def written(installed, **settings):
+            with patch('multiverse.harnesses.claude.claude_version', return_value=installed) as asked:
+                made = provider.write(replace(request, settings=settings or None), executable='/bin/claude')
+            rows_ = [json.loads(line) for line in made.files[0].content.splitlines()]
+            return ({row.get('version') for row in rows_ if row.get('type') == 'user'},
+                    any('turnPosition' in row for row in rows_), asked.call_args)
+        self.assertEqual(written((2, 1, 358))[:2], ({'2.1.358'}, True))
+        self.assertEqual(written((2, 1, 358))[2].kwargs, {'timeout': provider.VERSION_WAIT})
+        self.assertEqual(written((2, 1, 284))[:2], ({'2.1.284'}, False))
+        self.assertEqual(written(None)[:2], ({None}, False))  # unread or too slow: as before
+        self.assertEqual(written((2, 1, 358), version='2.1.300')[:2], ({'2.1.300'}, True))  # a named one wins
+        self.assertEqual(written((2, 1, 358), version='2.1.250')[:2], ({'2.1.250'}, False))
+        with patch('multiverse.harnesses.claude.claude_version') as asked:  # no Claude on the agent's PATH: none is asked
+            made = provider.write(request, executable=None)
+        asked.assert_not_called()
+        self.assertFalse(any('turnPosition' in row or row.get('version') for row in map(json.loads, made.files[0].content.splitlines())))
+
+    def test_a_version_too_slow_to_read_is_none_and_asked_again(self):
+        """A write waits at most a moment for the installed Claude's version. If a slow answer were kept as none, every
+        later launch would lose its version check for that binary until the process ends."""
+        from multiverse.harnesses import claude as adapter
+        with tempfile.TemporaryDirectory() as folder:
+            binary = os.path.join(folder, 'claude')
+            with open(binary, 'w') as file:
+                file.write('#!/bin/sh\nsleep "${SLOW:-0}"\necho "2.1.358 (Claude Code)"\n')
+            os.chmod(binary, 0o755)
+            adapter._versions.pop(os.path.realpath(binary), None)
+            with patch.dict(os.environ, {'SLOW': '2'}):
+                self.assertIsNone(adapter.claude_version(binary, timeout=0.1))
+            self.assertEqual(adapter.claude_version(binary), (2, 1, 358))
+            adapter._versions.pop(os.path.realpath(binary), None)
+
+    def test_a_written_session_resumed_by_a_later_claude_is_restarted(self):
+        """The rows of a written session name the Claude it is written for, so a later Claude going on from it is a restart,
+        as in a file of Claude's own, which ends the pending wake-up; the same Claude keeps it."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', call('w', 'ScheduleWakeup', delaySeconds=60, prompt='Look', reason='to see'))
+        said = schedule.RESULTS['ScheduleWakeup'][1]({}, schedule.Wakeup('01:03:00', 60, 1797037380000))
+        s.result('w', said.content, 'u1', said.structured)
+        read = reader.read(s.lines())
+        for named, resumed, replaces in (('2.1.358', '2.1.358', 'w'), ('2.1.358', '2.1.360', None), (None, '2.1.360', 'w')):
+            with self.subTest(named=named, resumed=resumed):
+                more = Stored()
+                more.rows = list(writer.write(read, cwd='/new', version=named)[0])
+                last = more.rows[-1]['uuid']
+                more.prompt('On', **HUMAN)
+                more.rows[-1]['parentUuid'] = last
+                more.say('m2', call('w2', 'ScheduleWakeup', delaySeconds=60, prompt='Look', reason='again'))
+                for row in more.rows[-2:]:
+                    row['version'] = resumed
+                calls = [entry.body for turn in reader.read(more.lines()).turns for entry in turn.entries
+                         if entry.kind == 'tool_call']
+                self.assertEqual(calls[-1].arguments.replaces, replaces)
 
     def test_a_timer_that_a_restart_ended_does_not_start_again(self):
         """Claude starts a transcript's jobs again when it resumes. So a timer that Antigravity lost in a restart would fire in the

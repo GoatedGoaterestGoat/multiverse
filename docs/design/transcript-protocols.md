@@ -635,6 +635,12 @@ rule, regular files only, an unreadable folder that could hold the session as
 copy shrinks, changes inode or changes before a cursor, and raw copies for the
 evidence readers.
 
+A Claude session the adapter writes from a normalized transcript is written
+for the Claude Code version the caller names in `settings`, else for the one
+the target agent is launched with. That one is read with `claude --version`,
+once per binary per process, waiting at most two seconds; when it can't be
+read, the session names no version, as before.
+
 ## Models
 
 `mv.universe(root).harness(NAME)` gives a harness's `info` (what
