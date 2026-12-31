@@ -316,7 +316,16 @@ class CodexAdapter(ConfiguredAdapter):
             from .identity import storage_environment
             argv, removable = plain_arguments(plain_base.argv, self.launch_arguments(context.mode).recipe,
                                              context.values)
-            if flags.selections.get('sandbox') == 'read-only' and removable:
+            sandbox = flags.selections.get('sandbox')
+            full_access = (sandbox == 'danger-full-access'
+                           or '--dangerously-bypass-approvals-and-sandbox' in flags.options)
+            # 0.180.0 can refuse --add-dir before it applies resume permission overrides.
+            # Full access already covers the generated root. Keep any root explicitly requested.
+            if (removable and version == (0, 180, 0) and context.mode == 'resume' and full_access
+                    and str(Path(context.values['agent_dir']).resolve()) not in flags.selections.get('roots', ())):
+                plain_base = replace(plain_base, argv=tuple(argv))
+                removable = False
+            if sandbox == 'read-only' and removable:
                 command_plain = replace(plain_base, argv=tuple(argv), notices=(*plain_base.notices,
                     self._read_only_notice(context)))
                 removable = False
