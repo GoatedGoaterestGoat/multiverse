@@ -333,13 +333,16 @@ class UpdatedTest(PluginTestCase):
             return result, err.getvalue()
 
         with self.subTest("a dry run calls nothing"):
-            migrate(recursive=True)
+            result, _ = migrate(recursive=True)
             self.assertEqual((log(self.root), log(child)), ([], []))
+            self.assertNotIn("update_steps", result)
         with self.subTest("--apply --recursive: once in each universe, with it as the API's universe"):
             result, _ = migrate(apply=True, recursive=True)
             self.assertEqual(log(self.root), [f"{self.root} {self.root} True"])
             self.assertEqual(log(child), [f"{child} {child} True"])
             self.assertIsNot(result.get("ok"), False)
+            self.assertEqual(result["update_steps"], {"done": 2, "failed": 0, "unfinished": 0})
+            self.assertEqual(tool.text("migrate", result), "Ran plugin update steps: 2 done.")
         with self.subTest("off in a universe: not called there"):
             self.enable("stepper", False, root=child)
             migrate(apply=True, recursive=True)
@@ -354,7 +357,34 @@ class UpdatedTest(PluginTestCase):
             before, _ = migrate(apply=True)
             (self.root / "fail").unlink()
             self.assertIsNot(before.get("ok"), False)
-            self.assertNotIn("updated", json.dumps(before))
+            self.assertEqual(before["update_steps"], {"done": 0, "failed": 1, "unfinished": 0})
+            self.assertEqual(tool.text("migrate", before),
+                             "Ran plugin update steps: 1 failed; mv2 doctor names the rest.")
+            # The updater that runs the first update to this mv2 is main's: its parser takes the new key in stride.
+            import importlib.util, types
+            spec = importlib.util.spec_from_file_location(
+                "main_update", Path(__file__).parent / "fixtures" / "update_conversion_565cb18c.py")
+            main_update = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(main_update)
+            both = {**before, "transcripts": {"converted": 1, "deferred": 0, "unconvertible": 0, "timed_out": False,
+                                              "errors": []}}
+            for record in (before, both):
+                said = types.SimpleNamespace(returncode=0, stdout=json.dumps(record), stderr="")
+                parsed = main_update._conversion(self.root, said)
+                self.assertEqual((parsed["state"], parsed["lines"]), ("none", []))
+            # This mv2's updater carries it through and says it in one line, naming mv2 doctor.
+            from multiverse.tools import update as update_tool
+            parsed = update_tool._conversion(self.root, types.SimpleNamespace(returncode=0, stdout=json.dumps(before),
+                                                                               stderr=""))
+            self.assertEqual(parsed["update_steps"], {"done": 0, "failed": 1, "unfinished": 0})
+            shown = update_tool.format_output({"ok": True, "check": False, "json": False, "commits": 1, "before": "a",
+                                               "after": "b", "notes": [], "environment": {"state": "synced"},
+                                               "update_steps": {"done": 3, "failed": 1, "unfinished": 2}})
+            self.assertIn("Plugin update steps: 1 failed, 2 didn't finish; run mv2 doctor to see which.", shown)
+            quiet = update_tool.format_output({"ok": True, "check": False, "json": False, "commits": 1, "before": "a",
+                                               "after": "b", "notes": [], "environment": {"state": "synced"},
+                                               "update_steps": {"done": 3, "failed": 0, "unfinished": 0}})
+            self.assertNotIn("Plugin update steps", quiet)
             errors = self.root / "state" / "plugins" / "stepper" / "errors.log"
             self.assertIn("cannot convert here", errors.read_text())
             (self.root / "fail").write_text("")
@@ -374,6 +404,7 @@ class UpdatedTest(PluginTestCase):
             self.assertLess(time.monotonic() - started, 5)
             self.assertIn("reached its time budget", said)
             self.assertIsNot(result.get("ok"), False)
+            self.assertEqual(result["update_steps"], {"done": 0, "failed": 0, "unfinished": 2})
             self.assertEqual(len(log(child)), 1)
             self.assertTrue((self.root / "released").exists())
             self.assertIn("late", said)
@@ -411,6 +442,12 @@ class UpdatedTest(PluginTestCase):
             self.assertEqual(json.loads(run.stdout)["universe"], str(self.root), run.stderr)
             self.assertIn("reached its time budget", run.stderr)
             (self.root / "hang").unlink()
+        with self.subTest("no step anywhere: no key, and the text says there was nothing"):
+            self.enable("stepper", False)
+            self.enable("stepper", False, root=child)
+            result, _ = migrate(apply=True, recursive=True)
+            self.assertNotIn("update_steps", result)
+            self.assertEqual(tool.text("migrate", result), "Nothing to migrate.")
 
     def test_registering_the_step_needs_updated_in_extends(self):
         """mv.updated without "updated" in plugin.json would be loaded for nothing: core only loads the plugins that

@@ -217,8 +217,13 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
             # waiting for can't reach the host refresh or anything else here. Its output and what it says go to
             # stderr, never into the result or the exit status that older updaters read.
             try:
-                for line in plugins.after_update(scopes):
+                said = plugins.after_update(scopes)
+                for line in said:
                     print(line, file=sys.stderr)
+                # How they went, for mv2 update to say (1.28): a key older updaters ignore, only when a step ran.
+                steps = {state: getattr(said, state, 0) for state in ("done", "failed", "unfinished")}
+                if any(steps.values()):
+                    result["update_steps"] = steps
             except Exception as error:
                 print(f"Plugin update steps did not run: {error}", file=sys.stderr)
         return result
@@ -1177,6 +1182,12 @@ def text(action, result):
                             "failed": f'! Could not restart the plugin host: {restarted.get("reason")}',
                             "would_restart": "Would restart the plugin host: it runs the code from before an update."}
                            [restarted["state"]])
+        steps = result.get("update_steps") or {}
+        if any(steps.get(state) for state in ("done", "failed", "unfinished")):
+            counts = [f'{steps[state]} {label}' for state, label in
+                      (("done", "done"), ("failed", "failed"), ("unfinished", "didn't finish")) if steps.get(state)]
+            rest = "; mv2 doctor names the rest." if steps.get("failed") or steps.get("unfinished") else "."
+            waiting.append("Ran plugin update steps: " + ", ".join(counts) + rest)
         if not result["planned"]:
             if restarted.get("state") == "would_restart":
                 waiting.append("Run with --apply to restart it.")

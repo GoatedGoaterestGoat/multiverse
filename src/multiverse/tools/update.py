@@ -480,6 +480,8 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
                 result["host"] = settings["host"]
             if settings.get("transcripts"):
                 result["transcripts"] = settings["transcripts"]
+            if settings.get("update_steps"):  # how plugins' update steps (mv.updated) went
+                result["update_steps"] = settings["update_steps"]
             result["notes"] = [*result["notes"], *settings.get("answering", ())]
         if plugin_failures:
             raise ValueError(" ".join(plugin_failures))
@@ -566,9 +568,11 @@ def _conversion(target, converted):
     answering = record.get("answering")
     answering = [line for line in answering if isinstance(line, str)] if isinstance(answering, list) else []
     tx = record.get("transcripts")
+    steps = record.get("update_steps")
     return {"state": state, "universe": str(target), "lines": lines, "answering": answering,
             **({"host": host} if isinstance(host, dict) and isinstance(host.get("state"), str) else {}),
-            **({"transcripts": tx} if isinstance(tx, dict) else {})}
+            **({"transcripts": tx} if isinstance(tx, dict) else {}),
+            **({"update_steps": steps} if isinstance(steps, dict) else {})}
 
 
 def _scope_label(target, scope):
@@ -653,6 +657,11 @@ def format_output(result):
             tx.get("deferred") or tx.get("unconvertible") or tx.get("timed_out") or tx.get("errors")
         ) else "."
         lines.append("Transcript store migration: " + ", ".join(parts) + tail)
+    steps = result.get("update_steps") or {}
+    left = [f"{steps[state]} {label}" for state, label in (("failed", "failed"), ("unfinished", "didn't finish"))
+            if isinstance(steps.get(state), int) and steps[state] > 0]
+    if left:
+        lines.append("Plugin update steps: " + ", ".join(left) + "; run mv2 doctor to see which.")
     if result["check"]:
         lines.append("Check only: code and environment unchanged.")
     lines.extend(result["notes"])

@@ -45,6 +45,8 @@ signalled; the update says so.
 
 The update that adds prompt answering to `act` still runs the old updater. Afterwards, `mv2 plugins`, `mv2 doctor`, the Plugins screen and subsequent `mv2 update` runs show which existing `act` grants need confirmation.
 
+A plugin can run a one-time step after an update, such as compaction carrying its summaries over to a new grouping of turns. When one fails or doesn't finish in the update's time, `mv2 update` says so in one line, and `mv2 doctor` names which, until `mv2 plugins migrate --apply` or the plugin's next use finishes it. The update to the version that adds this runs the old updater, which doesn't print that line; `mv2 doctor` still names the step.
+
 Each update reads a commit's plugin pins and URLs once. It still rechecks local changes before moving the checkout or a plugin.
 
 After updating, do these three things:

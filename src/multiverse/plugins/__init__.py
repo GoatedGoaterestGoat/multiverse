@@ -763,6 +763,11 @@ class _StepOutput:
         return getattr(self.stdout, name)
 
 
+class _Said(list):
+    """after_update's lines, with how its steps went: `done`, `failed` and `unfinished` (cut off or not reached)."""
+    done = failed = unfinished = 0
+
+
 def after_update(scopes, *, seconds=None):
     """Run each plugin's mv.updated step once in each universe of `scopes`, where it is on, trusted and loads, and
     return what to say about it. Never raises: a failure goes to the plugin's errors.log, and at the deadline mv2
@@ -781,6 +786,11 @@ def after_update(scopes, *, seconds=None):
     for scope, here in outcomes.items():
         if (problem := _record_steps(scope, here)) is not None:
             said.append(f"mv2 could not record how the update steps went in {scope}: {problem}")
+    said = _Said(said)
+    for here in outcomes.values():
+        for outcome in here.values():
+            state = "done" if outcome is None else "failed" if outcome["state"] == "failed" else "unfinished"
+            setattr(said, state, getattr(said, state) + 1)
     return said
 
 
