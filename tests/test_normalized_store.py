@@ -16453,6 +16453,415 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                                 f'seed={seed} cut={cut} entry={entry.ref} before mismatch',
                             )
 
+    def test_position_tips_blocks_ref_fallback_but_keeps_explicit_plain_refs(self):
+        """A position_tips source must not recover rewritten or overlap cursors by reused plain ref, while explicit plain refs remain valid."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid = self._make_agent(harness='codex', runtime_extra={'state': 'running'})
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='codex')
+        stage = [0]
+
+        def _view(session, *args, _stage=stage, _ad=ad, **kwargs):
+            if _stage[0] == 0:
+                facts = (
+                    RowFact(position='f0:0', ref='r1', kind='user', label='prompt'),
+                    RowFact(position='f0:1', ref='r2', kind='user', label='prompt'),
+                    RowFact(position='f0:2', ref='r3', kind='user', label='prompt'),
+                )
+            else:
+                # r1 vanished (triggering combined view); r2's position changed; r3 survived.
+                facts = (
+                    RowFact(position='f1:0', ref='r2', kind='user', label='prompt'),
+                    RowFact(position='f0:2', ref='r3', kind='user', label='prompt'),
+                )
+            return TranscriptView(
+                source=TranscriptSource(
+                    state='supported', home=str(_ad.home), format='fixture',
+                    refs_reused=False, position_tips=True,
+                ),
+                rows=facts,
+                history=tuple(range(len(facts))),
+                context_from=0,
+                tip=facts[-1].ref,
+                gap=None,
+                history_version=_stage[0],
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='r1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='r2', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='r3', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('one', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r2', entries=(_prompt_entry('two', ref='r2'),)),
+                NormalizedRowRecord(native_row='r3', turn_id='r3', entries=(_prompt_entry('three', ref='r3'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            p0 = normalization.read_normalized(self.root, ag, limit=1)
+            self.assertEqual([t.id for t in p0.transcript.turns], ['r1'])
+            r1_cursor = p0.next
+            # Grab a cursor whose position is on f0:1 (r2), plus a norm cursor with an overlap on f0:1.
+            p0_two = normalization.read_normalized(self.root, ag, after=r1_cursor, limit=1)
+            self.assertEqual([t.id for t in p0_two.transcript.turns], ['r2'])
+            r2_cursor = p0_two.next
+            uid = transcripts._unpack(r1_cursor, transcripts.CURSOR_PREFIX)['u']
+            gen = p0.generation
+            overlap_norm = normalized_store._pack_norm_cursor(
+                uid, ag.name, gen, turn_id='r1', edge='after', overlap=['f0:1', 'r2'],
+            )
+            norm2_cursor = transcripts._pack(transcripts.CURSOR_PREFIX, {
+                'u': uid, 'a': ag.name, 'g': gen,
+                'p': f'{normalized_store._NORM_POS_PREFIX}1:0', 'r': 'r3',
+                'h': True, 's': 'after', 'b': None,
+            })
+
+            # Move to stage 1: f0:0 vanished, f0:1 moved to f1:0 (reusing ref 'r2').
+            stage[0] = 1
+            # 1. Rewritten row cursor with stored ref 'r1' must fail closed (rewritten, resume=None).
+            with self.assertRaises(transcripts.Changed) as err1:
+                normalization.read_normalized(self.root, ag, after=r1_cursor)
+            self.assertEqual((err1.exception.reason, err1.exception.resume), ('rewritten', None))
+
+            # 2. Rewritten row cursor on moved 'r2' (f0:1 -> f1:0) must fail closed, never fall back to 'r2'.
+            with self.assertRaises(transcripts.Changed) as err2:
+                normalization.read_normalized(self.root, ag, after=r2_cursor)
+            self.assertEqual((err2.exception.reason, err2.exception.resume), ('rewritten', None))
+
+            # 3. Overlap cursor whose position vanished must fail closed even when ref 'r2' exists on another position.
+            with self.assertRaises(transcripts.Changed) as err3:
+                normalization.read_normalized(self.root, ag, after=overlap_norm)
+            self.assertEqual((err3.exception.reason, err3.exception.resume), ('rewritten', None))
+
+            # 4. norm2: cursor must place by its row_seq (1 = r1), never falling back to saved['r'] ('r3').
+            after_norm2 = normalization.read_normalized(self.root, ag, after=norm2_cursor)
+            self.assertEqual([t.id for t in after_norm2.transcript.turns], ['r2', 'r3'])
+
+            # 5. Explicit plain ref ('r1', vanished from view) stays valid under position_tips=True.
+            after_plain = normalization.read_normalized(self.root, ag, after='r1')
+            self.assertEqual([t.id for t in after_plain.transcript.turns], ['r2', 'r3'])
+
+    def test_hp_end_cursor_fails_closed_in_store_only_reads(self):
+        """A raw end cursor carrying an active history tail position must fail closed without the native file and reject malformed hp payloads."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid = self._make_agent(harness='codex', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='codex')
+        absent = [False]
+
+        def _view(session, *args, _absent=absent, _ad=ad, **kwargs):
+            if _absent[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            facts = (
+                RowFact(position='a:0', ref='kept', kind='user', label='prompt'),
+                RowFact(position='a:1', ref='present', kind='user', label='prompt'),
+                RowFact(position='b:1', ref='discarded', kind='user', label='prompt'),
+            )
+            return TranscriptView(
+                source=TranscriptSource(
+                    state='supported', home=str(_ad.home), format='fixture',
+                    refs_reused=False, position_tips=True,
+                ),
+                rows=facts,
+                history=(0, 1),
+                context_from=0,
+                tip='present',
+                gap=None,
+                history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='kept', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='present', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='discarded', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='kept', turn_id='kept', entries=(_prompt_entry('kept', ref='kept'),)),
+                NormalizedRowRecord(native_row='present', turn_id='present', entries=(_prompt_entry('present', ref='present'),)),
+                NormalizedRowRecord(native_row='discarded', turn_id='discarded', entries=(_prompt_entry('discarded', ref='discarded'),)),
+            ),
+            rewinds=(NormalizedRewind(on_rows=('kept', 'present'), off_rows=('discarded',)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            page = normalization.read_normalized(self.root, ag)
+            self.assertEqual([t.id for t in page.transcript.turns], ['kept', 'present'])
+            info = transcripts.info(self.root, ag)
+            end_cursor = info.end
+            end_data = transcripts._unpack(end_cursor, transcripts.CURSOR_PREFIX)
+            self.assertEqual(end_data.get('hp'), 'a:1')
+
+            absent[0] = True
+            # Real hp cursor fails closed with rewritten (never falling back to r='discarded' -> diverged).
+            with self.assertRaises(transcripts.Changed) as err_hp:
+                normalization.read_normalized(self.root, ag, after=end_cursor)
+            self.assertEqual((err_hp.exception.reason, err_hp.exception.resume), ('rewritten', None))
+
+            # hp=None also fails closed with rewritten.
+            hp_none = transcripts._pack(transcripts.CURSOR_PREFIX, {**end_data, 'hp': None})
+            with self.assertRaises(transcripts.Changed) as err_none:
+                normalization.read_normalized(self.root, ag, after=hp_none)
+            self.assertEqual((err_none.exception.reason, err_none.exception.resume), ('rewritten', None))
+
+            # Malformed hp payloads raise ValueError just like transcripts._resolve.
+            for bad in (
+                {**end_data, 'hp': ''},
+                {**end_data, 'hp': 42},
+                {**end_data, 'b': 'start'},
+                {**end_data, 'h': True},
+                {**end_data, 'd': True},
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    normalization.read_normalized(
+                        self.root, ag, after=transcripts._pack(transcripts.CURSOR_PREFIX, bad),
+                    )
+
+    def test_written_reset_exposes_public_preamble_with_scoped_metadata_with_and_without_file(self):
+        """A written session reset must expose the reset preamble under public id 'preamble' with its own metadata, both with and without the native file."""
+        import sqlite3
+        from multiverse.harnesses.codex import CodexAdapter
+        from multiverse.harnesses.types import NormalizeWriteRequest, RowFact, TranscriptSource, TranscriptView
+        from test_codex_incremental_store import _prompt, event as codex_event, message as codex_message
+
+        # 1. Real Codex written sessions (empty and non-empty reset preambles), with and without files.
+        for reset_has_entry in (False, True):
+            with self.subTest(reset_has_entry=reset_has_entry):
+                codex_home = self.work.resolve() / f'codex-reset-{int(reset_has_entry)}'
+                sessions_dir = codex_home / 'sessions' / '2026' / '12' / '13'
+                sessions_dir.mkdir(parents=True, exist_ok=True)
+                adapter = CodexAdapter.configured('codex', {})
+                src_nid = str(uuid4())
+                src_path = sessions_dir / f'rollout-2026-12-13T10-00-00-{src_nid}.jsonl'
+                src_records = [
+                    {'type': 'session_meta', 'payload': {'id': src_nid, 'history_mode': 'paginated'}},
+                    codex_message('old-pre', role='assistant'),
+                    codex_event('task_started', turn_id='t1'),
+                    _prompt('hi', item_id='p1', turn_id='t1', at='2026-12-13T10:00:01Z'),
+                ]
+                src_path.write_text(''.join(json.dumps(dict(r, ordinal=i)) + '\n' for i, r in enumerate(src_records)))
+                db_path = codex_home / 'state_5.sqlite'
+                db = sqlite3.connect(db_path)
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)')
+                db.execute('INSERT INTO threads (id, rollout_path) VALUES (?, ?)', (src_nid, str(src_path)))
+                db.commit()
+
+                ag, _ = self._make_agent(harness='codex', runtime_extra={'state': 'stopped'})
+                props = read_json(ag / 'properties.json')
+                write_json(ag / 'properties.json', {
+                    **props, 'native_session_id': src_nid, 'native_session_home': str(codex_home),
+                })
+                cdir = ag / 'launches' / 'launch-1'
+                cdir.mkdir(parents=True, exist_ok=True)
+                write_json(cdir / 'cleanup.json', {
+                    'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                    'pid': 1, 'errors': [], 'completed_at': '2026-12-13T10:02:00Z',
+                })
+
+                src_tr = normalization.read_normalized(self.root, ag).transcript
+                target_nid = str(uuid4())
+                wres = adapter.from_normalized(NormalizeWriteRequest(
+                    transcript=src_tr, native_id=target_nid, settings={}, cwd=str(self.work),
+                ))
+                target_path = codex_home / wres.files[0].path
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_bytes(wres.files[0].content)
+                normalized_store.record_written_session(
+                    ag, source_harness='codex', source_native_id=src_nid,
+                    target_harness='codex', write_result=wres,
+                )
+                write_json(ag / 'properties.json', {**read_json(ag / 'properties.json'), 'native_session_id': target_nid})
+
+                child_id = str(uuid4())
+                child_path = target_path.with_stem(f'{target_path.stem}_{child_id}')
+                child_path = child_path.with_name(child_path.name.replace('10-00-00', '09-59-00'))
+                child_records = [
+                    {'type': 'session_meta', 'payload': {'id': target_nid, 'history_mode': 'paginated'}},
+                ]
+                if reset_has_entry:
+                    child_records.append(codex_message('fresh', role='assistant'))
+                child_records.extend([
+                    codex_event('task_started', turn_id='u2'),
+                    _prompt('after-reset', item_id='u2', turn_id='u2', at='2026-12-13T10:01:00Z'),
+                ])
+                child_path.write_text(''.join(json.dumps(dict(r, ordinal=i)) + '\n' for i, r in enumerate(child_records)))
+                db.execute('INSERT OR REPLACE INTO threads (id, rollout_path) VALUES (?, ?)', (target_nid, str(child_path)))
+                db.commit()
+                db.close()
+
+                expected_entry_count = 1 if reset_has_entry else 0
+                with_file = normalization.read_normalized(self.root, ag)
+                self.assertEqual(
+                    [(t.id, t.kind, t.source_harness, t.source_format, len(t.entries)) for t in with_file.transcript.turns],
+                    [
+                        ('preamble', 'preamble', 'codex', 'codex-jsonl', expected_entry_count),
+                        ('u2', 'prompt', 'codex', 'codex-jsonl', 1),
+                    ],
+                )
+                if reset_has_entry:
+                    self.assertEqual(with_file.transcript.turns[0].entries[0].body.parts[0].text, 'fresh')
+
+                # Reading the pre-reset written tip still returns the carried-over preamble, never the reset preamble.
+                written_tip = next(
+                    r.turn_ref for r in wres.written.rows
+                    if r.turn_ref and r.turn_ref != 'preamble'
+                )
+                old_tip_page = normalization.read_normalized(self.root, ag, tip=written_tip).transcript
+                self.assertEqual(old_tip_page.turns[0].id, 'preamble')
+                self.assertEqual(old_tip_page.turns[0].entries[0].body.parts[0].text, 'old-pre')
+
+                # Paging with file: limit=1 forward and backward, plus plain 'preamble'.
+                p1_w = normalization.read_normalized(self.root, ag, limit=1)
+                self.assertEqual([t.id for t in p1_w.transcript.turns], ['preamble'])
+                p2_w = normalization.read_normalized(self.root, ag, after=p1_w.next, limit=1)
+                self.assertEqual([t.id for t in p2_w.transcript.turns], ['u2'])
+                p1_b = normalization.read_normalized(self.root, ag, before=p2_w.previous, limit=1)
+                self.assertEqual([t.id for t in p1_b.transcript.turns], ['preamble'])
+                self.assertEqual(
+                    [t.id for t in normalization.read_normalized(self.root, ag, after='preamble').transcript.turns],
+                    ['u2'],
+                )
+
+                # Remove rollout files: store-only read must match view-backed read and honor view cursors.
+                target_path.unlink(missing_ok=True)
+                child_path.unlink(missing_ok=True)
+                without_file = normalization.read_normalized(self.root, ag)
+                self.assertEqual(
+                    [(t.id, t.kind, t.source_harness, t.source_format, len(t.entries)) for t in without_file.transcript.turns],
+                    [
+                        ('preamble', 'preamble', 'codex', 'codex-jsonl', expected_entry_count),
+                        ('u2', 'prompt', 'codex', 'codex-jsonl', 1),
+                    ],
+                )
+                if reset_has_entry:
+                    self.assertEqual(without_file.transcript.turns[0].entries[0].body.parts[0].text, 'fresh')
+                self.assertEqual(
+                    [t.id for t in normalization.read_normalized(self.root, ag, after=p1_w.next).transcript.turns],
+                    ['u2'],
+                )
+                self.assertEqual(
+                    [t.id for t in normalization.read_normalized(self.root, ag, before=p2_w.previous).transcript.turns],
+                    ['preamble'],
+                )
+                self.assertEqual(
+                    [t.id for t in normalization.read_normalized(self.root, ag, after='preamble').transcript.turns],
+                    ['u2'],
+                )
+                p1_so = normalization.read_normalized(self.root, ag, limit=1)
+                self.assertEqual([t.id for t in p1_so.transcript.turns], ['preamble'])
+                self.assertEqual(
+                    [t.id for t in normalization.read_normalized(self.root, ag, after=p1_so.next).transcript.turns],
+                    ['u2'],
+                )
+
+        # 2. Rowless written preamble abandoned by cut_before_first=True must not leak alongside the reset preamble.
+        ag2, src2 = self._make_agent(harness='codex', runtime_extra={'state': 'stopped'})
+        cdir2 = ag2 / 'launches' / 'launch-1'
+        cdir2.mkdir(parents=True, exist_ok=True)
+        write_json(cdir2 / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T10:02:00Z',
+        })
+        nid_w2 = str(uuid4())
+        ad2 = FakeIncrementalAdapter(self.work / 'native-home', family='codex')
+        absent2: set[str] = set()
+        views2: dict[str, tuple[RowFact, ...]] = {
+            src2: (RowFact(position=f'{src2}:0', ref='s1', kind='user', label='prompt'),),
+            nid_w2: (
+                RowFact(position='child:0', ref=None, kind='session_meta', label='meta'),
+                RowFact(position='child:1', ref='u2', kind='user', label='prompt'),
+            ),
+        }
+
+        def _view2(session, *args, _views=views2, _absent=absent2, _ad=ad2, **kwargs):
+            if session.native_id in _absent:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            facts = _views[session.native_id]
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                rows=facts,
+                row_ids=tuple(f.ref or f.position for f in facts),
+                history=tuple(range(len(facts))),
+                context_from=0,
+                tip=facts[-1].ref,
+                gap=None,
+                history_version=0,
+            )
+
+        ad2.transcript_view = _view2
+        ad2.queue(src2, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='preamble', kind='preamble', source='harness', source_format='old-fmt'),
+                NormalizedTurnMeta(id='s1', kind='prompt', source='person'),
+            ),
+            rows=(NormalizedRowRecord(native_row='s1', turn_id='s1', entries=(_prompt_entry('hi', ref='s1'),)),),
+            state={'b': 1},
+        ))
+        ad2.queue(nid_w2, NormalizeIncrementalResult(
+            rewinds=(NormalizedRewind(cut_before_first=True),),
+            turns=(
+                NormalizedTurnMeta(id='preamble', kind='preamble', source='harness', source_format='reset-fmt'),
+                NormalizedTurnMeta(id='u2', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='child:0', turn_id='preamble', entries=()),
+                NormalizedRowRecord(native_row='u2', turn_id='u2', entries=(_prompt_entry('after', ref='u2'),)),
+            ),
+            state={'b': 2},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            normalized_store.record_written_session(
+                ag2, source_harness='codex', source_native_id=src2, target_harness='codex',
+                write_result=NormalizeWriteResult(
+                    native_id=nid_w2, files=(),
+                    written=NormalizedWriteBoundary(through='w:0', state={}, rows=()),
+                ),
+            )
+            write_json(ag2 / 'properties.json', {**read_json(ag2 / 'properties.json'), 'native_session_id': nid_w2})
+            expected2 = [('preamble', 'preamble', 'reset-fmt', 0), ('u2', 'prompt', None, 1)]
+            p_with = normalization.read_normalized(self.root, ag2).transcript
+            self.assertEqual(
+                [(t.id, t.kind, t.source_format, len(t.entries)) for t in p_with.turns],
+                expected2,
+            )
+            # Clean-up removes the reset preamble header row from the view while 'u2' remains: vanished
+            # scoped preamble must stay present under public 'preamble' and paginate cleanly.
+            views2[nid_w2] = (RowFact(position='child:1', ref='u2', kind='user', label='prompt'),)
+            p_van = normalization.read_normalized(self.root, ag2).transcript
+            self.assertEqual(
+                [(t.id, t.kind, t.source_format, len(t.entries)) for t in p_van.turns],
+                expected2,
+            )
+            p1_van = normalization.read_normalized(self.root, ag2, limit=1)
+            self.assertEqual([t.id for t in p1_van.transcript.turns], ['preamble'])
+            self.assertEqual(
+                [t.id for t in normalization.read_normalized(self.root, ag2, after=p1_van.next).transcript.turns],
+                ['u2'],
+            )
+            self.assertEqual(
+                [t.id for t in normalization.read_normalized(self.root, ag2, after='preamble').transcript.turns],
+                ['u2'],
+            )
+            absent2.add(nid_w2)
+            p_without = normalization.read_normalized(self.root, ag2).transcript
+            self.assertEqual(
+                [(t.id, t.kind, t.source_format, len(t.entries)) for t in p_without.turns],
+                expected2,
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
