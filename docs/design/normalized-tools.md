@@ -314,7 +314,7 @@ Covers Claude `CronDelete` and a `ScheduleWakeup` with `stop`, and an Antigravit
 
 A writer walks the transcript once and keeps a table of schedules: each one's ID, how it was written, and whether it is still pending. The table decides the native form of a cancel. When it cannot tell, the Claude writer writes `CronDelete`.
 
-A schedule still pending at the end of the transcript is written as pending, so it keeps running in a harness that restarts schedules from its history, as Claude does for cron jobs. A job that a row of Claude's own says has ended, as when the person stopped it on leaving Claude, is written as ended, so it doesn't start again.
+A schedule still pending at the end of the transcript is written as pending, so it keeps running in a harness that restarts schedules from its history, as Claude does for cron jobs. A job that a row of Claude's own says has ended, as when the person stopped it on leaving Claude, is written as ended, so it doesn't start again. After a compaction of Claude's own, mv2 writes such a job as ended only, where Claude also lists it as a task; both stop it.
 
 A Claude cron job is cleared from the table when Claude's own record lists it as ended, when it is deleted, when a one-shot fires, or after 30 days. A restart does not clear it. A wake-up is also cleared at any sign of a restart.
 
