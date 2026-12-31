@@ -607,5 +607,76 @@ refresh.run(Path(root), diff=operation == "diff", apply=operation == "apply")
             self.assertIn("claude-opus-4-7", found["reason"])
             self.assertEqual((outside / policy).read_text(), before)
 
+    def test_doctor_and_refresh_fixes_hint_refresh_only_for_files_refresh_would_write(self):
+        """Doctor and templates.refresh_fixes must name mv2 refresh --apply only when refresh would really update a
+        named file (including relative plugin notes and subverses), skipping kept/conflicting/unusable merges and doing
+        zero refresh work on a healthy universe."""
+        import shlex
+        from multiverse.tools import doctor
+
+        self.put("harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-5-5"}}) + "\n")
+        self.put("plugin-settings/compaction.json",
+                 json.dumps({"schema": 2, "harnesses": {"claude": {"default": {"budget": 150000}}}}) + "\n")
+        self.put("subverses/child/harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-5-5"}}) + "\n")
+        scope = templates.create(self.work / "hint-proj" / ".multiverse", "hint-proj", str(self.template),
+                                 self.work / "hint-proj")
+        child = scope / "subverses" / "child"
+
+        # Healthy universe never plans a refresh during doctor.
+        with mock.patch.object(templates, "refresh_plan", wraps=templates.refresh_plan) as planned, \
+             mock.patch.object(doctor, "_harness_problems", return_value=[]), \
+             mock.patch.object(doctor, "_plugins", return_value=[]), \
+             mock.patch.object(doctor, "_plugin_host", return_value=[]):
+            self.assertEqual(doctor.check(scope), [])
+            self.assertEqual(planned.call_count, 0)
+
+        # Update template files in both root and child subverse.
+        self.put("harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-sonnet-5-5"}}) + "\n")
+        self.put("plugin-settings/compaction.json",
+                 json.dumps({"schema": 2, "harnesses": {"claude": {
+                     "builder": {"model": "claude-sonnet-5-5"}, "default": {"budget": 150000}}}}) + "\n")
+        self.put("subverses/child/harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-sonnet-5-5"}}) + "\n")
+
+        # Root doctor problem naming absolute compaction.json and relative harnesses/claude/harness.json (GOAT note shape).
+        root_note = (f"Plugin compaction: {scope / 'plugin-settings/compaction.json'}: harnesses.claude.builder: "
+                     "model 'sonnet': Model 'sonnet' is not allowed by harnesses/claude/harness.json")
+        child_note = f"Plugin compaction: disallowed by {child / 'harnesses/claude/harness.json'}"
+        with mock.patch.object(doctor, "_harness_problems", return_value=[]), \
+             mock.patch.object(doctor, "_plugin_host", return_value=[]), \
+             mock.patch.object(doctor, "_plugins", side_effect=lambda s: [root_note] if s == scope else [child_note]):
+            found = [recorded for recorded, _ in doctor.check(scope)]
+        self.assertEqual(len(found), 2)
+        self.assertTrue(found[0].endswith(
+            "; mv2 refresh --apply updates plugin-settings/compaction.json and harnesses/claude/harness.json from the template"
+        ), found[0])
+        self.assertTrue(found[1].endswith(
+            f"; mv2 -u {shlex.quote(str(child))} refresh --apply updates harnesses/claude/harness.json from the template"
+        ), found[1])
+
+        # Boundary checks: another universe's path and suffix-extended paths never match.
+        self.assertEqual(templates.refresh_fixes(scope, f"not allowed by {self.work / 'other/harnesses/claude/harness.json'}"), [])
+        self.assertEqual(templates.refresh_fixes(scope, "plugin-settings/compaction.json.bak is invalid"), [])
+        self.assertEqual(templates.refresh_fixes(None, root_note), [])
+        self.assertEqual(templates.refresh_fixes(self.work / "no-such-universe", root_note), [])
+
+        # Usable harness.json merge is hinted; locally edited non-mergeable conflict and unusable merge are never hinted.
+        write(scope / "harnesses" / "claude" / "harness.json",
+              {"schema": 2, "adapter": "claude", "settings": {"args": ["--custom"], "model": "claude-opus-5-5"}})
+        self.assertEqual(templates.refresh_fixes(scope, f"bad {scope / 'harnesses/claude/harness.json'}"),
+                         ["harnesses/claude/harness.json"])
+        write(scope / "plugin-settings" / "compaction.json", {"schema": 2, "harnesses": {"claude": {"default": {"budget": 1}}}})
+        self.assertEqual(templates.refresh_fixes(scope, f"{scope / 'plugin-settings/compaction.json'}: bad"), [])
+        write(scope / "harnesses" / "claude" / "harness.json",
+              {"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-4-7"}})
+        canonical = {k: {} for k in ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")}
+        self.put("harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude",
+                             "settings": {"model": "claude-opus-5-5", "models": canonical}}) + "\n")
+        self.assertEqual(templates.refresh_fixes(scope, f"bad {scope / 'harnesses/claude/harness.json'}"), [])
+
 if __name__ == "__main__":
     unittest.main()

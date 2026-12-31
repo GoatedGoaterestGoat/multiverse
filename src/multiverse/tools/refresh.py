@@ -2,7 +2,6 @@
 import difflib
 import io
 from pathlib import Path
-import tempfile
 
 from .. import display, universe
 from ..universe import templates
@@ -32,25 +31,6 @@ def _diff(root, source, path, merged=None):
     theirs = merged.splitlines(keepends=True) if merged is not None else lines(Path(source) / path)
     label = f"merged/{path}" if merged is not None else f"template/{path}"
     return "".join(difflib.unified_diff(lines(Path(root) / path), theirs, f"universe/{path}", label))
-
-
-def _unusable(path, text):
-    """Why a merged harness file couldn't be used, or None: it must load as its harness and its model settings
-    must hold (a default inside the subset), or every launch with it would be refused."""
-    from .. import harnesses
-    from ..runtime import model_choices
-    from ..runtime.run_environment import launch
-    name = Path(path).parts[1]
-    with tempfile.TemporaryDirectory(prefix=".mv2-refresh-") as scratch:
-        target = Path(scratch) / "harnesses" / name / "harness.json"
-        target.parent.mkdir(parents=True)
-        target.write_text(text)
-        try:
-            adapter = harnesses.load(Path(scratch), name)
-            model_choices.validate_settings(Path(scratch), adapter, environment=launch(adapter))
-        except ValueError as error:
-            return str(error).replace(scratch, "the merged file")
-    return None
 
 
 def _plugin_notices(scope, plan, before):
@@ -97,7 +77,7 @@ def run(root=None, *, apply=False, diff=False, take=(), template=None, recursive
         with lock(scope / ".refresh.lock"):
             plan = templates.refresh_plan(scope, template, relative if scope == root else ())
             for change in plan["changes"]:
-                why = _unusable(change["path"], change["_text"]) if change["action"] == "merge" else None
+                why = templates.unusable_merge(change["path"], change["_text"]) if change["action"] == "merge" else None
                 if why:  # never published: the universe's file stays, as a conflict that says why
                     for key in ("_text", "_advance", "_base"):
                         change.pop(key, None)

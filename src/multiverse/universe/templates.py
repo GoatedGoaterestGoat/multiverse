@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -258,6 +259,75 @@ def _event(root, kind, data):
         events.emit(root, kind, None, None, data)
     except Exception:
         pass
+
+
+def unusable_merge(path, text):
+    """Why a merged harness file couldn't be used, or None: it must load as its harness and its model settings
+    must hold (a default inside the subset), or every launch with it would be refused."""
+    from .. import harnesses
+    from ..runtime import model_choices
+    from ..runtime.run_environment import launch
+    name = Path(path).parts[1]
+    with tempfile.TemporaryDirectory(prefix=".mv2-refresh-") as scratch:
+        target = Path(scratch) / "harnesses" / name / "harness.json"
+        target.parent.mkdir(parents=True)
+        target.write_text(text)
+        try:
+            adapter = harnesses.load(Path(scratch), name)
+            model_choices.validate_settings(Path(scratch), adapter, environment=launch(adapter))
+        except ValueError as error:
+            return str(error).replace(scratch, "the merged file")
+    return None
+
+
+def join_paths(paths):
+    """Format one or more relative paths as prose: `a`, `a and b`, or `a, b and c`."""
+    items = list(paths)
+    if len(items) <= 1:
+        return items[0] if items else ""
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _named_at(prefixes, text, relative):
+    """Earliest character index where `text` names `relative` (absolute under `root` or standalone relative), or None."""
+    best = None
+    for candidate in (*(prefix + relative for prefix in prefixes), relative):
+        match = re.search(rf"(?<![/\w.-]){re.escape(candidate)}(?![/\w.-])", text)
+        if match is not None and (best is None or match.start() < best):
+            best = match.start()
+    return best
+
+
+def refresh_fixes(root, text, *, plan=None):
+    """Template-relative paths named in `text` that `mv2 refresh --apply` would really rewrite here, in order of
+    appearance. Read-only, holds no locks, and returns `[]` on any error."""
+    if root is None or not isinstance(text, str) or not text:
+        return []
+    try:
+        root_path = Path(root)
+        planned = refresh_plan(root_path) if plan is None else plan
+        prefixes = tuple(dict.fromkeys((f"{root_path}/", f"{root_path.resolve()}/")))
+        matched = []
+        for change in planned.get("changes", ()):
+            action = change.get("action")
+            if action not in ("add", "update", "merge"):
+                continue
+            relative = change.get("path")
+            if not isinstance(relative, str) or not relative:
+                continue
+            pos = _named_at(prefixes, text, relative)
+            if pos is None:
+                continue
+            if action == "merge":
+                merged_text = change.get("_text")
+                if not isinstance(merged_text, str) or unusable_merge(relative, merged_text) is not None:
+                    continue
+            matched.append((pos, relative))
+        return [relative for _, relative in sorted(matched)]
+    except Exception:
+        return []
 
 
 def _awaiting_migration(root):

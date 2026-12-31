@@ -2007,3 +2007,94 @@ class ResolveTest(PluginTestCase):
         for damaged in (None, {}, {"native_settings": {"applied": "yes", "sha256": "x"}},
                         {"native_settings": {"applied": True, "sha256": 3}}):
             self.assertIsNone(harness.SessionInfo(self.root, "a", "claude", "claude", plugins=damaged).native_settings)
+
+    def test_refuse_broken_names_refresh_only_when_template_would_update_named_files(self):
+        """A launch refused over template-managed files names mv2 refresh --apply only for files refresh would really
+        rewrite (not locally kept/conflicting files, missing root, unnamed files, or unread/lost/clashes), and keeps
+        plugins disable intact so required-plugin hints still attach."""
+        import shlex
+        from multiverse.plugins import requirements
+        from multiverse.store import write
+        from multiverse.universe import templates
+
+        tpl = self.work / "ref-tpl"
+        write(tpl / "universe.json", {"schema": 1, "name": "ref-tpl", "workspace": ".."})
+        write(tpl / "harnesses" / "claude" / "harness.json", {"schema": 2, "adapter": "claude", "settings": {}})
+        write(tpl / "plugin-settings" / "compaction.json", {"schema": 2, "harnesses": {"claude": {"default": {"budget": 1}}}})
+        scope = templates.create(self.work / "ref-proj" / ".multiverse", "ref-proj", str(tpl), self.work / "ref-proj")
+        # Update both files in the template while leaving the universe untouched.
+        write(tpl / "harnesses" / "claude" / "harness.json",
+              {"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-5-5"}})
+        write(tpl / "plugin-settings" / "compaction.json",
+              {"schema": 2, "harnesses": {"claude": {"builder": {"model": "claude-sonnet-5-5"}, "default": {"budget": 1}}}})
+        refresh_cmd = f"mv2 -u {shlex.quote(str(scope))} refresh --apply"
+        disable_cmd = f"mv2 -u {shlex.quote(str(scope))} plugins disable compaction"
+        claude_path = scope / "harnesses" / "claude" / "harness.json"
+        comp_path = scope / "plugin-settings" / "compaction.json"
+
+        with self.subTest("single broken plugin naming one updated file"):
+            plan = harness.LaunchPlan(broken={"compaction": f"Model 'sonnet' is not allowed by {claude_path}"})
+            with self.assertRaises(harness.BrokenPlugins) as caught:
+                harness.refuse_broken(plan, scope)
+            msg = str(caught.exception)
+            self.assertIn(f"Fix it: {refresh_cmd} updates harnesses/claude/harness.json from the template; "
+                          f"or run {disable_cmd}, before starting the agent", msg)
+
+        with self.subTest("single broken plugin naming both updated files and required-plugin notice preserved"):
+            reason = f"{comp_path}: harnesses.claude.builder: Model 'sonnet' is not allowed by {claude_path}"
+            plan = harness.LaunchPlan(broken={"compaction": reason})
+            with mock.patch.object(requirements, "required_by", return_value={"compaction": [scope]}):
+                with self.assertRaises(harness.BrokenPlugins) as caught:
+                    harness.refuse_broken(plan, scope)
+            msg = str(caught.exception)
+            self.assertIn(f"Fix it: {refresh_cmd} updates plugin-settings/compaction.json and "
+                          f"harnesses/claude/harness.json from the template; or run {disable_cmd}, before starting", msg)
+            self.assertIn("compaction is required here", msg)
+
+        with self.subTest("two broken plugins produce one Fix each line"):
+            plan = harness.LaunchPlan(broken={
+                "alpha": f"{comp_path}: bad model",
+                "beta": f"disallowed by {claude_path}",
+            })
+            with self.assertRaises(harness.BrokenPlugins) as caught:
+                harness.refuse_broken(plan, scope)
+            msg = str(caught.exception)
+            self.assertIn(f"Fix each: {refresh_cmd} updates plugin-settings/compaction.json and "
+                          f"harnesses/claude/harness.json from the template; or turn it off, before starting", msg)
+
+        with self.subTest("unnamed file, other universe path, or root=None never hint refresh"):
+            for target_root, reason in (
+                (scope, "model 'sonnet' is not allowed"),
+                (scope, f"Model 'sonnet' is not allowed by {self.work / 'other' / 'harnesses/claude/harness.json'}"),
+                (None, f"Model 'sonnet' is not allowed by {claude_path}"),
+            ):
+                plan = harness.LaunchPlan(broken={"compaction": reason})
+                with self.assertRaises(harness.BrokenPlugins) as caught:
+                    harness.refuse_broken(plan, target_root)
+                self.assertNotIn("refresh --apply", str(caught.exception))
+                self.assertIn("Fix it, or run ", str(caught.exception))
+
+        with self.subTest("unread, lost and clashes never hint refresh"):
+            for plan in (
+                harness.LaunchPlan(broken={"compaction": f"failed at {claude_path}"}, unread={"compaction": "claude"}),
+                harness.LaunchPlan(broken={"compaction": f"it needs {claude_path}"},
+                                   lost={"compaction": ["re-trust compaction"]}),
+                harness.LaunchPlan(clashes=[(("alpha", "beta"), f"both touch {claude_path}")]),
+            ):
+                with self.assertRaises(harness.BrokenPlugins) as caught:
+                    harness.refuse_broken(plan, scope)
+                self.assertNotIn("refresh --apply", str(caught.exception))
+
+        with self.subTest("locally edited conflicting file is omitted from refresh hint"):
+            write(comp_path, {"schema": 2, "harnesses": {"claude": {"default": {"budget": 999}}}})
+            plan_only_comp = harness.LaunchPlan(broken={"compaction": f"{comp_path}: bad setting"})
+            with self.assertRaises(harness.BrokenPlugins) as caught:
+                harness.refuse_broken(plan_only_comp, scope)
+            self.assertNotIn("refresh --apply", str(caught.exception))
+            self.assertIn("Fix it, or run ", str(caught.exception))
+            plan_both = harness.LaunchPlan(broken={"compaction": f"{comp_path}: disallowed by {claude_path}"})
+            with self.assertRaises(harness.BrokenPlugins) as caught:
+                harness.refuse_broken(plan_both, scope)
+            msg = str(caught.exception)
+            self.assertIn(f"Fix it: {refresh_cmd} updates harnesses/claude/harness.json from the template; or run ", msg)
+            self.assertNotIn("plugin-settings/compaction.json and", msg)

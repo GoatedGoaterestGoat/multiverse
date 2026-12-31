@@ -83,6 +83,8 @@ A harness's `harness.json` is merged key by key instead. When you and the templa
 
 Replaced files are saved in the universe's `trash/`. `refresh` never touches agent state. New skills and workflows work at once. A changed bootstrap reaches each agent the next time it starts or resumes.
 
+When a refused launch or `mv2 doctor` reports a problem in files that `mv2 refresh --apply` would update from the template, the message names `mv2 refresh --apply` and those files; locally kept or conflicting files are not named.
+
 ## Install or update a plugin
 
 Plugins that live in their own repositories are optional submodules of the mv2 checkout. You install each one once:

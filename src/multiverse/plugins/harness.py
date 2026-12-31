@@ -468,12 +468,23 @@ def refuse_broken(plan, root, *, also=None):
                     + "; ".join([*plan.lost[lost[0]], last]))
     names = sorted(set(plan.broken) - set(plan.unread) - set(plan.lost))
     reasons = [plan.broken[name].rstrip(".") for name in names]
+    if names and root is not None:
+        from ..universe import templates
+        refresh = f"mv2 -u {shlex.quote(str(root))} refresh --apply"
+    else:
+        templates, refresh = None, ""
     if len(names) == 1:
-        said.append(f"Plugin {names[0]} can't be in this launch, {refused}: {reasons[0]}. Fix it, or run "
+        files = templates.refresh_fixes(root, reasons[0]) if templates is not None else []
+        lead = (f"Fix it: {refresh} updates {templates.join_paths(files)} from the template; or run "
+                if files else "Fix it, or run ")
+        said.append(f"Plugin {names[0]} can't be in this launch, {refused}: {reasons[0]}. {lead}"
                     + off(names, " and "))
     elif names:
         each = ". ".join(f"{name}: {reason}" for name, reason in zip(names, reasons))
-        said.append(f"Plugins {' and '.join(names)} can't be in this launch, {refused}. {each}. Fix each, or "
+        files = templates.refresh_fixes(root, "\n".join(reasons)) if templates is not None else []
+        lead = (f"Fix each: {refresh} updates {templates.join_paths(files)} from the template; or "
+                if files else "Fix each, or ")
+        said.append(f"Plugins {' and '.join(names)} can't be in this launch, {refused}. {each}. {lead}"
                     + each_off(names))
     said += [f"Plugins {' and '.join(group)} can't be in this launch together, {refused}: {why}. Change one of them, "
              "or run " + off(group, " or ") for group, why in plan.clashes]
