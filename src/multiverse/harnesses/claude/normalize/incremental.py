@@ -46,20 +46,23 @@ def normalize(request, index, line, check=None):
     state = dict(request.state or {})
     current, items = rows.grow(index, check, state.get('open', {})), rows.items
     first, gone, unresolved = _place(rows, state)
+    # Claude writes a fork after one of its own compactions from the boundary on, and reads that boundary and the summary it
+    # moved otherwise than the original does; a clean-up can leave an original opening with such a boundary too. Such a file
+    # shares nothing: its rows are stored as the session's own, and the store offers them to no other session. It is said on
+    # every result, also one with nothing new, so a clean-up that brings no new entry still says it.
+    opening = next((x for x in items if x.ref and not x.sidechain), None)
+    unshared = opening is not None and opening.kind == 'system/compact_boundary' and bool(opening.preserved)
 
     # The rows that left the history since the store last heard of it, and those that came back.
     told, left = set(state.get('off', ())), [items[i].ref for i in rows.left[:bisect_left(rows.left, first)]]
     went = [*gone, *(ref for ref in left if ref not in told)]
     back = [ref for ref in state.get('off', ()) if rows.refs.get(ref) in current.on]
     if first == len(items) == state.get('count', 0) and not went and not back:
-        return NormalizeIncrementalResult()
+        return NormalizeIncrementalResult(unshared=unshared)
 
     run, history = _run(rows, current, first, request.max_rows, check)
     named = [i for i in run if items[i].ref]
-    # Claude writes a fork after one of its own compactions from the boundary on, and reads that boundary and the summary it
-    # moved otherwise than the original does. Such a file shares nothing: it is stored as the session's own.
-    opening = next((x for x in items if x.ref and not x.sidechain), None)
-    known = frozenset() if opening is not None and opening.kind == 'system/compact_boundary' and opening.preserved else request.known_rows
+    known = frozenset() if unshared else request.known_rows
     made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=known,
                 delivered=request.delivered_ids, launches=request.launch_times)
     made.read(state, line, transcripts.ticker(check) or (lambda: None))
@@ -86,7 +89,7 @@ def normalize(request, index, line, check=None):
         row_order=tuple(items[i].ref for i in named if i > made.written or items[i].ref in shared),
         schema_version=nt.SCHEMA_VERSION, catalog_version=nt.CATALOG_VERSION, gap=current.gap, summary=current.summary,
         lost=made.lost, state=state, has_more=more, unresolved=unresolved,
-        written_matched=request.written_through in rows.refs, **said)
+        written_matched=request.written_through in rows.refs, unshared=unshared, **said)
 
 
 # The rows of a transcript, and which of them belong together.

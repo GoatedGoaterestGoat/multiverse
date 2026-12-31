@@ -779,6 +779,21 @@ def _find_conversation_by_native_id(registry: Mapping[str, Any], harness: str, n
     return None
 
 
+def _unshared_nids(position: Mapping[str, Any]) -> frozenset[str]:
+    """Return native session IDs (and any rotated physical IDs they own) marked as unshared."""
+    out: set[str] = set()
+    for s in (position.get('sessions') or {}).values():
+        if not isinstance(s, Mapping) or not s.get('unshared'):
+            continue
+        nid = s.get('native_id')
+        if isinstance(nid, str) and nid:
+            out.add(nid)
+        for owned in (s.get('owned_native_ids') or ()):
+            if isinstance(owned, str) and owned:
+                out.add(owned)
+    return frozenset(out)
+
+
 def _all_known_rows(
     store_fd: int,
     registry: Mapping[str, Any],
@@ -802,6 +817,17 @@ def _all_known_rows(
             pos = _load_position(conv_fd, conv_id, reader=reader)
             conv_targets = normalized_index.list_all_native_row_targets(
                 conv_fd, pos['log_offset'], reader=reader)
+            unshared = _unshared_nids(pos)
+            if unshared:
+                conv_targets = {
+                    row_id: filtered
+                    for row_id, sess_map in conv_targets.items()
+                    if (filtered := {
+                        owner_nid: target_nid
+                        for owner_nid, target_nid in sess_map.items()
+                        if owner_nid not in unshared and target_nid not in unshared
+                    })
+                }
             targets_by_conv[conv_id] = conv_targets
             for row_id, sess_map in conv_targets.items():
                 dest = row_owners.setdefault(row_id, [])
@@ -973,11 +999,13 @@ class _LazyConvKnownRows:
         *,
         exclude_nid: str,
         proved_owner: str | Sequence[str] | None = None,
+        unshared_nids: frozenset[str] = frozenset(),
     ):
         self._idx: normalized_index.HashIndex | None = idx
         self._conv_id = conv_id
         self._session_nids = tuple(dict.fromkeys(session_nids))
         self._exclude_nid = exclude_nid
+        self._unshared_nids = frozenset(unshared_nids)
         if isinstance(proved_owner, str):
             self._proved_set: set[str] = {proved_owner}
         elif isinstance(proved_owner, (list, tuple, set, frozenset)):
@@ -987,7 +1015,7 @@ class _LazyConvKnownRows:
         self._owners: dict[str, list[tuple[str, str]] | None] = {}
 
     def __bool__(self) -> bool:
-        return any(n != self._exclude_nid for n in self._session_nids)
+        return any(n != self._exclude_nid and n not in self._unshared_nids for n in self._session_nids)
 
     def _concrete_target(self, nid: str, rid: str) -> str | None:
         if self._idx is None:
@@ -1029,8 +1057,10 @@ class _LazyConvKnownRows:
             return None
         sess_map: dict[str, str] = {}
         for nid in self._session_nids:
+            if nid in self._unshared_nids:
+                continue
             target = self._concrete_target(nid, rid)
-            if target is not None:
+            if target is not None and target not in self._unshared_nids:
                 sess_map[nid] = target
         picked = _pick_row_owner(self._conv_id, sess_map, self._proved_set, self._exclude_nid)
         self._owners[rid] = picked
@@ -2925,6 +2955,9 @@ def _apply_batch(
     if last_row_id is not None:
         sess_pos['last_row'] = last_row_id
     sess_pos['unresolved'] = bool(result.unresolved)
+    unshared_flipped = bool(result.unshared) and not bool(sess_pos.get('unshared'))
+    if result.unshared:
+        sess_pos['unshared'] = True
 
     # 7. Append to log.jsonl (fsynced), attach log pointers for compact rewinds/compactions,
     #    atomically commit tiny position.json, clean up superseded state file, then update index.dat.
@@ -2939,7 +2972,10 @@ def _apply_batch(
             if rec.get('op') in ('entry', 'update') and rec.get('seq') in comp_by_seq:
                 comp_by_seq[rec['seq']]['log_o'] = off
                 comp_by_seq[rec['seq']]['log_l'] = length
-    changed = bool(log_items) or result.state is not None or bool(result.matched_rows) or bool(result.row_aliases) or bool(result.unresolved)
+    changed = (
+        bool(log_items) or result.state is not None or bool(result.matched_rows)
+        or bool(result.row_aliases) or bool(result.unresolved) or unshared_flipped
+    )
     position['log_offset'] = new_offset
     _save_position(conv_fd, position)
     _cleanup_old_state_file(conv_fd, position, old_state_file)
@@ -5546,7 +5582,7 @@ def sync_session_slice(
                     if isinstance(raw_sess, dict):
                         prior_state = _load_session_state(locked_conv_fd, raw_sess, reader=reader)
                         written_through = raw_sess.get('written_through')
-                        needs_known = (
+                        needs_known = (not bool(raw_sess.get('unshared'))) and (
                             bool(raw_sess.get('copy_matching'))
                             or (
                                 len(position.get('sessions') or {}) > 1
@@ -5567,6 +5603,7 @@ def sync_session_slice(
                                 locked_idx, conv_id, session_nids,
                                 exclude_nid=native_id,
                                 proved_owner=raw_sess.get('copy_owner') if raw_sess.get('copy_matching') else None,
+                                unshared_nids=_unshared_nids(position),
                             )
                             known_rows = lazy_known
                 else:
@@ -5787,7 +5824,11 @@ def sync_session_slice(
                             locked_idx = idx
                     sess_entry = position['sessions'][skey]
                     # Keep copy_matching (and any proved copy_owner) active across multi-batch copy syncs until has_more becomes False.
-                    still_matching = bool(res.has_more) and (joined_existing or bool(sess_entry.get('copy_matching')))
+                    still_matching = (
+                        bool(res.has_more)
+                        and not bool(sess_entry.get('unshared'))
+                        and (joined_existing or bool(sess_entry.get('copy_matching')))
+                    )
                     next_owner = (proved_nid or sess_entry.get('copy_owner')) if still_matching else None
                     pos_dirty = False
                     if sess_entry.get('copy_matching') != still_matching:
@@ -5809,7 +5850,13 @@ def sync_session_slice(
                         _register_session(registry, harness, native_id, conv_id)
                         _save_registry(store_fd, registry)
                         registered = True
-                    if joined_existing and res.has_more:
+                    if sess_entry.get('unshared'):
+                        if lazy_known is not None:
+                            lazy_known.rebind(None)
+                            lazy_known = None
+                        known_rows = frozenset()
+                        row_owners = {}
+                    elif joined_existing and res.has_more:
                         # Subsequent batches in the same call use the exact narrowed row_owners computed at join.
                         known_rows = frozenset(row_owners)
                     changed_any = changed_any or changed

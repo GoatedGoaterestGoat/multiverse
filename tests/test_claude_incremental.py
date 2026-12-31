@@ -174,20 +174,20 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
     def test_a_fork_that_opens_with_a_compaction_that_kept_rows_shares_nothing(self):
         """Claude writes a fork after one of its own compactions that kept messages from the boundary on, and reads that boundary
         and the summary it moved otherwise than the original does. Shared by ID, the original read the fork's entries: a second
-        compaction in its turn (seed 13 of reviewer-II's kept-fork probe), or without its file a stray opening turn (seed 280).
-        A fork stored before its original is still offered to the original, as on main."""
+        compaction in its turn (seed 13 of reviewer-II's kept-fork probe), or without its file a stray opening turn (seed 280),
+        also where the fork was stored first and the original went on after it."""
         cases = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'kept-fork-seeds.json').read_text())
         for seed, case in cases.items():
-            def replay(sessions, first=None):
+            def replay(sessions, first=''):
                 self.renew(); folder, natives, reads = self.path.parent, {name: str(uuid4()) for name in case['rows']}, {}
                 def use(name, count=None):
                     self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
                     source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in case['rows'][name][:count]]
                     self.stored(source); t._transcripts.clear(); return source
-                for name in first or ():  # each stored whole, in this order
+                for name in first:  # each stored whole, in this order
                     use(name); self.sync()
-                for name, count, most in () if first else case['steps']:
-                    if name in sessions:
+                for name, count, most in case['steps']:  # the others as the probe stored them
+                    if name in sessions and name not in first:
                         use(name, count); self.sync(max_rows=most, **({'max_batches': 1} if most else {}))
                 for name in sessions:
                     source = use(name)
@@ -195,16 +195,69 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 for name in sessions:
                     use(name); reads[name] += (plain(self.without_the_file()),)
                 return reads
-            with self.subTest(seed=seed):
-                alone, both = replay('A'), replay('AB')
-                self.assertEqual(both['A'][0], alone['A'][0])
-                self.assertEqual(both['A'][2], alone['A'][2])
-                self.assertEqual(both['B'][0], both['B'][1])  # the fork is stored as its own: as its direct read gives it
-                fork_first = replay('AB', first='BA')
-                self.assertEqual(fork_first['B'][0], fork_first['B'][1])
-                # The original still reads what the fork stored before it. A session that shares nothing must be left out of
-                # the rows the store offers to the others, which flips this.
-                self.assertNotEqual((fork_first['A'][0], fork_first['A'][2]), (alone['A'][0], alone['A'][2]))
+            alone = replay('A')
+            # The probe's order; both stored whole, the fork first; the fork stored whole first and the original going on after it.
+            for first in ('', 'BA', 'B'):
+                with self.subTest(seed=seed, first=first):
+                    both = replay('AB', first)
+                    self.assertEqual((both['A'][0], both['A'][2]), (alone['A'][0], alone['A'][2]))
+                    self.assertEqual(both['B'][0], both['B'][1])  # the fork is stored as its own: as its direct read gives it
+
+    def test_a_session_that_comes_to_open_with_a_kept_compaction_is_not_offered_to_others(self):
+        """After Claude's clean-up an original can open with an earlier boundary that kept rows, when a later compaction kept that
+        boundary but not the rows it kept (Claude leaves a boundary's kept rows in front of it, so never the last one). From then
+        on it shares nothing, its fork too, and a copy made before the clean-up must not be offered its rows, though its file
+        has the same IDs: if it were, each would read the other's entries, which only rows of the same line may share."""
+        case = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'cleaned-original-seeds.json').read_text())['122']
+        opens = next(row['uuid'] for row in case['after'] if row.get('uuid'))
+        cut = next(n for n, row in enumerate(case['before']) if row.get('uuid') == opens)
+        files = {**case, 'cut': [row for row in case['before'][:cut] if not row.get('uuid')] + case['before'][cut:],
+                 'copy': case['before']}  # a plain cut: only rows without an ID before that boundary
+        who, refs = {'before': 'A', 'after': 'A', 'cut': 'A', 'fork': 'B', 'copy': 'C'}, {r['uuid'] for r in case['before'] if r.get('uuid')}
+        claude, done = type(harnesses.load(self.root, 'claude')), {}
+
+        def replay(plan, most=None):
+            self.renew(); folder, natives, offered, said, now = self.path.parent, {name: str(uuid4()) for name in 'ABC'}, {}, {}, []
+            real = claude.normalize_incremental
+            def use(name):
+                self.native, self.path = natives[who[name]], folder / f'{natives[who[name]]}.jsonl'
+                source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in files[name]]
+                self.stored(source); t._transcripts.clear(); now.append(who[name]); return source
+            def spy(adapter, request, **options):  # what the store offers this session as rows another one stored
+                offered.setdefault(now[-1], set()).update(ref for ref in refs if ref in request.known_rows)
+                result = real(adapter, request, **options)
+                said.setdefault(now[-1], []).append(result)
+                return result
+            with patch.object(claude, 'normalize_incremental', spy):
+                for name in plan:
+                    use(name)
+                    for _ in range(len(files[name]) + 1):
+                        if not self.sync(**({'max_rows': most, 'max_batches': 1} if most else {}))[1] or not most:
+                            break
+                last = {who[name]: name for name in plan}
+                reads = {}
+                for each in last:
+                    use(last[each]); reads[each] = [plain(self.read().turns)]
+                for each in last:
+                    use(last[each]); reads[each].append(plain(self.without_the_file()))
+            return reads, offered, said
+
+        def alone(plan, each, most):
+            key = (tuple(name for name in plan if who[name] == each), most)
+            if key not in done:
+                done[key] = replay(*key)[0][each]
+            return done[key]
+
+        plans = [(('before', 'after', 'fork'), None), (('before', 'fork', 'after'), None), (('after', 'fork'), None),
+                 (('fork', 'after'), None), (('after', 'fork'), 2), (('fork', 'after'), 2), (('before', 'cut', 'copy'), None)]
+        for plan, most in plans:
+            with self.subTest(plan='>'.join(plan), most=most):
+                reads, offered, said = replay(plan, most)
+                for each in reads:
+                    self.assertEqual(reads[each], alone(plan, each, most), each)
+                self.assertEqual(offered.get('C', set()), set())  # a copy made before the cut is offered none of the original's rows
+                if 'cut' in plan:  # read again with nothing new, the cut original still says it shares nothing
+                    self.assertEqual((said['A'][-1].unshared, said['A'][-1].rows), (True, ()))
 
     def test_a_shared_row_stands_in_the_turn_that_its_reader_gives_it(self):
         """A fork after a compaction that kept nothing shares the original's rows, and the session that stored a shared row first

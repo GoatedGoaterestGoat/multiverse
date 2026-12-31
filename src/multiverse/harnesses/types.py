@@ -1143,6 +1143,7 @@ class NormalizeIncrementalResult:
     has_more: bool = False
     unresolved: bool = False              # True when unrecorded cleanup left no unique watermark match (no rewind!)
     written_matched: bool = False         # True when the adapter verified request.written_through in an existing native file
+    unshared: bool = False                # True when this session's rows must not be matched against or offered to other sessions
 
 
 class NormalizerProvider(Protocol):

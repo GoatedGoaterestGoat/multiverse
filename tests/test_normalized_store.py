@@ -13444,6 +13444,79 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         f'seed={seed} rebuild_index parity diverged for {sess_labels[nid]}',
                     )
 
+                # 5. Lazy known_rows unshared-alias owner check (line 1054): an unshared session U_al
+                #    holding a public alias to shareable 'laz_r' on A must NOT disambiguate 'laz_r'
+                #    (against shareable C_amb) for a multi-slice copy F_lazy whose copy_owner is U_al.
+                if seed % 3 == 0:
+                    from multiverse.harnesses.types import SessionHandle
+                    from multiverse.universe import records
+
+                    nid_ual, nid_amb, nid_flz = str(uuid4()), str(uuid4()), str(uuid4())
+                    views[nid_a].extend([('laz_anc', 'prompt', True), ('laz_r', 'reply', True)])
+                    write_json(ag / 'properties.json', {**props, 'native_session_id': nid_a})
+                    ad.queue(nid_a, NormalizeIncrementalResult(
+                        turns=(NormalizedTurnMeta(id='laz_anc', kind='prompt', source='person'),),
+                        rows=(
+                            NormalizedRowRecord(native_row='laz_anc', turn_id='laz_anc', entries=(_prompt_entry('a-anc', ref='laz_anc'),)),
+                            NormalizedRowRecord(native_row='laz_r', turn_id='laz_anc', entries=(_text_entry('a-laz', ref='laz_r'),)),
+                        ),
+                        state={'s': 990},
+                    ))
+                    normalization.read_normalized(self.root, ag)
+                    views[nid_ual] = [('laz_r', 'reply', True), ('ual_own', 'prompt', True)]
+                    write_json(ag / 'properties.json', {**props, 'native_session_id': nid_ual})
+                    ad.queue(nid_ual, NormalizeIncrementalResult(
+                        matched_rows=('laz_r',), matched_row_turns={'laz_r': 'laz_anc'},
+                        turns=(NormalizedTurnMeta(id='ual_own', kind='prompt', source='person'),),
+                        rows=(NormalizedRowRecord(native_row='ual_own', turn_id='ual_own', entries=(_prompt_entry('u-own', ref='ual_own'),)),),
+                        state={'s': 1},
+                    ))
+                    normalization.read_normalized(self.root, ag)
+                    views[nid_amb] = [('laz_anc', 'prompt', True), ('laz_r', 'reply', True)]
+                    write_json(ag / 'properties.json', {**props, 'native_session_id': nid_amb})
+                    ad.queue(nid_amb, NormalizeIncrementalResult(
+                        matched_rows=('laz_anc',), matched_row_turns={'laz_anc': 'laz_anc'},
+                        rows=(NormalizedRowRecord(native_row='laz_r', turn_id='laz_anc', entries=(_text_entry('amb-laz', ref='laz_r'),)),),
+                        state={'s': 1},
+                    ))
+                    normalization.read_normalized(self.root, ag)
+                    views[nid_flz] = [('ual_own', 'prompt', True), ('laz_r', 'reply', True)]
+                    write_json(ag / 'properties.json', {**props, 'native_session_id': nid_flz})
+                    sess_flz = SessionHandle.from_records(
+                        records.properties(ag / 'properties.json'), records.runtime(ag / 'runtime.json'), ag,
+                    )
+                    ad.queue(nid_flz, NormalizeIncrementalResult(
+                        matched_rows=('ual_own',), matched_row_turns={'ual_own': 'ual_own'},
+                        state={'s': 1}, has_more=True,
+                    ))
+                    normalized_store.sync_session_slice(self.root, ag, ad, sess_flz, max_batches=1)
+                    write_json(ag / 'properties.json', {**props, 'native_session_id': nid_ual})
+                    sess_ual = SessionHandle.from_records(
+                        records.properties(ag / 'properties.json'), records.runtime(ag / 'runtime.json'), ag,
+                    )
+                    ad.queue(nid_ual, NormalizeIncrementalResult(unshared=True))
+                    normalized_store.sync_session_slice(self.root, ag, ad, sess_ual, max_batches=1)
+                    flz_saw_laz: list[bool] = []
+                    prev_inc_laz = ad.normalize_incremental
+
+                    def _laz_spy(req, *, reader=None, _nid=nid_flz, _prev=prev_inc_laz):
+                        if req.session.native_id == _nid:
+                            flz_saw_laz.append('laz_r' in req.known_rows)
+                        return _prev(req, reader=reader)
+
+                    ad.normalize_incremental = _laz_spy
+                    try:
+                        write_json(ag / 'properties.json', {**props, 'native_session_id': nid_flz})
+                        ad.queue(nid_flz, NormalizeIncrementalResult(
+                            rows=(NormalizedRowRecord(native_row='laz_r', turn_id='ual_own', entries=(_text_entry('flz-laz', ref='laz_r'),)),),
+                            state={'s': 2}, has_more=False,
+                        ))
+                        normalized_store.sync_session_slice(self.root, ag, ad, sess_flz, max_batches=1)
+                    finally:
+                        ad.normalize_incremental = prev_inc_laz
+                    self.assertEqual(flz_saw_laz, [False],
+                                     f'seed={seed} lazy known_rows let unshared U_al disambiguate shareable laz_r: {flz_saw_laz}')
+
     def test_unregistered_physical_row_id_cannot_be_written_by_another_session(self):
         """The physical namespace behind a rotation alias still belongs to its session."""
         agent_dir, owner_id = self._make_agent()
@@ -14967,6 +15040,450 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     with self.assertRaises(transcripts.Retry) as ctx_b:
                         normalization.read_normalized(self.root, ag_b)
                 self.assertTrue(ctx_b.exception.retry)
+
+
+    def test_unshared_session_excluded_from_known_rows_and_sticky_across_batches(self):
+        """A session declaring unshared=True stays private across batches and is excluded from later sessions' known_rows."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid_fork = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        props = read_json(ag / 'properties.json')
+        nid_orig = str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        seen_known: list[tuple[str, bool, bool, bool]] = []
+        orig_inc = ad.normalize_incremental
+
+        def _spy_inc(req, *, reader=None):
+            seen_known.append((
+                req.session.native_id,
+                bool(req.known_rows),
+                'r1' in req.known_rows,
+                'r2' in req.known_rows,
+            ))
+            return orig_inc(req, reader=reader)
+
+        ad.normalize_incremental = _spy_inc
+        views: dict[str, list[tuple[str, str]]] = {
+            nid_fork: [('r1', 'prompt'), ('r2', 'reply')],
+            nid_orig: [('r1', 'prompt'), ('r2', 'reply')],
+        }
+        force_absent: set[str] = set()
+
+        def _view_fn(session, *args, **kwargs):
+            if session.native_id in force_absent:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            spec = views[session.native_id]
+            facts = tuple(RowFact(position=f'{session.native_id}:{i}', ref=r, kind='user' if l == 'prompt' else 'assistant', label=l)
+                          for i, (r, l) in enumerate(spec))
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=tuple(range(len(spec))), context_from=0, tip=spec[-1][0], gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view_fn
+        # Fork stored FIRST in two batches: batch 1 sets unshared=True, batch 2 omits unshared (sticky).
+        ad.queue(nid_fork, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('fork-r1', ref='r1'),)),),
+            state={'b': 1}, has_more=True, unshared=True,
+        ))
+        ad.queue(nid_fork, NormalizeIncrementalResult(
+            rows=(NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('fork-r2', ref='r2'),)),),
+            state={'b': 2}, has_more=False,
+        ))
+        # Original stored SECOND: must NOT see fork's r1 or r2 in known_rows, and stores its own entries.
+        ad.queue(nid_orig, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('orig-r1', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('orig-r2', ref='r2'),)),
+            ),
+            state={'b': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            page_f = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for e in page_f.transcript.turns[0].entries], ['fork-r1', 'fork-r2'])
+            # Original stored second must read its own rows both view-backed and store-only.
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_orig})
+            page_o = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for e in page_o.transcript.turns[0].entries], ['orig-r1', 'orig-r2'])
+            force_absent.add(nid_orig)
+            page_o_store = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for e in page_o_store.transcript.turns[0].entries], ['orig-r1', 'orig-r2'])
+            force_absent.clear()
+            # Follow-up sync on fork after original is stored must still see empty known_rows (sticky unshared).
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_fork})
+            ad.queue(nid_fork, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='r3', turn_id='r1', entries=(_text_entry('fork-r3', ref='r3'),)),),
+                state={'b': 3},
+            ))
+            views[nid_fork].append(('r3', 'reply'))
+            page_f2 = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for e in page_f2.transcript.turns[0].entries], ['fork-r1', 'fork-r2', 'fork-r3'])
+        # Batch 2 and 3 of fork received empty known_rows; original's sync saw neither r1 nor r2.
+        fork_calls = [c for c in seen_known if c[0] == nid_fork]
+        self.assertTrue(all(not c[1] for c in fork_calls), fork_calls)
+        orig_calls = [c for c in seen_known if c[0] == nid_orig]
+        self.assertTrue(all(not c[2] and not c[3] for c in orig_calls), orig_calls)
+
+    def test_unshared_flag_only_cleanup_batch_hides_public_aliases_on_cold_and_lazy_paths(self):
+        """A flag-only unshared=True batch persists on an already-stored original, keeps old rows/aliases readable, and hides both owner and public aliases from cold and lazy known_rows."""
+        from multiverse.harnesses.types import RowFact, SessionHandle, TranscriptSource, TranscriptView
+        from multiverse.universe import records
+
+        ag, nid_a = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        props = read_json(ag / 'properties.json')
+        phys_a = str(uuid4())
+        nid_f1, nid_f2, nid_f3 = str(uuid4()), str(uuid4()), str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        views: dict[str, list[tuple[str, str]]] = {
+            nid_a: [('r1', 'prompt'), ('r2', 'reply'), ('phys_r', 'reply')],
+            nid_f1: [('r1', 'prompt'), ('r2', 'reply'), ('phys_r', 'reply'), ('f1_own', 'prompt')],
+            nid_f3: [('r1', 'prompt')],
+            nid_f2: [('r1', 'prompt'), ('r2', 'reply')],
+        }
+        force_absent: set[str] = set()
+        probes: dict[str, dict[str, bool]] = {}
+        orig_inc = ad.normalize_incremental
+
+        def _spy_inc(req, *, reader=None):
+            nid = req.session.native_id
+            if nid in (nid_f2, nid_f3):
+                probes[nid] = {
+                    'r1': 'r1' in req.known_rows,
+                    'r2': 'r2' in req.known_rows,
+                    'phys_r': 'phys_r' in req.known_rows,
+                    'f1_own': 'f1_own' in req.known_rows,
+                    'f1_own2': 'f1_own2' in req.known_rows,
+                }
+            return orig_inc(req, reader=reader)
+
+        ad.normalize_incremental = _spy_inc
+
+        def _view_fn(session, *args, **kwargs):
+            if session.native_id in force_absent:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            spec = views[session.native_id]
+            facts = tuple(RowFact(position=f'{session.native_id}:{i}', ref=r, kind='user' if l == 'prompt' else 'assistant', label=l)
+                          for i, (r, l) in enumerate(spec))
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=tuple(range(len(spec))), context_from=0, tip=spec[-1][0], gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view_fn
+        # 1. Original A stored publicly (including rotated physical ID phys_a); F1 matches r1/r2/phys_r and adds f1_own; F3 joins conv matching r1.
+        ad.queue(nid_a, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('a-r1', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('a-r2', ref='r2'),)),
+                NormalizedRowRecord(native_id=phys_a, native_row='phys_r', turn_id='r1', entries=(_text_entry('a-phys', ref='phys_r'),)),
+            ),
+            state={'s': 1},
+        ))
+        ad.queue(nid_f1, NormalizeIncrementalResult(
+            matched_rows=('r1', 'r2', 'phys_r'),
+            matched_row_turns={'r1': 'r1', 'r2': 'r1', 'phys_r': 'r1'},
+            turns=(NormalizedTurnMeta(id='f1_own', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='f1_own', turn_id='f1_own', entries=(_prompt_entry('f1-own', ref='f1_own'),)),),
+            state={'s': 1},
+        ))
+        ad.queue(nid_f3, NormalizeIncrementalResult(
+            matched_rows=('r1',),
+            matched_row_turns={'r1': 'r1'},
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f1})
+            page_f1_before = normalization.read_normalized(self.root, ag)
+            f1_turn1_cursor = page_f1_before.transcript.turns[0].entries[0].cursor
+            f1_turn2_cursor = page_f1_before.transcript.turns[1].entries[0].cursor
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f3})
+            normalization.read_normalized(self.root, ag)
+
+            # 2. A undergoes cleanup and emits a FLAG-ONLY batch (unshared=True, no rows/state changes).
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_a})
+            ad.queue(nid_a, NormalizeIncrementalResult(unshared=True))
+            sess_a = SessionHandle.from_records(
+                records.properties(ag / 'properties.json'), records.runtime(ag / 'runtime.json'), ag,
+            )
+            _, flag_changed, _ = normalized_store.sync_session_slice(self.root, ag, ad, sess_a)
+            self.assertTrue(flag_changed)
+
+            # 3. A's old rows and F1's existing aliases and cursors remain readable (view-backed and store-only).
+            page_a_after = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for e in page_a_after.transcript.turns[0].entries], ['a-r1', 'a-r2', 'a-phys'])
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f1})
+            page_f1_after = normalization.read_normalized(self.root, ag, after=f1_turn1_cursor)
+            self.assertEqual([e.body.parts[0].text for e in page_f1_after.transcript.turns[0].entries], ['f1-own'])
+            page_f1_before_t2 = normalization.read_normalized(self.root, ag, before=f1_turn2_cursor)
+            self.assertEqual([e.body.parts[0].text for e in page_f1_before_t2.transcript.turns[0].entries], ['a-r1', 'a-r2', 'a-phys'])
+            force_absent.add(nid_f1)
+            page_f1_store = normalization.read_normalized(self.root, ag)
+            self.assertEqual(
+                [[e.body.parts[0].text for e in t.entries] for t in page_f1_store.transcript.turns],
+                [['a-r1', 'a-r2', 'a-phys'], ['f1-own']],
+            )
+            force_absent.clear()
+
+            # 4. Brand-new copy F2 (cold _all_known_rows path): must see F1's own row, NOT A's r1/r2/phys_r via A, phys_a, or F1's alias.
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f2})
+            ad.queue(nid_f2, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+                rows=(
+                    NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('f2-r1', ref='r1'),)),
+                    NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('f2-r2', ref='r2'),)),
+                ),
+                state={'s': 1},
+            ))
+            normalization.read_normalized(self.root, ag)
+            self.assertEqual(probes[nid_f2], {'r1': False, 'r2': False, 'phys_r': False, 'f1_own': True, 'f1_own2': False})
+
+            # 5. Advance conv log via F1 so already-registered F3 opens lazy _LazyConvKnownRows: must hide A and F1's aliases (including rotated phys_a)!
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f1})
+            views[nid_f1].append(('f1_own2', 'reply'))
+            ad.queue(nid_f1, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='f1_own2', turn_id='f1_own', entries=(_text_entry('f1-own2', ref='f1_own2'),)),),
+                state={'s': 2},
+            ))
+            normalization.read_normalized(self.root, ag)
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f3})
+            views[nid_f3].append(('r2', 'reply'))
+            ad.queue(nid_f3, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('f3-r2', ref='r2'),)),),
+                state={'s': 2},
+            ))
+            normalization.read_normalized(self.root, ag)
+            self.assertEqual(probes[nid_f3], {'r1': False, 'r2': False, 'phys_r': False, 'f1_own': True, 'f1_own2': True})
+
+    def test_unshared_contradictory_result_keeps_matched_rows_and_clears_later_known_rows(self):
+        """A result returning both matched_rows and unshared=True still aliases its matched rows (omitted bodies stay readable) and clears known_rows on later batches."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid_a = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        props = read_json(ag / 'properties.json')
+        nid_b, nid_c = str(uuid4()), str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        views: dict[str, list[tuple[str, str]]] = {
+            nid_a: [('r1', 'prompt')],
+            nid_b: [('r1', 'prompt'), ('b2', 'reply')],
+            nid_c: [('b2', 'prompt')],
+        }
+        b_batch_known: list[bool] = []
+        c_sees_b2: list[bool] = []
+        orig_inc = ad.normalize_incremental
+
+        def _spy_inc(req, *, reader=None):
+            if req.session.native_id == nid_b:
+                b_batch_known.append(bool(req.known_rows))
+            elif req.session.native_id == nid_c:
+                c_sees_b2.append('b2' in req.known_rows)
+            return orig_inc(req, reader=reader)
+
+        ad.normalize_incremental = _spy_inc
+
+        def _view_fn(session, *args, **kwargs):
+            spec = views[session.native_id]
+            facts = tuple(RowFact(position=f'{session.native_id}:{i}', ref=r, kind='user' if l == 'prompt' else 'assistant', label=l)
+                          for i, (r, l) in enumerate(spec))
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=tuple(range(len(spec))), context_from=0, tip=spec[-1][0], gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view_fn
+        ad.queue(nid_a, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('a-r1', ref='r1'),)),),
+            state={'s': 1},
+        ))
+        ad.queue(nid_b, NormalizeIncrementalResult(
+            matched_rows=('r1',),
+            matched_row_turns={'r1': 'r1'},
+            state={'s': 1}, has_more=True, unshared=True,
+        ))
+        ad.queue(nid_b, NormalizeIncrementalResult(
+            rows=(NormalizedRowRecord(native_row='b2', turn_id='r1', entries=(_text_entry('b-r2', ref='b2'),)),),
+            state={'s': 2}, has_more=False,
+        ))
+        ad.queue(nid_c, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='b2', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='b2', turn_id='b2', entries=(_prompt_entry('c-b2', ref='b2'),)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_b})
+            page_b = normalization.read_normalized(self.root, ag)
+            self.assertEqual([e.body.parts[0].text for e in page_b.transcript.turns[0].entries], ['a-r1', 'b-r2'])
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_c})
+            normalization.read_normalized(self.root, ag)
+        # Batch 1 of B had known_rows (from A); batch 2 of B had empty known_rows; C did not see B's b2.
+        self.assertEqual(b_batch_known, [True, False])
+        self.assertEqual(c_sees_b2, [False])
+
+    def test_unshared_initial_batch_hides_owned_physical_native_id(self):
+        """An unshared session's alternate physical native_id row is never offered in another session's known_rows."""
+        ag, nid_a = self._make_agent()
+        phys_id, nid_b = str(uuid4()), str(uuid4())
+        props = read_json(ag / 'properties.json')
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        seen_known: list[bool] = []
+
+        def _inc(req, *, reader=None):
+            if req.session.native_id == nid_a:
+                return NormalizeIncrementalResult(
+                    turns=(NormalizedTurnMeta(id='p0', kind='prompt', source='person'),),
+                    rows=(
+                        NormalizedRowRecord(native_row='p0', turn_id='p0', entries=(_prompt_entry('p0', ref='p0'),)),
+                        NormalizedRowRecord(native_id=phys_id, native_row='phys0', turn_id='p0',
+                                            entries=(_text_entry('phys', ref='phys0'),)),
+                    ),
+                    unshared=True,
+                    state={'s': 1},
+                )
+            seen_known.append('phys0' in req.known_rows)
+            return NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='b0', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='b0', turn_id='b0', entries=(_prompt_entry('b0', ref='b0'),)),),
+                state={'s': 1},
+            )
+
+        ad.normalize_incremental = _inc
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_b})
+            normalization.read_normalized(self.root, ag)
+            self.assertEqual(seen_known, [False])
+
+    def test_unshared_session_alias_to_shareable_target_cannot_disambiguate_on_lazy_path(self):
+        """An unshared session holding a public alias to a shareable target is skipped in _LazyConvKnownRows.resolve so it neither disambiguates ambiguous rows nor becomes from_nid."""
+        from multiverse.harnesses.types import RowFact, SessionHandle, TranscriptSource, TranscriptView
+        from multiverse.universe import records
+
+        ag, nid_a = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        props = read_json(ag / 'properties.json')
+        nid_u, nid_c, nid_f = str(uuid4()), str(uuid4()), str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        views: dict[str, list[tuple[str, str]]] = {
+            nid_a: [('a_anchor', 'prompt'), ('r1', 'reply'), ('r2', 'reply')],
+            nid_u: [('r1', 'reply'), ('r2', 'reply'), ('u_own', 'prompt')],
+            nid_c: [('a_anchor', 'prompt'), ('r1', 'reply')],
+            nid_f: [('u_own', 'prompt'), ('r1', 'reply'), ('r2', 'reply')],
+        }
+
+        def _view_fn(session, *args, **kwargs):
+            spec = views[session.native_id]
+            facts = tuple(RowFact(position=f'{session.native_id}:{i}', ref=r, kind='user' if l == 'prompt' else 'assistant', label=l)
+                          for i, (r, l) in enumerate(spec))
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=tuple(range(len(spec))), context_from=0, tip=spec[-1][0], gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view_fn
+        probes: dict[str, dict[str, Any]] = {}
+        orig_inc = ad.normalize_incremental
+
+        def _spy_inc(req, *, reader=None):
+            nid = req.session.native_id
+            if nid == nid_f and req.known_rows:
+                probes[nid] = {
+                    'is_lazy': isinstance(req.known_rows, normalized_store._LazyConvKnownRows),
+                    'r1': 'r1' in req.known_rows,
+                    'r2': 'r2' in req.known_rows,
+                    'r2_owners': req.known_rows.owners_for(('r2',)) if hasattr(req.known_rows, 'owners_for') else None,
+                }
+            return orig_inc(req, reader=reader)
+
+        ad.normalize_incremental = _spy_inc
+        ad.queue(nid_a, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='a_anchor', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='a_anchor', turn_id='a_anchor', entries=(_prompt_entry('a-anchor', ref='a_anchor'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='a_anchor', entries=(_text_entry('a-r1', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='a_anchor', entries=(_text_entry('a-r2', ref='r2'),)),
+            ),
+            state={'s': 1},
+        ))
+        ad.queue(nid_u, NormalizeIncrementalResult(
+            matched_rows=('r1', 'r2'), matched_row_turns={'r1': 'a_anchor', 'r2': 'a_anchor'},
+            turns=(NormalizedTurnMeta(id='u_own', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='u_own', turn_id='u_own', entries=(_prompt_entry('u-own', ref='u_own'),)),),
+            state={'s': 1},
+        ))
+        ad.queue(nid_c, NormalizeIncrementalResult(
+            matched_rows=('a_anchor',), matched_row_turns={'a_anchor': 'a_anchor'},
+            rows=(NormalizedRowRecord(native_row='r1', turn_id='a_anchor', entries=(_text_entry('c-r1', ref='r1'),)),),
+            state={'s': 1},
+        ))
+        # F joins via u_own with has_more=True so copy_matching=True and copy_owner=U remain active for batch 2.
+        ad.queue(nid_f, NormalizeIncrementalResult(
+            matched_rows=('u_own',), matched_row_turns={'u_own': 'u_own'},
+            state={'s': 1}, has_more=True,
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            for nid in (nid_a, nid_u, nid_c):
+                write_json(ag / 'properties.json', {**props, 'native_session_id': nid})
+                normalization.read_normalized(self.root, ag)
+
+            # Slice 1 of F (max_batches=1 leaves copy_matching=True, copy_owner=U).
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f})
+            sess_f = SessionHandle.from_records(
+                records.properties(ag / 'properties.json'), records.runtime(ag / 'runtime.json'), ag,
+            )
+            _, _, has_more = normalized_store.sync_session_slice(self.root, ag, ad, sess_f, max_batches=1)
+            self.assertTrue(has_more)
+
+            # U becomes unshared (flag-only batch) between F's slices.
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_u})
+            ad.queue(nid_u, NormalizeIncrementalResult(unshared=True))
+            sess_u = SessionHandle.from_records(
+                records.properties(ag / 'properties.json'), records.runtime(ag / 'runtime.json'), ag,
+            )
+            _, u_changed, _ = normalized_store.sync_session_slice(self.root, ag, ad, sess_u, max_batches=1)
+            self.assertTrue(u_changed)
+
+            # Slice 2 of F opens _LazyConvKnownRows with proved_owner=U:
+            # U is unshared, so r1 MUST stay ambiguous (False) and r2 MUST bind to A (never unshared U).
+            probes.clear()
+            write_json(ag / 'properties.json', {**props, 'native_session_id': nid_f})
+            ad.queue(nid_f, NormalizeIncrementalResult(
+                matched_rows=('r2',), matched_row_turns={'r2': 'u_own'},
+                rows=(NormalizedRowRecord(native_row='r1', turn_id='u_own', entries=(_text_entry('f-r1', ref='r1'),)),),
+                state={'s': 2}, has_more=False,
+            ))
+            normalized_store.sync_session_slice(self.root, ag, ad, sess_f, max_batches=1)
+            self.assertTrue(probes[nid_f]['is_lazy'])
+            self.assertFalse(probes[nid_f]['r1'], 'unshared U must not disambiguate r1 on lazy path')
+            self.assertTrue(probes[nid_f]['r2'])
+            self.assertEqual([nid for _, nid in probes[nid_f]['r2_owners']['r2']], [nid_a])
 
 
 if __name__ == '__main__':
