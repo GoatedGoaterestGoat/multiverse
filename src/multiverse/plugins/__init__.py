@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from ..store import exists_replaced, is_file_replaced, retry_missing
-from . import access as levels, config, loader, manifest as manifests, settings as settings_files
+from . import access as levels, config, loader, manifest as manifests, settings as settings_files, trust
 from .loader import PluginError, entries, entry
 
 CATALOG_KINDS = ("skills", "commands", "workflows")
