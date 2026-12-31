@@ -15,7 +15,7 @@ from ..runtime import lifecycle, model_choices as model_policy, prompts
 from . import columns, plugin_panels, theme
 from .columns import BLOCKED_ON, COLUMNS, EFFORT, INACTIVE, MARKS, UNREAD
 from .panels import error_widget
-from .tree import counts, ordered, within
+from .tree import counts, on_user, ordered, within
 from .views import view
 
 
@@ -223,6 +223,8 @@ class LocalBackend:
                                                  for key in config["columns"]):
             for member in members:  # how long it has been inactive shows only inside the Status cell
                 member["status_label"] = display.status_label(member)
+        for member in members:  # whatever the view shows: it marks the agent as needing the person, as waiting does
+            member["on_user"] = on_user(member)
         if BLOCKED_ON not in config["columns"] or not any(columns.core_key(key) == "summary" or key == "summary"
                                                            for key in config["columns"]):
             # Shown only where the view lists both: otherwise a blocked agent's summary is its own everywhere, the

@@ -11,6 +11,8 @@ from multiverse import cli
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.store import read, write
 from multiverse.ui import theme
+from multiverse.ui.columns import COLUMNS
+from multiverse.ui.tree import header_counts, on_user
 from multiverse.universe import agents, blocked
 
 
@@ -124,6 +126,31 @@ class BlockedOnSummaryTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 work = d.app.query_one("#inspect-work", Static)
                 await d.until(lambda: "decide" in str(work.render()), "the inspector's work line")
                 self.assertEqual(str(work.render()), "decide the model list")
+
+        write(view, {"columns": ["name", "phase"]})
+        async with self.dashboard(size=(140, 40)) as d:
+            with self.subTest("blocked on user: the waiting mark and a filled Phase cell, without blocked_on shown"):
+                table = d.app.query_one("#agents", DataTable)
+                drawn = {row["name"]: table.get_row(key) for key, row in d.app.visible_rows.items()
+                         if row.get("name") in waiting}
+                marked = {name for name, (name_cell, _) in drawn.items() if name_cell.plain.endswith(" ●")}
+                self.assertEqual(marked, {"on-user"})  # never an agent named user, nor self or another agent
+                filled = {name for name, (_, phase) in drawn.items() if "reverse" in str(phase.style)}
+                self.assertEqual(filled, {"on-user"})
+                self.assertIn(theme.YELLOW.lower(), str(drawn["on-user"][1].style).lower())
+                header = str(d.app.query_one("#totals", Static).render())
+                self.assertIn("7 blocked (1 on user)", header)
+                folder = COLUMNS["summary"].group_value({"waiting": 0, "blocked": 7, "on_user": 1, "description": "x"})
+                self.assertEqual(folder, "7 blocked (1 on user) · x")  # a folder's Working on cell
+            with self.subTest("only a blocked phase counts: a stale blocked_on under another phase marks nothing"):
+                self.assertFalse(on_user({"phase": "working", "blocked_on": {"kind": "user"}}))
+                self.assertTrue(on_user({"phase": "blocked", "blocked_on": {"kind": "user"}}))
+            with self.subTest("an agent both waiting and blocked on user has one mark"):
+                row = dict(next(row for row in d.app.visible_rows.values() if row.get("name") == "on-user"))
+                self.assertEqual(COLUMNS["name"].render({**row, "status": "waiting"}).plain.count("●"), 1)
+            with self.subTest("a narrow window keeps the count beside blocked, even past its room"):
+                self.assertEqual(header_counts({"alive": 9, "blocked": 7, "on_user": 1, "total": 12}, room=16),
+                                 "7 blocked (1 on user)")
 
         write(view, {"columns": ["name", "phase", "blocked_on", "core:summary"]})
         async with self.dashboard(size=(140, 40)) as d:

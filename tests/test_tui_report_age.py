@@ -57,8 +57,9 @@ class ReportAgeTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
 
         def phases(d):
             headers, rows = d.table()
-            return {row[0].split()[-1]: row[headers.index("Phase")].strip() for row in rows
-                    if row[0].split()[-1] in expected}
+            # The name, past the marks after it (● for one blocked on user).
+            names = [next((word for word in row[0].split() if word in expected), None) for row in rows]
+            return {name: row[headers.index("Phase")].strip() for name, row in zip(names, rows) if name}
 
         write(self.root / "views" / "default.json", {"columns": ["name", "phase", "blocked_on"]})
         async with self.dashboard(size=(140, 30)) as d:
