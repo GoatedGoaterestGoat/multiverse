@@ -256,23 +256,31 @@ def _read_content(result):
 # --- Write and Edit ---
 
 _CURRENT = '{?current} (file state is current in your context — no need to Read it back){/current}'
-_SAVED = ("{?saved_in_cloud} (saved in the cloud workspace, not on the user's computer){/saved_in_cloud}"
-          "{?synced_skill} Note: this file is inside the folder that holds synced copies of the user's account skills. A "
-          'change or new file here is not saved to their account, so do not report it as saved, and the next sync from '
-          'their account can overwrite or remove it.{synced_skill:line}{/synced_skill}')
+_SYNCED = ("{?saved_in_cloud} (saved in the cloud workspace, not on the user's computer){/saved_in_cloud}"
+           "{?synced_skill} Note: this file is inside the folder that holds synced copies of the user's account %s. A "
+           'change or new file here is not saved to their account, so do not report it as saved, and the next sync from '
+           'their account can overwrite or remove it.{synced_skill:line}{/synced_skill}')
+_SAVED, _SAVED_347 = _SYNCED % 'skills or plugins', _SYNCED % 'skills'
 _PROPOSED = '{?user_modified} The user modified your proposed content before accepting it.{/user_modified}'
 _CHANGED = '{?user_modified}.  The user modified your proposed changes before accepting them. {/user_modified}'
 _STALE = ('{?stale_recovered} (note: the file had been modified on disk since you last read it — the edit applied cleanly, '
           'but the file contains other changes not in your context. Read it before edits that depend on surrounding '
           'content.){/stale_recovered}')
+
+
+def _changed(text):
+    """A Write or Edit text, which up to 2.1.347 named only skills in the note on synced copies."""
+    return Wording(text + _SAVED, older={'2.1.347': text + _SAVED_347})
+
+
 WRITTEN = {
-    'created': Wording('File created successfully at: {path:line}' + _PROPOSED + _CURRENT + _SAVED),
-    'updated': Wording('The file {path:line} has been updated successfully.' + _PROPOSED + _CURRENT + _SAVED),
+    'created': _changed('File created successfully at: {path:line}' + _PROPOSED + _CURRENT),
+    'updated': _changed('The file {path:line} has been updated successfully.' + _PROPOSED + _CURRENT),
 }
 EDITED = {
-    'once': Wording('The file {path:line} has been updated successfully' + _CHANGED + '.' + _STALE + _CURRENT + _SAVED),
-    'everywhere': Wording('The file {path:line} has been updated' + _CHANGED + '. All occurrences were successfully '
-                          'replaced.' + _STALE + _CURRENT + _SAVED),
+    'once': _changed('The file {path:line} has been updated successfully' + _CHANGED + '.' + _STALE + _CURRENT),
+    'everywhere': _changed('The file {path:line} has been updated' + _CHANGED + '. All occurrences were successfully '
+                           'replaced.' + _STALE + _CURRENT),
 }
 
 # A change to Claude Code's own settings files, held back. Each name is the `stagedWording` Claude stores.
@@ -310,6 +318,7 @@ class ChangeResult:
     content_not_in_context: bool | None = None  # structured; None where there is no record
     saved_in_cloud: bool = False
     synced_skill: str | None = None  # what to do about a skill whose copy is synced, such as ' To save ...'
+    edition: str | None = None  # the older form of the text that Claude wrote, or None for today's
     staged_wording: str | None = None
     hunks: tuple = ()  # structured: the change as whole-line diff hunks
 
@@ -322,7 +331,7 @@ def _hunks(native):
 def parse_write(call_input, native):
     if native.is_error or native.text is None:
         return None
-    if (found := first(WRITTEN, native.text)) and _is_path(found[1]['path'], call_input, native):
+    if found := first(WRITTEN, native.text, lambda fields: _is_path(fields['path'], call_input, native)):
         return ChangeResult(found[0], **found[1], hunks=_hunks(native))
     if found := first(STAGED, native.text):
         return ChangeResult('staged', found[1]['path'], staged_wording=found[0], hunks=_hunks(native))
@@ -338,13 +347,13 @@ def render_write(call_input, result):
                       structured={**record, 'staged': True, 'stagedWording': result.staged_wording})
     return Native(WRITTEN[result.outcome].render(
         path=result.path, user_modified=result.user_modified, current=result.current,
-        saved_in_cloud=result.saved_in_cloud, synced_skill=result.synced_skill), structured=record)
+        saved_in_cloud=result.saved_in_cloud, synced_skill=result.synced_skill, edition=result.edition), structured=record)
 
 
 def parse_edit(call_input, native):
     if native.is_error or native.text is None:
         return None
-    if (found := first(EDITED, native.text)) and _is_path(found[1]['path'], call_input, native):
+    if found := first(EDITED, native.text, lambda fields: _is_path(fields['path'], call_input, native)):
         record = _structured(native)
         outcome = 'created' if call_input.get('old_string') == '' else 'updated'  # Claude says the same for both
         return ChangeResult(outcome, replaced_all=found[0] == 'everywhere', **found[1], hunks=_hunks(native),
@@ -368,7 +377,8 @@ def render_edit(call_input, result):
         record['contentNotInModelContext'] = True
     return Native(EDITED['everywhere' if result.replaced_all else 'once'].render(
         path=result.path, user_modified=result.user_modified, stale_recovered=result.stale_recovered,
-        current=result.current, saved_in_cloud=result.saved_in_cloud, synced_skill=result.synced_skill), structured=record)
+        current=result.current, saved_in_cloud=result.saved_in_cloud, synced_skill=result.synced_skill, edition=result.edition),
+        structured=record)
 
 
 def _hunk(old, new):
