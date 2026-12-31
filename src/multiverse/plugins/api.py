@@ -931,6 +931,15 @@ class Plugin:
         self._loaded.registrations.updated = _declared(self._loaded, "observe", "update step", function)
         return function
 
+    def update_done(self, universe=None):
+        """Say that what this plugin's update step left in `universe` (default: the API's) is done (1.28), as when
+        the plugin finished it at its next use: mv2 doctor stops naming the step there. Raises Error when that
+        can't be recorded."""
+        from .. import plugins as core_plugins
+        problem = core_plugins.update_step_done(_root(universe), self.name)
+        if problem is not None:
+            raise Error(f"mv2 could not record that {self.name}'s update step is done: {problem}")
+
     @property
     def process(self):
         """cli, dashboard, host or helper."""

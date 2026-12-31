@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multiverse import plugins
-from multiverse.plugins import harness, loader, trust
+from multiverse.plugins import api, harness, loader, trust
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.universe import templates
 
@@ -344,6 +344,11 @@ class UpdatedTest(PluginTestCase):
             self.enable("stepper", False, root=child)
             migrate(apply=True, recursive=True)
             self.assertEqual((len(log(self.root)), len(log(child))), (2, 1))
+        with self.subTest("a record that can't be written is said as that, not as steps that didn't run"):
+            with mock.patch.object(plugins, "_update_steps", side_effect=ValueError("no room")):
+                _, said = migrate(apply=True)
+            self.assertIn("mv2 could not record how the update steps went", said)
+            self.assertNotIn("did not run", said)
         with self.subTest("a failure is said and logged, and the result old updaters read is unchanged"):
             (self.root / "fail").write_text("")
             before, _ = migrate(apply=True)
@@ -392,6 +397,10 @@ class UpdatedTest(PluginTestCase):
             self.assertEqual(len(step(child)), 1)
             self.enable("stepper", False, root=child)
             self.assertEqual(step(child), [])  # turned off there: nothing to finish
+            self.enable("stepper", root=child)
+            self.assertEqual(len(step(child)), 1)
+            api.Plugin(loader.load(self.entry("stepper", root=child))).update_done(child)
+            self.assertEqual(step(child), [])  # finished at its next use, and said so: doctor stops naming it
             (self.root / "hang").write_text("")  # a step that outlives its budget: the guard stays, and the JSON,
             (self.root / "release").unlink()     # printed by the main thread after it, still reaches stdout
             (self.root / "released").unlink()

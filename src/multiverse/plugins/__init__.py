@@ -779,13 +779,20 @@ def after_update(scopes, *, seconds=None):
     if finished:  # a step still running keeps writing to stderr until the process ends
         sys.stdout = previous
     for scope, here in outcomes.items():
-        _record_steps(scope, here)
+        if (problem := _record_steps(scope, here)) is not None:
+            said.append(f"mv2 could not record how the update steps went in {scope}: {problem}")
     return said
+
+
+def update_step_done(root, name):
+    """Plugin `name` has done in `root` what its update step left (api: mv.update_done): doctor stops naming it.
+    Returns why that couldn't be recorded, or None."""
+    return _record_steps(root, {name: None})
 
 
 def _record_steps(root, outcomes):
     """Keep each step that failed or didn't finish in `root` until it succeeds there, for mv2 doctor: the updater
-    that runs it shows its stderr only when the update itself fails."""
+    that runs it shows its stderr only when the update itself fails. Returns why it couldn't be kept, or None."""
     from ..store import lock, now, write
     path = Path(root) / "state" / "plugins" / UPDATE_STEPS
     try:
@@ -798,8 +805,9 @@ def _record_steps(root, outcomes):
                     kept[name] = {**outcome, "at": now()}
             if kept or path.exists():
                 write(path, kept)
-    except OSError:
-        pass  # the lines on stderr still say it
+    except Exception as error:  # never the steps' own outcome: said as a record that couldn't be written
+        return f"{type(error).__name__}: {error}"
+    return None
 
 
 def _update_steps(root):
