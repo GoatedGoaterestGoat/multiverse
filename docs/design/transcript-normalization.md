@@ -339,6 +339,7 @@ A version check of a harness covers, for this design:
 5. **Media.** Image size limits and accepted types. For Codex, check whether `rollout_image_blobs` is on by default and which fields can refer to external images, including replay originals and display items.
 6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
 7. **Rules known only from live runs**, which no program text would show changing. Run them again. For Claude: a worktree that `ExitWorktree` removed has deleted its branch when the record has `removed: true`, a `worktreeBranch` and no `removalNote`, and the text doesn't say the branch was kept (observed on 2.1.358).
+8. **Mixed MCP results.** For Codex, check whether `mcp_direct_call_mixed_output` is on by default and whether the rollout identifies the structured result separately from the content blocks.
 
 ## Limits
 
@@ -346,6 +347,7 @@ A version check of a harness covers, for this design:
 - A paginated Codex fork that refers to its parent's history cannot be read yet, so it has no stored transcript. mv2 reads only the conversation an agent is recorded as owning. If you fork a Codex conversation after rewinding it, mv2 may report `Codex rollout storage cannot be read consistently` instead of naming the fork.
 - An image that Codex stored outside its rollout file, which it does only with an option that is off by default, is read as missing.
 - Codex gives the model no error flag for an MCP tool that reported an error.
+- With a Codex option that is off by default, a tool's structured result shaped like a content item is read as that item.
 - A Codex server-side compaction summary, and Codex's encrypted prompts, agent messages and MCP results, can be read only by Codex on the same account.
 - A converted goal does not run on Codex, nor on Claude when it came from another harness.
 - Codex underestimates the size of a converted history until its first reply.

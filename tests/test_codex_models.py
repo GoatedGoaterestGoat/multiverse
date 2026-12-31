@@ -43,7 +43,9 @@ class CodexModelsTest(BaseTest):
         target.write_text(json.dumps({'models': [item]}))
         result = generate(source, 'fixture-version')
         self.assertEqual((result['codex'], result['models'][0]['default']), ('fixture-version', True))
-        for key, value in [('visibility', 'new'), ('priority', True), ('supported_in_api', 'yes'),
+        target.write_text(json.dumps({'models': [dict(item, experimental_supported_tools=['deferred_mcp_resource_tools'])]}))
+        self.assertTrue(generate(source, 'fixture-version')['models'][0]['deferred_mcp_resource_tools'])
+        for key, value in [('experimental_supported_tools', 'invalid'), ('visibility', 'new'), ('priority', True), ('supported_in_api', 'yes'),
                            ('supported_reasoning_levels', [{'effort': 'low'}, {'effort': None}]), ('default_reasoning_level', 'high'),
                            ('input_modalities', ['video']), ('context_window', True), ('slug', ''),
                            ('tool_mode', 'future'), ('multi_agent_version', 'future'),

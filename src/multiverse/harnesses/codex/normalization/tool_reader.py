@@ -85,6 +85,15 @@ def _dispatch(call, output, item, ctx, handlers, nested=()):
                 if re.fullmatch(r'(?:Wall time: \d+\.\d{4} seconds\n)?Output:', body[0].get('text', '')):
                     header = body[0]
                     notice = interruptions.parse(body[1].get('text', ''))
+    # In Code Mode the app refusal survives only on the display item.
+    if call is None and item and item.get('type') == 'McpToolCall' and isinstance(item.get('error'), dict):
+        if item['error'].get('message') == interruptions.MCP_SUBAGENT_APPROVAL:
+            notice = interruptions.Notice('mcp_subagent_approval')
+    if notice and notice.form == 'mcp_subagent_approval':
+        binding = mcp.identify((call or {}).get('namespace'), (call or {}).get('name'), item,
+                               non_prefixed_servers=ctx.non_prefixed_servers)
+        if binding is None or binding.server != 'codex_apps':
+            notice = None
     supplied = None if notice else output
     script = (call and call.get('type') == 'custom_tool_call' and call.get('name') == 'exec'
               and call.get('namespace') in (None, 'functions') and isinstance(call.get('input'), str))

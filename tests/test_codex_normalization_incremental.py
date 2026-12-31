@@ -156,7 +156,23 @@ class IncrementalTest(BaseTest):
         content = written.files[0].content
         self.assertNotIn(FALLBACK_URL.partition(',')[2].encode(), content)
         self.assertIn(b'[image unavailable]', content)
-        self.assertEqual(content.count(original['original_data_url'].encode()), 2)
+        rows = [json.loads(line) for line in content.splitlines()]
+        context, = (r for r in rows if r['type'] == 'response_item')
+        checkpoint, = (r for r in rows if r['type'] == 'compacted')
+        self.assertEqual(context['metadata']['image_replay_sources'], [original])
+        kept = checkpoint['payload']['replacement_history_metadata']
+        self.assertEqual(kept[0]['image_replay_sources'], [original])
+
+    def test_image_prefix_cannot_bind_a_replay_original(self):
+        """Only an octet-stream pointer may remove an original from replay metadata."""
+        row = message('context')
+        source = {'prepared_url_digest': [0] * 20, 'original_data_url': FALLBACK_URL}
+        row['metadata'] = {'inherited_user_message': True, 'image_replay_sources': [source]}
+        row['images'] = [dict(pointer='/metadata/image_replay_sources/0/original_data_url',
+                              digest='b' * 64, prefix='data:image/png;base64,')]
+        self.segment([row])
+        context = self.sync().rows[1].entries[0].body
+        self.assertEqual(context.opaque.to_json()['metadata']['image_replay_sources'], [source])
 
     def test_paged_script_waits_for_output_and_accepts_action_after_yield(self):
         """A partial script cannot turn into an unanswered call or leak a standalone nested action."""

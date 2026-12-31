@@ -18,7 +18,7 @@ import re
 from multiverse import normalized_transcript as n
 
 from . import display as display_items
-from . import media
+from . import interruptions, media
 from .calls import tool_call
 
 
@@ -644,6 +644,30 @@ def _read_framed_with_media(raw_output, display, *, ctx):
     return parts, seconds, outcome, structured, meta, truncated
 
 
+def uses_resource_namespace(server):
+    return isinstance(server, str) and _sanitize(server) == 'mcp_utils'
+
+
+def _deferred_resource(call, output, display, ctx):
+    # spec_plan.rs gives an MCP server first claim on mcp_utils. Only the
+    # built-ins return unframed resource JSON or report another server as
+    # the owner of the operation in a matching McpToolCall.
+    if call.get('encrypted_function_args') or any(map(uses_resource_namespace, ctx.non_prefixed_servers)):
+        return False
+    name = call['name']
+    body = output.get('output') if output is not None else None
+    if display is not None:
+        server = display.get('server')
+        if (display.get('id') != call.get('call_id') or display.get('tool') != name
+                or not isinstance(server, str) or not server or not _is_resource_display(display)):
+            return False
+        # A prefixed server can itself be named mcp_utils. In that case
+        # the display alone cannot distinguish a helper from a server call.
+        if not uses_resource_namespace(server):
+            return output is None or isinstance(body, str) and not _HEADER.match(body)
+    return parse_resource(name, body) is not None
+
+
 def _is_resource_display(display):
     if not isinstance(display, dict):
         return False
@@ -904,7 +928,9 @@ def read(call, output, item, *, ctx) -> n.ScriptAction | None:
     if not call_id:
         return None
 
-    if namespace in (None, '', 'functions') and name in _RESOURCE_FIELDS:
+    if isinstance(name, str) and name in _RESOURCE_FIELDS and (
+            namespace in (None, '', 'functions') or
+            namespace == 'mcp_utils' and _deferred_resource(call, output, disp, ctx)):
         args_dict = _parse_json_object(call.get('arguments'))
         if not args_dict and disp and isinstance(disp.get('arguments'), dict):
             args_dict = disp['arguments']
@@ -1237,6 +1263,15 @@ def _write_mcp_call(call, result, *, ctx):
         disp_args = {}
         call_payload = tool_call(name, {}, call.call_id, namespace=namespace)
 
+    if (result and result.interruption and args.server == _APPS and result.native
+            and result.native.harness == 'codex' and result.native.format == 'codex-interruption'
+            and isinstance(info := result.native.to_json(), dict) and info.get('form') == 'mcp_subagent_approval'):
+        # A nested action is written as its display item alone.
+        item = display_items.mcp(call.call_id, args.server, args.tool, disp_args,
+                                 error=interruptions.MCP_SUBAGENT_APPROVAL, duration_ms=0,
+                                 environment_id=args.environment_id,
+                                 app_view={'connectorId': args.connector_id, 'appName': args.connector_name})
+        return (_native(call=call_payload, item=item),)
     if result is None or result.detail is None:
         return (_native(call=call_payload),)
 
@@ -1349,7 +1384,10 @@ def _write_resource(call, result, *, ctx):
     else:
         return None
 
-    call_payload = tool_call(native_name, args_dict, call.call_id)
+    namespace = ctx.target.resource_namespace if ctx.target else None
+    if namespace and any(bound == namespace for bound, _ in ctx.mcp_names.values()):
+        namespace = None
+    call_payload = tool_call(native_name, args_dict, call.call_id, namespace=namespace)
     if result is None or result.detail is None:
         return (_native(call=call_payload),)
 
