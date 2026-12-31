@@ -352,7 +352,9 @@ PLACEHOLDER_SESSION = "fake"  # a ClaudeRows row's sessionId until a FakeTranscr
 class ClaudeRows:
     """Claude transcript rows for a fake transcript (1.13): each joined to the one before by parentUuid, with rising
     timestamps, in the shapes Claude Code stores. `prompt` and `command` start a turn; the rest belong to the
-    latest one. `rewind(row)` makes the next row a second child of an earlier one, as a rewind does: without a
+    latest one. A prompt that follows the one before with no reply, command, compaction or interruption between
+    joins that one's turn, as Claude answers the two together (1.28): put a `response()` between prompts you mean
+    as separate turns. `rewind(row)` makes the next row a second child of an earlier one, as a rewind does: without a
     tip, the history follows the newest leaf."""
 
     def __init__(self):

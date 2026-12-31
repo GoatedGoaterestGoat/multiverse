@@ -1,0 +1,1478 @@
+{
+ "rows": [
+  {
+   "type": "user",
+   "uuid": "00000000-0000-4000-8000-000000000000",
+   "parentUuid": null,
+   "isSidechain": false,
+   "promptId": "00000001-0000-4000-8000-000000000001",
+   "turnPosition": {
+    "promptIndex": 1,
+    "turnIndex": 1
+   },
+   "promptSource": "typed",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000002-0000-4000-8000-000000000002",
+   "parentUuid": "00000000-0000-4000-8000-000000000000",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "environment"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000003-0000-4000-8000-000000000003",
+   "parentUuid": "00000002-0000-4000-8000-000000000002",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "model"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000004-0000-4000-8000-000000000004",
+   "parentUuid": "00000003-0000-4000-8000-000000000003",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "deferred_tools_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000005-0000-4000-8000-000000000005",
+   "parentUuid": "00000004-0000-4000-8000-000000000004",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "agent_listing_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000006-0000-4000-8000-000000000006",
+   "parentUuid": "00000005-0000-4000-8000-000000000005",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "mcp_instructions_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000007-0000-4000-8000-000000000007",
+   "parentUuid": "00000006-0000-4000-8000-000000000006",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "skill_listing"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000008-0000-4000-8000-000000000008",
+   "parentUuid": "00000007-0000-4000-8000-000000000007",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "auto_mode"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000009-0000-4000-8000-000000000009",
+   "parentUuid": "00000008-0000-4000-8000-000000000008",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000000a-0000-4000-8000-000000000010",
+   "parentUuid": "00000009-0000-4000-8000-000000000009",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "session_context"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000000b-0000-4000-8000-000000000011",
+   "parentUuid": "0000000a-0000-4000-8000-000000000010",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "date"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000000c-0000-4000-8000-000000000012",
+   "parentUuid": "0000000b-0000-4000-8000-000000000011",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "credential_org"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000000d-0000-4000-8000-000000000013",
+   "parentUuid": "0000000c-0000-4000-8000-000000000012",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "remote_session_change"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000000e-0000-4000-8000-000000000014",
+   "parentUuid": "0000000d-0000-4000-8000-000000000013",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "prompt_snapshot"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000010-0000-4000-8000-000000000016",
+   "parentUuid": "0000000e-0000-4000-8000-000000000014",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "0000000f-0000-4000-8000-000000000015",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 4,
+     "cache_read_input_tokens": 19258,
+     "cache_creation_input_tokens": 18518
+    }
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000011-0000-4000-8000-000000000017",
+   "parentUuid": "00000010-0000-4000-8000-000000000016",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "prompt_snapshot"
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "00000012-0000-4000-8000-000000000018",
+   "parentUuid": "00000011-0000-4000-8000-000000000017",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "user",
+   "uuid": "00000013-0000-4000-8000-000000000019",
+   "parentUuid": "00000012-0000-4000-8000-000000000018",
+   "isSidechain": false,
+   "promptId": "00000014-0000-4000-8000-000000000020",
+   "turnPosition": {
+    "promptIndex": 2,
+    "turnIndex": 2
+   },
+   "promptSource": "typed",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000015-0000-4000-8000-000000000021",
+   "parentUuid": "00000013-0000-4000-8000-000000000019",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000017-0000-4000-8000-000000000023",
+   "parentUuid": "00000015-0000-4000-8000-000000000021",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "tool_use",
+      "id": "toolu_01YJW7QYTnCFmm9a4u3zvWJk",
+      "name": "Bash",
+      "input": {}
+     }
+    ],
+    "stop_reason": "tool_use",
+    "id": "00000016-0000-4000-8000-000000000022",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 197,
+     "cache_read_input_tokens": 37775,
+     "cache_creation_input_tokens": 104
+    }
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000018-0000-4000-8000-000000000024",
+   "parentUuid": "00000017-0000-4000-8000-000000000023",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "tool_use",
+      "id": "toolu_01VjPyaMQuMxwwnTCdxjrWJD",
+      "name": "Bash",
+      "input": {}
+     }
+    ],
+    "stop_reason": "tool_use",
+    "id": "00000016-0000-4000-8000-000000000022",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 197,
+     "cache_read_input_tokens": 37775,
+     "cache_creation_input_tokens": 104
+    }
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000019-0000-4000-8000-000000000025",
+   "parentUuid": "00000017-0000-4000-8000-000000000023",
+   "isSidechain": false,
+   "promptId": "00000014-0000-4000-8000-000000000020",
+   "version": "2.1.358",
+   "toolUseResult": {},
+   "message": {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "tool_use_id": "toolu_01YJW7QYTnCFmm9a4u3zvWJk",
+      "content": "Text."
+     }
+    ]
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "0000001a-0000-4000-8000-000000000026",
+   "parentUuid": "00000018-0000-4000-8000-000000000024",
+   "isSidechain": false,
+   "promptId": "00000014-0000-4000-8000-000000000020",
+   "version": "2.1.358",
+   "toolUseResult": {},
+   "message": {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "tool_use_id": "toolu_01VjPyaMQuMxwwnTCdxjrWJD",
+      "content": "Text."
+     }
+    ]
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000001b-0000-4000-8000-000000000027",
+   "parentUuid": "0000001a-0000-4000-8000-000000000026",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "queued_command",
+    "commandMode": "task-notification"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000001c-0000-4000-8000-000000000028",
+   "parentUuid": "0000001b-0000-4000-8000-000000000027",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "0000001e-0000-4000-8000-000000000030",
+   "parentUuid": "0000001c-0000-4000-8000-000000000028",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "0000001d-0000-4000-8000-000000000029",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 5,
+     "cache_read_input_tokens": 37879,
+     "cache_creation_input_tokens": 828
+    }
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "0000001f-0000-4000-8000-000000000031",
+   "parentUuid": "0000001e-0000-4000-8000-000000000030",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "user",
+   "uuid": "00000020-0000-4000-8000-000000000032",
+   "parentUuid": "0000001f-0000-4000-8000-000000000031",
+   "isSidechain": false,
+   "promptId": "00000021-0000-4000-8000-000000000033",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<bash-input>"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000022-0000-4000-8000-000000000034",
+   "parentUuid": "00000020-0000-4000-8000-000000000032",
+   "isSidechain": false,
+   "promptId": "00000021-0000-4000-8000-000000000033",
+   "turnPosition": {
+    "promptIndex": 3,
+    "turnIndex": 3
+   },
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<bash-stdout>"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000024-0000-4000-8000-000000000036",
+   "parentUuid": "00000022-0000-4000-8000-000000000034",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "00000023-0000-4000-8000-000000000035",
+    "usage": {
+     "input_tokens": 4,
+     "output_tokens": 20,
+     "cache_read_input_tokens": 38712,
+     "cache_creation_input_tokens": 60
+    }
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "00000025-0000-4000-8000-000000000037",
+   "parentUuid": "00000024-0000-4000-8000-000000000036",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "user",
+   "uuid": "00000026-0000-4000-8000-000000000038",
+   "parentUuid": "00000025-0000-4000-8000-000000000037",
+   "isSidechain": false,
+   "promptId": "00000027-0000-4000-8000-000000000039",
+   "turnPosition": {
+    "promptIndex": 4,
+    "turnIndex": 4
+   },
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000028-0000-4000-8000-000000000040",
+   "parentUuid": "00000026-0000-4000-8000-000000000038",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000029-0000-4000-8000-000000000041",
+   "parentUuid": "00000028-0000-4000-8000-000000000040",
+   "isSidechain": false,
+   "promptId": "0000002a-0000-4000-8000-000000000042",
+   "turnPosition": {
+    "promptIndex": 4,
+    "turnIndex": 4
+   },
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "0000002c-0000-4000-8000-000000000044",
+   "parentUuid": "00000029-0000-4000-8000-000000000041",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "0000002b-0000-4000-8000-000000000043",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 13,
+     "cache_read_input_tokens": 38772,
+     "cache_creation_input_tokens": 69
+    }
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "0000002d-0000-4000-8000-000000000045",
+   "parentUuid": "0000002c-0000-4000-8000-000000000044",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "system",
+   "subtype": "compact_boundary",
+   "uuid": "0000002e-0000-4000-8000-000000000046",
+   "parentUuid": null,
+   "logicalParentUuid": "0000002d-0000-4000-8000-000000000045",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": "Text."
+  },
+  {
+   "type": "user",
+   "uuid": "0000002f-0000-4000-8000-000000000047",
+   "parentUuid": "0000002e-0000-4000-8000-000000000046",
+   "isSidechain": false,
+   "promptId": "00000030-0000-4000-8000-000000000048",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000032-0000-4000-8000-000000000050",
+   "parentUuid": "0000002f-0000-4000-8000-000000000047",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "stop_sequence",
+    "id": "00000031-0000-4000-8000-000000000049",
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0,
+     "cache_read_input_tokens": 0,
+     "cache_creation_input_tokens": 0
+    }
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000033-0000-4000-8000-000000000051",
+   "parentUuid": "00000032-0000-4000-8000-000000000050",
+   "isMeta": true,
+   "isSidechain": false,
+   "promptId": "00000030-0000-4000-8000-000000000048",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<local-command-caveat>"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000034-0000-4000-8000-000000000052",
+   "parentUuid": "00000033-0000-4000-8000-000000000051",
+   "isSidechain": false,
+   "promptId": "00000030-0000-4000-8000-000000000048",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<command-name>"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000035-0000-4000-8000-000000000053",
+   "parentUuid": "00000034-0000-4000-8000-000000000052",
+   "isSidechain": false,
+   "promptId": "00000030-0000-4000-8000-000000000048",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<local-command-stdout>"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000036-0000-4000-8000-000000000054",
+   "parentUuid": "00000035-0000-4000-8000-000000000053",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "auto_mode"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000037-0000-4000-8000-000000000055",
+   "parentUuid": "00000036-0000-4000-8000-000000000054",
+   "isSidechain": false,
+   "promptId": "00000038-0000-4000-8000-000000000056",
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000039-0000-4000-8000-000000000057",
+   "parentUuid": "00000037-0000-4000-8000-000000000055",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "environment"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000003a-0000-4000-8000-000000000058",
+   "parentUuid": "00000039-0000-4000-8000-000000000057",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "model"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000003b-0000-4000-8000-000000000059",
+   "parentUuid": "0000003a-0000-4000-8000-000000000058",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "deferred_tools_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000003c-0000-4000-8000-000000000060",
+   "parentUuid": "0000003b-0000-4000-8000-000000000059",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "agent_listing_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000003d-0000-4000-8000-000000000061",
+   "parentUuid": "0000003c-0000-4000-8000-000000000060",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "mcp_instructions_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000003e-0000-4000-8000-000000000062",
+   "parentUuid": "0000003d-0000-4000-8000-000000000061",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "skill_listing"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000003f-0000-4000-8000-000000000063",
+   "parentUuid": "0000003e-0000-4000-8000-000000000062",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "auto_mode"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000040-0000-4000-8000-000000000064",
+   "parentUuid": "0000003f-0000-4000-8000-000000000063",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000041-0000-4000-8000-000000000065",
+   "parentUuid": "00000040-0000-4000-8000-000000000064",
+   "isSidechain": false,
+   "promptId": "00000042-0000-4000-8000-000000000066",
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000043-0000-4000-8000-000000000067",
+   "parentUuid": "00000041-0000-4000-8000-000000000065",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "session_context"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000044-0000-4000-8000-000000000068",
+   "parentUuid": "00000043-0000-4000-8000-000000000067",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "date"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000045-0000-4000-8000-000000000069",
+   "parentUuid": "00000044-0000-4000-8000-000000000068",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "credential_org"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000046-0000-4000-8000-000000000070",
+   "parentUuid": "00000045-0000-4000-8000-000000000069",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "remote_session_change"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000047-0000-4000-8000-000000000071",
+   "parentUuid": "00000046-0000-4000-8000-000000000070",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "prompt_snapshot"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000049-0000-4000-8000-000000000073",
+   "parentUuid": "00000047-0000-4000-8000-000000000071",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [],
+    "stop_reason": "end_turn",
+    "id": "00000048-0000-4000-8000-000000000072",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 42,
+     "cache_read_input_tokens": 22185,
+     "cache_creation_input_tokens": 15788
+    }
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "0000004a-0000-4000-8000-000000000074",
+   "parentUuid": "00000049-0000-4000-8000-000000000073",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "00000048-0000-4000-8000-000000000072",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 42,
+     "cache_read_input_tokens": 22185,
+     "cache_creation_input_tokens": 15788
+    }
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000004b-0000-4000-8000-000000000075",
+   "parentUuid": "0000004a-0000-4000-8000-000000000074",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "prompt_snapshot"
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "0000004c-0000-4000-8000-000000000076",
+   "parentUuid": "0000004b-0000-4000-8000-000000000075",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "user",
+   "uuid": "0000004d-0000-4000-8000-000000000077",
+   "parentUuid": "0000004c-0000-4000-8000-000000000076",
+   "isSidechain": false,
+   "promptId": "0000004e-0000-4000-8000-000000000078",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<bash-input>"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "0000004f-0000-4000-8000-000000000079",
+   "parentUuid": "0000004d-0000-4000-8000-000000000077",
+   "isSidechain": false,
+   "promptId": "0000004e-0000-4000-8000-000000000078",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<bash-stdout>"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000051-0000-4000-8000-000000000081",
+   "parentUuid": "0000004f-0000-4000-8000-000000000079",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "00000050-0000-4000-8000-000000000080",
+    "usage": {
+     "input_tokens": 4,
+     "output_tokens": 20,
+     "cache_read_input_tokens": 37973,
+     "cache_creation_input_tokens": 102
+    }
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "00000052-0000-4000-8000-000000000082",
+   "parentUuid": "00000051-0000-4000-8000-000000000081",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "user",
+   "uuid": "00000053-0000-4000-8000-000000000083",
+   "parentUuid": "00000052-0000-4000-8000-000000000082",
+   "isSidechain": false,
+   "promptId": "00000054-0000-4000-8000-000000000084",
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000055-0000-4000-8000-000000000085",
+   "parentUuid": "00000053-0000-4000-8000-000000000083",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000056-0000-4000-8000-000000000086",
+   "parentUuid": "00000055-0000-4000-8000-000000000085",
+   "isSidechain": false,
+   "promptId": "00000057-0000-4000-8000-000000000087",
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000059-0000-4000-8000-000000000089",
+   "parentUuid": "00000056-0000-4000-8000-000000000086",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "00000058-0000-4000-8000-000000000088",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 13,
+     "cache_read_input_tokens": 38075,
+     "cache_creation_input_tokens": 71
+    }
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "0000005a-0000-4000-8000-000000000090",
+   "parentUuid": "00000059-0000-4000-8000-000000000089",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "user",
+   "uuid": "0000005b-0000-4000-8000-000000000091",
+   "parentUuid": "0000005a-0000-4000-8000-000000000090",
+   "isSidechain": false,
+   "promptId": "0000005c-0000-4000-8000-000000000092",
+   "promptSource": "typed",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000005d-0000-4000-8000-000000000093",
+   "parentUuid": "0000005b-0000-4000-8000-000000000091",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "0000005f-0000-4000-8000-000000000095",
+   "parentUuid": "0000005d-0000-4000-8000-000000000093",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "tool_use",
+      "id": "toolu_01XNJWYXyLLwuqYeFwocUvpL",
+      "name": "Bash",
+      "input": {}
+     }
+    ],
+    "stop_reason": "tool_use",
+    "id": "0000005e-0000-4000-8000-000000000094",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 201,
+     "cache_read_input_tokens": 38146,
+     "cache_creation_input_tokens": 114
+    }
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000060-0000-4000-8000-000000000096",
+   "parentUuid": "0000005f-0000-4000-8000-000000000095",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "tool_use",
+      "id": "toolu_018DhTPq9637XgsciGFRVwdB",
+      "name": "Bash",
+      "input": {}
+     }
+    ],
+    "stop_reason": "tool_use",
+    "id": "0000005e-0000-4000-8000-000000000094",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 201,
+     "cache_read_input_tokens": 38146,
+     "cache_creation_input_tokens": 114
+    }
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000061-0000-4000-8000-000000000097",
+   "parentUuid": "0000005f-0000-4000-8000-000000000095",
+   "isSidechain": false,
+   "promptId": "0000005c-0000-4000-8000-000000000092",
+   "version": "2.1.358",
+   "toolUseResult": {},
+   "message": {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "tool_use_id": "toolu_01XNJWYXyLLwuqYeFwocUvpL",
+      "content": "Text."
+     }
+    ]
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000062-0000-4000-8000-000000000098",
+   "parentUuid": "00000060-0000-4000-8000-000000000096",
+   "isSidechain": false,
+   "promptId": "0000005c-0000-4000-8000-000000000092",
+   "version": "2.1.358",
+   "toolUseResult": {},
+   "message": {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "tool_use_id": "toolu_018DhTPq9637XgsciGFRVwdB",
+      "content": "Text."
+     }
+    ]
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000063-0000-4000-8000-000000000099",
+   "parentUuid": "00000062-0000-4000-8000-000000000098",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "queued_command",
+    "commandMode": "task-notification"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000064-0000-4000-8000-000000000100",
+   "parentUuid": "00000063-0000-4000-8000-000000000099",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000066-0000-4000-8000-000000000102",
+   "parentUuid": "00000064-0000-4000-8000-000000000100",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [],
+    "stop_reason": "end_turn",
+    "id": "00000065-0000-4000-8000-000000000101",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 62,
+     "cache_read_input_tokens": 38260,
+     "cache_creation_input_tokens": 826
+    }
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000067-0000-4000-8000-000000000103",
+   "parentUuid": "00000066-0000-4000-8000-000000000102",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "00000065-0000-4000-8000-000000000101",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 62,
+     "cache_read_input_tokens": 38260,
+     "cache_creation_input_tokens": 826
+    }
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "00000068-0000-4000-8000-000000000104",
+   "parentUuid": "00000067-0000-4000-8000-000000000103",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  },
+  {
+   "type": "system",
+   "subtype": "compact_boundary",
+   "uuid": "00000069-0000-4000-8000-000000000105",
+   "parentUuid": null,
+   "logicalParentUuid": "00000068-0000-4000-8000-000000000104",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": "Text."
+  },
+  {
+   "type": "user",
+   "uuid": "0000006a-0000-4000-8000-000000000106",
+   "parentUuid": "00000069-0000-4000-8000-000000000105",
+   "isSidechain": false,
+   "promptId": "0000006b-0000-4000-8000-000000000107",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "0000006d-0000-4000-8000-000000000109",
+   "parentUuid": "0000006a-0000-4000-8000-000000000106",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "stop_sequence",
+    "id": "0000006c-0000-4000-8000-000000000108",
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0,
+     "cache_read_input_tokens": 0,
+     "cache_creation_input_tokens": 0
+    }
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "0000006e-0000-4000-8000-000000000110",
+   "parentUuid": "0000006d-0000-4000-8000-000000000109",
+   "isMeta": true,
+   "isSidechain": false,
+   "promptId": "0000006b-0000-4000-8000-000000000107",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<local-command-caveat>"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "0000006f-0000-4000-8000-000000000111",
+   "parentUuid": "0000006e-0000-4000-8000-000000000110",
+   "isSidechain": false,
+   "promptId": "0000006b-0000-4000-8000-000000000107",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<command-name>"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000070-0000-4000-8000-000000000112",
+   "parentUuid": "0000006f-0000-4000-8000-000000000111",
+   "isSidechain": false,
+   "promptId": "0000006b-0000-4000-8000-000000000107",
+   "version": "2.1.358",
+   "message": {
+    "role": "user",
+    "content": "<local-command-stdout>"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000071-0000-4000-8000-000000000113",
+   "parentUuid": "00000070-0000-4000-8000-000000000112",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "auto_mode"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "00000072-0000-4000-8000-000000000114",
+   "parentUuid": "00000071-0000-4000-8000-000000000113",
+   "isSidechain": false,
+   "promptId": "00000073-0000-4000-8000-000000000115",
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000074-0000-4000-8000-000000000116",
+   "parentUuid": "00000072-0000-4000-8000-000000000114",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "environment"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000075-0000-4000-8000-000000000117",
+   "parentUuid": "00000074-0000-4000-8000-000000000116",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "model"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000076-0000-4000-8000-000000000118",
+   "parentUuid": "00000075-0000-4000-8000-000000000117",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "deferred_tools_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000077-0000-4000-8000-000000000119",
+   "parentUuid": "00000076-0000-4000-8000-000000000118",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "agent_listing_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000078-0000-4000-8000-000000000120",
+   "parentUuid": "00000077-0000-4000-8000-000000000119",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "mcp_instructions_delta"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000079-0000-4000-8000-000000000121",
+   "parentUuid": "00000078-0000-4000-8000-000000000120",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "skill_listing"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000007a-0000-4000-8000-000000000122",
+   "parentUuid": "00000079-0000-4000-8000-000000000121",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "auto_mode"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000007b-0000-4000-8000-000000000123",
+   "parentUuid": "0000007a-0000-4000-8000-000000000122",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "total_tokens_reminder"
+   }
+  },
+  {
+   "type": "user",
+   "uuid": "0000007c-0000-4000-8000-000000000124",
+   "parentUuid": "0000007b-0000-4000-8000-000000000123",
+   "isSidechain": false,
+   "promptId": "0000007d-0000-4000-8000-000000000125",
+   "promptSource": "queued",
+   "version": "2.1.358",
+   "origin": {
+    "kind": "human"
+   },
+   "message": {
+    "role": "user",
+    "content": "Text."
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000007e-0000-4000-8000-000000000126",
+   "parentUuid": "0000007c-0000-4000-8000-000000000124",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "session_context"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "0000007f-0000-4000-8000-000000000127",
+   "parentUuid": "0000007e-0000-4000-8000-000000000126",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "date"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000080-0000-4000-8000-000000000128",
+   "parentUuid": "0000007f-0000-4000-8000-000000000127",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "credential_org"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000081-0000-4000-8000-000000000129",
+   "parentUuid": "00000080-0000-4000-8000-000000000128",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "remote_session_change"
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000082-0000-4000-8000-000000000130",
+   "parentUuid": "00000081-0000-4000-8000-000000000129",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "prompt_snapshot"
+   }
+  },
+  {
+   "type": "assistant",
+   "uuid": "00000084-0000-4000-8000-000000000132",
+   "parentUuid": "00000082-0000-4000-8000-000000000130",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "message": {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Text."
+     }
+    ],
+    "stop_reason": "end_turn",
+    "id": "00000083-0000-4000-8000-000000000131",
+    "usage": {
+     "input_tokens": 2,
+     "output_tokens": 13,
+     "cache_read_input_tokens": 22293,
+     "cache_creation_input_tokens": 15680
+    }
+   }
+  },
+  {
+   "type": "attachment",
+   "uuid": "00000085-0000-4000-8000-000000000133",
+   "parentUuid": "00000084-0000-4000-8000-000000000132",
+   "isSidechain": false,
+   "version": "2.1.358",
+   "attachment": {
+    "type": "prompt_snapshot"
+   }
+  },
+  {
+   "type": "system",
+   "subtype": "turn_duration",
+   "uuid": "00000086-0000-4000-8000-000000000134",
+   "parentUuid": "00000085-0000-4000-8000-000000000133",
+   "isMeta": false,
+   "isSidechain": false,
+   "version": "2.1.358",
+   "content": null
+  }
+ ],
+ "pairs": [
+  [
+   "00000026-0000-4000-8000-000000000038",
+   "00000029-0000-4000-8000-000000000041"
+  ],
+  [
+   "00000037-0000-4000-8000-000000000055",
+   "00000041-0000-4000-8000-000000000065"
+  ],
+  [
+   "00000053-0000-4000-8000-000000000083",
+   "00000056-0000-4000-8000-000000000086"
+  ],
+  [
+   "00000072-0000-4000-8000-000000000114",
+   "0000007c-0000-4000-8000-000000000124"
+  ]
+ ]
+}

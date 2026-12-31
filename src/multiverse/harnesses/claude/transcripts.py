@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 15
+ROW_DERIVATION = 16
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1123,23 +1123,23 @@ CAVEAT = '<local-command-caveat>'  # the first of the user rows Claude stores a 
 class LabelState:
     """What labels' rules carry from one row to the next: the promptIds seen, the latest typed command's promptId, the
     (promptId, ref) of the local command a caveat opened, the refs of command output rows, whether a compaction's span
-    is open, the promptId of Claude's own command in it, the running turn's position with the refs that hang on its
-    latest prompt through injected and meta rows only, the latest scheduled task's fire row (the next fire row or a
-    boundary replaces it), and the rows the latest boundary keeps. `scalars` is what a saved row index keeps of it; the rest is the rows' own saved fields
-    (their promptIds, and which are command output)."""
-    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span', 'turn', 'joinable', 'fire', 'kept')
+    is open, the promptId of Claude's own command in it, the position each prompt's chain carries (the prompt's own, and
+    every row that hangs on it through injected and meta rows only), the latest scheduled task's fire row (the next fire row or a
+    boundary replaces it), and the rows the latest boundary keeps. `scalars` is what a saved row index keeps of it; the
+    rest comes from the rows' own saved fields (their promptIds, which are command output, and the chains)."""
+    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span', 'chain', 'fire', 'kept')
 
-    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False, turn=(),
-                 joinable=None, fire=None, kept=None):
+    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False, chain=None,
+                 fire=None, kept=None):
         self.seen = set() if seen is None else seen
         self.outputs = set() if outputs is None else outputs
         self.command, self.caveat, self.opened, self.span = command, caveat, opened, span
-        self.turn, self.joinable, self.fire = turn, set() if joinable is None else joinable, fire
+        self.chain, self.fire = {} if chain is None else chain, fire
         self.kept = set() if kept is None else kept
 
     def scalars(self):
         return {'command': self.command, 'caveat': list(self.caveat) if self.caveat else None, 'opened': self.opened,
-                'span': self.span, 'turn': list(self.turn), 'joinable': sorted(self.joinable), 'fire': self.fire,
+                'span': self.span, 'fire': self.fire,
                 'kept': sorted(self.kept)}
 
 
@@ -1152,7 +1152,6 @@ def label_row(item, state):
     if item.kind == 'system/compact_boundary':
         label, state.span = 'compaction', True
         state.caveat = state.opened = None  # nothing before the boundary pairs with what the compaction stored
-        state.turn, state.joinable = (), set()  # nor joins a turn begun before it, whose position Claude carries across
         state.fire, state.kept = None, set(item.preserved)
     elif state.span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
                          or item.tool_result and item.tool_use_result
@@ -1233,22 +1232,35 @@ def label_row(item, state):
         # A row the boundary keeps is the compaction's copy of an earlier firing, written after it (a fork, mv2's writer).
         label, source = 'prompt', 'schedule'
     if label == 'prompt':
-        # Prompts Claude answers in one turn: queued together (2.1.358), or background tasks' notices delivered
-        # together (2.1.310). They share the running turn's position, and each hangs on the one before through injected
-        # and meta rows only; a reply, a command, a compaction, an interruption or a turn's end between keeps them apart.
-        if item.position and item.position == state.turn and item.parent in state.joinable:
+        # Prompts Claude answers in one turn: queued together (2.1.358), background tasks' notices or mv2's messages
+        # delivered together. Each hangs on the one before through injected and meta rows only: Claude stored it before
+        # any answer, so both went in one request. A reply, a command, a compaction, an interruption or a turn's end
+        # between keeps them apart, and so do two positions that differ. Claude stops numbering turns after a plugin's
+        # compaction and before 2.1.285, so a missing position keeps nothing apart.
+        # The links alone decide, not which turn file order last opened: a session and its fork then read alike.
+        carried = state.chain.get(item.parent) if item.parent is not None else None
+        if carried is not None and not (item.position and carried and item.position != carried):
             label = 'mid_turn'
-        else:
-            state.turn = item.position
-        state.joinable = {item.ref} if item.ref else set()
-    elif (label in ('injected', 'meta') and item.ref and item.parent in state.joinable
-          and item.mark != 'interrupted' and item.kind != 'system/turn_duration'):
-        state.joinable.add(item.ref)
+    carry(state.chain, item.ref, item.parent, label, item.kind, item.mark, item.position)
     if item.prompt_id:
         state.seen.add(item.prompt_id)
     if label == 'command_output' and item.ref:
         state.outputs.add(item.ref)
     return label, source
+
+
+def carry(chain, ref, parent, label, kind, mark, position):
+    """`chain` (LabelState.chain) past one labelled row: a prompt carries its own position, a prompt that joined its
+    own or the one it joined, and an injected or meta row that hangs on a chained row carries that row's, unless it is
+    an interruption or a turn's end. label_row and a saved index's takeover both use it."""
+    if not ref:
+        return
+    if kind == 'user' and label == 'prompt':
+        chain[ref] = position
+    elif kind == 'user' and label == 'mid_turn':
+        chain[ref] = position or chain.get(parent, ())
+    elif label in ('injected', 'meta') and parent in chain and mark != 'interrupted' and kind != 'system/turn_duration':
+        chain[ref] = chain[parent]
 
 
 def labels(entries, check=None, end=None):

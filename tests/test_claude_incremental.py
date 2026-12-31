@@ -758,6 +758,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             yield
             wake(source, 'm2', 'w2')  # in place of the first
             source.prompt('What else', **HUMAN)
+            source.say('m3', text('Nothing'))  # answered: a firing under an unanswered prompt would join its turn
             yield
             source.add('system', subtype='scheduled_task_fire', taskKind='loop', cronKind='loop', prompt='Look')
             source.hidden('Look', isMeta=True, scheduledTaskId='timer-1', wakeupSource='schedule_wakeup')
@@ -804,6 +805,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                         self.stored(source, begins)
                         t._transcripts.clear()
                         self.sync(max_rows=batch)
+                    source.say('m8', text('Done'))  # what the story's last prompt asked is answered
                     source.prompt('Thanks', **HUMAN)
                     source.say('m9', text('Good'))
                     tips = [None, *(row['uuid'] for row in source.rows[begins:] if row['type'] == 'assistant')]
@@ -854,6 +856,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.prompt('Look again', origin={**peer, 'msg_id': 'sent-2'}, **marks)
         source.say('m2', text('Yes'))
         source.prompt('Hello', origin={**peer, 'msg_id': 'not-ours'}, **marks)
+        source.say('m3', text('Hi'))  # answered apart: with no reply between, the two would be one turn
         source.prompt('Damaged', origin={**peer, 'msg_id': ['sent-2']}, **marks)
         self.stored(source)
         direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)

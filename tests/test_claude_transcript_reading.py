@@ -573,12 +573,28 @@ class ClaudeTranscriptReadingTest(BaseTest):
         self.assertEqual(len(parsed), 1)  # the index was taken over: only the new row was parsed
         self.assertEqual((view.rows[-1].label, view.rows[-1].source), ('injected', None))
 
+    def test_prompts_claude_answered_together_are_one_turn_also_where_it_numbers_none(self):
+        """After a plugin's compaction Claude numbers no turn, so only how the rows hang shows that two prompts went in one
+        request. Read apart, the first is a turn that ends with no reply, as every queued pair of mv2's messages did.
+        claude-norm-skeleton's made-up 2.1.358 session, structure only: a pair before the compaction, three after it."""
+        recorded = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'joined-after-plugin-compaction-2.1.358.json').read_text())
+        self.write(recorded['rows'])
+        index, analysis = self.read()
+        labels = {item.ref: label for item, label in zip(index.entries, analysis.labels)}
+        self.assertEqual([(labels[first], labels[second]) for first, second in recorded['pairs']],
+                         [(('prompt', 'human'), ('mid_turn', 'human'))] * 4)
+        numbered = [row.get('turnPosition') is not None for row in recorded['rows'] if row.get('uuid') in recorded['pairs'][1]]
+        self.assertEqual(numbered, [False, False])  # the pairs after the compaction carry no position
+
     def test_a_new_process_takes_a_firing_over_in_the_saved_index(self):
         """Taking over the saved index between a fire row and its prompt: the fire row's ref comes back from the index,
         or the prompt reads as a hidden row in the turn before."""
         rows = [{'type': 'user', 'uuid': 'q1', 'sessionId': self.native, 'promptId': 'pa', 'origin': {'kind': 'human'},
                  'message': {'role': 'user', 'content': 'Go on.'}},
-                {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'q2', 'parentUuid': 'q1', 'sessionId': self.native,
+                {'type': 'assistant', 'uuid': 'q1r', 'parentUuid': 'q1', 'sessionId': self.native,
+                 'message': {'role': 'assistant', 'id': 'mq', 'content': [], 'stop_reason': 'end_turn',
+                             'usage': {'input_tokens': 1, 'output_tokens': 1}}},
+                {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'q2', 'parentUuid': 'q1r', 'sessionId': self.native,
                  'content': 'Running scheduled task'}]
         self.write(rows)
         adapter, store = self.adapter(), Path(self.session().session_file).parent / t.ROW_STORE
@@ -592,7 +608,8 @@ class ClaudeTranscriptReadingTest(BaseTest):
         with patch.object(t, 'entry', lambda *a, **k: parsed.append(1) or real(*a, **k)):
             view = adapter.transcript_view(self.session())
         self.assertEqual(len(parsed), 1)  # the index was taken over: only the new row was parsed
-        self.assertEqual([(row.label, row.source) for row in view.rows], [('prompt', 'human'), ('meta', None), ('prompt', 'schedule')])
+        self.assertEqual([(row.label, row.source) for row in view.rows], [('prompt', 'human'), ('response', None), ('meta', None),
+                                                                        ('prompt', 'schedule')])
 
     def test_a_read_past_its_deadline_starts_no_further_step_keeps_nothing_and_its_retry_reads_it_all(self):
         """A turn event's read has 0.5 s and a cold index of a large transcript takes tens of seconds: one deadline must
@@ -1100,17 +1117,20 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('a task notice', {'type': 'user', 'uuid': 'j15', 'parentUuid': 'j14', 'promptId': 'pj15', 'origin': {'kind': 'task-notification'}, 'turnPosition': {'promptIndex': 9, 'turnIndex': 10}, 'message': {'role': 'user', 'content': 'done'}}, ('prompt', 'task-notification')),
             ('another, delivered with it', {'type': 'user', 'uuid': 'j16', 'parentUuid': 'j15', 'promptId': 'pj16', 'origin': {'kind': 'task-notification'}, 'turnPosition': {'promptIndex': 9, 'turnIndex': 10}, 'message': {'role': 'user', 'content': 'done'}}, ('mid_turn', 'task-notification')),
             ('a third', {'type': 'user', 'uuid': 'j17', 'parentUuid': 'j16', 'promptId': 'pj17', 'origin': {'kind': 'task-notification'}, 'turnPosition': {'promptIndex': 9, 'turnIndex': 10}, 'message': {'role': 'user', 'content': 'done'}}, ('mid_turn', 'task-notification')),
-            # Linked the same way but with a position of its own, or with none (Claude before 2.1.285): answered on its own.
+            # Linked the same way but with a position of its own: answered on its own. With none (after a plugin's
+            # compaction, or Claude before 2.1.285), how it hangs decides: one turn.
             ('a prompt', {'type': 'user', 'uuid': 'j18', 'parentUuid': 'j17', 'promptId': 'pj18', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 10, 'turnIndex': 11}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
             ('one under it, its own position', {'type': 'user', 'uuid': 'j19', 'parentUuid': 'j18', 'promptId': 'pj19', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 11, 'turnIndex': 12}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
-            ('one under that, with no position', {'type': 'user', 'uuid': 'j20', 'parentUuid': 'j19', 'promptId': 'pj20', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('one under that, with no position', {'type': 'user', 'uuid': 'j20', 'parentUuid': 'j19', 'promptId': 'pj20', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('mid_turn', 'human')),
             # The same position, but hanging on the first prompt through its reply: answered on its own.
             ('a prompt answered', {'type': 'user', 'uuid': 'j21', 'parentUuid': 'j20', 'promptId': 'pj21', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 12, 'turnIndex': 13}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
             ('its reply', {'type': 'assistant', 'uuid': 'j22', 'parentUuid': 'j21', 'message': {'id': 'm10', 'content': [],
                           'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
             ('the same position under that reply', {'type': 'user', 'uuid': 'j23', 'parentUuid': 'j22', 'promptId': 'pj23', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 12, 'turnIndex': 13}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('its reply too', {'type': 'assistant', 'uuid': 'j24', 'parentUuid': 'j23', 'message': {'id': 'm12', 'content': [],
+                              'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
             # A scheduled task's firing: its prompt hangs on the fire row, and Claude answers it in a turn of its own.
-            ('a fire row', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f1', 'parentUuid': 'j23', 'content': 'Running scheduled task'}, ('meta', None)),
+            ('a fire row', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f1', 'parentUuid': 'j24', 'content': 'Running scheduled task'}, ('meta', None)),
             ('its prompt, hidden, no position (2.1.299 to 2.1.347)', {'type': 'user', 'uuid': 'f2', 'parentUuid': 'f1', 'promptId': 'pf2', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look at the build.'}}, ('prompt', 'schedule')),
             ('the reply to it', {'type': 'assistant', 'uuid': 'f3', 'parentUuid': 'f2', 'message': {'id': 'm11', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
             ('another firing', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f4', 'parentUuid': 'f3', 'content': 'Running scheduled task'}, ('meta', None)),
@@ -1123,6 +1143,29 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('a firing no prompt hangs on', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f10', 'parentUuid': 'f9', 'content': 'Running scheduled task'}, ('meta', None)),
             ('a hidden row under something else', {'type': 'user', 'uuid': 'f11', 'parentUuid': 'f9', 'promptId': 'pf11', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look at the build.'}}, ('injected', None)),
             ('a typed prompt under it, not under the fire row', {'type': 'user', 'uuid': 'f12', 'parentUuid': 'f11', 'promptId': 'pf12', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 16, 'turnIndex': 17}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            # After a plugin's compaction Claude numbers no turn (2.1.358), and before 2.1.285 it never did. A prompt that
+            # hangs on the one before through injected and meta rows only was stored before any answer: both went in one
+            # request, and one reply answers them. mv2's messages delivered together are most of these.
+            ('the answer to it', {'type': 'assistant', 'uuid': 's0', 'parentUuid': 'f12', 'message': {'id': 'm13', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            ('and its end', {'type': 'system', 'subtype': 'turn_duration', 'uuid': 's1', 'parentUuid': 's0'}, ('meta', None)),
+            ('an mv2 message, no position', {'type': 'user', 'uuid': 's2', 'parentUuid': 's1', 'promptId': 'ps2', 'origin': {'kind': 'plugin'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'plugin')),
+            ('a reminder under it', {'type': 'attachment', 'uuid': 's3', 'parentUuid': 's2', 'attachment': {'type': 'total_tokens_reminder'}}, ('injected', None)),
+            ('another delivered with it', {'type': 'user', 'uuid': 's4', 'parentUuid': 's3', 'promptId': 'ps4', 'origin': {'kind': 'plugin'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('mid_turn', 'plugin')),
+            ('the reply to both', {'type': 'assistant', 'uuid': 's5', 'parentUuid': 's4', 'message': {'id': 'm14', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            ('the end of both', {'type': 'system', 'subtype': 'turn_duration', 'uuid': 's6', 'parentUuid': 's5'}, ('meta', None)),
+            ('a prompt from before 2.1.285', {'type': 'user', 'uuid': 's7', 'parentUuid': 's6', 'promptId': 'ps7', 'version': '2.1.280', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('one queued under it', {'type': 'user', 'uuid': 's8', 'parentUuid': 's7', 'promptId': 'ps8', 'version': '2.1.280', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('mid_turn', 'human')),
+            ('the reply to those', {'type': 'assistant', 'uuid': 's9', 'parentUuid': 's8', 'message': {'id': 'm15', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            ('the end of those', {'type': 'system', 'subtype': 'turn_duration', 'uuid': 's10', 'parentUuid': 's9'}, ('meta', None)),
+            # A background task's notice Claude didn't answer before the person typed (2.1.306 to 2.1.335): one turn that
+            # opens with the notice, the person's prompt in it with its own source.
+            ('a notice, unanswered', {'type': 'user', 'uuid': 's11', 'parentUuid': 's10', 'promptId': 'ps11', 'version': '2.1.330', 'origin': {'kind': 'task-notification'}, 'message': {'role': 'user', 'content': '<task-notification>'}}, ('prompt', 'task-notification')),
+            ('a prompt typed under it', {'type': 'user', 'uuid': 's12', 'parentUuid': 's11', 'promptId': 'ps12', 'version': '2.1.330', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('mid_turn', 'human')),
+            ('the one answer', {'type': 'assistant', 'uuid': 's13', 'parentUuid': 's12', 'message': {'id': 'm16', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            # A session a newer Claude went on with: the joined prompt has a position, and one under it with another is apart.
+            ('an unnumbered prompt', {'type': 'user', 'uuid': 's14', 'parentUuid': 's13', 'promptId': 'ps14', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            ('one numbered under it', {'type': 'user', 'uuid': 's15', 'parentUuid': 's14', 'promptId': 'ps15', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 20, 'turnIndex': 21}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('mid_turn', 'human')),
+            ('one under that with another position', {'type': 'user', 'uuid': 's16', 'parentUuid': 's15', 'promptId': 'ps16', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 21, 'turnIndex': 22}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
         ]
         self.write([row for _, row, _ in rows])
         index, analysis = self.read()
@@ -1131,7 +1174,8 @@ class ClaudeTranscriptReadingTest(BaseTest):
                 self.assertEqual(got, expected)
         ends = [name for (name, _, _), item in zip(rows, index.entries) if t.ends_turn(item)]
         # an Esc usually writes no turn_duration
-        self.assertEqual(ends, ['interruption', 'turn end', 'its end', 'the interruption', 'its end, with no reply'])
+        self.assertEqual(ends, ['interruption', 'turn end', 'its end', 'the interruption', 'its end, with no reply', 'and its end',
+                               'the end of both', 'the end of those'])
         # Claude carries a turn's position across a compaction: a file cleaned up to the boundary labels as the whole does.
         cut = next(i for i, (name, _, _) in enumerate(rows) if name == 'its boundary')
         self.assertEqual(t.labels(index.entries[cut:]), list(analysis.labels[cut:]))
@@ -1143,8 +1187,22 @@ class ClaudeTranscriptReadingTest(BaseTest):
                    'turnPosition': {'promptIndex': 3, 'turnIndex': 4}, 'message': {'role': 'user', 'content': 'After'}},
                   {'type': 'user', 'uuid': 'k4', 'parentUuid': 'k0', 'promptId': 'm', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look'}}]
         entries = [t.entry(0, (json.dumps(row) + '\n').encode()) for row in across]
-        # A turn begun before a boundary takes nothing after it, and a firing before it gives nothing after it its prompt.
-        self.assertEqual(t.labels(entries)[3:], [('prompt', 'human'), ('injected', None)])
+        # A prompt hanging on one from before the boundary (a rewind across the compaction leaves it so) joins it by its
+        # link, as Claude sends both; a firing before the boundary gives nothing after it its prompt.
+        self.assertEqual(t.labels(entries)[3:], [('mid_turn', 'human'), ('injected', None)])
+        # A rewind onto a prompt nobody answered: the original holds the branch it left in between, its fork only the
+        # history. The links decide alike in both, whatever file order last opened, with Claude's positions or none.
+        for numbered in (True, False):
+            at = lambda n: {'turnPosition': {'promptIndex': n, 'turnIndex': n}} if numbered else {}
+            said = lambda ref, parent, n: {'type': 'user', 'uuid': ref, 'parentUuid': parent, 'promptId': 'p' + ref,
+                                           'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Go'}, **at(n)}
+            original = [said('r0', None, 1), {'type': 'attachment', 'uuid': 'r1', 'parentUuid': 'r0', 'attachment': {'type': 'total_tokens_reminder'}},
+                        said('r2', 'r1', 2), {'type': 'assistant', 'uuid': 'r3', 'parentUuid': 'r2', 'message': {
+                            'id': 'mr', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}},
+                        said('r4', 'r1', 1)]
+            read = lambda rows: t.labels([t.entry(0, (json.dumps(row) + '\n').encode()) for row in rows])[-1]
+            with self.subTest(numbered=numbered):
+                self.assertEqual((read(original), read([original[0], original[1], original[4]])), (('mid_turn', 'human'),) * 2)
         # The rows a boundary keeps, written after it (Claude's fork, mv2's writer): a kept firing's prompt is a copy,
         # a hidden row as before the firing rule, not a firing that opens a turn.
         entries = [t.entry(0, (json.dumps(row) + '\n').encode()) for row in self.kept_firing()]

@@ -459,8 +459,8 @@ def _names(item, label):
 
 def _reads_text(item, label):
     """Whether a row's fact reads its text: a view reads it from the transcript for a row taken from a saved index,
-    which keeps none."""
-    return label in ('prompt', 'command') or _names(item, label)
+    which keeps none. A prompt that joined the running turn is still its sender's words."""
+    return label in ('prompt', 'command') or label == 'mid_turn' and item.kind == 'user' or _names(item, label)
 
 
 def _fact(item, label, source):

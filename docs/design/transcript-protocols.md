@@ -146,30 +146,40 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   `origin` fall back to a new `promptId` with text or image content.
 - A `mid_turn` message is a `queued_command` attachment with `commandMode`
   `prompt`. With `commandMode` `task-notification` it is `injected`.
-- A prompt row is also `mid_turn` when Claude gives it the same
-  `turnPosition` as the running turn's latest prompt and it hangs on that
-  prompt through `injected` and `meta` rows only: Claude answers them in one
-  turn. Prompts queued together do this since 2.1.358, and background-task
-  notifications delivered together since 2.1.310. A reply, a tool result, a
-  command, a compaction or an interruption between them keeps them apart, and so
-  does a missing link, as for prompts typed after a rewind that share a position.
-  The version before this one read each such prompt as a turn of its own. The
-  joined turn keeps the first prompt's ID, so a turn ID saved for a later prompt
-  names no turn any more.
+- A prompt row is also `mid_turn` when it hangs on a prompt through `injected`
+  and `meta` rows only, with no reply, tool result, command, compaction,
+  interruption or turn end on the links between, and the two `turnPosition`s
+  don't differ (either may be missing). The links decide, not the file's order,
+  so a session and its fork read the same. It was stored before any reply to
+  that prompt, so Claude answered them in one request and one turn: the first
+  prompt opens the turn, and each later one joins it with its own source. Claude
+  stores prompts queued together so, mv2's messages delivered together, and
+  background-task notifications delivered together. So does a prompt nobody
+  answered, because the session stopped before any reply and left no
+  interruption row, and the next one sent after it resumed: they are one turn,
+  which starts when the first was sent. The same holds after a rewind or a
+  resume onto a prompt left unanswered, also one from before a compaction.
+  Claude writes no `turnPosition` before 2.1.285, nor after a compaction that a
+  plugin installed, so there the link alone decides. Positions that differ keep
+  prompts apart, and so does a link to anything else, such as a reply, as for
+  most prompts typed after a rewind. The version before this one read each such
+  prompt as a turn of its own. The joined turn keeps the first prompt's ID, so a
+  turn ID saved for a later prompt names no turn any more.
 - A scheduled task's firing is a `system/scheduled_task_fire` row with the
   task's prompt as a user row under it, hidden (`isMeta`) or, for `/loop`, a
   visible command row. That user row is a `prompt` with source `schedule`, also
-  inside a compaction's span, or `mid_turn` by the rule above when it has the
-  running turn's position. A row the latest boundary keeps is not: written after
-  the boundary (in Claude's fork, or by mv2's writer), it is that compaction's
+  inside a compaction's span, or `mid_turn` when the rule above joins it. A row
+  the latest boundary keeps is not: written after the boundary (in Claude's fork,
+  or by mv2's writer), it is that compaction's
   copy of an earlier firing, and reads like the compaction's other kept rows.
   Claude stores firings so from 2.1.299 on, and
   answers each in a turn of its own. The version before this one read the
   firing inside the turn before.
 - A plugin that follows turns is told of these regroupings only where its own
   turn cursor names a turn that no longer exists, a later joined prompt's: it
-  gets `diverged` once, with a resume before the joined turn. A cursor
-  elsewhere isn't told, and the turns read before stay as they were read.
+  gets `diverged` once, with a resume before the joined turn. A cursor before
+  or past the regrouped rows isn't told, and the turns it read before stay as
+  they were read.
 - A `command` is a typed slash command (a new `promptId`, no `origin`), or the
   `<command-name>` or `system/local_command` row that starts one. Where Claude
   stores a local command as user rows, its first row is a meta caveat

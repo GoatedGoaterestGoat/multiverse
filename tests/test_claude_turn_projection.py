@@ -371,8 +371,9 @@ class ClaudeTurnProjectionTest(BaseTest):
         wrong = TurnEnded(turn=first, ref=second, kind='prompt', state='finished')
         self.assertIsNone(self.adapter.turn_cursor_projection(self.session, (wrong,)))
 
-    def test_stored_call_start_derives_every_queued_prompt_before_the_last(self):
-        """One stored range may contain multiple prompt turns but only its last prompt runs."""
+    def test_stored_call_start_reads_prompts_queued_together_as_one_turn(self):
+        """Prompts stored together before any answer went to Claude in one request: one turn, the later ones joined.
+        Read as turns of their own, all but the last would end with no reply."""
         fixture = ClaudeRows()
         first, second, third = [fixture.prompt(text)['uuid'] for text in ('First', 'Second', 'Third')]
         self.append(*fixture.rows)
@@ -395,9 +396,8 @@ class ClaudeTurnProjectionTest(BaseTest):
             prompt_events.publish(self.agent, resolve_turns=True)
 
         self.assertEqual([(kind, data['turn'], data['resolved'], data.get('state')) for kind, data in published],
-                         [('turn.started', first, True, None), ('turn.ended', first, True, 'finished'),
-                          ('turn.started', second, True, None), ('turn.ended', second, True, 'finished'),
-                          ('turn.started', third, True, None), ('turn.ended', third, True, 'finished')])
+                         [('turn.started', first, True, None), ('turn.joined', first, True, None),
+                          ('turn.joined', first, True, None), ('turn.ended', first, True, 'finished')])
 
     def test_stored_batch_events_match_reader_turns_and_receipts(self):
         """A batch can mix typed and delivered prompts without merging their public turns or message IDs."""
@@ -595,7 +595,12 @@ class ClaudeTurnProjectionTest(BaseTest):
         fixture.turn_end()
         self.append(*fixture.rows)
         prompts = lambda page: [turn.id for turn in page.turns if turn.kind != 'preamble']
-        with patch.object(claude, 'ROW_DERIVATION', 13), patch.object(claude, '_position', return_value=()):
+        real = claude.label_row
+
+        def separate(item, state):  # the reader before ROW_DERIVATION 14 read each prompt as a turn of its own
+            label, source = real(item, state)
+            return ('prompt', source) if label == 'mid_turn' and item.kind == 'user' else (label, source)
+        with patch.object(claude, 'ROW_DERIVATION', 13), patch.object(claude, 'label_row', separate):
             old = transcripts.turns(self.root, self.agent)  # as the reader before this change grouped them
         kept = prompts(old)
         self.assertEqual(kept, [first['uuid'], second['uuid']])
@@ -624,6 +629,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 (self.agent / 'prompts/journal/events.json').unlink(missing_ok=True)
                 fixture = ClaudeRows()
                 opening = fixture.prompt('Not stored yet')
+                turn = opening['uuid']  # a prompt taken in with it joins this turn
                 tip = fixture.add('system', subtype='hook_context') if hook else opening
                 attempts, message = {}, None
                 if mode in ('one', 'two'):
@@ -676,7 +682,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 cursors = {row.ref: row.cursor for row in page.rows}
                 for (_, data), row in zip(published[2:4], (join, end), strict=True):
                     self.assertEqual((data['turn'], data['ref'], data['generation'], data['resolved']),
-                                     (opening['uuid'], cursors[row['uuid']], page.generation, True))
+                                     (turn, cursors[row['uuid']], page.generation, True))
                 self.assertEqual(published[3][1]['state'], 'finished')
 
     def test_stored_midcall_fallback_preserves_exact_join_messages(self):
@@ -715,7 +721,9 @@ class ClaudeTurnProjectionTest(BaseTest):
     def test_pending_explicit_start_sets_the_stored_checkpoint_after_upgrade(self):
         """An old outbox edge still publishes normally and its input is never replayed by TurnsStored."""
         fixture = ClaudeRows()
-        earlier, opening = fixture.prompt('Earlier history'), fixture.prompt('Already staged')
+        earlier = fixture.prompt('Earlier history')
+        fixture.response('Earlier reply')
+        opening = fixture.prompt('Already staged')
         self.append(*fixture.rows)
         published = []
 
@@ -742,7 +750,9 @@ class ClaudeTurnProjectionTest(BaseTest):
         """A reloaded adapter can name its first new row without knowing the preceding row."""
         fixture = ClaudeRows()
         old = fixture.prompt('Before the load')
+        fixture.response('Reply')
         first = fixture.prompt('First noted after reload')
+        fixture.response('Reply')
         last = fixture.prompt('After the checkpoint')
         self.append(*fixture.rows)
         published, journal = self.capture()
@@ -906,8 +916,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                                       for kind, row in published],
                                      [('turn.ended', opening['uuid'], None, True),
                                       ('turn.started', first['uuid'], first_message if witnessed else None, True),
-                                      ('turn.ended', first['uuid'], None, True),
-                                      ('turn.started', second['uuid'], second_message, True)])
+                                      ('turn.joined', first['uuid'], second_message, True)])
                     self.assertEqual(published[0][1]['ref'], end_ref)
                     self.assertEqual(published[1][1]['source'], 'mv2' if witnessed else 'harness')
 
@@ -949,6 +958,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 if layout == 'command':
                     tip = opening
                 elif layout == 'other prompt':
+                    fixture.response('Reply')
                     tip = fixture.prompt('Outside the empty range')
                 else:
                     tip = fixture.turn_end()
@@ -993,6 +1003,7 @@ class ClaudeTurnProjectionTest(BaseTest):
         first = fixture.prompt('Before the gap')
         end = fixture.turn_end()
         skipped = fixture.prompt('No subscriber')
+        fixture.response('Reply')
         next_input = fixture.prompt('First noted after reload')
         self.append(*fixture.rows)
         published, journal = self.capture()
@@ -1021,6 +1032,8 @@ class ClaudeTurnProjectionTest(BaseTest):
         end = fixture.turn_end()
         unknown = fixture.prompt('No boundary supplied for this report')
         next_input = fixture.prompt('After the new checkpoint')
+        for row, index in ((unknown, 1), (next_input, 2)):  # answered apart, as Claude's numbering says
+            row['turnPosition'] = {'promptIndex': index, 'turnIndex': index}
         self.append(*fixture.rows)
         path = self.agent / 'prompts/journal/events.json'
         published, journal = self.capture()
@@ -1046,8 +1059,11 @@ class ClaudeTurnProjectionTest(BaseTest):
         """A reloaded report can skip rows lived through without an observing plugin."""
         fixture = ClaudeRows()
         first = fixture.prompt('Typed before the gap')
+        fixture.response('Reply')
         gap = fixture.prompt('Input before reload')
+        fixture.response('Reply')
         third = fixture.prompt('First stored input after reload', source='plugin')
+        fixture.response('Reply')
         final = fixture.prompt('Typed after reload')
         self.append(*fixture.rows)
         published = []
@@ -1078,7 +1094,8 @@ class ClaudeTurnProjectionTest(BaseTest):
         return caveat, output
 
     def test_detected_switch_derives_the_old_turn_before_the_session_event(self):
-        """S1: a clear between a steer and two queued inputs preserves all three receipts."""
+        """S1: a clear between a steer and two queued inputs preserves all three receipts. The two, delivered
+        together after the clear, are one turn: the second joins it with its own receipt."""
         fixture = ClaudeRows()
         opening = fixture.prompt('Start')
         self.append(opening)
@@ -1118,9 +1135,9 @@ class ClaudeTurnProjectionTest(BaseTest):
                          [('turn.started', opening['uuid']), ('turn.joined', opening['uuid']),
                           ('turn.ended', opening['uuid']), ('agent.session', None),
                           ('turn.started', caveat['uuid']), ('turn.ended', caveat['uuid']),
-                          ('turn.started', first), ('turn.ended', first),
-                          ('turn.started', second), ('turn.ended', second)])
+                          ('turn.started', first), ('turn.joined', first), ('turn.ended', first)])
         self.assertEqual(published[1][1]['message'], steer_id)
+        self.assertEqual(published[7][1]['message'], carries[attempts[second]])
         self.assertTrue(all(data['resolved'] for kind, data in published if kind.startswith('turn.')))
         self.assert_reader_turn_events(published[4:], {ref: carries[wire] for ref, wire in attempts.items()})
 
@@ -1169,11 +1186,14 @@ class ClaudeTurnProjectionTest(BaseTest):
             for _ in range(4):
                 prompt_events.publish(self.agent, resolve_turns=True)
 
-        before = published[:2 * len(starts)]
-        self.assertEqual([(kind, data['turn']) for kind, data in before],
-                         [(kind, ref) for ref in starts for kind in ('turn.started', 'turn.ended')])
-        self.assertEqual({data['turn']: data['message'] for kind, data in before
-                          if kind == 'turn.started' and data['message']}, receipts)
+        # Follow-ups queued together are one turn: the first starts it, the others join it with their own receipts.
+        expected = [('turn.started', opening['uuid']), ('turn.ended', opening['uuid'])]
+        if queued:
+            expected += [('turn.started', starts[1]), *[('turn.joined', starts[1])] * (queued - 1), ('turn.ended', starts[1])]
+        before = published[:len(expected)]
+        self.assertEqual([(kind, data['turn']) for kind, data in before], expected)
+        self.assertEqual([data['message'] for kind, data in before if kind in ('turn.started', 'turn.joined') and data['message']],
+                         list(receipts.values()))
         after = published[len(before):]
         self.assertEqual([kind for kind, _ in after], ['agent.session', 'turn.started', 'turn.ended'])
         self.assert_reader_turn_events(after[1:])
@@ -1366,6 +1386,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 (self.agent / 'prompts' / 'journal' / 'events.json').unlink(missing_ok=True)
                 fixture = ClaudeRows()
                 opening = fixture.prompt('Startup', source='composer')
+                fixture.response('Reply')
                 later = fixture.prompt('Later input', source='composer')
                 self.append(*fixture.rows)
                 if task_launch:

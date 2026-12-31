@@ -2527,8 +2527,9 @@ SHA-256 and line chain of the bytes it covers; then one section per row field,
 each with its own length and SHA-256, and the labels and history order from the
 newest row. It holds no row text: each row keeps only its labelling mark, which
 of Claude's markers its text starts with, and of a reply's usage only the
-counters mv2 reads; a view reads a prompt's preview or a command's name and
-arguments from the transcript at that row's offset. The folder is opened
+counters mv2 reads; a view reads a prompt's preview (also a prompt that joined
+the running turn) or a command's name and arguments from the transcript at that
+row's offset. The folder is opened
 without following a link, and the index is read and written relative to it, so
 a linked folder is neither read nor written, and a FIFO in its place never
 blocks a read. A save writes one snapshot of the rows and the proof of the

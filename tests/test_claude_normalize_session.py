@@ -104,6 +104,7 @@ def session():
     s.hidden('[Request interrupted by user]')
     s.prompt('<bash-input>ls</bash-input>')
     s.hidden('<bash-stdout>a &lt; b</bash-stdout><bash-stderr></bash-stderr>')
+    s.add('system', subtype='turn_duration', durationMs=5)  # Claude ends a ! command's turn, as for a reply
     s.prompt(entries.render_notice(entries.TaskNotice('t1', 'completed', 'shell', 'make', exit_code=0)),
              origin={'kind': 'task-notification'})
     s.say('m4', text('It broke'), isApiErrorMessage=True)
