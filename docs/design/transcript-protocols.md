@@ -201,7 +201,12 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   `/compact`'s own output, the last row Claude writes for it, so a command
   typed next is outside it. That finds the rows a `session.compact` hook
   installed, which carry no field of their own, without knowing the plugin
-  that wrote them.
+  that wrote them. Where the boundary names the rows it kept, a `!` command's
+  input that isn't one of them ends the span and opens its turn. A boundary that
+  names none, such as a plugin's installed compaction, keeps the rule above. In
+  any compaction's span, a `!` command's input that hangs on the caveat of a
+  command Claude ran after the compaction, such as its own typed `/compact`'s
+  echo, ends the span too: it was typed after the compaction ended.
 
 ### Codex rollout rules
 

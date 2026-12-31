@@ -1110,6 +1110,8 @@ def _mark(head):
         return 'slash'
     if head.startswith(INTERRUPTED):
         return 'interrupted'
+    if head.startswith('<bash-input>'):
+        return 'shell'  # a ! command's input
     return ''
 
 
@@ -1153,8 +1155,15 @@ def label_row(item, state):
         state.turn, state.joinable = (), set()  # nor joins a turn begun before it, whose position Claude carries across
         state.fire, state.kept = None, set(item.preserved)
     elif state.span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
-                         or item.tool_result and item.tool_use_result):
-        state.span = False  # the first real row ends what a compaction stored
+                         or item.tool_result and item.tool_use_result
+                         or item.mark == 'shell' and item.ref not in state.kept and (
+                             state.kept or state.caveat is not None and item.parent == state.caveat[1])):
+        # The first real row ends what a compaction stored. So does a ! command's input that isn't a kept copy, after a
+        # boundary that names the rows it kept, or hanging on the caveat of a command Claude ran after the compaction,
+        # such as its own typed /compact's echo (a fork holds only the history, where the echo's name and output rows,
+        # which end the span in file order, aren't). Otherwise a boundary that names none, such as a tree compaction's
+        # install, keeps the first rule: its copies of the conversation hold earlier ! inputs.
+        state.span = False
     if label == 'compaction':
         pass
     elif item.summary:
