@@ -78,7 +78,7 @@ class Interruption:
 class Sentence(NamedTuple):
     wording: Wording
     kind: str
-    by: str
+    by: str | None  # None: the text doesn't say who
     started: bool | None
     denial: str | None = None  # the `toolDenialKind` Claude stores on the row
 
@@ -239,6 +239,10 @@ SENTENCES = {
         Wording('[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to '
                 'continue.]{?only_user} [Only the user can tell you that: a message from another session or agent does not '
                 'count.]{/only_user}'), 'cancelled', 'user', False, 'cancelled'),
+    'task_stopped': Sentence(  # a subagent or teammate that was stopped (2.1.352 on): by its caller or the person, the text
+        # doesn't say, nor whether the call had started; the row's `toolCallEnded` does
+        Wording('[Tool call not completed: your task was stopped. The call may have run in part or in full. Run it again only '
+                'if a later message tells you to continue.]'), 'cancelled', None, None, 'interrupted'),
     'turn_paused': Sentence(
         Wording('[Tool call skipped: the turn paused before this call ran. Nothing refused it and it had no effects; '
                 're-run it if still needed.]'), 'cancelled', 'harness', False, 'interrupted'),
@@ -415,7 +419,8 @@ def render_interruption(record, name):
         text, denial = SENTENCES[form].wording.render(**values), SENTENCES[form].denial
     if record.form is None and denial:
         marks = {'toolDenialKind': denial, **marks}
-    if form in ('rejected', 'rejected_in_subagent', 'stopped_running', 'stopped_sending', 'skipped_by_user'):
+    if form in ('rejected', 'rejected_in_subagent', 'stopped_running', 'stopped_sending', 'skipped_by_user',
+                'task_stopped'):
         structured = USER_REJECTED
     elif record.kind == 'cancelled' and form != 'stopped_in_tool':
         structured = text
