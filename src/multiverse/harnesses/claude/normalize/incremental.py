@@ -295,6 +295,13 @@ def _needed(rows, history, run, tracked):
         # A result without its call would be taken for that of a later call with the same ID, and a late output of a command
         # without the command for the beginning of another turn.
         needed.update(each for each in (*calls_of(i), history.began(i)) if each is not None)
+    fired = set(rows.named[FIRED])
+    for i in tuple(needed):  # a fired wake-up's prompt is one only after the row that says it fired, right before its turn
+        at = bisect_left(history.rows, i) - 1
+        while at >= 0 and not items[history.rows[at]].ref:
+            at -= 1
+        if at >= 0 and history.rows[at] in fired:
+            needed.add(history.rows[at])
     return sorted(needed)
 
 

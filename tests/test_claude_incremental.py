@@ -307,6 +307,39 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.assertIsNone(calls['w2'].arguments.replaces)  # the first wake-up was over
         self.assertEqual([body.output for body in said if isinstance(body, nt.UserShell)], ['a'])
 
+    def test_a_fired_wakeup_is_one_wherever_a_sync_stops(self):
+        """Claude stores a /loop wake-up whose prompt is the /loop command as the row that says it fired, the command, and
+        its hidden prompt: a sync that stopped before that prompt lost the scheduled prompt from the store for good."""
+        source = Stored()
+        source.prompt('Look every minute', **HUMAN)
+        wake(source, 'm1', 'w1')
+        source.say('m2', text('Waiting'))
+        source.add('system', subtype='turn_duration', durationMs=5)
+        fire = source.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                          isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        source.rows.append({'type': 'file-history-snapshot', 'messageId': 'f1', 'snapshot': {}})  # a row with no name
+        source.prompts += 1
+        source.add('user', fire, promptId=f'p{source.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+                   turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                                    '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        source.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        source.say('m3', text('Looked'))
+        whole = source.rows
+        fired = [entry.body for turn in reader.read(source.lines()).turns for entry in turn.entries
+                 if isinstance(entry.body, nt.ScheduledPrompt)]
+        self.assertEqual(len(fired), 1)
+        for cut in range(1, len(whole)):
+            with self.subTest(cut=cut):
+                self.renew()
+                source.rows = whole[:cut]
+                self.stored(source)
+                self.sync()
+                source.rows = whole
+                self.stored(source)
+                t._transcripts.clear()
+                self.sync()
+                self.same(source)
+
     def test_a_sync_reads_the_new_rows_and_the_turn_they_go_on_from(self):
         """It runs after every turn. Read whole each time, a long conversation would take seconds of it, and nobody would
         see why."""
