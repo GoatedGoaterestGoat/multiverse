@@ -143,6 +143,12 @@ def check(root, notes=None):
             found.append((f"{scope}: {error}", f"{scope}: {error}"))
         from ..runtime.runs import leftovers
         found.extend((problem, problem) for problem in leftovers(scope))
+        try:
+            from ..runtime import store_migration
+            found.extend((problem, problem) for problem in store_migration.doctor_problems(root, scope))
+        except Exception as error:
+            found.append((f"{scope}: older transcript stores could not be checked: {type(error).__name__}: {error}",
+                          f"{scope}: older transcript stores could not be checked: {type(error).__name__}: {error}"))
         # What holds for the whole tree, such as lists of required plugins that differ, is said once.
         for problem in _plugins(scope):
             problem = _with_refresh_hint(root, scope, problem, refresh_plans)

@@ -478,6 +478,8 @@ def run(root=None, *, check=False, json=False, plugin_fetch_timeout=PLUGIN_FETCH
                 result["settings"] = settings
             if settings.get("host"):  # the plugin host the same step restarted, or could not
                 result["host"] = settings["host"]
+            if settings.get("transcripts"):
+                result["transcripts"] = settings["transcripts"]
             result["notes"] = [*result["notes"], *settings.get("answering", ())]
         if plugin_failures:
             raise ValueError(" ".join(plugin_failures))
@@ -563,8 +565,10 @@ def _conversion(target, converted):
     # The new code's plugins whose act doesn't cover answering prompts until a person allows it (1.25).
     answering = record.get("answering")
     answering = [line for line in answering if isinstance(line, str)] if isinstance(answering, list) else []
+    tx = record.get("transcripts")
     return {"state": state, "universe": str(target), "lines": lines, "answering": answering,
-            **({"host": host} if isinstance(host, dict) and isinstance(host.get("state"), str) else {})}
+            **({"host": host} if isinstance(host, dict) and isinstance(host.get("state"), str) else {}),
+            **({"transcripts": tx} if isinstance(tx, dict) else {})}
 
 
 def _scope_label(target, scope):
@@ -632,6 +636,23 @@ def format_output(result):
         lines.append(f"Left the plugin host of {host.get('universe')} alone: {host.get('reason')}.")
     elif host.get("state") == "failed":
         lines.append(f"Could not restart the plugin host of {host.get('universe')}: {host.get('reason')}")
+    tx = result.get("transcripts") or {}
+    if tx.get("converted") or tx.get("deferred") or tx.get("unconvertible") or tx.get("timed_out") or tx.get("errors"):
+        parts = []
+        if tx.get("converted"):
+            parts.append(f"converted {tx['converted']} older stored transcript(s)")
+        if tx.get("deferred"):
+            parts.append(f"{tx['deferred']} deferred")
+        if tx.get("unconvertible"):
+            parts.append(f"{tx['unconvertible']} damaged")
+        if tx.get("timed_out"):
+            parts.append("stopped at time budget")
+        if tx.get("errors"):
+            parts.append(f"{len(tx['errors'])} error(s)")
+        tail = "; run mv2 doctor to see what remains." if (
+            tx.get("deferred") or tx.get("unconvertible") or tx.get("timed_out") or tx.get("errors")
+        ) else "."
+        lines.append("Transcript store migration: " + ", ".join(parts) + tail)
     if result["check"]:
         lines.append("Check only: code and environment unchanged.")
     lines.extend(result["notes"])

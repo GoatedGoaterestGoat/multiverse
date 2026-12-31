@@ -182,11 +182,25 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
                     after_update(scope, deadline=deadline)
             except Exception as error:
                 print(f"Receipt migration did not run: {error}", file=sys.stderr)
+        transcripts_summary = None
+        if apply:
+            # Convert file-gone PR #60 normalized/ stores into normalized-2/ BEFORE mv.updated
+            # runs, within its own 60 s budget. Never alters exit status or older JSON keys.
+            try:
+                from ..runtime import store_migration
+                tx = store_migration.after_update(
+                    scopes, deadline=time.monotonic() + store_migration.SECONDS,
+                )
+                if tx["converted"] or tx["deferred"] or tx["unconvertible"] or tx["timed_out"] or tx["errors"]:
+                    transcripts_summary = tx
+            except Exception as error:
+                print(f"Transcript store migration did not run: {error}", file=sys.stderr)
         result = {"universe": str(root), "planned": planned, "applied": done, "apply": apply,
                   "not_installed": [{"plugin": name, "file": legacy, "universe": str(scope)}
                                     for scope in scopes for name, legacy in plugins.not_installed(scope)],
                   # Plugins whose act a person hasn't allowed to answer prompts yet (1.25), for mv2 update to say.
-                  "answering": [line for scope in scopes for line in plugins.answering_unconfirmed(scope)]}
+                  "answering": [line for scope in scopes for line in plugins.answering_unconfirmed(scope)],
+                  **({"transcripts": transcripts_summary} if transcripts_summary is not None else {})}
         from ..plugins import host
         if apply:
             # The step every mv2 update runs with the code it just installed, older updaters too: a plugin host

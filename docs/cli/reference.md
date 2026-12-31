@@ -60,6 +60,7 @@ Put global options before the command, as in `mv2 -u /path/to/project list`. Eve
 | [`doctor`](#doctor) | Check local definitions and report uncertain agent state. |
 | [`refresh`](#refresh) | Update a universe's definition files from its template (dry run unless --apply). |
 | [`update`](#update) | Fast-forward the running mv2 checkout and sync its Python environment. |
+| [`migrate-transcripts`](#migrate-transcripts) | Convert normalized transcripts that mv2 itself stored before this version; never touches a harness's own conversation files. |
 | [`plugins`](#plugins) | List, turn on or off, configure, trust and check plugins. |
 
 ## init
@@ -632,6 +633,20 @@ mv2 update [--check] [--json] [--plugin-fetch-timeout SECONDS]
 | `--check` |  | Fetch and report changes without updating code or environment |  |
 | `--json` |  | Print the result as JSON |  |
 | `--plugin-fetch-timeout` | `SECONDS` | Total fetch budget per plugin (default: 120 seconds); increase for slow remotes | `120` |
+
+## migrate-transcripts
+
+Convert normalized transcripts that mv2 itself stored before this version; never touches a harness's own conversation files.
+
+```sh
+mv2 migrate-transcripts [--apply] [--recursive] [--json]
+```
+
+| Argument | Value | Description | Default |
+| --- | --- | --- | --- |
+| `--apply` |  | Write converted transcripts into normalized-2/ (default: dry run) |  |
+| `--recursive` |  | Include subverses below the selected universe |  |
+| `--json` |  | Print the full result as JSON |  |
 
 ## plugins
 
