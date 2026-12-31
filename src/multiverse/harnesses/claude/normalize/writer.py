@@ -275,6 +275,8 @@ class _Writer:
         if numbers and (not self.own or native.get('listed')):
             marks = {**marks, 'imagePasteIds': numbers}
             native = {**native, 'marks': {**(native.get('marks') or {}), 'imagePasteIds': numbers}}
+        if self.own and 'around' in native:
+            content = entries.render_message(entries.AgentMessage(content, values={**native['around'], 'bare': True}))
         if self.own and 'frame' in native:
             name = native['frame']
             content = entries.FRAMES['plugin' if name else 'person'].render(text=content, **({'plugin': name} if name else {}))

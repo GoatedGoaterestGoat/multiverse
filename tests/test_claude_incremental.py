@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from multiverse import harnesses, normalized_transcript as nt
 from multiverse.harnesses.claude import transcripts as t
-from multiverse.harnesses.claude.normalize import entries, incremental, reader
+from multiverse.harnesses.claude.normalize import entries, incremental, media, reader, writer
 from multiverse.harnesses.claude.normalize.tools import schedule
 from multiverse.harnesses.types import (
     NormalizedRowRecord, NormalizedTurnMeta, NormalizeIncrementalResult, NormalizeWriteRequest, SessionHandle)
@@ -630,6 +630,37 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                                              if entry.kind in ('prompt', 'agent_message')]) for turn in turns], [
                 ('person', [('prompt', 'person'), ('prompt', 'mv2')]), ('mv2', [('prompt', 'mv2')]),
                 *[('agent', [('agent_message', None)])] * 2])
+
+    def test_what_mv2_delivered_in_claudes_own_frame_is_a_prompt(self):
+        """Claude 2.1.280 to 2.1.310 stored a message that came by its peer channel in its own words, "Another Claude session
+        sent a message", also when mv2 had sent it. The turn said mv2 and its entry an unknown agent's message."""
+        source, peer = Stored(), {'kind': 'peer', 'from': 'unknown', 'verifiedPeerPid': 1}
+        marks = {'isMeta': True, 'promptSource': 'system', 'turnOrigin': 'peer'}
+        framed = lambda body, **busy: entries.AROUND['other_session'].render(body=body, **busy)
+        source.version = '2.1.310'
+        source.prompt(framed('Message from lead:\nLook here'), origin={**peer, 'msg_id': 'sent-3'}, **marks)
+        source.say('m1', text('Looked'))
+        source.prompt(framed('Message from lead:\nAnd there', busy=True), origin={**peer, 'msg_id': 'sent-4'}, **marks)
+        source.say('m2', text('There'))
+        source.prompt(framed('Hello from a probe'), origin={**peer, 'msg_id': 'not-ours'}, **marks)
+        source.say('m3', text('Hi'))
+        self.stored(source)
+        direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
+        with patch.object(normalization, '_delivered_ids', return_value=frozenset(('sent-3', 'sent-4'))):
+            found = [self.read()]
+            with direct:
+                found.append(self.read())
+        for read in found:
+            said = [(turn.source, [(entry.kind, getattr(entry.body, 'source', None), media.to_texts(
+                entry.body.parts if entry.kind == 'prompt' else entry.body.content, None)) for entry in turn.entries
+                if entry.kind in ('prompt', 'agent_message')]) for turn in read.turns]
+            self.assertEqual(said, [
+                ('mv2', [('prompt', 'mv2', ['Message from lead:\nLook here'])]),
+                ('mv2', [('prompt', 'mv2', ['Message from lead:\nAnd there'])]),
+                ('agent', [('agent_message', None, ['Hello from a probe'])])])
+            # Written back as Claude's own, the model is given Claude's words around each message again.
+            given = lambda made: [row['message']['content'] for row in made if row['type'] == 'user']
+            self.assertEqual(given(writer.write(read, cwd='/new')[0]), given(source.rows))
 
     def test_a_wakeup_does_not_live_through_a_restart(self):
         """The next wake-up would be told as replacing one that was long gone. Claude's last row before a restart has no name, and

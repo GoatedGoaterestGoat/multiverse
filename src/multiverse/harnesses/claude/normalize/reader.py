@@ -674,6 +674,11 @@ class Reader:
         # Claude can store a hook's feedback with none of its marks.
         hook = topic in ('hook', 'goal') and kind is None and label not in ('prompt', 'mid_turn')
         mine = _by_mv2(origin, text, self._delivered)
+        # Claude 2.1.280 to 2.1.310 put its own words around a message that came by its peer channel, also mv2's.
+        around = entries.parse_message(text) if mine and isinstance(content, str) and text.startswith(ANOTHER) else None
+        if around is not None and around.values.get('bare'):
+            content = text = around.content
+            native['around'] = {key: value for key, value in around.values.items() if key != 'bare'}
         if kind == 'task-notification' or text.startswith(('<task-notification>', '[SYSTEM NOTIFICATION')):
             body, values = bodies.read_notice(text, started) or (None, None)
             topic, event = 'task', None
