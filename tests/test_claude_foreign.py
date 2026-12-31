@@ -13,6 +13,8 @@ class ForeignNameTest(unittest.TestCase):
             ('run_script', None, 'run_script'), ('append', 'notes', 'notes_append'), ('a.b/c', None, 'a_b_c'),
             ('wait', None, 'codex_wait'), ('bash', None, 'codex_bash'), ('task', None, 'codex_task'),
             ('CodeHost', None, 'codex_CodeHost'),  # new in 2.1.347; the loop below takes only the names on the list
+            *((name, None, f'codex_{name}') for name in (  # new in 2.1.358
+                'SwitchModel', 'ThreadsSendMessage', 'ThreadsReadMessages', 'NoReplyNeeded', 'OtherAgentsCheck', 'SavePlugin')),
             ('mcp__notes__find', None, 'codex_mcp__notes__find'), ('é', None, '_'),
         ):
             self.assertEqual(foreign.tool_name(name, 'codex', namespace), written)

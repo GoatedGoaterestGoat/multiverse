@@ -55,7 +55,9 @@ CLAUDE_TOOLS = {  # a normalized tool -> the Claude tools it covers. One with tw
 FALLBACK = frozenset({
     # Waiting, the session and reviews
     'Yield', 'Poll', 'wait', 'EndConversation', 'MarkChapter', 'WrapUp', 'ReportFindings', 'LSP', 'GitStatusCheck',
-    'CodeHost',
+    'CodeHost', 'SwitchModel', 'OtherAgentsCheck',
+    # Team chat (2.1.358)
+    'ThreadsSendMessage', 'ThreadsReadMessages', 'NoReplyNeeded',
     # What a subagent sent its caller in 2.1.309 to 2.1.318
     'SubagentHandback',
     # Files and messages through claude.ai
@@ -63,7 +65,7 @@ FALLBACK = frozenset({
     'read_app_message', 'McpEvents',
     # Plugin and skill stores
     'ListPlugins', 'SearchPlugins', 'SuggestPluginInstall', 'PublishPlugin', 'ListSkills', 'SearchSkills', 'SuggestSkills',
-    'propose_skills',
+    'propose_skills', 'SavePlugin',
     # claude.ai products
     'Artifact', 'ArtifactCheck', 'ArtifactComments', 'ArtifactData', 'AppifactRepl', 'ClaudeDesign', 'DesignSync', 'Projects',
     'SendToProject', 'SendToProjectContext', 'SendFeedback', 'OfferChromeSetup', 'ShareOnboardingGuide',
