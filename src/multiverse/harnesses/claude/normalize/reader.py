@@ -59,7 +59,8 @@ NOTES = {
 UNSENT = RECORDS | {'hook_success', 'hook_system_message', 'hook_non_blocking_error', 'hook_permission_decision',
                     'command_permissions'}
 SOURCES = {'human': 'person', 'composer': 'person', 'peer': 'agent', 'coordinator': 'agent',
-           'task-notification': 'task_notice', 'auto-continuation': 'harness', 'plugin': 'harness', 'engine': 'harness'}
+           'task-notification': 'task_notice', 'auto-continuation': 'harness', 'plugin': 'harness', 'engine': 'harness',
+           'schedule': 'schedule'}  # a scheduled task's firing, by its row's link to the fire row
 TRIGGERS = {'manual': 'person', 'auto': 'harness'}  # who asked for a compaction, also for one that a plugin did
 # The texts in each kind of a reply's blocks.
 BLOCKS = {'text': ('text',), 'thinking': ('thinking', 'signature'), 'redacted_thinking': ('data',),

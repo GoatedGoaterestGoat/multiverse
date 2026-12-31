@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 14
+ROW_DERIVATION = 15
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1121,21 +1121,24 @@ CAVEAT = '<local-command-caveat>'  # the first of the user rows Claude stores a 
 class LabelState:
     """What labels' rules carry from one row to the next: the promptIds seen, the latest typed command's promptId, the
     (promptId, ref) of the local command a caveat opened, the refs of command output rows, whether a compaction's span
-    is open, the promptId of Claude's own command in it, and the running turn's position with the refs that hang on
-    its latest prompt through injected and meta rows only. `scalars` is what a saved row index keeps of it; the rest
-    is the rows' own saved fields (their promptIds, and which are command output)."""
-    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span', 'turn', 'joinable')
+    is open, the promptId of Claude's own command in it, the running turn's position with the refs that hang on its
+    latest prompt through injected and meta rows only, the latest scheduled task's fire row (the next fire row or a
+    boundary replaces it), and the rows the latest boundary keeps. `scalars` is what a saved row index keeps of it; the rest is the rows' own saved fields
+    (their promptIds, and which are command output)."""
+    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span', 'turn', 'joinable', 'fire', 'kept')
 
     def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False, turn=(),
-                 joinable=None):
+                 joinable=None, fire=None, kept=None):
         self.seen = set() if seen is None else seen
         self.outputs = set() if outputs is None else outputs
         self.command, self.caveat, self.opened, self.span = command, caveat, opened, span
-        self.turn, self.joinable = turn, set() if joinable is None else joinable
+        self.turn, self.joinable, self.fire = turn, set() if joinable is None else joinable, fire
+        self.kept = set() if kept is None else kept
 
     def scalars(self):
         return {'command': self.command, 'caveat': list(self.caveat) if self.caveat else None, 'opened': self.opened,
-                'span': self.span, 'turn': list(self.turn), 'joinable': sorted(self.joinable)}
+                'span': self.span, 'turn': list(self.turn), 'joinable': sorted(self.joinable), 'fire': self.fire,
+                'kept': sorted(self.kept)}
 
 
 def label_row(item, state):
@@ -1148,6 +1151,7 @@ def label_row(item, state):
         label, state.span = 'compaction', True
         state.caveat = state.opened = None  # nothing before the boundary pairs with what the compaction stored
         state.turn, state.joinable = (), set()  # nor joins a turn begun before it, whose position Claude carries across
+        state.fire, state.kept = None, set(item.preserved)
     elif state.span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
                          or item.tool_result and item.tool_use_result):
         state.span = False  # the first real row ends what a compaction stored
@@ -1211,6 +1215,14 @@ def label_row(item, state):
         label = 'command_output' if item.mark in ('output', 'caveat') else 'command'  # a system caveat is output
     elif item.kind == 'assistant':
         label = 'compaction' if state.span else 'response'
+    if item.kind == 'system/scheduled_task_fire':
+        state.fire = item.ref
+    elif item.kind == 'user' and item.parent is not None and item.parent == state.fire and item.ref not in state.kept:
+        # A scheduled task's firing: Claude stores its prompt under the fire row, hidden (2.1.299 on) or as a visible
+        # /loop command message, and answers it in a turn of its own. Its link to the fire row says where it came from,
+        # also where a compaction's stored rows before it leave its span open (a tree compaction's install, 2.1.330).
+        # A row the boundary keeps is the compaction's copy of an earlier firing, written after it (a fork, mv2's writer).
+        label, source = 'prompt', 'schedule'
     if label == 'prompt':
         # Prompts Claude answers in one turn: queued together (2.1.358), or background tasks' notices delivered
         # together (2.1.310). They share the running turn's position, and each hangs on the one before through injected

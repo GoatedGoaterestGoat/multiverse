@@ -530,6 +530,70 @@ class ClaudeTranscriptReadingTest(BaseTest):
         self.assertNotIn('u8', refs(after))  # neither kept nor replaced by the second compaction
         self.assertGreater(after.version, before.version)
 
+    def test_a_scheduled_firing_opens_its_own_turn_in_claudes_recordings(self):
+        """A scheduled task's prompt is hidden, or a /loop command message, and hangs on the fire row: read as anything
+        else, the firing joins the turn before it, and a plugin following turns is never told a scheduled turn began.
+        Claude Code 2.1.347 and 2.1.358, made-up sessions, structure only."""
+        cases = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'scheduled-fires-2.1.358.json').read_text())
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.write(case['rows'])
+                _, analysis = self.read()
+                fired = [i for i, row in enumerate(case['rows']) if row.get('parentUuid') == case['fire'] and row['type'] == 'user']
+                self.assertEqual([analysis.labels[i] for i in fired], [('prompt', 'schedule')])
+                before = analysis.history.rows[:analysis.history.rows.index(fired[0])]
+                self.assertIn('response', [analysis.labels[i][0] for i in before])  # a reply of the turn before, which it leaves
+                self.assertEqual(sum(1 for label in analysis.labels if label[1] == 'schedule'), 1)
+
+    @staticmethod
+    def kept_firing():
+        """A boundary that keeps a /loop wake-up's command, prompt and reply, written after it with the firing between."""
+        return [{'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'c1', 'logicalParentUuid': 'c0',
+                 'compactMetadata': {'preservedMessages': {'uuids': ['c2', 'c4', 'c5']}}},
+                {'type': 'user', 'uuid': 'c2', 'parentUuid': 'c1', 'promptId': 'pc2',
+                 'message': {'role': 'user', 'content': '<command-message>loop</command-message>'}},
+                {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'c3', 'parentUuid': 'c2', 'content': 'Running scheduled task'},
+                {'type': 'user', 'uuid': 'c4', 'parentUuid': 'c3', 'promptId': 'pc4', 'isMeta': True,
+                 'message': {'role': 'user', 'content': 'Look'}}]
+
+    def test_a_new_process_takes_over_between_a_boundary_and_a_kept_firing(self):
+        """The rows a boundary keeps come back from the saved index, or a kept firing's prompt written after it opens a
+        turn of its own, with nothing in it."""
+        rows = [{**row, 'sessionId': self.native} for row in self.kept_firing()]
+        self.write(rows[:3])
+        adapter, store = self.adapter(), Path(self.session().session_file).parent / t.ROW_STORE
+        t._transcripts.clear()
+        adapter.transcript_view(self.session())
+        self.assertTrue(list(store.iterdir()))
+        self.write(rows)
+        t._transcripts.clear()
+        real, parsed = t.entry, []
+        with patch.object(t, 'entry', lambda *a, **k: parsed.append(1) or real(*a, **k)):
+            view = adapter.transcript_view(self.session())
+        self.assertEqual(len(parsed), 1)  # the index was taken over: only the new row was parsed
+        self.assertEqual((view.rows[-1].label, view.rows[-1].source), ('injected', None))
+
+    def test_a_new_process_takes_a_firing_over_in_the_saved_index(self):
+        """Taking over the saved index between a fire row and its prompt: the fire row's ref comes back from the index,
+        or the prompt reads as a hidden row in the turn before."""
+        rows = [{'type': 'user', 'uuid': 'q1', 'sessionId': self.native, 'promptId': 'pa', 'origin': {'kind': 'human'},
+                 'message': {'role': 'user', 'content': 'Go on.'}},
+                {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'q2', 'parentUuid': 'q1', 'sessionId': self.native,
+                 'content': 'Running scheduled task'}]
+        self.write(rows)
+        adapter, store = self.adapter(), Path(self.session().session_file).parent / t.ROW_STORE
+        t._transcripts.clear()
+        adapter.transcript_view(self.session())
+        self.assertTrue(list(store.iterdir()))
+        self.write([*rows, {'type': 'user', 'uuid': 'q3', 'parentUuid': 'q2', 'sessionId': self.native, 'promptId': 'pb',
+                            'isMeta': True, 'message': {'role': 'user', 'content': 'Look'}}])
+        t._transcripts.clear()
+        real, parsed = t.entry, []
+        with patch.object(t, 'entry', lambda *a, **k: parsed.append(1) or real(*a, **k)):
+            view = adapter.transcript_view(self.session())
+        self.assertEqual(len(parsed), 1)  # the index was taken over: only the new row was parsed
+        self.assertEqual([(row.label, row.source) for row in view.rows], [('prompt', 'human'), ('meta', None), ('prompt', 'schedule')])
+
     def test_a_read_past_its_deadline_starts_no_further_step_keeps_nothing_and_its_retry_reads_it_all(self):
         """A turn event's read has 0.5 s and a cold index of a large transcript takes tens of seconds: one deadline must
         stop every step that can block or grow, wherever the time runs out, and leave nothing partial behind, or a
@@ -1004,6 +1068,11 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('a name row it stored that could pair with that caveat', {'type': 'user', 'uuid': 'y2', 'parentUuid': 'y1', 'promptId': 'p9',
                                                                       'message': {'role': 'user', 'content': '<command-name>/reload-plugins</command-name>'}},
              ('compaction', None)),
+            # A firing right after those stored rows, the compaction's span still open: still a prompt of its own.
+            ('a firing after them', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'y3', 'parentUuid': 'y2',
+                                     'content': 'Running scheduled task'}, ('meta', None)),
+            ('its hidden prompt', {'type': 'user', 'uuid': 'y4', 'parentUuid': 'y3', 'promptId': 'py4', 'isMeta': True,
+                                   'message': {'role': 'user', 'content': 'Look at the build.'}}, ('prompt', 'schedule')),
             ('a title', {'type': 'ai-title', 'aiTitle': 'x'}, ('meta', None)),
             # Prompts Claude answers in one turn (2.1.358, two typed during /compact): the same turnPosition, and the
             # second hangs on the first through injected and meta rows only. The second joins the first's turn.
@@ -1040,6 +1109,20 @@ class ClaudeTranscriptReadingTest(BaseTest):
             ('its reply', {'type': 'assistant', 'uuid': 'j22', 'parentUuid': 'j21', 'message': {'id': 'm10', 'content': [],
                           'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
             ('the same position under that reply', {'type': 'user', 'uuid': 'j23', 'parentUuid': 'j22', 'promptId': 'pj23', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 12, 'turnIndex': 13}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
+            # A scheduled task's firing: its prompt hangs on the fire row, and Claude answers it in a turn of its own.
+            ('a fire row', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f1', 'parentUuid': 'j23', 'content': 'Running scheduled task'}, ('meta', None)),
+            ('its prompt, hidden, no position (2.1.299 to 2.1.347)', {'type': 'user', 'uuid': 'f2', 'parentUuid': 'f1', 'promptId': 'pf2', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look at the build.'}}, ('prompt', 'schedule')),
+            ('the reply to it', {'type': 'assistant', 'uuid': 'f3', 'parentUuid': 'f2', 'message': {'id': 'm11', 'content': [], 'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}, ('response', None)),
+            ('another firing', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f4', 'parentUuid': 'f3', 'content': 'Running scheduled task'}, ('meta', None)),
+            ('its prompt, hidden, a position of its own (2.1.358)', {'type': 'user', 'uuid': 'f5', 'parentUuid': 'f4', 'promptId': 'pf5', 'isMeta': True, 'turnPosition': {'promptIndex': 14, 'turnIndex': 15}, 'message': {'role': 'user', 'content': 'Look at the build.'}}, ('prompt', 'schedule')),
+            ('a firing whose prompt is a visible /loop command message (2.1.347)', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f6', 'parentUuid': 'f5', 'content': 'Running scheduled task'}, ('meta', None)),
+            ('that message', {'type': 'user', 'uuid': 'f7', 'parentUuid': 'f6', 'promptId': 'pf7', 'turnPosition': {'promptIndex': 15, 'turnIndex': 16},
+                              'message': {'role': 'user', 'content': '<command-message>loop</command-message>'}}, ('prompt', 'schedule')),
+            ('a firing into the running turn', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f8', 'parentUuid': 'f7', 'content': 'Running scheduled task'}, ('meta', None)),
+            ('its prompt, with that turn\'s position', {'type': 'user', 'uuid': 'f9', 'parentUuid': 'f8', 'promptId': 'pf9', 'isMeta': True, 'turnPosition': {'promptIndex': 15, 'turnIndex': 16}, 'message': {'role': 'user', 'content': 'Look at the build.'}}, ('mid_turn', 'schedule')),
+            ('a firing no prompt hangs on', {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'f10', 'parentUuid': 'f9', 'content': 'Running scheduled task'}, ('meta', None)),
+            ('a hidden row under something else', {'type': 'user', 'uuid': 'f11', 'parentUuid': 'f9', 'promptId': 'pf11', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look at the build.'}}, ('injected', None)),
+            ('a typed prompt under it, not under the fire row', {'type': 'user', 'uuid': 'f12', 'parentUuid': 'f11', 'promptId': 'pf12', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 16, 'turnIndex': 17}, 'message': {'role': 'user', 'content': 'Go on.'}}, ('prompt', 'human')),
         ]
         self.write([row for _, row, _ in rows])
         index, analysis = self.read()
@@ -1054,11 +1137,25 @@ class ClaudeTranscriptReadingTest(BaseTest):
         self.assertEqual(t.labels(index.entries[cut:]), list(analysis.labels[cut:]))
         across = [{'type': 'user', 'uuid': 'k1', 'promptId': 'k', 'origin': {'kind': 'human'}, 'turnPosition': {'promptIndex': 3, 'turnIndex': 4},
                    'message': {'role': 'user', 'content': 'Before'}},
+                  {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'k0', 'parentUuid': 'k1', 'content': 'Running scheduled task'},
                   {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'k2', 'logicalParentUuid': 'k1'},
                   {'type': 'user', 'uuid': 'k3', 'parentUuid': 'k1', 'promptId': 'l', 'origin': {'kind': 'human'},
-                   'turnPosition': {'promptIndex': 3, 'turnIndex': 4}, 'message': {'role': 'user', 'content': 'After'}}]
+                   'turnPosition': {'promptIndex': 3, 'turnIndex': 4}, 'message': {'role': 'user', 'content': 'After'}},
+                  {'type': 'user', 'uuid': 'k4', 'parentUuid': 'k0', 'promptId': 'm', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look'}}]
         entries = [t.entry(0, (json.dumps(row) + '\n').encode()) for row in across]
-        self.assertEqual(t.labels(entries)[2], ('prompt', 'human'))  # a turn begun before a boundary takes nothing after it
+        # A turn begun before a boundary takes nothing after it, and a firing before it gives nothing after it its prompt.
+        self.assertEqual(t.labels(entries)[3:], [('prompt', 'human'), ('injected', None)])
+        # The rows a boundary keeps, written after it (Claude's fork, mv2's writer): a kept firing's prompt is a copy,
+        # a hidden row as before the firing rule, not a firing that opens a turn.
+        entries = [t.entry(0, (json.dumps(row) + '\n').encode()) for row in self.kept_firing()]
+        self.assertEqual(t.labels(entries)[3], ('injected', None))
+        # A real firing after such a boundary, its prompt in no kept list, is still a turn of its own.
+        later = [{'type': 'assistant', 'uuid': 'c5', 'parentUuid': 'c4', 'message': {'id': 'mc', 'content': [], 'stop_reason': 'end_turn',
+                                                                                    'usage': {'input_tokens': 1, 'output_tokens': 1}}},
+                 {'type': 'system', 'subtype': 'scheduled_task_fire', 'uuid': 'c6', 'parentUuid': 'c5', 'content': 'Running scheduled task'},
+                 {'type': 'user', 'uuid': 'c7', 'parentUuid': 'c6', 'promptId': 'pc7', 'isMeta': True, 'message': {'role': 'user', 'content': 'Look'}}]
+        entries = [t.entry(0, (json.dumps(row) + '\n').encode()) for row in [*self.kept_firing(), *later]]
+        self.assertEqual(t.labels(entries)[-1], ('prompt', 'schedule'))
 
     def test_the_history_follows_claudes_links(self):
         """The history decides which rows a plugin reads as the conversation; fragile because Claude's links are

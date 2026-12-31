@@ -715,8 +715,8 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             source.rows[-1]['parentUuid'] = back
 
         for story, turns, fired in (
-                (twice, ['prompt', 'command', 'prompt'], ['w']), (before_any_prompt, ['command', 'preamble', 'prompt'], []),
-                (a_turn_later, ['prompt'] * 4, ['w2']), (stopped_later, ['prompt'] * 3, []), (on_branches, ['prompt'] * 3, [])):
+                (twice, ['prompt', 'command', 'prompt', 'prompt'], ['w']), (before_any_prompt, ['command', 'preamble', 'prompt'], []),
+                (a_turn_later, ['prompt'] * 5, ['w2']), (stopped_later, ['prompt'] * 3, []), (on_branches, ['prompt'] * 3, [])):
             for batch in (None, 1):
                 with self.subTest(story=story.__name__, batch=batch):
                     self.renew()
@@ -759,10 +759,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.hidden('Look', isMeta=True, scheduledTaskId='timer-1', wakeupSource='schedule_wakeup')
         self.stored(source, boundary)
         t._transcripts.clear()
-        turn, = self.read().turns
-        self.assertEqual([entry.kind for entry in turn.entries], [
-            'prompt', 'tool_call', 'tool_result', 'compaction', 'text', 'scheduled_prompt'])
-        self.assertIsNone(turn.entries[-1].body.schedule_id)  # nothing pending was known
+        turn, scheduled = self.read().turns  # the firing is a turn of its own
+        self.assertEqual([entry.kind for entry in turn.entries], ['prompt', 'tool_call', 'tool_result', 'compaction', 'text'])
+        self.assertEqual([entry.kind for entry in scheduled.entries], ['scheduled_prompt'])
+        self.assertIsNone(scheduled.entries[-1].body.schedule_id)  # nothing pending was known
 
     def test_what_mv2_delivered_right_after_an_interruption_is_a_prompt(self):
         """After Esc, Claude stores mv2's message as one from an unnamed session. Read as an agent's, the person's own words

@@ -396,6 +396,34 @@ class ClaudeSessionTest(unittest.TestCase):
                 calls = [entry.body for turn in reader.read(s.lines()).turns for entry in turn.entries if entry.kind == 'tool_call']
                 self.assertEqual([each.arguments.replaces for each in calls], [None, None, replaced])
 
+    def test_a_firing_is_a_turn_of_the_schedule(self):
+        """A scheduled task's prompt hangs on the row that says it fired: hidden for a cron job, or the /loop command
+        itself for a wake-up. The person started neither turn, though a typed /loop is read as a person's row."""
+        s = Stored()
+        s.prompt('<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                 '<command-args>Look</command-args>', origin={'kind': 'human'}, promptSource='typed')
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True)
+        s.say('m1', text('Waiting'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                     isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        s.prompts += 1
+        s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+              turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                               '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        s.say('m2', text('Looked'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        cron = s.add('system', subtype='scheduled_task_fire', content='Running scheduled task (Dec 30 5:25pm)',
+                     isMeta=False, taskId='c1', prompt='Check the build')
+        s.prompts += 1
+        s.add('user', cron, promptId=f'p{s.prompts}', isMeta=True, scheduledTaskId='c1',
+              message={'role': 'user', 'content': 'Check the build'})
+        s.say('m3', text('Built'))
+        read = reader.read(s.lines())
+        self.assertEqual([(turn.kind, turn.source) for turn in read.turns],
+                         [('prompt', 'person'), ('prompt', 'schedule'), ('prompt', 'schedule')])
+
     def test_a_reply_goes_back_with_what_only_claude_reads(self):
         """Claude sends a redacted block back as it is, and takes a null `perTurnEffort` as no effort at all. An entry
         that a rewind left behind was never sent again."""

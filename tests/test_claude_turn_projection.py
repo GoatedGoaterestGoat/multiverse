@@ -519,6 +519,67 @@ class ClaudeTurnProjectionTest(BaseTest):
                          (message, 'mv2', next(row.cursor for row in page.rows if row.ref == second['uuid'])))
         self.assert_reader_turn_events(published)
 
+    def test_a_firing_a_boundary_keeps_starts_no_turn(self):
+        """The rows a boundary keeps, written after it (Claude's fork, mv2's writer), are copies: read as a firing, a kept
+        firing's prompt starts a turn with nothing in it. The kept list comes from the state saved past the fire row."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Set a schedule')
+        reply, end = fixture.response('Done'), fixture.turn_end()
+        boundary = fixture.add('system', subtype='compact_boundary', parentUuid=None, logicalParentUuid=end['uuid'])
+        command = fixture.add('user', message={'role': 'user', 'content': '<command-message>loop</command-message>'})
+        fired = fixture.add('system', subtype='scheduled_task_fire', content='Running scheduled task')
+        kept = fixture.add('user', isMeta=True, message={'role': 'user', 'content': 'Look at the build'})
+        boundary['compactMetadata'] = {'preservedMessages': {'uuids': [command['uuid'], kept['uuid']]}}
+        self.append(first, reply, end)
+        published, journal = self.capture()
+        with patch.object(events, 'subscribers', return_value=['fixture']), \
+                patch.object(prompt_events, '_journal_event', side_effect=journal), patch.object(claude, 'ROW_SAVE_INTERVAL', 0):
+            self.report(self.native, TurnsStored(through=first['uuid'], starting=True))
+            self.report(self.native, TurnsStored(through=end['uuid'], since=first['uuid'], ending='finished'))
+            self.append(boundary, command, fired)
+            self.report(self.native, TurnsStored(through=fired['uuid'], since=end['uuid']))
+            transcripts.rows(self.root, self.agent, bodies=False)  # a read here saves the index, ending at the fire row
+            self.append(kept)
+            self.report(self.native, TurnsStored(through=kept['uuid'], since=fired['uuid']))
+        self.assertEqual([(kind, data['turn']) for kind, data in published if kind == 'turn.started'],
+                         [('turn.started', first['uuid'])])
+        self.assertNotIn(kept['uuid'], [turn.id for turn in transcripts.turns(self.root, self.agent).turns])
+
+    def test_a_scheduled_firing_starts_a_turn_of_its_own(self):
+        """A scheduled task's prompt is a hidden row under the fire row: read as anything else, the firing stays inside
+        the turn before, and a plugin following turns never gets a turn.started for it. The fire row and its prompt
+        come in two reports, so the second labels on from the state saved past the first."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Set a schedule')
+        reply, end = fixture.response('Done'), fixture.turn_end()
+        self.append(first, reply, end)
+        published, journal = self.capture()
+
+        # Every read saves the row index, so the prompt is proved as an append past the fire row alone.
+        with patch.object(events, 'subscribers', return_value=['fixture']), \
+                patch.object(prompt_events, '_journal_event', side_effect=journal), patch.object(claude, 'ROW_SAVE_INTERVAL', 0):
+            self.report(self.native, TurnsStored(through=first['uuid'], starting=True))
+            self.report(self.native, TurnsStored(through=end['uuid'], since=first['uuid'], ending='finished'))
+            fired = fixture.add('system', subtype='scheduled_task_fire', content='Running scheduled task')
+            self.append(fired)
+            self.report(self.native, TurnsStored(through=fired['uuid'], since=end['uuid']))
+            transcripts.rows(self.root, self.agent, bodies=False)  # a read here saves the index, ending at the fire row
+            scheduled = fixture.add('user', isMeta=True, turnPosition={'promptIndex': 2, 'turnIndex': 3},
+                                    message={'role': 'user', 'content': 'Look at the build'})
+            self.append(scheduled)
+            self.report(self.native, TurnsStored(through=scheduled['uuid'], since=fired['uuid'], starting=True))
+            answer, done = fixture.response('Built'), fixture.turn_end()
+            self.append(answer, done)
+            self.report(self.native, TurnsStored(through=done['uuid'], since=scheduled['uuid'], ending='finished'))
+
+        self.assertEqual([(kind, data['turn']) for kind, data in published if kind.startswith('turn.')],
+                         [('turn.started', first['uuid']), ('turn.ended', first['uuid']),
+                          ('turn.started', scheduled['uuid']), ('turn.ended', scheduled['uuid'])])
+        started = [data for kind, data in published if kind == 'turn.started']
+        self.assertEqual([data['source'] for data in started], ['person', 'harness'])
+        turns = [turn for turn in transcripts.turns(self.root, self.agent).turns if turn.kind != 'preamble']
+        self.assertEqual([(turn.id, turn.source) for turn in turns], [(first['uuid'], 'human'), (scheduled['uuid'], 'schedule')])
+
     def test_a_turn_follower_ends_with_the_merged_turn_after_the_reader_change(self):
         """A plugin that followed turns before ROW_DERIVATION 14 kept such a pair as two turns, the first with no reply.
         By the guide's steps (diverged, read back to the resume, drop the turns kept after it, read on) it ends with

@@ -126,7 +126,7 @@ turns need: which rows are real prompts.
 
 | Label | Means |
 | --- | --- |
-| `prompt` | Starts a turn. `source` says who: `human`, `plugin` (mv2's deliveries), `peer`, `task-notification`, `auto-continuation`. A prompt mv2 puts on Claude's command line, such as a spawn's `--task`, is `human`: Claude stores it as typed |
+| `prompt` | Starts a turn. `source` says who: `human`, `plugin` (mv2's deliveries), `peer`, `task-notification`, `auto-continuation`, `schedule` (a scheduled task firing). A prompt mv2 puts on Claude's command line, such as a spawn's `--task`, is `human`: Claude stores it as typed |
 | `mid_turn` | Joins the running turn: a steer, a prompt typed while the model works, or one the harness answers together with the turn's prompt |
 | `tool_result` | A tool's result |
 | `command` | Starts a slash command; core makes it a turn of its own |
@@ -155,8 +155,21 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   does a missing link, as for prompts typed after a rewind that share a position.
   The version before this one read each such prompt as a turn of its own. The
   joined turn keeps the first prompt's ID, so a turn ID saved for a later prompt
-  names no turn any more, and a plugin that follows turns gets `diverged` once,
-  with a resume before the joined turn.
+  names no turn any more.
+- A scheduled task's firing is a `system/scheduled_task_fire` row with the
+  task's prompt as a user row under it, hidden (`isMeta`) or, for `/loop`, a
+  visible command row. That user row is a `prompt` with source `schedule`, also
+  inside a compaction's span, or `mid_turn` by the rule above when it has the
+  running turn's position. A row the latest boundary keeps is not: written after
+  the boundary (in Claude's fork, or by mv2's writer), it is that compaction's
+  copy of an earlier firing, and reads like the compaction's other kept rows.
+  Claude stores firings so from 2.1.299 on, and
+  answers each in a turn of its own. The version before this one read the
+  firing inside the turn before.
+- A plugin that follows turns is told of these regroupings only where its own
+  turn cursor names a turn that no longer exists, a later joined prompt's: it
+  gets `diverged` once, with a resume before the joined turn. A cursor
+  elsewhere isn't told, and the turns read before stay as they were read.
 - A `command` is a typed slash command (a new `promptId`, no `origin`), or the
   `<command-name>` or `system/local_command` row that starts one. Where Claude
   stores a local command as user rows, its first row is a meta caveat
