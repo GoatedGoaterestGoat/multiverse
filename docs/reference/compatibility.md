@@ -23,9 +23,9 @@ mv2's requirements and the harness versions it was checked against are listed he
 
 The [Codex 0.180.0 audit](../design/harness-adapters.md#codex-01800-compatibility-audit) covers bridge delivery and queue reporting, observed model and effort, initial bridge MCP settings, and private runs. The 0.177.4 entry above remains the latest complete release check. The bundled Codex catalog defaults to GPT-6.3-Astra. The base and Silicon23 templates explicitly select GPT-6.2-Sol. Silicon23 offers GPT-6.3-Astra under the name Astra. The plain startup observer recognizes the bordered composer when the active cursor and footer confirm it is ready.
 
-Startup-screen checks and the verified native `/btw` request shape are
-retained for 0.163.0, 0.164.0, 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0,
-0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 and 0.177.4. Other releases remain unverified.
+Startup-screen checks are retained for 0.163.0, 0.164.0, 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 and 0.177.4.
+
+Connected Codex terminals can use native `/btw` when their client and daemon support ephemeral forks. The relay checks the request and reply on every release. The full-access side chat passed on 0.180.0. Codex can refuse a workspace-write side chat when the fork does not confirm the saved grants or workspace.
 
 On 0.180.0, plain resume or wake can fail before input if Codex cannot confirm an
 `--add-dir` path in the saved thread's runtime workspace roots. A connected
@@ -72,7 +72,7 @@ Other releases may behave differently. The Claude Code mod API is early access a
 | --- | --- | --- |
 | Claude bridge (the multiverse mod: message delivery, status, receipts, `ask`, status line, compaction) | Claude Code 2.1.333 | With `inbox_bridge` unset, the agent launches plain and `mv2 inspect` shows why. With `inbox_bridge: true`, the launch fails. A version mv2 can't read counts as new enough. |
 | `/multiverse` typeahead in Claude's prompt box | Claude Code 2.1.292 | The typeahead isn't loaded, but the `/multiverse` command works without it. A version mv2 can't read also skips it, unlike the bridge: Claude refuses a plugin that uses an event it doesn't know, and suggestions aren't worth that risk. |
-| Codex bridge | No version check | Other CLI releases receive a launch notice that mv2 startup screen checks are disabled. Native side conversations separately require a supported daemon release and a client that supports them. At each launch, mv2 checks that the CLI, the shared app-server and its relay work. It falls back to plain when `inbox_bridge` is unset. The CLI and app-server versions are recorded at launch and may differ. |
+| Codex bridge | No version check | Other CLI releases receive a launch notice that mv2 startup screen checks are disabled. At each launch, mv2 checks that the CLI, the shared app-server and its relay work. It falls back to plain when `inbox_bridge` is unset. The CLI and app-server versions are recorded at launch and may differ. |
 | Codex in-terminal conversation navigation | Matching CLI and daemon 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 or 0.177.4 | Other releases refuse primary conversation switches through the bridge. Plain and fallback launches are not upgraded into navigation support. |
 | Codex waiting prompts | Matching CLI and daemon 0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 or 0.177.4, with a current verified prompt relay | Other versions and older launches require a checked bridge resume. Plain and fallback launches cannot publish or answer prompts. |
 | Antigravity CLI bridge (`statusLine`, hooks, message delivery, receipts) | Antigravity CLI 1.5.17 | `mv2 capabilities --harness agy --probe` reports an older version. With `inbox_bridge` unset, an older version launches plain; with `inbox_bridge: true`, the launch fails. Hook-injected user messages were only proven on 1.5.17. Set `inbox_bridge` to `false` to launch plain without hooks, `statusLine` or live delivery. |

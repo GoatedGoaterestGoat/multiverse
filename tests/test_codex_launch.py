@@ -179,7 +179,7 @@ class CodexLaunchTest(unittest.TestCase):
                                 self.assertEqual(observed[0].rsplit('=', 1)[1].strip(), expected)
                         self.assertEqual(settings[source], flags)
 
-        with self.subTest('unchecked CLI cannot silently disable pinned native features'):
+        with self.subTest('unchecked CLI reports disabled startup screen checks'):
             # 0.163.0's screens are checked too, so it gets no notice: its checks stay on.
             for version, relation in (((0, 154, 0), 'older'), ((0, 162, 1), 'older'), ((0, 163, 0), None),
                                       ((0, 164, 0), None), ((0, 165, 0), 'older'), ((0, 166, 0), None),
@@ -197,6 +197,7 @@ class CodexLaunchTest(unittest.TestCase):
                                 self.assertEqual(len(notices), int(relation is not None))
                                 if relation is not None:
                                     self.assertIn(relation + ' than the checked release', notices[0])
+                                    self.assertNotIn('/btw', notices[0])
 
     def test_resume_permission_flags_become_grants(self):
         """Explicit spawn/resume permission flags become native grants without blocking in-terminal navigation

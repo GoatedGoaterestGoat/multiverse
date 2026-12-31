@@ -1064,7 +1064,9 @@ The [official release](https://github.com/openai/codex/releases/tag/rust-v0.180.
 
 The isolated bridge checks passed shared startup and resume, idle recovery, steering, queued delivery and FIFO continuation. The connected spawn check confirmed that the relay sends plugin MCP settings with explicit overrides applied. Its argument list carries no duplicate MCP config for matching 0.177.4 or 0.180.0 clients and daemons. Plain fallback retains its complete MCP config.
 
-Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd, and the `/btw` fixture failed the TUI's fork permission or directory check. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. Startup-screen, side conversation, navigation and waiting-prompt gates remain at their earlier releases.
+Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. Startup-screen, navigation and waiting-prompt gates remain at their earlier releases.
+
+The full-access `/btw` fixture completed the side turn and kept messages, usage and status on the primary. A workspace-write fixture failed the TUI's fork permission or directory check. The relay checks the fork shape and ownership on every release and forwards native failures back to the side chat.
 
 The `-c` switch remains deprecated. The frozen list drops `features.incremental_tools_legacy_gcp`. The direct stdio app-server now validates legacy keys. Only Boolean feature overrides on the default Unix listener retain the compatibility exemption. The existing private-run keys pass validation. This release also sends an authenticated feature-gate bootstrap request even with analytics exposure logging off. The 0.180.0 private runner disables `statsig_gates`. Its isolated fixture verifies that each turn sends only its Responses request and declares zero tools. The planned binary release must match the private server greeting.
 
@@ -1356,7 +1358,7 @@ Multiverse launch. The relay closes with the launch and never restarts the share
 daemon. Relay loss stays sticky for that launch; the qualified idle-recovery worker described below can create a fresh launch. Plain launches have no relay. The development
 template, like base and testing, uses auto; existing unset profiles also try the bridge on their next launch.
 
-Codex 0.163.0's native `/btw` is a narrow exception. Only the bound terminal's
+Native `/btw` is an exception for temporary forks. Only the bound terminal's
 connection may fork its exact primary into one ephemeral side conversation.
 The view keeps the pending fork, side ID and bounded request correlation in
 memory until unsubscribe or connection close. It never publishes a side binding,
@@ -1365,8 +1367,8 @@ primary does not repeat the startup grants, bootstrap or naming. Side input and
 host requests retain Codex's normal tools and permissions; there is no execution
 isolation, and the side can run mv2 commands as the user. Primary send, receipt and
 queue-continuation RPCs still address only the saved primary ID. A native side
-error is forwarded locally without failing the primary. Unknown native versions,
-side resume and persistent forks remain unavailable. Codex `ask` uses the [private tool-free copy provider](transcript-protocols.md#codex).
+error is forwarded locally without failing the primary. The relay validates the fork
+request and reply on every version. Side resume and persistent forks remain unavailable. Codex `ask` uses the [private tool-free copy provider](transcript-protocols.md#codex).
 
 The runner records `native_relay.state=ready` after binding. Loss of the bound
 TUI's relay connection (or an upstream connection failure before binding) records

@@ -279,10 +279,10 @@ class CodexAdapter(ConfiguredAdapter):
         command, inputs, version = self._base_command(context, flags)
         from .plugins import prepare, CHECKED_VERSION, version_text
         from .refusal import SCREEN_VERSIONS
-        if version is not None and version not in SCREEN_VERSIONS:  # their screen checks and /btw stay on
+        if version is not None and version not in SCREEN_VERSIONS:
             relation = 'older' if version < CHECKED_VERSION else 'newer'
             note = (f'Codex {version_text(version)} is {relation} than the checked release {version_text(CHECKED_VERSION)}; '
-                    'mv2 startup screen checks are disabled. Native /btw requires a supported client and a supported daemon release.')
+                    'mv2 startup screen checks are disabled.')
             command = replace(command, notices=(*command.notices, note))
         setting = getattr(self, 'settings', {}).get('inbox_bridge')
         policy = 'auto' if setting is None else 'required' if setting else 'plain'
