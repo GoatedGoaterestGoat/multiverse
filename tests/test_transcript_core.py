@@ -68,6 +68,7 @@ class TranscriptCoreTest(BaseTest):
               'workspace': str(self.work), 'native_session_id': self.native_id, 'native_session_home': self.home})
         write(self.directory / 'runtime.json', {'launch_id': 'launch', 'state': 'running', 'status': 'idle'})
         self.provider = Provider(self.home)
+        self._real_harnesses_load = t.harnesses.load
         self.enterContext(patch.object(t.harnesses, 'load', return_value=self.provider))
         self.set_rows(['prompt', 'response', 'prompt', 'response'])
 
@@ -1208,3 +1209,165 @@ class TranscriptCoreTest(BaseTest):
         self.assertIsNotNone(stable_div.exception.resume)
         self.assertEqual([r.ref for r in t.rows(self.root, self.directory, after=stable_div.exception.resume, history=True).rows],
                          ['step-2', 'step-5'])
+
+    def test_grouping_version_announces_grown_turn_on_upgrade_without_false_alarms(self):
+        """A Claude cursor from an older or absent grouping version whose turn gained rows gives diverged once with a resume before that turn across turns() and read_normalized(), while same-version Claude and unversioned Codex/Antigravity cursors stay quiet as running turns grow."""
+        from multiverse import harnesses
+        from multiverse.harnesses.claude import transcripts as claude_transcripts
+        from multiverse.runtime import normalization
+
+        claude_ad = self._real_harnesses_load(self.root, 'claude')
+        codex_ad = self._real_harnesses_load(self.root, 'codex')
+        agy_ad = self._real_harnesses_load(self.root, 'agy')
+        self.assertEqual(getattr(claude_ad, 'grouping_version', None), claude_transcripts.ROW_DERIVATION)
+        self.assertIsNone(getattr(codex_ad, 'grouping_version', None))
+        self.assertIsNone(getattr(agy_ad, 'grouping_version', None))
+
+        # 1. Real Claude JSONL matching qa-lifecycle's st3.sh: "one"/reply, joined "first of two"+"second of two"/answer, "three"/reply.
+        ag = self.root / 'state' / 'agents' / str(uuid4())
+        nid = str(uuid4())
+        claude_home = self.work / 'real-claude-home'
+        write(ag / 'properties.json', {
+            'schema': 1, 'id': ag.name, 'name': 'st3-claude', 'harness': 'claude',
+            'workspace': str(self.work), 'native_session_id': nid, 'native_session_home': str(claude_home),
+        })
+        write(ag / 'runtime.json', {'schema': 1, 'launch_id': str(uuid4()), 'state': 'stopped'})
+        proj = claude_home / 'projects' / claude_transcripts.project_key(str(self.work))
+        proj.mkdir(parents=True)
+        jpath = proj / f'{nid}.jsonl'
+        records = [
+            {'type': 'user', 'uuid': 'u1', 'parentUuid': None, 'promptId': 'p1', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:01Z', 'message': {'role': 'user', 'content': 'one'}},
+            {'type': 'assistant', 'uuid': 'a1', 'parentUuid': 'u1', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:02Z',
+             'message': {'id': 'm1', 'role': 'assistant', 'model': 'claude-sonnet-5-5',
+                         'content': [{'type': 'text', 'text': 'reply to one'}], 'stop_reason': 'end_turn'}},
+            {'type': 'user', 'uuid': 'u2', 'parentUuid': 'a1', 'promptId': 'p2', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:03Z', 'message': {'role': 'user', 'content': 'first of two'}},
+            {'type': 'user', 'uuid': 'u3', 'parentUuid': 'u2', 'promptId': 'p3', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:04Z', 'message': {'role': 'user', 'content': 'second of two'}},
+            {'type': 'assistant', 'uuid': 'a2', 'parentUuid': 'u3', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:05Z',
+             'message': {'id': 'm2', 'role': 'assistant', 'model': 'claude-sonnet-5-5',
+                         'content': [{'type': 'text', 'text': 'one answer to both'}], 'stop_reason': 'end_turn'}},
+            {'type': 'user', 'uuid': 'u4', 'parentUuid': 'a2', 'promptId': 'p4', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:06Z', 'message': {'role': 'user', 'content': 'three'}},
+            {'type': 'assistant', 'uuid': 'a3', 'parentUuid': 'u4', 'sessionId': nid, 'cwd': str(self.work),
+             'timestamp': '2026-12-31T00:00:07Z',
+             'message': {'id': 'm3', 'role': 'assistant', 'model': 'claude-sonnet-5-5',
+                         'content': [{'type': 'text', 'text': 'reply to three'}], 'stop_reason': 'end_turn'}},
+        ]
+        jpath.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+
+        with patch.object(t.harnesses, 'load', return_value=claude_ad):
+            loaded = t._load(self.root, ag)
+            # Confirm the pin joins u2 + u3 + a2 into one turn (3 turns total: u1, u2, u4).
+            all_turns = t.turns(self.root, ag)
+            self.assertEqual([item.id for item in all_turns.turns], ['u1', 'u2', 'u4'])
+            self.assertEqual(t._unpack(all_turns.next, t.CURSOR_PREFIX).get('v'), claude_transcripts.ROW_DERIVATION)
+
+            def _old_cursor(ref_id, turn_id, *, version=None):
+                idx = loaded.refs[ref_id]
+                raw = t._unpack(t._cursor(loaded, idx, history=True, side='after', turn=turn_id, edge='after'), t.CURSOR_PREFIX)
+                if version is None:
+                    raw.pop('v', None)
+                else:
+                    raw['v'] = version
+                return t._pack(t.CURSOR_PREFIX, raw)
+
+            c1 = _old_cursor('a1', 'u1')
+            c2 = _old_cursor('u2', 'u2')
+            c2_lower = _old_cursor('u2', 'u2', version=claude_transcripts.ROW_DERIVATION - 1)
+            c3 = _old_cursor('a2', 'u3')
+            c4 = _old_cursor('a3', 'u4')
+
+            for mode in ('turns', 'norm'):
+                read_fn = (lambda cur: t.turns(self.root, ag, after=cur)) if mode == 'turns' else (
+                    lambda cur: normalization.read_normalized(self.root, ag, after=cur))
+                get_ids = (lambda page: [x.id for x in page.turns]) if mode == 'turns' else (
+                    lambda page: [x.id for x in page.transcript.turns])
+
+                with self.subTest(mode=mode, case='after-1'):
+                    p1 = read_fn(c1)
+                    self.assertEqual(get_ids(p1), ['u2', 'u4'])
+                    self.assertEqual(t._unpack(p1.next, t.CURSOR_PREFIX).get('v'), claude_transcripts.ROW_DERIVATION)
+
+                for label, cur in (('after-2-no-v', c2), ('after-2-lower-v', c2_lower), ('after-3-lost', c3)):
+                    with self.subTest(mode=mode, case=label):
+                        with self.assertRaises(t.Changed) as caught:
+                            read_fn(cur)
+                        self.assertEqual(caught.exception.reason, 'diverged')
+                        self.assertIsNotNone(caught.exception.resume)
+                        resumed = read_fn(caught.exception.resume)
+                        self.assertEqual(get_ids(resumed), ['u2', 'u4'])
+                        self.assertEqual(t._unpack(resumed.next, t.CURSOR_PREFIX).get('v'), claude_transcripts.ROW_DERIVATION)
+                        if mode == 'norm':
+                            joined = resumed.transcript.turns[0]
+                            texts = [p.text for e in joined.entries for p in getattr(e.body, 'parts', ()) if hasattr(p, 'text')]
+                            self.assertEqual(texts, ['first of two', 'second of two', 'one answer to both'])
+
+                with self.subTest(mode=mode, case='after-4'):
+                    p4 = read_fn(c4)
+                    self.assertEqual(get_ids(p4), [])
+
+            # 2. Same-version Claude cursor on a running turn that grows: NO diverged.
+            jpath_run = proj / f'{nid}.jsonl'
+            run_recs = [
+                {'type': 'user', 'uuid': 'r1', 'parentUuid': None, 'promptId': 'pr1', 'sessionId': nid, 'cwd': str(self.work),
+                 'timestamp': '2026-12-31T00:01:01Z', 'message': {'role': 'user', 'content': 'running prompt'}},
+            ]
+            jpath_run.write_text(''.join(json.dumps(r) + '\n' for r in run_recs), encoding='utf-8')
+            p_cur = t.turns(self.root, ag)
+            self.assertEqual(t._unpack(p_cur.next, t.CURSOR_PREFIX).get('v'), claude_transcripts.ROW_DERIVATION)
+            old_run_cur_data = t._unpack(p_cur.next, t.CURSOR_PREFIX)
+            old_run_cur_data.pop('v', None)
+            old_run_cur = t._pack(t.CURSOR_PREFIX, old_run_cur_data)
+
+            # Turn grows with first assistant reply.
+            run_recs.append({
+                'type': 'assistant', 'uuid': 'ra1', 'parentUuid': 'r1', 'sessionId': nid, 'cwd': str(self.work),
+                'timestamp': '2026-12-31T00:01:02Z',
+                'message': {'id': 'rm1', 'role': 'assistant', 'model': 'claude-sonnet-5-5',
+                            'content': [{'type': 'text', 'text': 'first part'}], 'stop_reason': None},
+            })
+            jpath_run.write_text(''.join(json.dumps(r) + '\n' for r in run_recs), encoding='utf-8')
+            # Same-version cursor stays quiet.
+            self.assertEqual(t.turns(self.root, ag, after=p_cur.next).turns, ())
+            self.assertEqual(normalization.read_normalized(self.root, ag, after=p_cur.next).transcript.turns, ())
+
+            # 3. Old Claude cursor (no 'v') on that running turn: diverged ONCE, then quiet on further growth.
+            with self.assertRaises(t.Changed) as once:
+                t.turns(self.root, ag, after=old_run_cur)
+            self.assertEqual(once.exception.reason, 'diverged')
+            resumed_run = t.turns(self.root, ag, after=once.exception.resume)
+            self.assertEqual([x.id for x in resumed_run.turns], ['r1'])
+            self.assertEqual(t._unpack(resumed_run.next, t.CURSOR_PREFIX).get('v'), claude_transcripts.ROW_DERIVATION)
+            run_recs.append({
+                'type': 'assistant', 'uuid': 'ra2', 'parentUuid': 'ra1', 'sessionId': nid, 'cwd': str(self.work),
+                'timestamp': '2026-12-31T00:01:03Z',
+                'message': {'id': 'rm2', 'role': 'assistant', 'model': 'claude-sonnet-5-5',
+                            'content': [{'type': 'text', 'text': 'second part'}], 'stop_reason': 'end_turn'},
+            })
+            jpath_run.write_text(''.join(json.dumps(r) + '\n' for r in run_recs), encoding='utf-8')
+            self.assertEqual(t.turns(self.root, ag, after=resumed_run.next).turns, ())
+
+        # 4. Codex and Antigravity (no grouping_version): "none against none" -> NO diverged as a running turn grows.
+        for family in ('codex', 'agy'):
+            with self.subTest(family=family):
+                self.provider.family = family
+                self.set_rows(['prompt'])
+                first = t.turns(self.root, self.directory)
+                self.assertNotIn('v', t._unpack(first.next, t.CURSOR_PREFIX))
+                self.set_rows(['prompt', 'response'])
+                self.assertEqual(t.turns(self.root, self.directory, after=first.next).turns, ())
+
+        # 5. Malformed 'v' values in cursors are rejected.
+        self.set_rows(['prompt', 'response'])
+        base_cur = t._unpack(t.turns(self.root, self.directory).next, t.CURSOR_PREFIX)
+        for bad_v in (True, -1, '16', 1.5):
+            bad = t._pack(t.CURSOR_PREFIX, {**base_cur, 'v': bad_v})
+            with self.assertRaises(ValueError):
+                t.turns(self.root, self.directory, after=bad)
+        raw_row = t._unpack(t.rows(self.root, self.directory).next, t.CURSOR_PREFIX)
+        with self.assertRaises(ValueError):
+            t.rows(self.root, self.directory, after=t._pack(t.CURSOR_PREFIX, {**raw_row, 'v': 1}))

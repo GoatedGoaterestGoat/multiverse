@@ -177,9 +177,12 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   firing inside the turn before.
 - A plugin that follows turns is told of these regroupings only where its own
   turn cursor names a turn that no longer exists, a later joined prompt's: it
-  gets `diverged` once, with a resume before the joined turn. A cursor before
-  or past the regrouped rows isn't told, and the turns it read before stay as
-  they were read.
+  gets `diverged` once, with a resume before the joined turn. A cursor made
+  before these regroupings, or by a reader that groups otherwise, whose turn now
+  holds rows after the cursor's own row gets `diverged` once, with a resume
+  before that turn. This holds for a harness that has a grouping version,
+  Claude's today. A cursor before or past the regrouped rows isn't told, and the
+  turns it read before stay as they were read.
 - A `command` is a typed slash command (a new `promptId`, no `origin`), or the
   `<command-name>` or `system/local_command` row that starts one. Where Claude
   stores a local command as user rows, its first row is a meta caveat

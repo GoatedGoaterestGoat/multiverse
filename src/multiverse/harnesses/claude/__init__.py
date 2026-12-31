@@ -1690,6 +1690,7 @@ class ClaudeAdapter(ConfiguredAdapter):
     bridge_policy = 'auto'
     storage_env = ('CLAUDE_CONFIG_DIR',)
     plans_bootstrap = True
+    grouping_version = rows_source.ROW_DERIVATION
     supports_native_settings = True
     system_prompt_snapshot = 'off'
 
