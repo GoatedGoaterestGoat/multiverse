@@ -345,7 +345,7 @@ class ClaudeSessionTest(unittest.TestCase):
         sessions += [(f'2.1.358 {case} {how}', side, made[side])
                      for case, ways in json.loads(open(f'{fixtures}/forks-2.1.358.json').read())['forks'].items()
                      for how, made in ways.items() for side in ('original', 'fork')]
-        segment = 0
+        segment = anchored = 0
         for case, side, recorded in sessions:
             source = [filled(row) for row in recorded]
             boundary = [row for row in source if row.get('subtype') == 'compact_boundary'][-1]
@@ -365,6 +365,11 @@ class ClaudeSessionTest(unittest.TestCase):
                              *kept_segment.values()]
                     self.assertLessEqual({name for name in named if name}, names)
                     segment += bool(kept_segment)
+                # "Summarize from here" anchors its kept rows on its own boundary: written, on the written boundary
+                if side == 'original' and boundary['compactMetadata']['preservedMessages']['anchorUuid'] == boundary['uuid']:
+                    written = [row for row in built if row.get('subtype') == 'compact_boundary'][-1]
+                    self.assertEqual(written['compactMetadata']['preservedMessages']['anchorUuid'], written['uuid'])
+                    anchored += 1
                 # The session context a 2.1.358 "from here" or automatic compaction kept reads back placed otherwise, as it
                 # did before names were mapped: an older fault of its own.
                 if side == 'original' and not (case.startswith('2.1.358') and ('from here' in case or 'automatic' in case)):
@@ -374,6 +379,7 @@ class ClaudeSessionTest(unittest.TestCase):
                     self.assertEqual(keeps(again), keeps(read))
                     self.assertTrue(any(keeps(again)))
         self.assertTrue(segment)
+        self.assertEqual(anchored, 3)  # 2.1.347's, and 2.1.358's by --fork-session and by /branch
 
     def test_a_wakeup_a_compaction_kept_stays_in_the_order_it_was_kept(self):
         """What a compaction kept is written as it reads there: inside the kept rows the command form's firing is not moved
