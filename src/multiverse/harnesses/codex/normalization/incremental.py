@@ -8,7 +8,7 @@ from multiverse import normalized_transcript as n
 from ...types import (NormalizedEntryUpdate, NormalizedRowRecord, NormalizedTurnMeta,
                       NormalizeIncrementalResult, TranscriptRowsChanged)
 from .. import transcripts as t
-from . import codecs, incremental_tools, reader as decode
+from . import codecs, incremental_tools, media, reader as decode
 from .context import Context
 from .incremental_rows import header_fields, window
 
@@ -237,7 +237,7 @@ def normalize(request, *, reader=None):
         for i, value in zip(missing, values, strict=True):
             if value is None and facts[i].kind != 'unreadable':
                 raise TranscriptRowsChanged()
-            bodies[i] = value or {}
+            bodies[i] = media.mark_external_images(value) or {}
         loaded.update(missing)
 
     turns, written = _turns(batch)

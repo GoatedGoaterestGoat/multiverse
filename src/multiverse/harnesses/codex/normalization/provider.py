@@ -7,7 +7,7 @@ from multiverse import normalized_transcript as n
 from ...types import (NormalizationOptions, NormalizeReadResult, NormalizeWriteResult, NormalizedFile,
                       TranscriptRowsChanged)
 from .. import transcripts
-from . import codecs, conversation, read, target, writer
+from . import codecs, conversation, media, read, target, writer
 
 
 def options():
@@ -186,7 +186,7 @@ def to_normalized(request, *, reader=None):
         if i in delivered:
             delivery_rows.add(len(rows))
         rows.append(_Selected(turn=turn, native_row=view.row_ids[i] if view.row_ids else None,
-                              cursor=cursor, data=bodies[i], ref=fact.ref, at=fact.at,
+                              cursor=cursor, data=media.mark_external_images(bodies[i]), ref=fact.ref, at=fact.at,
                               label=fact.label, source=fact.source, stop=fact.stop, abandoned=i not in positions,
                               in_context=positions.get(i, -1) >= view.context_from))
     previous = transcripts.mapping((bodies.get(inherited) or {}).get('payload'))

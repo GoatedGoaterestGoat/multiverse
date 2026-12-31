@@ -334,13 +334,14 @@ A version check of a harness covers, for this design:
 2. **Foreign pairs.** For each tool that is a foreign pair on that harness, look for a new native equivalent.
 3. **Fixed wordings.** Every sentence a reader recognises: cancel, reject, block and timeout texts, result templates, omission notes.
 4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
-5. **Media.** Image size limits and accepted types.
+5. **Media.** Image size limits and accepted types. For Codex, check whether `rollout_image_blobs` is on by default and which fields can refer to external images, including replay originals and display items.
 6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
 
 ## Limits
 
 - After a harness clean-up, a plugin that follows a stored conversation can keep the old end of a turn that a rewind cut, without being told.
 - A paginated Codex fork that refers to its parent's history cannot be read yet, so it has no stored transcript. mv2 reads only the conversation an agent is recorded as owning. If you fork a Codex conversation after rewinding it, mv2 may report `Codex rollout storage cannot be read consistently` instead of naming the fork.
+- An image that Codex stored outside its rollout file, which it does only with an option that is off by default, is read as missing.
 - Codex gives the model no error flag for an MCP tool that reported an error.
 - A Codex server-side compaction summary, and Codex's encrypted prompts, agent messages and MCP results, can be read only by Codex on the same account.
 - A converted goal does not run on Codex, nor on Claude when it came from another harness.

@@ -1,16 +1,26 @@
 """Offline row-by-row Codex normalization against actual rollout storage."""
+import base64
 from dataclasses import replace
 import json
 from unittest.mock import patch
 from uuid import uuid4
 
+from multiverse import normalized_transcript as n
 from multiverse.harnesses.codex import transcripts as t
-from multiverse.harnesses.codex.normalization import calls, cells
-from multiverse.harnesses.types import NormalizeIncrementalRequest
+from multiverse.harnesses.codex.normalization import calls, cells, messages
+from multiverse.harnesses.types import NormalizeIncrementalRequest, NormalizeReadRequest, NormalizedTurnSlice, NormalizeWriteRequest
 from test_codex_normalization_tool_stream import command, response
 import test_codex_transcript_reading as fixtures
 from test_codex_transcript_reading import message, event
 from test_multiverse import BaseTest
+
+
+# rollout/src/image_envelope.rs, UNAVAILABLE_DATA_URL
+FALLBACK_URL = (
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAAYAQAAAAAZ6wQlAAAAiElEQVR42r2QKw7CQBiEv/2rScDV'
+    'sSeAHoEbcBdM7QbB4zYcoQ5biaxAYBqWYEjIMojyPACMmsk3YjJOfMn4d749nJrYfHL37K/3K18Ox9s0SwGD0eVYMw1RPU0wIM'
+    'czXxYZHWdHJIXNlazCgD4xOrxBlw+DwmtRt+dTBZJU6iUDyN/73I//uQNz3zV8D3vRdAAAAABJRU5ErkJggg=='
+)
 
 
 class IncrementalTest(BaseTest):
@@ -35,6 +45,118 @@ class IncrementalTest(BaseTest):
         if result.state is not None:
             self.request = replace(self.request, state=json.loads(json.dumps(result.state, allow_nan=False)))
         return result
+
+    def test_rollout_image_references_never_present_the_fallback_as_real_content(self):
+        """The blob envelope in Codex 0.180.0 hides missing images behind a decodable 120 by 24 PNG."""
+        url = FALLBACK_URL
+        image = {'type': 'input_image', 'image_url': url}
+        encoded = url.partition(',')[2]
+
+        def external(row, pointer, digit):
+            return dict(row, images=[dict(pointer='/payload/' + pointer, digest=digit * 64, dimensions=[32, 48],
+                                          prefix='' if pointer.endswith('result') else 'data:image/png;base64,')])
+
+        prompt = response(messages.message('user', [{'type': 'input_text', 'text': 'ask'}, image, image],
+                                           item_id='p', turn_id='t'))
+        call = calls.tool_call('view_image', {'path': '/example.png'}, 'v')
+        custom = calls.tool_call('example', 'input', 'c', freeform=True)
+        generated = {'type': 'image_generation_call', 'id': 'g', 'status': 'completed', 'result': encoded}
+        extension = dict(type='Extension', kind='image_gen.generation', status='completed', id='e', result=encoded)
+        checkpoint = dict(type='compacted', payload=dict(message='', replacement_history=[
+            message('prior', content=[image])['payload']]))
+        self.segment([
+            event('task_started', turn_id='t'), external(prompt, 'content/1/image_url', 'a'),
+            event('item_completed', thread_id=self.native, turn_id='t', item={
+                'type': 'UserMessage', 'id': 'echo', 'content': [{'type': 'text', 'text': 'ask'}]}),
+            response(call), external(response(calls.tool_output(call, [image])), 'output/0/image_url', 'b'),
+            response(custom), external(response(calls.tool_output(custom, [image])), 'output/0/image_url', 'c'),
+            external(response(generated), 'result', 'd'),
+            external(event('item_completed', item=extension), 'item/result', 'e'),
+            external(checkpoint, 'replacement_history/0/content/0/image_url', 'f'),
+        ])
+        view = t.view(self.session)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(
+            session=self.session, view=view, turns=(NormalizedTurnSlice(id='p', kind='prompt', row_indexes=view.history),)))
+        stored = self.sync()
+        for result, groups in ((direct, direct.turns), (stored, stored.rows)):
+            with self.subTest(path=type(result).__name__):
+                entries = [e.body for group in groups for e in group.entries]
+                text, missing, inline = entries[0].parts
+                self.assertEqual(text.text, 'ask')
+                self.assertEqual(inline.data, base64.b64decode(encoded))
+                self.assertFalse(inline.missing)
+                images = [missing, *(body.content[0] for body in entries if body.entry_kind == 'tool_result'),
+                          entries[-1].kept[0].body.parts[0]]
+                self.assertEqual(len(images), 6)
+                for part, digit in zip(images, 'abcdef', strict=True):
+                    self.assertTrue(part.missing)
+                    self.assertIsNone(part.data)
+                    self.assertIsNone(part.detail)
+                    self.assertIsNone(part.file_id)
+                    self.assertEqual(sum(f'digest {digit * 12}..., 32x48' in line for line in result.lost), 1)
+
+    def test_stale_image_pointer_cannot_hide_real_inline_media(self):
+        """Codex binds a pointer only to its own fallback value and a matching representation."""
+        prefix = 'data:image/png;base64,'
+        real = {'type': 'input_image', 'image_url': 'data:image/gif;base64,R0lGODlhAQABAA=='}
+        fallback = {'type': 'input_image', 'image_url': FALLBACK_URL}
+        row = response(messages.message('user', [real, fallback, fallback, fallback, fallback], item_id='p'))
+        row['images'] = [dict(pointer=f'/payload/content/{i}/image_url', digest='a' * 64,
+                              prefix=value, dimensions=[0, 1])
+                         for i, value in enumerate((prefix, '', 'data:text/plain;base64,', prefix))]
+        row['images'].append(dict(pointer='/payload/content/4/image_url', digest='g' * 64, prefix=prefix))
+        self.segment([row])
+        result = self.sync()
+        actual, empty, wrong, missing, bad_digest = result.rows[1].entries[0].body.parts
+        self.assertEqual(actual.data, base64.b64decode('R0lGODlhAQABAA=='))
+        self.assertEqual(empty.data, base64.b64decode(FALLBACK_URL.partition(',')[2]))
+        self.assertEqual(wrong, empty)
+        self.assertTrue(missing.missing)
+        self.assertEqual(bad_digest, empty)
+        self.assertEqual(len(result.lost), 1)
+        self.assertIn(f"(digest {'a' * 12}...)", result.lost[0])
+
+    def test_missing_images_in_opaque_context_replay_as_text(self):
+        """An inherited or unconfirmed input can bypass media decoding and replay an invalid image URL."""
+        def context(inherited):
+            row = message('', content=[{'type': 'input_image', 'image_url': FALLBACK_URL}])
+            row['metadata'] = {'inherited_user_message': inherited}
+            row['images'] = [dict(pointer='/payload/content/0/image_url', digest='b' * 64,
+                                  prefix='data:image/jpeg;base64,')]
+            return row
+
+        self.segment([context(False), context(True)])
+        result = self.sync()
+        for row in result.rows[1:]:
+            body = row.entries[0].body
+            self.assertEqual(body.opaque.to_json()['content'], [{'type': 'input_text', 'text': '[image unavailable]'}])
+        self.assertEqual(sum('b' * 12 in line for line in result.lost), 2)
+
+    def test_missing_replay_original_cannot_reenter_a_written_context(self):
+        """Codex can externalize the original separately from the prepared image on a context row."""
+        row = message('', content=[{'type': 'input_image', 'image_url': FALLBACK_URL}])
+        replay = {'prepared_url_digest': [0] * 20, 'original_data_url': FALLBACK_URL}
+        original = dict(replay, original_data_url='data:application/octet-stream;base64,YWJj')
+        row['metadata'] = {'inherited_user_message': True, 'image_replay_sources': [replay, original]}
+        row['images'] = [
+            dict(pointer='/payload/content/0/image_url', digest='a' * 64, prefix='data:image/png;base64,'),
+            dict(pointer='/metadata/image_replay_sources/0/original_data_url', digest='b' * 64,
+                 prefix='data:application/octet-stream;base64,')]
+        checkpoint = dict(type='compacted', payload=dict(
+            message='', replacement_history=[row['payload']], replacement_history_metadata=[row['metadata']]),
+            images=[dict(row['images'][0], pointer='/payload/replacement_history/0/content/0/image_url'),
+                    dict(row['images'][1], pointer='/payload/replacement_history_metadata/0/image_replay_sources/0/original_data_url')])
+        self.segment([row, checkpoint])
+        view = t.view(self.session)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(
+            session=self.session, view=view,
+            turns=(NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=view.history),)))
+        written = self.adapter.from_normalized(NormalizeWriteRequest(
+            transcript=n.NormalizedTranscript(turns=direct.turns), cwd=str(self.work), model='gpt-6-luna', settings={}))
+        content = written.files[0].content
+        self.assertNotIn(FALLBACK_URL.partition(',')[2].encode(), content)
+        self.assertIn(b'[image unavailable]', content)
+        self.assertEqual(content.count(original['original_data_url'].encode()), 2)
 
     def test_paged_script_waits_for_output_and_accepts_action_after_yield(self):
         """A partial script cannot turn into an unanswered call or leak a standalone nested action."""
