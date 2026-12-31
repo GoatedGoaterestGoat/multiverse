@@ -706,6 +706,23 @@ class IncrementalTest(BaseTest):
         self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
         self.assertFalse(sync.turns)
 
+    def test_rewind_retaining_only_a_matched_task_start_does_not_finish_a_turn(self):
+        """A copied prompt on the discarded branch cannot make its task start an opener on the replacement."""
+        start = event('task_started', turn_id='t')
+        _, base = self.segment([start])
+        self.segment([start, message('discarded'), event('user_message', message='discarded')])
+        known = t.view(self.session).row_ids
+        replacement, _ = self.segment([event('task_complete', turn_id='t')], rollout=str(uuid4()), base=base)
+        self.select_rollout(replacement)
+
+        copied = self.sync(known_rows=set(known))
+        self.assertEqual(copied.matched_rows, known)
+        self.assertEqual(copied.matched_row_turns[known[1]], 'preamble')
+        self.assertEqual(copied.matched_row_turns[known[2]], 't')
+        cut = self.sync()
+        self.assertEqual(cut.rewinds[0].cut_after_row, known[1])
+        self.assertFalse(cut.turns)
+
     def test_copied_turn_realtime_input_and_late_end(self):
         """A copied prefix must seed model settings and deduplicate a second saved voice tail."""
         voice = {'type': 'realtime_item', 'payload': {'type': 'session_input_saved', 'reason': 'session_end',
