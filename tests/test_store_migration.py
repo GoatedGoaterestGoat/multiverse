@@ -1023,6 +1023,182 @@ class StoreMigrationTests(unittest.TestCase):
         )
         self.assertIsNone(store_migration._active_unconvertible_entry(ag_nf, f'claude:{nid_nf}'))
 
+    def test_damaged_legacy_store_wildcard_reaches_read_stored_without_affecting_healthy_or_absent_stores(self):
+        """A wildcard '*' record in unconvertible.json enforces transcripts' four cases: Case 1 per-conversation Unavailable(retry=False), Case 2 store-wide Unavailable(retry=False) when stopped/earlier/non-pending, Case 3 plain Retry on pending fresh launch, Case 4 Retry(retry=True) naming the store on doubtful live pending launch (and reading normally at row 1), while never importing store_migration without a regular unconvertible.json."""
+        import multiverse.runtime as mv_runtime
+        import shutil
+        import sys
+
+        ad = _FakeAdapter('claude', mode='absent')
+
+        # 1. Case 1 (per-conversation proof): old list WAS read and holds this conversation -> Unavailable(retry=False) with per-conversation text.
+        ag_c1, nid_c1 = self._make_agent(harness='claude', state='stopped')
+        write_json(ag_c1 / 'runtime.json', {'schema': 1, 'launch_id': 'launch-1', 'state': 'stopped'})
+        c1_cdir = ag_c1 / 'launches' / 'launch-1'
+        c1_cdir.mkdir(parents=True, exist_ok=True)
+        write_json(c1_cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        cid_c1 = str(uuid4())
+        write_json(ag_c1 / 'normalized' / 'conversations.json', {'schema': 1, 'sessions': {f'claude:{nid_c1}': cid_c1}})
+        (ag_c1 / 'normalized' / cid_c1).mkdir(parents=True, exist_ok=True)
+        (ag_c1 / 'normalized' / cid_c1 / 'position.json').write_text('{bad pos', encoding='utf-8')
+        with patch('multiverse.harnesses.load', return_value=ad):
+            store_migration.after_update([self.root])
+            with self.assertRaises(transcripts.Unavailable) as ctx_c1:
+                normalization.read_normalized(self.root, ag_c1)
+            self.assertNotIsInstance(ctx_c1.exception, transcripts.Retry)
+            self.assertFalse(ctx_c1.exception.retry)
+            self.assertIn('An earlier version of mv2 stored this conversation', str(ctx_c1.exception))
+            self.assertIn('damaged', str(ctx_c1.exception))
+            self.assertNotIn('mv2 migrate-transcripts', str(ctx_c1.exception))
+        shutil.rmtree(ag_c1, ignore_errors=True)
+
+        # 2. Store-wide '*' damage (corrupt JSON, chmod 000 dir, symlink dir):
+        #    - Stopped (Case 2): Unavailable(retry=False) with store-wide text (no false claim about this conversation, no migrate command).
+        #    - Live pending without native_fresh_pending (Case 4): Retry(retry=True) naming the damaged store and mv2 doctor; reads normally once row 1 is written.
+        #    - Live pending WITH native_fresh_pending (Case 3): plain pushed-head Retry without mentioning the old store.
+        for kind in ('corrupt_json', 'unreadable_dir', 'symlink_dir'):
+            if kind == 'unreadable_dir' and os.geteuid() == 0:
+                continue
+            for mode_case in ('stopped', 'running_doubtful', 'running_fresh'):
+                with self.subTest(kind=kind, mode_case=mode_case):
+                    state = 'stopped' if mode_case == 'stopped' else 'running'
+                    ag, nid = self._make_agent(harness='claude', state=state)
+                    if mode_case == 'stopped':
+                        write_json(ag / 'runtime.json', {'schema': 1, 'launch_id': 'launch-1', 'state': 'stopped'})
+                        cdir = ag / 'launches' / 'launch-1'
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        write_json(cdir / 'cleanup.json', {
+                            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+                        })
+                    elif mode_case == 'running_fresh':
+                        props = read_json(ag / 'properties.json')
+                        write_json(ag / 'properties.json', {**props, 'native_fresh_pending': True})
+                    norm_dir = ag / 'normalized'
+                    outside = None
+                    try:
+                        if kind == 'corrupt_json':
+                            norm_dir.mkdir(parents=True, exist_ok=True)
+                            (norm_dir / 'conversations.json').write_text('{corrupt json', encoding='utf-8')
+                        elif kind == 'unreadable_dir':
+                            norm_dir.mkdir(parents=True, exist_ok=True)
+                            write_json(norm_dir / 'conversations.json', {'schema': 1, 'sessions': {f'claude:{nid}': str(uuid4())}})
+                            os.chmod(norm_dir, 0)
+                        elif kind == 'symlink_dir':
+                            outside = self.work / f'outside-m1-{uuid4()}'
+                            outside.mkdir()
+                            norm_dir.symlink_to(outside)
+
+                        with patch('multiverse.harnesses.load', return_value=ad):
+                            upd = store_migration.after_update([self.root])
+                            self.assertGreaterEqual(upd['unconvertible'], 1)
+                            self.assertIn('*', read_json(ag / 'normalized-2' / 'unconvertible.json')['sessions'])
+                            if mode_case == 'stopped':
+                                # Case 2: store-wide Unavailable(retry=False), says only what is known.
+                                with self.assertRaises(transcripts.Unavailable) as ctx:
+                                    normalization.read_normalized(self.root, ag)
+                                self.assertNotIsInstance(ctx.exception, transcripts.Retry)
+                                self.assertFalse(ctx.exception.retry)
+                                self.assertEqual(ctx.exception.state, 'unavailable')
+                                self.assertEqual(
+                                    str(ctx.exception),
+                                    "mv2 can't read the older transcript store in this universe, so it can't tell whether "
+                                    "that store kept this conversation, and the harness has no file for it. "
+                                    "`mv2 doctor` says what's wrong with the store.",
+                                )
+                            elif mode_case == 'running_doubtful':
+                                # Case 4: Retry(retry=True) naming the store and doctor; once row 1 arrives, reads normally!
+                                with self.assertRaises(transcripts.Retry) as ctx:
+                                    normalization.read_normalized(self.root, ag)
+                                self.assertTrue(ctx.exception.retry)
+                                self.assertEqual(
+                                    str(ctx.exception),
+                                    "The harness has no file for this conversation yet, and mv2 can't read the older "
+                                    "transcript store in this universe to tell whether that store kept it. "
+                                    "`mv2 doctor` says what's wrong with the store.",
+                                )
+                                # Once the first row appears on the live agent, reading succeeds normally.
+                                if kind == 'corrupt_json':
+                                    ad_live = _FakeAdapter(
+                                        'claude', mode='present',
+                                        view_rows=[('r1', 'prompt')],
+                                        batches=[NormalizeIncrementalResult(
+                                            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+                                            rows=(NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(nt.from_data(_prompt_entry('first row', ref='r1'), nt.Entry),)),),
+                                            state={'b': 1},
+                                        )],
+                                    )
+                                    with patch('multiverse.harnesses.load', return_value=ad_live):
+                                        page_live = normalization.read_normalized(self.root, ag)
+                                        self.assertEqual([t.id for t in page_live.transcript.turns], ['r1'])
+                            else:
+                                # Case 3: pending fresh launch -> plain pushed-head Retry, old store NOT mentioned.
+                                with self.assertRaises(transcripts.Retry) as ctx:
+                                    normalization.read_normalized(self.root, ag)
+                                self.assertTrue(ctx.exception.retry)
+                                self.assertNotIn('older transcript store', str(ctx.exception))
+                                self.assertNotIn('mv2 doctor', str(ctx.exception))
+
+                        # Removing a chmod-000 normalized/ folder must invalidate the '*' entry (ENOENT != EACCES).
+                        if kind == 'unreadable_dir' and mode_case == 'stopped':
+                            os.chmod(norm_dir, 0o700)
+                            shutil.rmtree(norm_dir)
+                            with patch('multiverse.harnesses.load', return_value=ad):
+                                with self.assertRaises(transcripts.Unavailable) as after_rm:
+                                    normalization.read_normalized(self.root, ag)
+                                self.assertNotIn('older transcript store', str(after_rm.exception))
+                    finally:
+                        if kind == 'unreadable_dir' and norm_dir.exists():
+                            try:
+                                os.chmod(norm_dir, 0o700)
+                            except OSError:
+                                pass
+                        if norm_dir.is_symlink():
+                            norm_dir.unlink()
+                        elif norm_dir.exists():
+                            shutil.rmtree(norm_dir, ignore_errors=True)
+                        shutil.rmtree(ag, ignore_errors=True)
+
+        # 3. Healthy old store that does NOT hold this session -> live absent agent still gets plain Retry(retry=True).
+        ag_other, _ = self._make_agent(harness='claude', state='running')
+        write_json(ag_other / 'normalized' / 'conversations.json', {
+            'schema': 1, 'sessions': {f'claude:{uuid4()}': str(uuid4())},
+        })
+        with patch('multiverse.harnesses.load', return_value=ad):
+            with self.assertRaises(transcripts.Retry) as ctx_other:
+                normalization.read_normalized(self.root, ag_other)
+            self.assertTrue(ctx_other.exception.retry)
+            self.assertNotIn('older transcript store', str(ctx_other.exception))
+
+        # 4. No old store at all AND symlinked unconvertible.json (S_ISREG guard) -> Retry(retry=True) and store_migration is NEVER imported.
+        for guard_case in ('no_old_store', 'symlink_unconvertible'):
+            with self.subTest(guard_case=guard_case):
+                ag_g, _ = self._make_agent(harness='claude', state='running')
+                if guard_case == 'symlink_unconvertible':
+                    outside_u = self.work / f'outside-u-{uuid4()}.json'
+                    write_json(outside_u, {'schema': 1, 'sessions': {'*': {'reason': 'spoofed', 'fingerprint': 'x'}}})
+                    (ag_g / 'normalized-2').mkdir(parents=True, exist_ok=True)
+                    (ag_g / 'normalized-2' / 'unconvertible.json').symlink_to(outside_u)
+                saved_mod = sys.modules.pop('multiverse.runtime.store_migration', None)
+                had_attr = hasattr(mv_runtime, 'store_migration')
+                if had_attr:
+                    delattr(mv_runtime, 'store_migration')
+                try:
+                    with patch('multiverse.harnesses.load', return_value=ad):
+                        with self.assertRaises(transcripts.Retry) as ctx_none:
+                            normalization.read_normalized(self.root, ag_g)
+                        self.assertTrue(ctx_none.exception.retry)
+                        self.assertNotIn('multiverse.runtime.store_migration', sys.modules)
+                        self.assertFalse(hasattr(mv_runtime, 'store_migration'))
+                finally:
+                    if saved_mod is not None:
+                        sys.modules['multiverse.runtime.store_migration'] = saved_mod
+                        if had_attr:
+                            setattr(mv_runtime, 'store_migration', saved_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

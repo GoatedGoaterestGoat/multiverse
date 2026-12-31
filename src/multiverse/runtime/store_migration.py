@@ -216,8 +216,8 @@ def legacy_fingerprint(agent_dir: Path, v1_conv_id: str | None = None) -> str | 
             except OSError:
                 parts.append('conv-missing')
         return '|'.join(parts)
-    except OSError:
-        return None
+    except OSError as error:
+        return f'err:{error.errno}'
     finally:
         if conv_fd >= 0:
             with suppress(OSError):
@@ -2051,8 +2051,20 @@ def try_retire_converted_session(
             _remove_dir_tree_at(store_fd, new_conv_id)
 
 
-def legacy_store_unconvertible_reason(agent_dir: Path, harness: str, native_id: str) -> str | None:
-    """Bounded, fail-silent lookup in `normalized-2/unconvertible.json` for a damaged v1 conversation."""
+_LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE = (
+    "mv2 can't read the older transcript store in this universe, so it can't tell whether "
+    "that store kept this conversation, and the harness has no file for it. "
+    "`mv2 doctor` says what's wrong with the store."
+)
+_LEGACY_STORE_WILDCARD_PENDING_MESSAGE = (
+    "The harness has no file for this conversation yet, and mv2 can't read the older "
+    "transcript store in this universe to tell whether that store kept it. "
+    "`mv2 doctor` says what's wrong with the store."
+)
+
+
+def legacy_store_unconvertible_match(agent_dir: Path, harness: str, native_id: str) -> tuple[str, str] | None:
+    """Bounded, fail-silent lookup in `normalized-2/unconvertible.json` returning `('session'|'store', reason)`."""
     if not isinstance(native_id, str) or not native_id:
         return None
     data = _load_unconvertible(agent_dir)
@@ -2060,6 +2072,7 @@ def legacy_store_unconvertible_reason(agent_dir: Path, harness: str, native_id: 
     if not isinstance(entries, Mapping):
         return None
     skey = normalized_store._session_key(harness, native_id)
+    kind = 'session'
     rec = entries.get(skey)
     if not isinstance(rec, Mapping):
         for key, val in entries.items():
@@ -2067,23 +2080,43 @@ def legacy_store_unconvertible_reason(agent_dir: Path, harness: str, native_id: 
                 rec = val
                 break
     if not isinstance(rec, Mapping):
+        kind = 'store'
         rec = entries.get('*')
     if isinstance(rec, Mapping) and isinstance(rec.get('reason'), str) and rec['reason']:
         fp = rec.get('fingerprint')
         if legacy_fingerprint(agent_dir, rec.get('conv_id')) != fp:
             return None
-        return rec['reason']
+        return kind, rec['reason']
     return None
 
 
-def legacy_store_gone_error(agent_dir: Path, harness: str, native_id: str) -> transcripts.Unavailable:
-    """Return the non-retryable Unavailable error for a file-gone legacy v1 conversation."""
-    reason = legacy_store_unconvertible_reason(agent_dir, harness, native_id)
-    if reason is not None:
+def legacy_store_unconvertible_reason(agent_dir: Path, harness: str, native_id: str) -> str | None:
+    """Bounded, fail-silent lookup in `normalized-2/unconvertible.json` for a damaged v1 conversation."""
+    match = legacy_store_unconvertible_match(agent_dir, harness, native_id)
+    return match[1] if match is not None else None
+
+
+def legacy_store_gone_error(
+    agent_dir: Path,
+    harness: str,
+    native_id: str,
+    *,
+    pending: bool = False,
+) -> transcripts.Unavailable:
+    """Return the legacy-store read error (Case 1 per-conversation, Case 2 store-wide Unavailable, or Case 4 pending Retry)."""
+    match = legacy_store_unconvertible_match(agent_dir, harness, native_id)
+    if match is not None:
+        kind, reason = match
+        if kind == 'session':
+            return transcripts.Unavailable(
+                f'An earlier version of mv2 stored this conversation, and its harness file is gone. '
+                f'The older store is damaged ({reason}) and cannot be converted.',
+                state='unavailable', retry=False, native_absent=True,
+            )
+        if pending:
+            return transcripts.Retry(_LEGACY_STORE_WILDCARD_PENDING_MESSAGE, native_absent=True)
         return transcripts.Unavailable(
-            f'An earlier version of mv2 stored this conversation, and its harness file is gone. '
-            f'The older store is damaged ({reason}) and cannot be converted.',
-            state='unavailable', retry=False, native_absent=True,
+            _LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE, state='unavailable', retry=False, native_absent=True,
         )
     return transcripts.Unavailable(
         normalized_store._LEGACY_STORE_GONE_MESSAGE, state='unavailable', retry=False, native_absent=True,

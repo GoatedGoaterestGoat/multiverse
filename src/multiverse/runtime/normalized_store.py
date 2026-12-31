@@ -8460,6 +8460,55 @@ def _legacy_store_gone_error(agent_dir: Path, harness: str, native_id: str) -> t
     return store_migration.legacy_store_gone_error(agent_dir, harness, native_id)
 
 
+def _is_pending_fresh_launch(agent_dir: Path) -> bool:
+    """Bounded, fail-silent, O_NOFOLLOW check whether `properties.json` marks a pending fresh launch."""
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        fd = os.open(os.fspath(agent_dir / 'properties.json'), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_LEGACY_REGISTRY_BYTES:
+            return False
+        raw = os.read(fd, _MAX_LEGACY_REGISTRY_BYTES + 1)
+        if len(raw) > _MAX_LEGACY_REGISTRY_BYTES:
+            return False
+        data = json.loads(raw.decode('utf-8'))
+        return isinstance(data, Mapping) and data.get('native_fresh_pending') is True
+    except Exception:
+        return False
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _legacy_store_gone_error_if_any(
+    agent_dir: Path,
+    harness: str,
+    native_id: str,
+    *,
+    pending: bool = False,
+) -> transcripts.Unavailable | None:
+    """Return a legacy-store error when `normalized/` holds `native_id` or `unconvertible.json` records active damage."""
+    if _legacy_store_has_session(agent_dir, harness, native_id):
+        return _legacy_store_gone_error(agent_dir, harness, native_id)
+    try:
+        st = os.lstat(agent_dir / STORE_DIR / 'unconvertible.json')
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if pending and _is_pending_fresh_launch(agent_dir):
+        return None
+    try:
+        from . import store_migration
+    except ImportError:
+        return None
+    if store_migration.legacy_store_unconvertible_reason(agent_dir, harness, native_id) is not None:
+        return store_migration.legacy_store_gone_error(agent_dir, harness, native_id, pending=pending)
+    return None
+
+
 def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> bool:
     """Bounded, fail-silent, O_NOFOLLOW lookup of `(harness, native_id)` in legacy `normalized/conversations.json`."""
     if not isinstance(native_id, str) or not native_id:
@@ -8623,15 +8672,19 @@ def read_stored(
         if not is_earlier_generation and pending and not proven_stopped:
             existing_conv_id, _, _ = _lookup_stored_session_state(
                 snapshot.directory, harness, session.native_id, snapshot.reader)
-            if (existing_conv_id is None and absent is True
-                    and _legacy_store_has_session(snapshot.directory, harness, session.native_id)):
-                raise _legacy_store_gone_error(snapshot.directory, harness, session.native_id) from None
+            if existing_conv_id is None and absent is True:
+                legacy_err = _legacy_store_gone_error_if_any(
+                    snapshot.directory, harness, session.native_id, pending=True)
+                if legacy_err is not None:
+                    raise legacy_err from None
             raise
         existing_conv_id, has_watermark, _ = _lookup_stored_session_state(
             snapshot.directory, harness, session.native_id, snapshot.reader)
-        if (existing_conv_id is None and absent is True
-                and _legacy_store_has_session(snapshot.directory, harness, session.native_id)):
-            raise _legacy_store_gone_error(snapshot.directory, harness, session.native_id) from None
+        if existing_conv_id is None and absent is True:
+            legacy_err = _legacy_store_gone_error_if_any(
+                snapshot.directory, harness, session.native_id, pending=False)
+            if legacy_err is not None:
+                raise legacy_err from None
         current_proven_gone = (
             not is_earlier_generation
             and absent is True
