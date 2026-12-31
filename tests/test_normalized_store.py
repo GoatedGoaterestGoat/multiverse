@@ -16085,6 +16085,133 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 normalization.read_normalized(self.root, ag2)
             self.assertEqual(str(ctx.exception), 'custom damaged error')
 
+    def test_combined_boundary_before_row_cursor_on_idless_view_row(self):
+        """A side='before' raw row cursor on an idless view row in a combined (vanished/partial) view must resolve without NameError and place first-row, mid-turn, and partial-turn cursors consistently."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        # 1. View turn starting at an idless row + later idless row inside the same turn, after a vanished earlier turn.
+        ag, nid = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        stage = [0]
+
+        def _view(session, *args, **kwargs):
+            if stage[0] == 0:
+                facts = (
+                    RowFact(position='p0', ref='r0', kind='user', label='prompt'),
+                    RowFact(position='p1', ref=None, kind='user', label='prompt'),
+                    RowFact(position='p2', ref=None, kind='assistant', label='response'),
+                    RowFact(position='p3', ref='r1', kind='assistant', label='response'),
+                )
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                    rows=facts, history=(0, 1, 2, 3), context_from=0, tip='r1', gap=None, history_version=0,
+                )
+            # Clean-up removed r0 so use_combined=True; turn 2 opens at idless p1, followed by idless p2 and named r1.
+            facts = (
+                RowFact(position='p1', ref=None, kind='user', label='prompt'),
+                RowFact(position='p2', ref=None, kind='assistant', label='response'),
+                RowFact(position='p3', ref='r1', kind='assistant', label='response'),
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=(0, 1, 2), context_from=0, tip='r1', gap=None, history_version=1,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r0', kind='prompt', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='r0', turn_id='r0', entries=(_prompt_entry('vanished', ref='r0'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_text_entry('kept', ref='r1'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            stage[0] = 1
+            full = normalization.read_normalized(self.root, ag)
+            self.assertEqual(len(full.transcript.turns), 2)
+            t0_id, t1_id = [t.id for t in full.transcript.turns]
+            self.assertEqual(t0_id, 'r0')
+
+            loaded = transcripts._load(self.root, ag, for_normalization=True)
+            cur_before_first = transcripts._cursor(loaded, 0, history=True, side='before')
+            cur_before_mid = transcripts._cursor(loaded, 1, history=True, side='before')
+            cur_after_first = transcripts._cursor(loaded, 0, history=True, side='after')
+
+            # First row of turn 1 with side='before' -> boundary = pos (1): after includes t1, before returns only r0.
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag, after=cur_before_first).transcript.turns], [t1_id])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag, before=cur_before_first).transcript.turns], [t0_id])
+            # Mid-turn row of turn 1 with side='before' -> boundary = pos + 1 (2): after is empty, before includes t1.
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag, after=cur_before_mid).transcript.turns], [])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag, before=cur_before_mid).transcript.turns], [t0_id, t1_id])
+            # First row of turn 1 with side='after' -> boundary = pos + 1 (2).
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag, after=cur_after_first).transcript.turns], [])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag, before=cur_after_first).transcript.turns], [t0_id, t1_id])
+
+        # 2. Partially-vanished 'preamble' turn whose stored opener vanished and first surviving view row is idless:
+        #    _view_row_order_key is None, index is in row_to_pos, and side='before' on that surviving row is after
+        #    the vanished stored row so boundary = pos + 1 (not pos).
+        ag2, nid2 = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir2 = ag2 / 'launches' / 'launch-1'
+        cdir2.mkdir(parents=True, exist_ok=True)
+        write_json(cdir2 / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad2 = FakeIncrementalAdapter(self.work / 'native-home')
+        stage2 = [0]
+
+        def _view2(session, *args, **kwargs):
+            if stage2[0] == 0:
+                facts = (
+                    RowFact(position='q0', ref='pre0', kind='system', label='meta'),
+                    RowFact(position='q1', ref=None, kind='system', label='meta'),
+                    RowFact(position='q2', ref='pre1', kind='system', label='meta'),
+                    RowFact(position='q3', ref='p_next', kind='user', label='prompt'),
+                )
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(ad2.home), format='fixture'),
+                    rows=facts, history=(0, 1, 2, 3), context_from=0, tip='p_next', gap=None, history_version=0,
+                )
+            # Clean-up removed pre0; surviving [idless q1, named pre1] reconstruct as 'partial' 'preamble' with vanished pre0 before q1.
+            facts = (
+                RowFact(position='q1', ref=None, kind='system', label='meta'),
+                RowFact(position='q2', ref='pre1', kind='system', label='meta'),
+                RowFact(position='q3', ref='p_next', kind='user', label='prompt'),
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad2.home), format='fixture'),
+                rows=facts, history=(0, 1, 2), context_from=0, tip='p_next', gap=None, history_version=1,
+            )
+
+        ad2.transcript_view = _view2
+        ad2.queue(nid2, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='preamble', kind='preamble', source='harness'),
+                NormalizedTurnMeta(id='p_next', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='pre0', turn_id='preamble', entries=(_text_entry('vanished pre', ref='pre0'),)),
+                NormalizedRowRecord(native_row='pre1', turn_id=None, entries=()),
+                NormalizedRowRecord(native_row='p_next', turn_id='p_next', entries=(_prompt_entry('next', ref='p_next'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            normalization.read_normalized(self.root, ag2)
+            stage2[0] = 1
+            loaded2 = transcripts._load(self.root, ag2, for_normalization=True)
+            cur_partial_idless = transcripts._cursor(loaded2, 0, history=True, side='before')
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag2, after=cur_partial_idless).transcript.turns], ['p_next'])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag2, before=cur_partial_idless).transcript.turns], ['preamble'])
+
 
 if __name__ == '__main__':
     unittest.main()

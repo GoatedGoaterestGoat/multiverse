@@ -6791,6 +6791,7 @@ def _resolve_combined_boundary(
     # Map every surviving view row index (across BOTH intact 'view' items and reconstructed 'partial' items)
     # to its exact position in `combined`.
     row_to_pos: dict[int, int] = {}
+    first_row_by_pos: dict[int, int] = {}
     for pos, item in enumerate(combined):
         if item[0] == 'view':
             row_idxs = item[2]
@@ -6799,6 +6800,8 @@ def _resolve_combined_boundary(
         else:
             continue
         if row_idxs:
+            if item[0] == 'view' or not item[2]:
+                first_row_by_pos[pos] = row_idxs[0]
             for i in row_idxs:
                 row_to_pos[i] = pos
 
