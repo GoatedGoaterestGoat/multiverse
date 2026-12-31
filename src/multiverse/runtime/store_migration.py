@@ -1760,14 +1760,37 @@ def after_update(scopes: Sequence[Path], *, deadline: float | None = None) -> di
     return totals
 
 
+_MAX_DOCTOR_UNCONV_DETAILS = 5
+
+
+def _doctor_agent_label(agent_dir: Path) -> str:
+    """Bounded, fail-silent display label `name (id)` or `id` for `mv2 doctor`."""
+    dir_fd = -1
+    try:
+        dir_fd = _open_dir_nofollow(agent_dir)
+        raw = _read_regular_bytes(dir_fd, 'properties.json', _MAX_REGISTRY_BYTES)
+        data = json.loads(raw.decode('utf-8'))
+        name = data.get('name') if isinstance(data, dict) else None
+        if isinstance(name, str) and name.strip() and name.strip() != agent_dir.name:
+            return f'{name.strip()} ({agent_dir.name})'
+    except Exception:
+        pass
+    finally:
+        if dir_fd >= 0:
+            with suppress(OSError):
+                os.close(dir_fd)
+    return agent_dir.name
+
+
 def doctor_problems(root: Path, scope: Path) -> list[str]:
     """Read-only `mv2 doctor` diagnostics for unconverted or damaged `normalized/` stores."""
     problems: list[str] = []
-    cmd = (
-        'mv2 migrate-transcripts --apply'
+    dry_cmd = (
+        'mv2 migrate-transcripts'
         if Path(scope) == Path(root)
-        else f'mv2 -u {shlex.quote(str(scope))} migrate-transcripts --apply'
+        else f'mv2 -u {shlex.quote(str(scope))} migrate-transcripts'
     )
+    cmd = f'{dry_cmd} --apply'
     # 1. Surface any recorded failed/incomplete update conversion pass.
     status_path = Path(scope) / UPDATE_STATUS_FILE
     if status_path.is_file() and not status_path.is_symlink():
@@ -1784,9 +1807,7 @@ def doctor_problems(root: Path, scope: Path) -> list[str]:
     # 2. Scan agents in this scope read-only (bounded 5 s budget per scope so doctor stays fast).
     eligible_agents = 0
     eligible_convs = 0
-    unconv_agents = 0
-    unconv_convs = 0
-    unconv_reasons: list[str] = []
+    unconv_entries: list[tuple[Path, list[str], int]] = []
     scan_deadline = time.monotonic() + 5.0
     for agent_dir in _agent_directories(Path(scope)):
         if time.monotonic() >= scan_deadline:
@@ -1796,23 +1817,31 @@ def doctor_problems(root: Path, scope: Path) -> list[str]:
             eligible_agents += 1
             eligible_convs += len(res['would_convert']) + len(res['deferred'])
         if res['unconvertible']:
-            unconv_agents += 1
-            unconv_convs += len(res['unconvertible'])
+            reasons: list[str] = []
             for item in res['unconvertible']:
                 r = item.get('reason')
-                if isinstance(r, str) and r and r not in unconv_reasons:
-                    unconv_reasons.append(r)
+                if isinstance(r, str) and r and r not in reasons:
+                    reasons.append(r)
+            unconv_entries.append((agent_dir, reasons, len(res['unconvertible'])))
 
     if eligible_agents:
         problems.append(
             f'{eligible_agents} agent(s) have older stored transcripts in normalized/ whose harness files are gone '
             f'({eligible_convs} conversation(s)): run {cmd}'
         )
-    if unconv_agents:
-        detail = '; '.join(unconv_reasons[:2]) or 'damaged store'
+    for agent_dir, reasons, conv_count in unconv_entries[:_MAX_DOCTOR_UNCONV_DETAILS]:
+        label = _doctor_agent_label(agent_dir)
+        detail = '; '.join(reasons[:2]) or 'damaged store'
+        summary = f'{conv_count} conversation(s): {detail}' if conv_count > 1 else detail
         problems.append(
-            f'{unconv_agents} agent(s) have damaged older transcripts in normalized/ that could not be converted '
-            f'({unconv_convs} conversation(s): {detail}); mv2 migrate-transcripts will not fix them'
+            f'{label}: damaged older transcripts in {agent_dir / LEGACY_DIR} ({summary}); '
+            f'mv2 migrate-transcripts will not convert it as is (if it can be repaired, run {cmd})'
+        )
+    if len(unconv_entries) > _MAX_DOCTOR_UNCONV_DETAILS:
+        remaining = len(unconv_entries) - _MAX_DOCTOR_UNCONV_DETAILS
+        problems.append(
+            f'{remaining} more agent(s) have damaged older transcripts in normalized/; '
+            f'run {dry_cmd} to list all'
         )
     return problems
 

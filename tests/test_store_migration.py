@@ -510,7 +510,16 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(res_bad['unconvertible'], 1)
             self.assertTrue((ag_bad / 'normalized-2' / 'unconvertible.json').is_file())
             doc_probs = store_migration.doctor_problems(self.root, self.root)
-            self.assertTrue(any('damaged older transcripts' in p and 'will not fix them' in p for p in doc_probs), doc_probs)
+            self.assertTrue(
+                any(
+                    ag_bad.name in p
+                    and str(ag_bad / 'normalized') in p
+                    and 'damaged older transcripts' in p
+                    and 'will not convert it as is' in p
+                    for p in doc_probs
+                ),
+                doc_probs,
+            )
             with self.assertRaises(transcripts.Unavailable) as ctx:
                 normalization.read_normalized(self.root, ag_bad)
             self.assertFalse(ctx.exception.retry)
@@ -779,19 +788,60 @@ class StoreMigrationTests(unittest.TestCase):
                     self.assertFalse((ag / 'normalized-2' / 'conversations.json').exists())
 
     def test_store_error_named_commands_are_registered_in_cli_and_help_first_sentence(self):
-        """Every `mv2 <cmd>` command named in normalized_store.py error texts is registered in cli.COMMANDS, and migrate-transcripts help states it never touches harness files."""
-        src = Path(normalized_store.__file__).read_text(encoding='utf-8')
-        # Extract every `run mv2 <cmd>` invocation in store error texts (must be registered in cli.COMMANDS).
-        named = set(re.findall(r'run\s+mv2\s+(?:-u\s+\S+\s+)?([a-z][a-z0-9-]*)', normalized_store._LEGACY_STORE_GONE_MESSAGE))
+        """Every `mv2 <cmd>` command named in normalized_store.py and store_migration.py error/doctor texts is registered in cli.COMMANDS, and migrate-transcripts help states it never touches harness files."""
+        cmd_re = re.compile(r"(?:(?:run|rerun)\s+|`|;\s+)mv2\s+(?:-u\s+(?:'[^']*'|\S+)\s+)?([a-z][a-z0-9-]*)")
+
+        def _extract(text: str) -> set[str]:
+            return set(cmd_re.findall(text))
+
+        # 1. normalized_store._LEGACY_STORE_GONE_MESSAGE
+        named = _extract(normalized_store._LEGACY_STORE_GONE_MESSAGE)
         self.assertTrue(named, 'expected _LEGACY_STORE_GONE_MESSAGE to name a command')
         for cmd in named:
             self.assertIn(cmd, cli.COMMANDS, f'Command {cmd!r} named in store error is not in cli.COMMANDS')
-        self.assertIn('migrate-transcripts', cli.COMMANDS)
+
+        # 2. store_migration.legacy_store_gone_error texts (store-wide stopped & pending)
+        ag_err, nid_err = self._make_agent(harness='claude')
+        (ag_err / 'normalized').mkdir(parents=True, exist_ok=True)
+        (ag_err / 'normalized' / 'conversations.json').write_text('{bad', encoding='utf-8')
+        store_migration._record_unconvertible(
+            ag_err, '*', v1_conv_id=None, reason='damaged normalized/conversations.json',
+            fingerprint=store_migration.legacy_fingerprint(ag_err),
+        )
+        all_named = set(named)
+        for pending in (False, True):
+            err_text = str(store_migration.legacy_store_gone_error(ag_err, 'claude', nid_err, pending=pending))
+            found = _extract(err_text)
+            self.assertTrue(found, f'expected legacy_store_gone_error(pending={pending}) to name a command: {err_text}')
+            all_named.update(found)
+
+        # 3. store_migration.doctor_problems texts (damaged agents + >5 overflow + subverse -u)
+        sub_root = self.root / 'subverses' / 'cmd-check'
+        templates.create(sub_root, 'cmd-check', workdir=self.workspace)
+        for idx in range(store_migration._MAX_DOCTOR_UNCONV_DETAILS + 1):
+            ag_sub = sub_root / 'state' / 'agents' / f'sub-ag-{idx:02d}'
+            (ag_sub / 'normalized').mkdir(parents=True, exist_ok=True)
+            (ag_sub / 'normalized' / 'conversations.json').write_text('{bad', encoding='utf-8')
+        for scope in (self.root, sub_root):
+            probs = store_migration.doctor_problems(self.root, scope)
+            self.assertTrue(probs, f'expected doctor_problems for {scope}')
+            for p in probs:
+                found = _extract(p)
+                self.assertTrue(found, f'expected doctor problem to name a command: {p}')
+                all_named.update(found)
+
+        for cmd in all_named:
+            self.assertIn(cmd, cli.COMMANDS, f'Command {cmd!r} named in store/doctor text is not in cli.COMMANDS')
+        self.assertIn('migrate-transcripts', all_named)
+        self.assertIn('doctor', all_named)
+
         first_sentence = (migrate_transcripts.__doc__ or '').strip()
         self.assertIn('mv2 itself stored', first_sentence)
         self.assertIn('never touches', first_sentence)
         # Smoke-test dry-run CLI helper on empty universe.
-        dry = migrate_transcripts.run(self.root, apply=False, recursive=True)
+        empty_root = self.work / 'empty-uni'
+        templates.create(empty_root, 'empty-uni', workdir=self.workspace)
+        dry = migrate_transcripts.run(empty_root, apply=False, recursive=True)
         self.assertEqual(dry['converted'], 0)
         self.assertEqual(dry['would_convert'], 0)
 
@@ -989,7 +1039,7 @@ class StoreMigrationTests(unittest.TestCase):
                         # 3. Doctor reports it as eligible for migrate-transcripts --apply, not damaged.
                         probs = store_migration.doctor_problems(self.root, self.root)
                         self.assertTrue(any('mv2 migrate-transcripts --apply' in p for p in probs), probs)
-                        self.assertFalse(any('will not fix them' in p for p in probs), probs)
+                        self.assertFalse(any('damaged older transcripts' in p for p in probs), probs)
 
                         # 4. Next mv2 update converts it cleanly and clears the stale unconvertible record (including '*').
                         upd2 = store_migration.after_update([self.root])
@@ -1239,6 +1289,94 @@ class StoreMigrationTests(unittest.TestCase):
             res_same = store_migration.migrate_scope(self.root, apply=True)
             self.assertEqual(res_same['converted'], 1)
             self.assertTrue((ag_same / 'normalized-2' / 'conversations.json').exists())
+
+    def test_doctor_names_damaged_agent_folders_up_to_five_with_overflow_and_repair_wording(self):
+        """mv2 doctor names each damaged agent, its ID, its normalized/ folder and reason (up to 5, with overflow pointing to mv2 migrate-transcripts) without promising conversion of unrepaired corruption."""
+        # 1. Single named agent with store-wide torn conversations.json.
+        ag1, _ = self._make_agent(harness='claude')
+        props1 = read_json(ag1 / 'properties.json')
+        write_json(ag1 / 'properties.json', {**props1, 'name': 'alpha-agent'})
+        (ag1 / 'normalized').mkdir(parents=True, exist_ok=True)
+        (ag1 / 'normalized' / 'conversations.json').write_text('[1,', encoding='utf-8')
+        probs_one = store_migration.doctor_problems(self.root, self.root)
+        self.assertEqual(len(probs_one), 1, probs_one)
+        line1 = probs_one[0]
+        self.assertIn(f'alpha-agent ({ag1.name})', line1)
+        self.assertIn(str(ag1 / 'normalized'), line1)
+        self.assertIn('damaged normalized/conversations.json', line1)
+        self.assertIn('mv2 migrate-transcripts will not convert it as is', line1)
+        self.assertIn('if it can be repaired, run mv2 migrate-transcripts --apply', line1)
+
+        # 2. Seven damaged agents (including corrupt properties.json, name==id, symlink properties.json, symlink normalized/,
+        #    and an agent with 2 damaged per-session conversations) -> 5 per-agent lines + 1 overflow line.
+        extra_ids = []
+        native_home = self.work / 'native-home'
+        native_home.mkdir(parents=True, exist_ok=True)
+        ad_absent = _FakeAdapter('claude', mode='absent')
+        for idx in range(6):
+            aid = f'00000000-0000-4000-8000-{idx:012d}'
+            extra_ids.append(aid)
+            ag = self.root / 'state' / 'agents' / aid
+            ag.mkdir(parents=True, exist_ok=True)
+            if idx == 0:
+                (ag / 'properties.json').write_text('{broken', encoding='utf-8')
+            elif idx == 2:
+                write_json(ag / 'properties.json', {'id': aid, 'name': aid, 'harness': 'claude'})
+            elif idx == 3:
+                outside_props = self.work / f'outside-props-{idx}.json'
+                write_json(outside_props, {'id': aid, 'name': 'escaped-name', 'harness': 'claude'})
+                (ag / 'properties.json').symlink_to(outside_props)
+            else:
+                write_json(ag / 'properties.json', {
+                    'id': aid, 'name': f'agent-{idx}', 'harness': 'claude',
+                    'native_session_home': str(self.work / 'native-home'),
+                })
+            if idx == 1:
+                outside = self.work / f'outside-doc-{idx}'
+                outside.mkdir(parents=True, exist_ok=True)
+                (ag / 'normalized').symlink_to(outside)
+            elif idx == 4:
+                c1, c2 = str(uuid4()), str(uuid4())
+                n1, n2 = str(uuid4()), str(uuid4())
+                (ag / 'normalized' / c1).mkdir(parents=True)
+                (ag / 'normalized' / c2).mkdir(parents=True)
+                write_json(ag / 'normalized' / 'conversations.json', {
+                    'schema': 1, 'sessions': {f'claude:{n1}': c1, f'claude:{n2}': c2},
+                })
+                (ag / 'normalized' / c1 / 'position.json').write_text('{corrupt1', encoding='utf-8')
+                (ag / 'normalized' / c2 / 'position.json').write_text('{corrupt2', encoding='utf-8')
+            else:
+                (ag / 'normalized').mkdir(parents=True, exist_ok=True)
+                (ag / 'normalized' / 'conversations.json').write_text('{bad', encoding='utf-8')
+
+        with patch('multiverse.harnesses.load', return_value=ad_absent):
+            probs_many = store_migration.doctor_problems(self.root, self.root)
+        self.assertEqual(len(probs_many), 6, probs_many)  # 5 detail lines + 1 overflow line
+        detail_lines, overflow_line = probs_many[:5], probs_many[5]
+        # First 5 in sorted agent_dir order are extra_ids[0..4].
+        self.assertTrue(detail_lines[0].startswith(f'{extra_ids[0]}: '), detail_lines[0])
+        self.assertIn(str(self.root / 'state' / 'agents' / extra_ids[0] / 'normalized'), detail_lines[0])
+        self.assertIn(f'agent-1 ({extra_ids[1]})', detail_lines[1])
+        self.assertIn('symlink or not a directory', detail_lines[1])
+        self.assertTrue(detail_lines[2].startswith(f'{extra_ids[2]}: '), detail_lines[2])
+        self.assertTrue(detail_lines[3].startswith(f'{extra_ids[3]}: '), detail_lines[3])
+        self.assertNotIn('escaped-name', detail_lines[3])
+        self.assertIn(f'agent-4 ({extra_ids[4]})', detail_lines[4])
+        self.assertIn('2 conversation(s):', detail_lines[4])
+        self.assertIn('2 more agent(s) have damaged older transcripts in normalized/', overflow_line)
+        self.assertIn('run mv2 migrate-transcripts to list all', overflow_line)
+
+        # 3. Subverse scope includes -u <scope> on both the repair hint and the overflow dry-run command.
+        sub_root = self.root / 'subverses' / 'child-doc'
+        templates.create(sub_root, 'child-doc', workdir=self.workspace)
+        for idx in range(6):
+            ag_s = sub_root / 'state' / 'agents' / f'sub-ag-{idx:02d}'
+            (ag_s / 'normalized').mkdir(parents=True, exist_ok=True)
+            (ag_s / 'normalized' / 'conversations.json').write_text('{bad', encoding='utf-8')
+        sub_probs = store_migration.doctor_problems(self.root, sub_root)
+        self.assertEqual(len(sub_probs), 6, sub_probs)
+        self.assertIn(f'mv2 -u {sub_root} migrate-transcripts --apply', sub_probs[0])
+        self.assertIn(f'run mv2 -u {sub_root} migrate-transcripts to list all', sub_probs[5])
 
 
 if __name__ == '__main__':
