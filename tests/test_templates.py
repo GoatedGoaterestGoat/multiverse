@@ -102,9 +102,10 @@ class BaseTemplateTest(unittest.TestCase):
                 self.assertTrue(overrides)
                 self.assertEqual([key for key in overrides if key not in names], [])
                 self.assertEqual([key for key in overrides if overrides[key] == names[key]], [])
-                if harness == "claude":  # the user's choice: Opus and Sonnet stay 5.5, and 5.6 keeps the table's names
-                    for model, expected in (("claude-opus-5-5", "Opus"), ("claude-sonnet-5-5", "Sonnet"),
-                                            ("claude-opus-5-6", "Opus 5.6"), ("claude-sonnet-5-6", "Sonnet 5.6")):
+                if harness == "claude":  # the user's choice: Opus and Sonnet are 5.6, and 5.5 keeps the table's names
+                    for model, expected in (("claude-opus-5-6", "Opus"), ("claude-sonnet-5-6", "Sonnet"),
+                                            ("opus", "Opus"), ("sonnet", "Sonnet"),
+                                            ("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
                 elif harness == "codex":
                     for model, expected in (("gpt-6.2-sol", "Sol"), ("gpt-6.3-astra", "Astra"),
@@ -139,7 +140,8 @@ class BaseTemplateTest(unittest.TestCase):
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
         for template in ("base", "Silicon23"):
             root = templates.create(self.work / template, template, template, self.work)
-            for harness, default in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon")):
+            claude = "claude-opus-5-6" if template == "Silicon23" else "claude-opus-5-5"
+            for harness, default in (("claude", claude), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon")):
                 with self.subTest(f"{template} {harness}"):
                     adapter = harnesses.load(root, harness)
                     self.assertEqual(adapter.default_model, default)
@@ -231,7 +233,7 @@ class Silicon23CompactionTest(unittest.TestCase):
     def test_claude_gets_the_templates_budget_and_everything_else_the_plugins_defaults(self):
         """The plugin ignores a key it doesn't know, so a misspelled key takes effect as nothing, with only a settings
         note to say why. Sonnet 4.6, the fallback both templates named, is the plugin's own default since 2026-12-06.
-        Silicon23 builds on Sonnet 5.5 by its ID (the user, 2026-12-31): Claude Code 2.1.354 made `sonnet` Sonnet 5.6."""
+        Silicon23 builds on Sonnet 5.6 by its ID, the model its `Sonnet` names (the user, 2026-12-31)."""
         support = plugin_module(COMPACTION, "support")
         used = {}
         for template, source in (("base", "base"), ("Silicon23", "Silicon23")):
@@ -247,7 +249,7 @@ class Silicon23CompactionTest(unittest.TestCase):
         self.assertFalse((templates.TEMPLATES / "base" / SETTINGS).exists())  # base: the plugin's own defaults
         self.assertEqual((defaults.default.budget, defaults.builder.fallback_model), (0, "claude-sonnet-4-6"))
         self.assertEqual(claude, replace(defaults, default=replace(defaults.default, budget=150000),
-                                         builder=replace(defaults.builder, model="claude-sonnet-5-5")))
+                                         builder=replace(defaults.builder, model="claude-sonnet-5-6")))
         self.assertEqual(same, others)
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")

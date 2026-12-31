@@ -3,7 +3,7 @@
   "harnesses": {
     "claude": {
       "builder": {
-        "model": "claude-sonnet-5-5"
+        "model": "claude-sonnet-5-6"
       },
       "default": {
         "budget": 150000
