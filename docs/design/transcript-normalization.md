@@ -333,6 +333,7 @@ Antigravity's clean-up empties old steps in place instead of removing them. What
 | `lost` | what could not be carried |
 
 - **`model` and `settings` default per target harness:** that harness's own default model, and its own configuration. For Claude, `settings` can hold `version`, the Claude Code version the rows name, and `memory_dir`, the folder of its memory files.
+- **Claude's turn numbers follow the named version.** From Claude Code 2.1.285, Claude numbers each turn in a `turnPosition`, and it reads two prompts as one turn only when they share one. Given such a `version`, the writer numbers the turns as Claude does, along the written file: each row that begins a turn, a prompt or notice that joined one, and each compaction's summary. Nothing is copied from the source's numbers. With no `version`, or an older one, it writes none, as Claude did then: a pair Claude answered in one turn then reads as two turns, and a resumed Claude numbers no turns after it.
 - **The call builds and returns.** It writes nothing to disk and needs only permission to read transcripts.
 - **It always makes a new session.** It never overwrites or edits one. The session gets a new ID unless the caller names one with `native_id=`.
 

@@ -151,13 +151,13 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         of_all = () if options else ('cwd', 'title', 'system', 'gap')
         self.assertEqual([getattr(found, name) for name in ('tip', *of_all)], [getattr(whole, name) for name in ('tip', *of_all)])
 
-    def written(self, turns):
+    def written(self, turns, **settings):
         """A conversation of another harness, stored and written for Claude: the session's rows, and what the writer said."""
         self.agent.mkdir(parents=True)
         normalized_store.sync_session(self.root, self.agent, Codex(turns), SessionHandle(
             self.agent.name, 'codex', str(self.work), native_id='x', home=str(self.work)))
         made = harnesses.load(self.root, 'claude').from_normalized(NormalizeWriteRequest(
-            transcript=nt.NormalizedTranscript(turns=turns), cwd=str(self.work), native_id=self.native))
+            transcript=nt.NormalizedTranscript(turns=turns), cwd=str(self.work), native_id=self.native, settings=settings or None))
         normalized_store.record_written_session(
             self.agent, source_harness='codex', source_native_id='x', target_harness='claude', write_result=made)
         source = Stored()
@@ -1053,6 +1053,25 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.rows[-1]['parentUuid'] = test['parentUuid']
         found = stored()
         self.assertEqual((found[0], [kind for kind, _ in found[1]], len(found)), (whole[0], ['prompt'], 2))
+
+    def test_a_turn_claude_answered_two_prompts_in_stays_one_in_a_written_session(self):
+        """The stored read of a written session takes each row's turn from Claude's labels of the written file. Without
+        the turnPosition Claude gives such a pair, the stored read and the direct one split the turn alike."""
+        source, queued = Stored(), {**HUMAN, 'promptSource': 'queued'}
+        for word in ('ALPHA', 'BETA'):
+            source.prompt(f'Say {word}.', turnPosition={'promptIndex': 1, 'turnIndex': 1}, **queued)
+        source.say('m1', text('ALPHA BETA'))
+        source.add('system', subtype='turn_duration', durationMs=5)
+        source.prompt('And GAMMA?', turnPosition={'promptIndex': 2, 'turnIndex': 2}, **HUMAN)
+        source.say('m2', text('GAMMA'))
+        turns = reader.read(source.lines()).turns
+        self.assertEqual(len(turns), 2)
+        written, _ = self.written(turns, version='2.1.358')
+        self.stored(written)
+        self.assertEqual([len(turn.entries) for turn in self.read().turns],
+                         [len(turn.entries) for turn in reader.read(written.lines()).turns])
+        self.assertEqual(len(self.read().turns), 2)
+        self.assertEqual(len(self.without_the_file()), 2)
 
     def test_a_written_turn_is_the_same_with_claudes_file_after_a_clean_up_and_without_it(self):
         """A plugin keeps the ID of a turn. The file can lose its first rows, and Claude deletes it after 30 days. Claude also

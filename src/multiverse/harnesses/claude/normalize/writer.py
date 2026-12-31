@@ -138,6 +138,7 @@ class _Writer:
     def _walk(self, said, sources, within=False):
         """Write the pairs that `_in_order` gives. `sources`: where each stands in the transcript."""
         outer, self.scope = self.scope, _scope([entry for _, entry in said], within)
+        counting, self.session.counting = self.session.counting, self.session.counting and not within
         self.scope.sources = {id(entry): source for (_, entry), source in zip(said, sources)}
         self.ctx.schedules = ScheduleTable() if within else self.schedules  # what a compaction stored starts nothing
         for place, (turn, entry) in enumerate(said):
@@ -154,7 +155,7 @@ class _Writer:
             except (Unusable, *registry.MISFIT):  # a damaged row of Claude's, which came in as it was
                 self.ctx.lost(f'an entry of the kind {entry.kind} whose shape is unknown')
         self._settle()
-        self.scope, self.ctx.schedules = outer, self.schedules
+        self.scope, self.ctx.schedules, self.session.counting = outer, self.schedules, counting
 
     @property
     def own(self):
@@ -287,15 +288,17 @@ class _Writer:
 
     # What was given to the model.
 
-    def _given(self, entry, content, native, *, started, marks, mode='prompt'):
+    def _given(self, entry, content, native, *, started, marks, mode='prompt', joins=False):
         """A message to the model: a row of its own when it started a turn, else one that joins the turn. Claude's own
-        goes back as the kind of row it was."""
+        goes back as the kind of row it was. `joins`: a prompt or a notice, which can join the turn as a row of its own."""
         at, session = entry.at, self.session
         if self.own and 'attachment' in native:
             attachment = {**self._renamed(native['attachment']), 'prompt': content}
             session.attach(attachment, at=at, marks=self._marks(native), restored=True)
+        elif self.own and started:
+            session.prompt(content, at=at, marks=self._marks(native))
         elif self.own:
-            (session.prompt if started else session.note)(content, at=at, marks=self._marks(native))
+            session.note(content, at=at, marks=self._marks(native), joins=joins)
         elif self.scope.within:
             session.note(content, at=at, marks=self._marks({'marks': marks}))
         elif started:
@@ -320,7 +323,7 @@ class _Writer:
             name = native['frame']
             content = entries.FRAMES['plugin' if name else 'person'].render(text=content, **({'plugin': name} if name else {}))
         started = body.started_turn if body.started_turn is not None or self.own else self._first(entry)
-        self._given(entry, content, native, started=started, marks=marks)
+        self._given(entry, content, native, started=started, marks=marks, joins=True)
 
     def _first(self, entry):
         return bool(self.turn.entries) and self.turn.entries[0] is entry
@@ -330,7 +333,7 @@ class _Writer:
             self.ctx.schedules.restart(self.ctx.harness)
         body = replace(body, started_by=self.scope.ids.get(body.started_by, body.started_by))
         text = bodies.write_notice(body, native.get('values') or {}, self.ctx)
-        self._given(entry, text, native, started=body.started_turn, marks=NOTICE, mode='task-notification')
+        self._given(entry, text, native, started=body.started_turn, marks=NOTICE, mode='task-notification', joins=True)
 
     def _agent_message(self, entry, body, native, place):
         text = bodies.write_message(body, native.get('values') or {}, self.ctx)

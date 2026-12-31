@@ -29,6 +29,7 @@ Unusable = run.Unusable
 NAME = re.compile(r'[a-zA-Z0-9_-]{1,64}')  # what the API takes as a call ID or a tool name
 ID_LENGTH = 64
 EMPTY = '(no content)'  # what Claude sends for a message with nothing in it
+POSITIONED = (2, 1, 285)  # the first Claude that stores each turn's turnPosition
 
 # The marks of a prompt, by who gave it. They tell Claude's screen and mv2's labels who it was; the model never sees
 # them. Other sources (a task notice, a schedule) are the entry writers'.
@@ -140,6 +141,10 @@ class Session:
         if self._now is None:
             raise Unusable('a session needs a time to start from')
         self._prompt_id = self._asked = self._uuid()
+        numbers = tuple(int(part) for part in re.findall(r'\d+', version or '')[:3])
+        self.counting = len(numbers) == 3 and numbers >= POSITIONED  # off where a compaction's kept rows are written
+        self._turns = self._prompts = 0  # turnPosition: the turns begun, and those a person began
+        self._position, self._shell = None, False  # the running turn's turnPosition; a ! command not counted yet
 
     def _uuid(self):
         """The next new ID. All of them follow from the session's, so the same session is the same rows."""
@@ -153,17 +158,19 @@ class Session:
 
     def prompt(self, content, *, at=None, marks=TYPED):
         """A prompt that starts a turn."""
-        self._other('prompt', at, {'content': _content(content), 'marks': marks})
+        self._other('prompt', at, {'content': _content(content), 'marks': marks, 'counted': self.counting})
 
-    def note(self, content, *, at=None, marks=None, asked=False):
+    def note(self, content, *, at=None, marks=None, asked=False, joins=False):
         """A user row that starts no turn: a hidden companion, a command's output, an interruption marker. `asked`: it and
-        the notes after it belong to the prompt before the last boundary, as what Claude says of the /compact typed there."""
-        self._other('note', at, {'content': _content(content), 'marks': marks, 'asked': asked})
+        the notes after it belong to the prompt before the last boundary, as what Claude says of the /compact typed there.
+        `joins`: a prompt or a notice that Claude answered in the turn of the one before it."""
+        self._other('note', at, {'content': _content(content), 'marks': marks, 'asked': asked, 'joins': joins,
+                                 'counted': self.counting})
 
     def join(self, content, *, at=None, marks=TYPED, mode='prompt'):
         """A message that came in while the turn ran. Claude takes one only after a tool's result; where the reply it
         came in on made no call, it is stored as the prompt the API would have got."""
-        self._other('join', at, {'content': _content(content), 'marks': marks, 'mode': mode})
+        self._other('join', at, {'content': _content(content), 'marks': marks, 'mode': mode, 'counted': self.counting})
 
     def attach(self, attachment, *, at=None, marks=None, restored=False):
         """Context Claude stores as an attachment. `rendered` among the marks is the text Claude sends for it, word
@@ -324,11 +331,36 @@ class Session:
                 self._prompt_id, joins = self._uuid(), False
             elif fields.get('asked'):
                 self._prompt_id = self._asked
-            content = EMPTY if _blank(fields['content']) else fields['content']
-            kind, fields = 'user', {'message': {'role': 'user', 'content': content}, 'promptId': self._prompt_id,
-                                    **carried(fields['marks'])}
+            content, marks = EMPTY if _blank(fields['content']) else fields['content'], carried(fields['marks'])
+            position = self._positioned(kind, content, marks, fields) if fields['counted'] else None
+            kind, fields = 'user', {'message': {'role': 'user', 'content': content}, 'promptId': self._prompt_id, **marks}
+            if position is not None:
+                fields['turnPosition'] = position
         self._add(kind, at, fields, about)
         return joins
+
+    def _positioned(self, kind, content, marks, fields):
+        """The turnPosition Claude stores on a user row, or None. It counts each turn begun, and each a person began, along
+        the file. A local command begins none; a ! command is counted at its output. A message that joined the turn, also
+        one written as a prompt row of its own, and a compaction's summary get the running turn's."""
+        text, joined = content if isinstance(content, str) else '', fields.get('joins') or kind == 'join'
+        if kind == 'prompt' or kind == 'join' and self._position is None:
+            self._shell = text.startswith('<bash-input>')
+            if self._shell or text.startswith('<local-command-caveat>'):
+                return None
+            origin = marks.get('turnOrigin', (marks.get('origin') or {}).get('kind'))
+            return self._count(origin == 'human')
+        if self._shell and text.startswith('<bash-stdout>'):
+            self._shell = False
+            return self._count(True)
+        if (joined or marks.get('isCompactSummary')) and self._position is not None:
+            return dict(self._position)
+        return None
+
+    def _count(self, person):
+        self._turns, self._prompts = self._turns + 1, self._prompts + person
+        self._position = {'promptIndex': self._prompts, 'turnIndex': self._turns}
+        return dict(self._position)
 
     def _add(self, kind, at, fields, about, parent=...):
         self._now = _time(at) or self._now

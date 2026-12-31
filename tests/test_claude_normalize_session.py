@@ -7,7 +7,7 @@ import unittest
 
 from multiverse import normalized_transcript as nt
 from multiverse.harnesses.claude import transcripts
-from multiverse.harnesses.claude.normalize import entries, reader, rows, writer
+from multiverse.harnesses.claude.normalize import entries, provider, reader, rows, writer
 from multiverse.harnesses.claude.normalize.context import Context, keep
 from multiverse.harnesses.claude.normalize.tools import schedule
 
@@ -244,6 +244,70 @@ class ClaudeSessionTest(unittest.TestCase):
         read = reader.read(s.lines())
         again = reader.read(rows.encode(writer.write(read, cwd='/new')[0]).splitlines(keepends=True))
         self.assertEqual((kinds(read), len(read.turns)), (kinds(again), 3))
+
+    def test_a_written_session_numbers_its_turns_as_claude_does(self):
+        """Claude reads two prompts as one turn only where they share a turnPosition, and goes on counting after a resume
+        only from a file whose turns have one: a written session without them splits such a turn, in the direct read and
+        in the stored one, and stops Claude numbering what comes after."""
+        s, queued = Stored(), {**HUMAN, 'promptSource': 'queued'}
+        notice = {'origin': {'kind': 'task-notification'}, 'promptSource': 'system', 'turnOrigin': 'task_notification'}
+        at = lambda person, turn: {'turnPosition': {'promptIndex': person, 'turnIndex': turn}}
+        s.prompt('Say ALPHA.', **at(1, 1), **queued)
+        s.attach('total_tokens_reminder')
+        s.prompt('Then say BETA.', **at(1, 1), **queued)  # typed during /compact: Claude answers both in one turn
+        s.say('m1', text('ALPHA BETA'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        for task in ('t1', 't2', 't3'):  # background tasks' notices, delivered together
+            s.prompt(entries.render_notice(entries.TaskNotice(task, 'completed', 'shell', 'make', exit_code=0)),
+                     **at(1, 2), **notice)
+        s.say('m2', text('All done'))
+        s.prompt('<bash-input>ls</bash-input>', turnOrigin='human')
+        s.hidden('<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>', **at(2, 3))
+        s.compact()
+        s.hidden('Earlier work', isCompactSummary=True, **at(2, 3))
+        s.hidden(entries.CAVEAT.render(), isMeta=True)
+        s.hidden(entries.render_command(entries.Command('compact')))
+        gamma = s.prompt('And GAMMA?', **at(3, 4), **HUMAN)
+        said = s.say('m3', text('GAMMA'))
+        s.compact()  # it keeps the last prompt and its reply, written again after it: no turns of their own
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'anchorUuid': gamma, 'uuids': [gamma, said],
+                                                             'allUuids': [gamma, said]}
+        s.hidden('Up to GAMMA', isCompactSummary=True, **at(3, 4))
+        s.prompt('And DELTA?', **at(4, 5), **HUMAN)
+        s.say('m4', text('DELTA'))
+        read = reader.read(s.lines())
+        turns = lambda transcript: [[getattr(entry.body, 'started_turn', 'shell') for entry in turn.entries
+                                     if entry.body.entry_kind in ('prompt', 'task_notice', 'user_shell')]
+                                    for turn in transcript.turns]
+        self.assertEqual(turns(read)[:3], [[True, False], [True, False, False], ['shell']])
+        numbered = lambda made: [(str(row['message']['content'])[:12], row['turnPosition']) for row in made
+                                 if 'turnPosition' in row]
+        for version in ('2.1.285', '2.1.358'):
+            made = writer.write(read, cwd='/new', version=version)[0]
+            self.assertEqual(numbered(made), numbered(s.rows))  # the values Claude gave, counted in the new file
+            again = reader.read(rows.encode(made).splitlines(keepends=True))
+            self.assertEqual((turns(again), kinds(again)), (turns(read), kinds(read)))
+            stored = {each['turn_ref'] for each in provider._turns(rows.encode(made)).values()}
+            self.assertEqual(len(stored), len(read.turns))  # the stored read names the written rows' turns by them
+        # From another harness, a message that joined the turn is written as a prompt row of its own: it joins by its number.
+        other = lambda number, body, role: nt.Entry(body=body, role=role, ref=f'x:{number}', at=f'2026-12-30T10:00:0{number}.000Z')
+        notice = lambda number, task, started: other(number, nt.TaskNotice(
+            task_id=task, status='completed', task_kind='shell', summary='make', started_turn=started), 'harness')
+        for harness in ('codex', 'agy'):
+            with self.subTest(harness=harness):
+                pair = nt.Turn(id='x:1', kind='prompt', source='person', source_harness=harness, entries=(
+                    other(1, nt.Prompt(parts=(nt.TextPart(text='Say ALPHA.'),), source='person', started_turn=True), 'user'),
+                    other(2, nt.Prompt(parts=(nt.TextPart(text='Then BETA.'),), source='person', started_turn=False), 'user'),
+                    other(3, nt.Text(parts=(nt.TextPart(text='ALPHA BETA'),)), 'assistant')))
+                batch = nt.Turn(id='x:4', kind='prompt', source='harness', source_harness=harness, entries=(
+                    notice(4, 't1', True), notice(5, 't2', False), notice(6, 't3', False),
+                    other(7, nt.Text(parts=(nt.TextPart(text='All three'),)), 'assistant')))
+                again = reader.read(rows.encode(writer.write(nt.NormalizedTranscript(turns=(pair, batch)), cwd='/new',
+                                                             version='2.1.358')[0]).splitlines(keepends=True))
+                self.assertEqual(turns(again), [[True, False], [True, False, False]])
+        for version in (None, '2.1.284'):  # a Claude that stores none, or one not named: written as before
+            made = writer.write(read, cwd='/new', version=version)[0]
+            self.assertFalse(any('turnPosition' in row for row in made))
 
     def test_a_timer_that_a_restart_ended_does_not_start_again(self):
         """Claude starts a transcript's jobs again when it resumes. So a timer that Antigravity lost in a restart would fire in the
