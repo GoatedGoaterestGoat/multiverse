@@ -33,6 +33,8 @@ EXTENSION_POINTS = frozenset({
     "launch", "capabilities", "usage", "statusline", "helper",
     # API 1.2: events and long-running work in the plugin host.
     "events", "service",
+    # API 1.28: a one-time step mv2 update runs with the code it installed.
+    "updated",
 })
 # Event types core records; a plugin's own events are PLUGIN.*.
 CORE_EVENTS = ("agent.created", "agent.launched", "agent.ready", "agent.status", "agent.exited", "agent.killed",

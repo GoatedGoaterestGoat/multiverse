@@ -142,6 +142,7 @@ class Registrations:
     helpers: dict = field(default_factory=dict)  # action -> fn(arguments) -> exit code
     handlers: list = field(default_factory=list)  # (event type pattern, fn(api.Event)), run in the host
     services: list = field(default_factory=list)  # (start(api.ServiceContext), stop or None), run in the host
+    updated: object = None  # fn(universe, deadline): run by mv2 update's plugins migrate --apply (1.28)
     problems: list = field(default_factory=list)  # what register(mv) asked for and could not have, said by doctor
 
 

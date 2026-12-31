@@ -13,6 +13,8 @@ import os
 import shlex
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from ..store import exists_replaced, is_file_replaced, retry_missing
@@ -726,6 +728,86 @@ class MigrationError(PluginError):
     def __init__(self, message, unchanged=True):
         super().__init__(message)
         self.unchanged = unchanged
+
+
+UPDATE_SECONDS = 60  # mv.updated's share, for every plugin and universe, of the 300 s updaters give migrate --apply
+
+
+class _StepOutput:
+    """sys.stdout while update steps may run: what any thread but the main one writes goes to stderr, so a step's
+    prints, even after mv2 stopped waiting for it, never reach the JSON on stdout that updaters read."""
+
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+    def write(self, text):
+        main = threading.current_thread() is threading.main_thread()
+        return (self.stdout if main else sys.stderr).write(text)
+
+    def flush(self):
+        self.stdout.flush()
+        sys.stderr.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stdout, name)
+
+
+def after_update(scopes, *, seconds=None):
+    """Run each plugin's mv.updated step once in each universe of `scopes`, where it is on, trusted and loads, and
+    return what to say about it. Never raises: a failure goes to the plugin's errors.log, and at the deadline mv2
+    stops waiting and calls nothing more, leaving the rest to each plugin's next use."""
+    deadline = time.monotonic() + (UPDATE_SECONDS if seconds is None else seconds)
+    previous = sys.stdout
+    sys.stdout = _StepOutput(previous)
+    try:
+        said, finished = _after_update(scopes, deadline)
+    except BaseException:
+        sys.stdout = previous
+        raise
+    if finished:  # a step still running keeps writing to stderr until the process ends
+        sys.stdout = previous
+    return said
+
+
+def _after_update(scopes, deadline):
+    budget = "reached its time budget in {scope}; the rest happens when it is next used"
+    said = []
+    for scope in scopes:
+        try:
+            found_here = [found for found in loader.entries(scope) if found.on and found.state in ("on", "loaded")
+                          and found.manifest is not None and "updated" in found.manifest.extends]
+        except (OSError, ValueError) as error:
+            said.append(f"Plugin update steps did not run in {scope}: {error}")
+            continue
+        for found in found_here:
+            if (left := deadline - time.monotonic()) <= 0:
+                return [*said, f"{found.name}'s update step " + budget.format(scope=scope)], True
+            try:
+                loaded = loader.load(found, wait=left)
+            except PluginError as error:
+                said.append(f"{found.name}'s update step did not run in {scope}: {error}")
+                continue
+            if (function := loaded.registrations.updated) is None:
+                continue
+            failed = []
+
+            def step():
+                try:
+                    with _in_universe(scope):
+                        function(Path(scope), deadline)
+                except Exception as error:
+                    failed.append(error)
+
+            thread = threading.Thread(target=step, name=f"{found.name}-updated", daemon=True)
+            thread.start()
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return [*said, f"{found.name}'s update step " + budget.format(scope=scope)], False
+            if failed:
+                loader.record(loaded, "updated", failed[0], scope)
+                said.append(f"{found.name}'s update step failed in {scope}: {type(failed[0]).__name__}: "
+                            f"{failed[0]} (see its errors.log)")
+    return said, True
 
 
 @contextmanager

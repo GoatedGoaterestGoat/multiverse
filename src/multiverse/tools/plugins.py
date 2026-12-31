@@ -198,6 +198,15 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
             result["host"] = {"state": "would_restart", "universe": str(root)}
         if apply and any(item.get("problem") for item in planned):
             result["ok"] = False  # something was not converted: exit 1
+        if apply:
+            # Each plugin's one-time step (mv.updated, 1.28), the very last thing, in its own time: a step mv2 stops
+            # waiting for can't reach the host refresh or anything else here. Its output and what it says go to
+            # stderr, never into the result or the exit status that older updaters read.
+            try:
+                for line in plugins.after_update(scopes):
+                    print(line, file=sys.stderr)
+            except Exception as error:
+                print(f"Plugin update steps did not run: {error}", file=sys.stderr)
         return result
     if plugin_action == "events":
         from ..plugins import events
