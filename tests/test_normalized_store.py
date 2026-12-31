@@ -17167,6 +17167,85 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         self.assertEqual(err_n.exception.reason, 'diverged')
         self.assertIsNotNone(err_n.exception.resume)
 
+    def test_tip_read_reloads_kept_by_name_entry_without_later_updates_while_head_read_is_unchanged(self):
+        """An earlier tip read reloads a compaction kept-by-name entry from its own row without updates caused after the tip, while head reads run zero reloads and match the stored compaction."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        absent = [False]
+        cmd_base = nt.Entry(body=nt.UserShell(command='ls', output=None), role='user', ref='k1')
+        cmd_done = nt.Entry(body=nt.UserShell(command='ls', output='README.md'), role='user', ref='k1')
+        inst_only = _text_entry('installed-copy', ref='inst1')
+        comp_entry = nt.Entry(
+            body=nt.Compaction(trigger='harness', summary='s', kept=(inst_only, cmd_done)),
+            role='harness', ref='b1',
+        )
+        facts = (
+            RowFact(position='0', ref='inst1', kind='assistant', label='response'),
+            RowFact(position='1', ref='k1', kind='user', label='command'),
+            RowFact(position='2', ref='k1_out', kind='user', label='command_output'),
+            RowFact(position='3', ref='b1', kind='system', label='compaction'),
+            RowFact(position='4', ref='s1', kind='user', label='meta'),
+        )
+
+        def _view(session, *, tip=None, reader=None, _absent=absent, _ad=ad, _facts=facts):
+            if _absent[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            hist = (3, 0, 1) if tip == 'k1' else (3, 0, 1, 2, 4)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                rows=_facts, history=hist, context_from=0, tip=tip or 's1', gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='k1', kind='command', source='person'),),
+            rows=(
+                NormalizedRowRecord(native_row='inst1', turn_id='k1', entries=(),
+                                    line={'version': 1, 'link': None, 'reply': None}),
+                NormalizedRowRecord(native_row='k1', turn_id='k1', entries=(cmd_base,),
+                                    line={'version': 1, 'link': 'inst1', 'reply': None}),
+                NormalizedRowRecord(native_row='k1_out', turn_id='k1', entries=(),
+                                    line={'version': 1, 'link': 'k1', 'reply': None}),
+                NormalizedRowRecord(native_row='b1', turn_id='k1', entries=(comp_entry,),
+                                    line={'version': 1, 'link': 'k1_out', 'reply': None, 'kept': ['inst1', 'k1', 'k1_out'],
+                                          'kept_first': True, 'from_here': True, 'replaced': [], 'typed': None}),
+                NormalizedRowRecord(native_row='s1', turn_id='k1', entries=(),
+                                    line={'version': 1, 'link': 'b1', 'reply': None, 'summary_of': 'b1'}),
+            ),
+            updates=(NormalizedEntryUpdate(native_row='k1', entry=cmd_done, caused_by_row='k1_out'),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            # Head reads (with and without file) never invoke _tip_kept_entry_data and return the stored compaction verbatim.
+            for gone in (False, True):
+                absent[0] = gone
+                with patch.object(normalized_store, '_tip_kept_entry_data', side_effect=AssertionError('must not run at head')):
+                    head_page = normalization.read_normalized(self.root, ag).transcript
+                comp = next(e for t in head_page.turns for e in t.entries if e.kind == 'compaction')
+                self.assertEqual(comp.body.kept[0].body.parts[0].text, 'installed-copy')
+                self.assertEqual(comp.body.kept[1].body.output, 'README.md')
+
+            # Earlier tip 'k1' (before 'k1_out') drops k1_out's output from kept k1 in both view-backed and store-only reads.
+            for gone in (False, True):
+                absent[0] = gone
+                tip_page = normalization.read_normalized(self.root, ag, tip='k1').transcript
+                comp = next(e for t in tip_page.turns for e in t.entries if e.kind == 'compaction')
+                self.assertEqual([k.ref for k in comp.body.kept], ['inst1', 'k1'])
+                self.assertEqual(comp.body.kept[0].body.parts[0].text, 'installed-copy')
+                self.assertIsNone(comp.body.kept[1].body.output)
+                # Later tip 'k1_out' includes k1_out's output again.
+                later_page = normalization.read_normalized(self.root, ag, tip='k1_out').transcript
+                later_comp = next(e for t in later_page.turns for e in t.entries if e.kind == 'compaction')
+                self.assertEqual(later_comp.body.kept[1].body.output, 'README.md')
+
 
 if __name__ == '__main__':
     unittest.main()

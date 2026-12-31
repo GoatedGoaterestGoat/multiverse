@@ -4330,6 +4330,22 @@ def _load_turn_meta(
     ))
 
 
+def _tip_kept_entry_data(idx, log_fd, native_id, kref, kept_item, is_cause_active, rewinds, branch_filter=None, cause_order=None):
+    recs = idx.get_all(normalized_index.row_key(native_id, kref))
+    if not any(r.get('k') in ('e', 'a') for r in recs) or not (
+        any(r.get('k') in ('u', 'pu') and not is_cause_active(r.get('cb'), r.get('cbrs')) for r in recs)
+        or any(r.get('k') == 'eu' and not is_cause_active(r.get('cb'), r.get('cbrs'))
+               for r in idx.get_all(normalized_index.entry_updates_key(kref)))
+    ):
+        return None
+    loaded, _, _ = _load_entries_for_row(
+        idx, log_fd, native_id, kref, is_cause_active=is_cause_active, rewinds=rewinds,
+        include_abandoned=True, branch_filter=branch_filter, cause_order=cause_order)
+    match = next((le for le in loaded if le.part_index == kept_item.get('part_index', 0)),
+                 loaded[0] if len(loaded) == 1 and loaded[0].data.get('kind') == kept_item.get('kind') else None)
+    return match.data if match is not None else None
+
+
 def _materialize_loaded_turn(
     turn_id: str,
     entries_loaded: list[_LoadedEntry],
@@ -4356,6 +4372,7 @@ def _materialize_loaded_turn(
     is_row_active=None,
     is_row_stored_anywhere=None,
     walked_set: set[str] | frozenset[str] | None = None,
+    tip_kept_fn=None,
     reader=None,
 ) -> tuple[Any, int]:
     from .. import normalized_transcript as nt
@@ -4447,6 +4464,9 @@ def _materialize_loaded_turn(
                 if is_ab:
                     continue
                 copied = dict(kept_item)
+                if tip_kept_fn is not None and item.written_ord is None and kref is not None and (fresh := tip_kept_fn(kref, kept_item)) is not None:
+                    copied = {**{k: v for k, v in copied.items() if k not in ('kind', 'body', 'stop', 'native')},
+                              **{k: fresh[k] for k in ('kind', 'body', 'stop', 'native') if k in fresh}}
                 copied['abandoned'] = False
                 new_kept.append(copied)
             body['kept'] = new_kept
@@ -7162,6 +7182,7 @@ def _read_view_backed(
                             after=after, before=before, max_bytes=max_bytes,
                             include_media=include_media,
                             public_scoped_pre=public_scoped_pre,
+                            tip_active=tip is not None,
                         )
         if attempt == 0:
             sync_session(
@@ -7214,6 +7235,7 @@ def _assemble_view_page(
     max_bytes: int,
     include_media: bool,
     public_scoped_pre: bool = False,
+    tip_active: bool = False,
 ):
     from .. import normalized_transcript as nt
     from .normalization import NormalizedTranscriptPage
@@ -7356,6 +7378,7 @@ def _assemble_view_page(
             return _row_meta
 
         with _dir_handle('media', dir_fd=conv_fd, create=False) as media_fd:
+            tip_kept_fn = (lambda kr, ki: _tip_kept_entry_data(idx, log_fd, native_id, kr, ki, is_cause_active, rewinds, None, _view_cause_order)) if tip_active and log_fd >= 0 else None
             for pos in iterate_indices:
                 snapshot.reader.check()
                 item = window[pos]
@@ -7463,6 +7486,7 @@ def _assemble_view_page(
                         view_all_row_ids=all_view_row_ids,
                         is_row_active=_is_row_active,
                         is_row_stored_anywhere=_is_row_stored_anywhere,
+                        tip_kept_fn=tip_kept_fn,
                         reader=snapshot.reader,
                     )
                 elif item[0] == 'partial':
@@ -7551,6 +7575,7 @@ def _assemble_view_page(
                         view_all_row_ids=all_view_row_ids,
                         is_row_active=_is_row_active,
                         is_row_stored_anywhere=_is_row_stored_anywhere,
+                        tip_kept_fn=tip_kept_fn,
                         reader=snapshot.reader,
                     )
                 else:
@@ -7667,6 +7692,7 @@ def _assemble_view_page(
                         view_all_row_ids=all_view_row_ids,
                         is_row_active=_is_row_active,
                         is_row_stored_anywhere=_is_row_stored_anywhere,
+                        tip_kept_fn=tip_kept_fn,
                         reader=snapshot.reader,
                     )
 
@@ -8409,6 +8435,7 @@ def _read_store_only(
                     hydrated_by_ord: dict[int, Any] = {}
                     used_bytes = 0
                     with _dir_handle('media', dir_fd=conv_fd, create=False) as media_fd:
+                        tip_kept_fn = (lambda kr, ki: _tip_kept_entry_data(idx, log_fd, native_id, kr, ki, _is_cause_active, rewinds, branch_filter)) if tip is not None and log_fd >= 0 else None
                         for o in iterate_ords:
                             snapshot.reader.check()
                             tid = _turn_id_at(o)
@@ -8545,6 +8572,7 @@ def _read_store_only(
                                 is_row_active=_is_row_active,
                                 is_row_stored_anywhere=_is_row_stored_anywhere,
                                 walked_set=getattr(branch_filter, 'walked_set', None),
+                                tip_kept_fn=tip_kept_fn,
                                 reader=snapshot.reader,
                             )
                             if hydrated_by_ord and used_bytes + actual_bytes > max_bytes:
