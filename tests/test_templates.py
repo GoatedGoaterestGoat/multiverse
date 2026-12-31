@@ -1,5 +1,6 @@
 """The bundled template installs cleanly and keeps prompt bodies out of the bootstrap."""
 from dataclasses import replace
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -101,7 +102,11 @@ class BaseTemplateTest(unittest.TestCase):
                 self.assertTrue(overrides)
                 self.assertEqual([key for key in overrides if key not in names], [])
                 self.assertEqual([key for key in overrides if overrides[key] == names[key]], [])
-                if harness == "codex":
+                if harness == "claude":  # the user's choice: Opus and Sonnet stay 5.5, and 5.6 keeps the table's names
+                    for model, expected in (("claude-opus-5-5", "Opus"), ("claude-sonnet-5-5", "Sonnet"),
+                                            ("claude-opus-5-6", "Opus 5.6"), ("claude-sonnet-5-6", "Sonnet 5.6")):
+                        self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
+                elif harness == "codex":
                     for model, expected in (("gpt-6.2-sol", "Sol"), ("gpt-6.3-astra", "Astra"),
                                             ("gpt-6.1-sol", "GPT 6.1 Sol"), ("gpt-6-astra", "GPT 6 Astra")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
@@ -110,6 +115,17 @@ class BaseTemplateTest(unittest.TestCase):
                                             ("gemini-4-hydrogen", "Hydrogen"), ("gemini-3.8-flash", "Flash"),
                                             ("gemini-4-neon-xhigh", "Gemini 4 Neon (xhigh)")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
+
+    def test_claude_readmes_name_the_checked_claude_code(self):
+        """mv2 refresh copies these READMEs into every universe and nothing reads them, so a version check that misses
+        one of their two stamps goes unnoticed (it happened once)."""
+        root = Path(__file__).resolve().parents[1]
+        checked = json.loads((root / "src/multiverse/harnesses/claude/defaults.json").read_text())["checked_cli_version"]
+        for template in ("base", "Silicon23"):
+            with self.subTest(template):
+                page = (root / "src/multiverse/templates" / template / "harnesses/claude/README.md").read_text()
+                self.assertIn(f"checked against Claude Code {checked}", page)
+                self.assertIn(f"(Claude Code {checked};", page)
 
     def test_bundled_default_models_are_ones_their_subsets_allow(self):
         """A bundled template's default model outside its subset would get every launch from that template refused."""
