@@ -336,6 +336,7 @@ A version check of a harness covers, for this design:
 4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
 5. **Media.** Image size limits and accepted types. For Codex, check whether `rollout_image_blobs` is on by default and which fields can refer to external images, including replay originals and display items.
 6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
+7. **Rules known only from live runs**, which no program text would show changing. Run them again. For Claude: a worktree that `ExitWorktree` removed has deleted its branch when the record has `removed: true`, a `worktreeBranch` and no `removalNote`, and the text doesn't say the branch was kept (observed on 2.1.358).
 
 ## Limits
 
