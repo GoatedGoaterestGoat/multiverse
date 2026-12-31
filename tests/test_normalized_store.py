@@ -15927,6 +15927,164 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     self.assertEqual(t.source_harness, 'codex')
                     self.assertEqual(t.source_format, 'codex-jsonl')
 
+    def test_converted_store_hook_is_unreachable_and_cursors_unchanged_without_old_store(self):
+        """Without a legacy normalized/ store or converted_from_v1 session, store_migration is never imported and ordinary view-backed and store-only cursors remain byte-for-byte identical to the parent schema."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        sys.modules.pop('multiverse.runtime.store_migration', None)
+        ag, nid = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        absent = [False]
+
+        def _view(session, *args, **kwargs):
+            if absent[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            facts = (
+                RowFact(position='0', ref='r1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r2', kind='user', label='prompt'),
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=(0, 1), context_from=0, tip='r2', gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='r1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='r2', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('one', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r2', entries=(_prompt_entry('two', ref='r2'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            pv1 = normalization.read_normalized(self.root, ag, limit=1)
+            pv2 = normalization.read_normalized(self.root, ag, after=pv1.next, limit=1)
+            self.assertEqual([t.id for t in pv2.transcript.turns], ['r2'])
+            absent[0] = True
+            ps1 = normalization.read_normalized(self.root, ag, limit=1)
+            ps2 = normalization.read_normalized(self.root, ag, after=ps1.next, limit=1)
+            self.assertEqual([t.id for t in ps2.transcript.turns], ['r2'])
+
+        self.assertNotIn('multiverse.runtime.store_migration', sys.modules)
+        # Ordinary view-backed and store-only cursors carry exact parent keys (no cv, c, or norm2c:).
+        v_cur = transcripts._unpack(pv1.next, transcripts.CURSOR_PREFIX)
+        self.assertNotIn('cv', v_cur)
+        self.assertNotIn('c', v_cur)
+        s_turn_cur = transcripts._unpack(ps1.next, normalized_store.NORM_CURSOR_PREFIX)
+        self.assertEqual(set(s_turn_cur), {'u', 'a', 'g', 't', 'e'})
+        s_entry_cur = transcripts._unpack(ps1.transcript.turns[0].entries[0].cursor, transcripts.CURSOR_PREFIX)
+        self.assertTrue(s_entry_cur['p'].startswith('norm2:'))
+        self.assertNotIn('cv', s_entry_cur)
+        self.assertNotIn('c', s_entry_cur)
+
+    def test_converted_store_hook_delegates_retirement_cursor_invalidation_and_unconvertible_error(self):
+        """Guarded hooks in normalized_store delegate converted_from_v1 sync, converted cursor rewritten checks, and legacy unconvertible errors to store_migration."""
+        from types import ModuleType
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptUnavailable, TranscriptView
+
+        ag, nid = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home')
+        view_calls = [0]
+
+        def _view(session, *args, **kwargs):
+            view_calls[0] += 1
+            facts = (RowFact(position='0', ref='r1', kind='user', label='prompt'),)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad.home), format='fixture'),
+                rows=facts, history=(0,), context_from=0, tip='r1', gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('orig', ref='r1'),)),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+
+        # Mark stored session as converted_from_v1.
+        reg = read_json(ag / 'normalized-2' / 'conversations.json')
+        cid = reg['sessions'][f'claude:{nid}']
+        pos_path = ag / 'normalized-2' / cid / 'position.json'
+        pos = read_json(pos_path)
+        pos['sessions'][f'claude:{nid}']['converted_from_v1'] = {'schema': 1, 'conv_id': 'v1-old', 'at': '2026-12-31T00:00:00Z'}
+        write_json(pos_path, pos)
+
+        stub = ModuleType('multiverse.runtime.store_migration')
+        cleaned: list[str] = []
+        swap_mode = [False]
+
+        def _try_retire(store_fd, registry, adapter, session, old_cid, old_conv_fd, old_pos, **kwargs):
+            if swap_mode[0]:
+                # Simulate retirement by clearing converted_from_v1 in-place and reporting swap.
+                return old_cid, True
+            return old_cid, False
+
+        stub.try_retire_converted_session = _try_retire
+        stub.cleanup_unreferenced_conv = lambda store_fd, registry, old_cid: cleaned.append(old_cid)
+        stub.legacy_store_gone_error = lambda d, h, n: transcripts.Unavailable('custom damaged error', state='unavailable', retry=False, native_absent=True)
+
+        with patch.dict(sys.modules, {'multiverse.runtime.store_migration': stub}), \
+             patch('multiverse.harnesses.load', return_value=ad):
+            # 1. Unswapped converted session bypasses transcript_view and mints converted cursors (c=1, cv=cid, norm2c:).
+            view_calls[0] = 0
+            p_conv = normalization.read_normalized(self.root, ag)
+            self.assertEqual(view_calls[0], 0)
+            turn_cur = p_conv.next
+            entry_cur = p_conv.transcript.turns[0].entries[0].cursor
+            t_data = transcripts._unpack(turn_cur, normalized_store.NORM_CURSOR_PREFIX)
+            e_data = transcripts._unpack(entry_cur, transcripts.CURSOR_PREFIX)
+            self.assertEqual((t_data.get('c'), t_data.get('cv')), (1, cid))
+            self.assertTrue(e_data['p'].startswith('norm2c:'))
+            self.assertEqual((e_data.get('c'), e_data.get('cv')), (1, cid))
+
+            # 2. Simulate swap -> cleanup called; once converted_from_v1 is cleared, converted cursors raise Changed('rewritten', None).
+            swap_mode[0] = True
+            pos['sessions'][f'claude:{nid}'].pop('converted_from_v1')
+            # Trigger swap while flag is still in pos, then clear it for subsequent reads.
+            pos['sessions'][f'claude:{nid}']['converted_from_v1'] = {'schema': 1, 'conv_id': 'v1-old', 'at': '2026-12-31T00:00:00Z'}
+            write_json(pos_path, pos)
+            normalized_store.sync_session(self.root, ag, ad, normalized_store.SessionHandle.from_records(
+                read_json(ag / 'properties.json'), read_json(ag / 'runtime.json'), ag))
+            self.assertEqual(cleaned, [cid])
+            pos['sessions'][f'claude:{nid}'].pop('converted_from_v1')
+            write_json(pos_path, pos)
+            for stale in (turn_cur, entry_cur):
+                with self.assertRaises(transcripts.Changed) as cm:
+                    normalization.read_normalized(self.root, ag, after=stale)
+                self.assertEqual(cm.exception.reason, 'rewritten')
+                self.assertIsNone(cm.exception.resume)
+
+        # 3. Legacy missing-file error delegates to store_migration.legacy_store_gone_error when available.
+        ag2, nid2 = self._make_agent(runtime_extra={'state': 'stopped'})
+        write_json(ag2 / 'normalized' / 'conversations.json', {'schema': 1, 'sessions': {f'claude:{nid2}': 'old-c'}})
+        ad2 = FakeIncrementalAdapter(self.work / 'native-home')
+        ad2.normalize_incremental = lambda req, *, reader=None: (_ for _ in ()).throw(
+            TranscriptUnavailable('gone', retry=True, native_absent=True)
+        )
+        with patch.dict(sys.modules, {'multiverse.runtime.store_migration': stub}), \
+             patch('multiverse.harnesses.load', return_value=ad2):
+            with self.assertRaises(transcripts.Unavailable) as ctx:
+                normalization.read_normalized(self.root, ag2)
+            self.assertEqual(str(ctx.exception), 'custom damaged error')
+
 
 if __name__ == '__main__':
     unittest.main()

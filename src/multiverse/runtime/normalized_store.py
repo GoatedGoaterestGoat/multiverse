@@ -70,6 +70,7 @@ STORE_SCHEMA = 2
 NORM_CURSOR_PREFIX = 'mv2-norm-v2:'
 _LEGACY_NORM_CURSOR_PREFIX = 'mv2-norm-v1:'
 _NORM_POS_PREFIX = 'norm2:'
+_CONVERTED_NORM_POS_PREFIX = 'norm2c:'
 _LEGACY_NORM_POS_PREFIX = 'norm:'
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
@@ -4314,6 +4315,8 @@ def _materialize_loaded_turn(
     context_written_ord: int | None = None,
     covered_refs: set[str] | None = None,
     cursor_scope: tuple[str, str, str] | None = None,
+    cursor_conv_id: str | None = None,
+    cursor_converted: bool = False,
     view_history_row_ids: set[str] | None = None,
     view_all_row_ids: set[str] | None = None,
     is_row_active=None,
@@ -4333,7 +4336,9 @@ def _materialize_loaded_turn(
         if entry_cursors is not None and pos < len(entry_cursors) and entry_cursors[pos]:
             data['cursor'] = entry_cursors[pos]
         elif cursor_scope is not None and not data.get('cursor'):
-            data['cursor'] = _fallback_entry_cursor(*cursor_scope, item, turn_id)
+            data['cursor'] = _fallback_entry_cursor(
+                *cursor_scope, item, turn_id, conv_id=cursor_conv_id, converted=cursor_converted,
+            )
         if entry_in_context is not None and pos < len(entry_in_context):
             data['in_context'] = entry_in_context[pos]
         elif has_compaction_bounds:
@@ -4442,18 +4447,26 @@ def _fallback_entry_cursor(
     generation: str,
     item: _LoadedEntry,
     turn_id: str,
+    *,
+    conv_id: str | None = None,
+    converted: bool = False,
 ) -> str:
+    prefix = _CONVERTED_NORM_POS_PREFIX if converted else _NORM_POS_PREFIX
     payload: dict[str, Any] = {
         'u': universe_id,
         'a': agent_id,
         'g': generation,
-        'p': f'{_NORM_POS_PREFIX}{item.row_seq}:{item.part_index}',
+        'p': f'{prefix}{item.row_seq}:{item.part_index}',
         'r': item.data.get('ref') or item.native_row or None,
         'h': True,
         's': 'after',
         't': turn_id,
         'e': 'after',
     }
+    if converted:
+        if conv_id:
+            payload['cv'] = conv_id
+        payload['c'] = 1
     return transcripts._pack(transcripts.CURSOR_PREFIX, payload)
 
 
@@ -5481,6 +5494,7 @@ def sync_session(
     blocking: bool = True,
     max_rows: int | None = None,
     max_batches: int | None = None,
+    _converted_out: list[bool] | None = None,
 ) -> tuple[str | None, bool]:
     """Catch up the stored normalized transcript for `session` using adapter.normalize_incremental().
 
@@ -5490,6 +5504,7 @@ def sync_session(
         root, agent_dir, adapter, session,
         generation=generation, view=view, reader=reader,
         blocking=blocking, max_rows=max_rows, max_batches=max_batches,
+        _converted_out=_converted_out,
     )
     return conv_id, changed
 
@@ -5538,6 +5553,7 @@ def sync_session_slice(
     blocking: bool = True,
     max_rows: int | None = None,
     max_batches: int | None = None,
+    _converted_out: list[bool] | None = None,
 ) -> tuple[str | None, bool, bool]:
     """Catch up the stored normalized transcript and return `(conv_id, changed, has_more)`."""
     from . import normalization
@@ -5579,6 +5595,26 @@ def sync_session_slice(
                     locked_conv_fd = stack.enter_context(_conv_handle(store_fd, conv_id, create=True))
                     position = _load_position(locked_conv_fd, conv_id, reader=reader)
                     raw_sess = position['sessions'].get(skey)
+                    if isinstance(raw_sess, dict) and raw_sess.get('converted_from_v1'):
+                        if max_batches is not None:
+                            if _converted_out is not None:
+                                _converted_out.append(True)
+                            return conv_id, False, False
+                        from . import store_migration
+                        old_cid = conv_id
+                        new_cid, swapped = store_migration.try_retire_converted_session(
+                            store_fd, registry, adapter, session, old_cid, locked_conv_fd, position,
+                            harness=harness, skey=skey, generation=generation, view=view,
+                            env=env, delivered_ids=delivered_ids, launch_times=launch_times,
+                            max_rows=max_rows, reader=reader,
+                        )
+                        if swapped:
+                            stack.close()
+                            store_migration.cleanup_unreferenced_conv(store_fd, registry, old_cid)
+                            return new_cid, True, False
+                        if _converted_out is not None:
+                            _converted_out.append(True)
+                        return old_cid, False, False
                     if isinstance(raw_sess, dict):
                         prior_state = _load_session_state(locked_conv_fd, raw_sess, reader=reader)
                         written_through = raw_sess.get('written_through')
@@ -6270,8 +6306,32 @@ def _is_stored_cursor(cursor: str | None) -> bool:
         except Exception:
             return False
         pos = saved.get('p')
-        return isinstance(pos, str) and (pos.startswith(_NORM_POS_PREFIX) or pos.startswith(_LEGACY_NORM_POS_PREFIX))
+        return isinstance(pos, str) and (
+            pos.startswith(_NORM_POS_PREFIX)
+            or pos.startswith(_CONVERTED_NORM_POS_PREFIX)
+            or pos.startswith(_LEGACY_NORM_POS_PREFIX)
+        )
     return False
+
+
+def _check_converted_cursor(
+    data: Mapping[str, Any],
+    *,
+    conv_id: str,
+    is_converted: bool,
+    generation: str,
+) -> None:
+    """Validate optional `cv` / `c` / `norm2c:` fields; unreachable for ordinary cursors."""
+    cv = data.get('cv')
+    if cv is not None and not isinstance(cv, str):
+        raise ValueError('Invalid transcript cursor')
+    c_flag = data.get('c')
+    if c_flag is not None and c_flag != 1:
+        raise ValueError('Invalid transcript cursor')
+    pos = data.get('p')
+    is_conv_cur = c_flag == 1 or (isinstance(pos, str) and pos.startswith(_CONVERTED_NORM_POS_PREFIX))
+    if (cv is not None and cv != conv_id) or (is_conv_cur and not is_converted):
+        raise transcripts.Changed('rewritten', None, generation)
 
 
 def _reject_legacy_cursor_if_v1(
@@ -6308,7 +6368,7 @@ def _reject_legacy_cursor_if_v1(
 
 def _parse_norm_pos(pos: str) -> int:
     parts = pos.split(':')
-    if len(parts) != 3 or parts[0] != _NORM_POS_PREFIX[:-1]:
+    if len(parts) != 3 or parts[0] not in (_NORM_POS_PREFIX[:-1], _CONVERTED_NORM_POS_PREFIX[:-1]):
         raise ValueError('Invalid transcript cursor')
     try:
         row_seq = int(parts[1])
@@ -6491,6 +6551,8 @@ def _resolve_combined_boundary(
     history_row_ids: set[str],
     all_view_row_ids: set[str],
     has_rotate: bool = True,
+    conv_id: str | None = None,
+    is_converted: bool = False,
 ) -> int:
     """Resolve `after` / `before` against a combined vanished + partial + view turn list."""
     if cursor is None:
@@ -6617,6 +6679,8 @@ def _resolve_combined_boundary(
             cursor, loaded.snapshot.universe_id, loaded.session.agent_id, loaded.generation,
             explicit_generation=loaded.explicit, start_cursor=start_cursor,
         )
+        if conv_id is not None and ('cv' in payload or 'c' in payload):
+            _check_converted_cursor(payload, conv_id=conv_id, is_converted=is_converted, generation=loaded.generation)
         target_tid = payload.get('t')
         if payload.get('e') == 'start' or target_tid is None:
             return len(combined) if before else 0
@@ -6651,9 +6715,10 @@ def _resolve_combined_boundary(
         # Fall through to native row-ref / canonical error resolution.
 
     saved = transcripts._turn_anchor(cursor)
-    if saved is not None and isinstance(saved.get('p'), str) and saved['p'].startswith(_NORM_POS_PREFIX):
+    if saved is not None and isinstance(saved.get('p'), str) and (
+            saved['p'].startswith(_NORM_POS_PREFIX) or saved['p'].startswith(_CONVERTED_NORM_POS_PREFIX)):
         # Validate identically to transcripts._resolve, then place by session order (retaining stable row_seq in cursor).
-        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'l'}
+        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'l', 'cv', 'c'}
                 or not {'u', 'a', 'g', 'p', 'r', 'h'} <= saved.keys()
                 or not isinstance(saved['g'], str) or type(saved['h']) is not bool
                 or saved.get('s') not in ('before', 'after')
@@ -6666,6 +6731,8 @@ def _resolve_combined_boundary(
             if loaded.explicit:
                 raise ValueError('This cursor belongs to another generation')
             raise transcripts.Changed('replaced', transcripts._cursor(loaded), loaded.generation)
+        if conv_id is not None and ('cv' in saved or 'c' in saved or saved['p'].startswith(_CONVERTED_NORM_POS_PREFIX)):
+            _check_converted_cursor(saved, conv_id=conv_id, is_converted=is_converted, generation=loaded.generation)
         row_seq = _parse_norm_pos(saved['p'])
         ref = saved.get('r')
         nrow, seq, wo = None, None, None
@@ -6943,6 +7010,7 @@ def _read_view_backed(
                             idx=idx, native_id=native_id, rewinds=rewinds,
                             history_row_ids=history_row_ids, all_view_row_ids=all_view_row_ids,
                             has_rotate=has_rotate,
+                            conv_id=conv_id, is_converted=bool(sess_pos.get('converted_from_v1')),
                         )
                         window = (
                             combined[max(0, boundary - limit):boundary] if before is not None
@@ -7537,10 +7605,16 @@ def _pack_norm_cursor(
     turn_id: str | None,
     edge: str,
     overlap=None,
+    conv_id: str | None = None,
+    converted: bool = False,
 ) -> str:
     payload: dict[str, Any] = {'u': universe_id, 'a': agent_id, 'g': generation, 't': turn_id, 'e': edge}
     if overlap is not None:
         payload['l'] = overlap
+    if converted:
+        if conv_id:
+            payload['cv'] = conv_id
+        payload['c'] = 1
     return transcripts._pack(NORM_CURSOR_PREFIX, payload)
 
 
@@ -7807,10 +7881,11 @@ def _read_store_only(
                         return False
                     return not _is_turn_active(tid, declared_rseq)
 
+                is_converted = bool(sess_pos.get('converted_from_v1'))
                 turn_count = sess_pos.get('turn_count', 0)
                 start_cursor = _pack_norm_cursor(
                     snapshot.universe_id, session.agent_id, selected_generation,
-                    turn_id=None, edge='start')
+                    turn_id=None, edge='start', conv_id=conv_id, converted=is_converted)
 
                 # Fast O(1) turn-id -> ordinal resolution when needed; only iterate active turns when rewinds exist.
                 def _turn_ord_info(ord_idx: int) -> tuple[str | None, int | None]:
@@ -7840,7 +7915,7 @@ def _read_store_only(
                         if ptid is not None and _is_turn_active(ptid, pdrseq):
                             return _pack_norm_cursor(
                                 snapshot.universe_id, session.agent_id, selected_generation,
-                                turn_id=ptid, edge='after',
+                                turn_id=ptid, edge='after', conv_id=conv_id, converted=is_converted,
                             )
                     return start_cursor
 
@@ -7863,6 +7938,8 @@ def _read_store_only(
                             if explicit_generation:
                                 raise ValueError('This cursor belongs to another generation')
                             raise transcripts.Changed('replaced', start_cursor, selected_generation)
+                        if 'cv' in data or 'c' in data:
+                            _check_converted_cursor(data, conv_id=conv_id, is_converted=is_converted, generation=selected_generation)
                         if data.get('e') == 'start' or data.get('t') is None:
                             return None, 'start'
                         target_tid = data['t']
@@ -7875,6 +7952,8 @@ def _read_store_only(
                             if explicit_generation:
                                 raise ValueError('This cursor belongs to another generation')
                             raise transcripts.Changed('replaced', start_cursor, selected_generation)
+                        if 'cv' in data or 'c' in data or (isinstance(data.get('p'), str) and data['p'].startswith(_CONVERTED_NORM_POS_PREFIX)):
+                            _check_converted_cursor(data, conv_id=conv_id, is_converted=is_converted, generation=selected_generation)
                         if data.get('b') == 'start':
                             return None, 'start'
                         target_tid = data.get('t')
@@ -8119,6 +8198,8 @@ def _read_store_only(
                                 context_written_ord=context_written_ord,
                                 covered_refs=covered_refs,
                                 cursor_scope=(snapshot.universe_id, session.agent_id, selected_generation),
+                                cursor_conv_id=conv_id,
+                                cursor_converted=is_converted,
                                 is_row_active=_is_row_active,
                                 is_row_stored_anywhere=_is_row_stored_anywhere,
                                 reader=snapshot.reader,
@@ -8192,10 +8273,12 @@ def _read_store_only(
         next_cursor = _pack_norm_cursor(
             snapshot.universe_id, session.agent_id, selected_generation,
             turn_id=chosen_tid_by_ord[chosen_ords[-1]], edge='after',
+            conv_id=conv_id, converted=is_converted,
         )
         prev_cursor = _pack_norm_cursor(
             snapshot.universe_id, session.agent_id, selected_generation,
             turn_id=chosen_tid_by_ord[chosen_ords[0]], edge='before',
+            conv_id=conv_id, converted=is_converted,
         )
     else:
         next_cursor = prev_cursor = after or before or start_cursor
@@ -8318,6 +8401,17 @@ def _allows_store_fallback(
     if not pending:
         return is_earlier_generation or absent is True
     return absent is True and (is_earlier_generation or current_proven_gone)
+
+
+def _legacy_store_gone_error(agent_dir: Path, harness: str, native_id: str) -> transcripts.Unavailable:
+    """Delegate legacy-store error wording to `store_migration` lazily (only when `normalized/` exists)."""
+    try:
+        from . import store_migration
+    except ImportError:
+        return transcripts.Unavailable(
+            _LEGACY_STORE_GONE_MESSAGE, state='unavailable', retry=False, native_absent=True,
+        )
+    return store_migration.legacy_store_gone_error(agent_dir, harness, native_id)
 
 
 def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> bool:
@@ -8458,11 +8552,12 @@ def read_stored(
         raise error
 
     conv_id: str | None = None
+    converted_flag: list[bool] = []
     try:
         conv_id, _ = sync_session(
             snapshot.root, snapshot.directory, adapter, session,
             generation=selected_generation, reader=snapshot.reader, blocking=True,
-            max_rows=_READ_SYNC_BATCH_ROWS,
+            max_rows=_READ_SYNC_BATCH_ROWS, _converted_out=converted_flag,
         )
     except transcripts.Unavailable as error:
         absent = getattr(error, 'native_absent', None)
@@ -8484,17 +8579,13 @@ def read_stored(
                 snapshot.directory, harness, session.native_id, snapshot.reader)
             if (existing_conv_id is None and absent is True
                     and _legacy_store_has_session(snapshot.directory, harness, session.native_id)):
-                raise transcripts.Unavailable(
-                    _LEGACY_STORE_GONE_MESSAGE, state='unavailable', retry=False, native_absent=True,
-                ) from None
+                raise _legacy_store_gone_error(snapshot.directory, harness, session.native_id) from None
             raise
         existing_conv_id, has_watermark, _ = _lookup_stored_session_state(
             snapshot.directory, harness, session.native_id, snapshot.reader)
         if (existing_conv_id is None and absent is True
                 and _legacy_store_has_session(snapshot.directory, harness, session.native_id)):
-            raise transcripts.Unavailable(
-                _LEGACY_STORE_GONE_MESSAGE, state='unavailable', retry=False, native_absent=True,
-            ) from None
+            raise _legacy_store_gone_error(snapshot.directory, harness, session.native_id) from None
         current_proven_gone = (
             not is_earlier_generation
             and absent is True
@@ -8510,6 +8601,14 @@ def read_stored(
 
     if conv_id is None:
         raise transcripts.Unavailable('No stored normalized transcript is available')
+
+    if converted_flag:
+        return _read_store_only(
+            snapshot, session, selected_generation, conv_id,
+            explicit_generation=generation is not None,
+            after=after, before=before, limit=limit, max_bytes=max_bytes,
+            tip=tip, include_media=include_media,
+        )
 
     # Primary path: ask the adapter's transcript_view / normalization_view for the history.
     has_view = (
