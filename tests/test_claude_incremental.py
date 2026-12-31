@@ -662,6 +662,31 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             given = lambda made: [row['message']['content'] for row in made if row['type'] == 'user']
             self.assertEqual(given(writer.write(read, cwd='/new')[0]), given(source.rows))
 
+    def test_what_mv2_delivered_with_an_envelope_in_claudes_words_stays_a_message(self):
+        """Only Claude's bare words come off a message mv2 delivered. An envelope inside them is what the sender wrote, and
+        unwrapping it as well would drop the sender's own frame."""
+        source, peer = Stored(), {'kind': 'peer', 'from': 'unknown', 'verifiedPeerPid': 1}
+        marks = {'isMeta': True, 'promptSource': 'system', 'turnOrigin': 'peer'}
+        source.version = '2.1.310'
+        source.prompt(entries.render_message(entries.AgentMessage('Message from lead:\nLook here', 'other_session',
+                                                                  sender='lead', values={'around': 'other_session'})),
+                      origin={**peer, 'msg_id': 'sent-5'}, **marks)
+        source.say('m1', text('Looked'))
+        self.stored(source)
+        direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
+        with patch.object(normalization, '_delivered_ids', return_value=frozenset(('sent-5',))):
+            found = [self.read()]
+            with direct:
+                found.append(self.read())
+        for read in found:
+            said = [(turn.source, [(entry.kind, getattr(entry.body, 'sender', None), media.to_texts(
+                entry.body.parts if entry.kind == 'prompt' else entry.body.content, None))
+                for entry in turn.entries if entry.kind in ('prompt', 'agent_message')])
+                    for turn in read.turns]
+            self.assertEqual(said, [('mv2', [('agent_message', 'lead', ['Message from lead:\nLook here'])])])
+            given = lambda made: [row['message']['content'] for row in made if row['type'] == 'user']
+            self.assertEqual(given(writer.write(read, cwd='/new')[0]), given(source.rows))
+
     def test_a_wakeup_does_not_live_through_a_restart(self):
         """The next wake-up would be told as replacing one that was long gone. Claude's last row before a restart has no name, and
         a sync mostly ends with it, so it is easily missed later."""
