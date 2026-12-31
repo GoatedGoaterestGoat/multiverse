@@ -7,7 +7,7 @@ It builds on the [transcript protocols](transcript-protocols.md), which read a t
 ## Scope
 
 - **Harnesses:** Claude Code, Codex and Antigravity CLI. Pi reports normalization unavailable until it gets its own implementation.
-- **Designed against:** Claude Code 2.1.337 to 2.1.346, Codex 0.174.0, Antigravity CLI 1.5.25 to 1.5.29.
+- **Designed against:** Claude Code 2.1.337 to 2.1.347, Codex 0.174.0, Antigravity CLI 1.5.25 to 1.5.29.
 - **Reading:** a native transcript, whole or in part, into the normalized form.
 - **Writing:** a normalized transcript into a session the target harness can resume, returned as files.
 - **Storing:** mv2 keeps a normalized transcript for every agent.
@@ -230,12 +230,12 @@ An interrupted tool call keeps its direct form so Codex can preserve the interru
 - **Each item is held once.**
 - **A Codex file ID** stands for media Codex keeps outside the transcript. The part holds the ID and no bytes.
 - **A file that is gone** is a part marked missing, with its path.
-- **A writer shrinks an image the way its harness does,** to that harness's own size limits, with `lost`.
+- **A writer shrinks an image the way its harness does,** to that harness's own size limits, with `lost`. A still picture from an animation is named there too. So is an image that only lost detail to compression, except on Codex.
 - **A type the target cannot take** is replaced in place by a short note with its path, with `lost`: audio on Claude, a PDF on Codex, video and office documents on both, and media in an assistant message on both.
 
 ## Reading Antigravity
 
-The resumable conversation is `conversations/<uuid>.db`, a SQLite file of protobuf steps. The JSONL transcript beside it drops data and is not used here.
+The resumable conversation is `conversations/<uuid>.db`, a SQLite file of protobuf steps, and it is what the reader reads. The JSONL log beside it drops data, so it is used for one thing only: a step Antigravity emptied before mv2 first read it gets its text, its tool calls and its tool output back from its log line, once that line is checked against the database.
 
 - **The reader never writes to Antigravity's folder.** A closed database is opened read-only and immutable. A database in write-ahead mode is read without creating side files or triggering a checkpoint.
 - **It fails closed** on a database version or step format it does not know.
@@ -268,12 +268,12 @@ There is one stored transcript per conversation. A fresh conversation, as after 
 
 ### Updates
 
-- When the plugin host is running, its background lane keeps the stored transcript caught up after turns and stored-row reports, and any read first catches up with rows not yet normalized.
+- When the plugin host is running, its background lane catches the stored transcript up after each turn, with rows stored up to about six seconds after it. Rows stored later while the agent is idle, such as a command's output, are added after the next turn, at the launch's end or on a read. Any read first catches up with rows not yet normalized.
 - Without a running plugin host, a running agent's newest turns are stored only on a read or when the launch ends — caught up once by the agent's own runner outside locks in bounded, resumable steps (5 s) covering both its final conversation and any earlier ones that launch switched away from, so callbacks, running memory and shutdown are never held up. Each committed batch is kept on disk so the next attempt or read continues from where it stopped; without a host, a long conversation may be only partly stored until it is read. Because Antigravity deletes rewound steps in place, Antigravity turns rewound away before any sync are then not stored.
 - A read that names no end is refused while the agent is in a turn, whatever its page size. A read with an explicit end is served.
 - Facts that settle after a row is first seen, such as a reply's usage, a late result or a turn's end state, are appended as updates and folded in on reading. An entry keeps its place.
 - A Codex script entry is complete when its result row arrives.
-- Each Claude row is normalized on a history that has it, also when a rewind had left it before the first sync. What a row changes in an earlier entry or turn, such as a call's result, names that row. So a read with an old `tip` gets what was true there.
+- Each Claude row is normalized on a history that has it, also when a rewind had left it before the first sync. What a row changes in an earlier entry or turn, such as a call's result, names that row. So, while the file is there, a read with an old `tip` gets each entry as the rows on that tip's history left it, apart from what [Limits](#limits) names.
 
 ### Rewinds
 
@@ -335,10 +335,11 @@ A version check of a harness covers, for this design:
 3. **Fixed wordings.** Every sentence a reader recognises: cancel, reject, block and timeout texts, result templates, omission notes.
 4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
 5. **Media.** Image size limits and accepted types.
-6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records.
+6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
 
 ## Limits
 
+- After a harness clean-up, a plugin that follows a stored conversation can keep the old end of a turn that a rewind cut, without being told.
 - A paginated Codex fork that refers to its parent's history cannot be read yet, so it has no stored transcript. mv2 reads only the conversation an agent is recorded as owning. If you fork a Codex conversation after rewinding it, mv2 may report `Codex rollout storage cannot be read consistently` instead of naming the fork.
 - Codex gives the model no error flag for an MCP tool that reported an error.
 - A Codex server-side compaction summary, and Codex's encrypted prompts, agent messages and MCP results, can be read only by Codex on the same account.
@@ -347,14 +348,30 @@ A version check of a harness covers, for this design:
 - A Code Mode script with no recorded action, and most scripts still running at their result, are foreign pairs outside Codex.
 - A command Claude ran inside a worktree is written elsewhere with no folder shown.
 - Antigravity stores a failed MCP call and a server's error the same way, so the two are told apart only by known texts.
-- An Antigravity step that was emptied before mv2 first read it has no thinking and no native tool data, and a background step's final state is unknown. If the log lacks the step too, it can't start a turn, and it counts as part of the turn before it.
+- An Antigravity step emptied before mv2 first read it gets its text, its tool calls and its tool output back from the log, but has no thinking, media or native step data, and a background step's final state is unknown. Tool calls come back only when the log and the database agree on their count, order and tool names; otherwise the results stay without their calls. If the log lacks an emptied step, it can't start a turn and counts as part of the turn before it.
 - Antigravity cannot keep the boundaries between an MCP result's text items, nor its resource links or audio.
+- In an Antigravity fork made while a background task ran, a stored read can show that step's state as the other session stored it.
+- In an Antigravity fork read from mv2's store, a direct MCP call whose server name contains `_`, and which only a later call in the original names, can show another server and tool name.
+- In an Antigravity fork read from mv2's store, a step emptied in one session before it was stored can be shown in a sibling fork that still has the step whole, and a fork cut after an emptied reply or result can show the other session's tool pairing.
 - A memory call that passes through Claude comes back as a regular file call.
-- After a plugin's compaction, then a harness clean-up, then one of Claude's own compactions, Claude's history starts at its newest summary. The stored turns between are kept, but a read leaves them out as if they had been rewound.
-- With a Claude session's file gone, a stored read leaves out the empty opening block that the direct read lists.
 - In a forked Claude conversation, when a prompt is typed while a tool runs and is then left by a rewind, a stored read can miss the tool's result or show its call as unanswered. In a fork stored at the same time as its original, the result can also be read twice or stand in another turn. Without a fork this needs rows of a shape Claude has not been seen to write, such as two results in one row.
 - A reader that reports copied rows and a cut in one first read can lose the rows a fork shares with its original. No reader of today does.
-- Thinking written back within Claude was checked live only from Haiku as the source model, not from Opus, another account, Bedrock or Vertex.
+- A Claude fork made after one of Claude's own compactions, with `/branch` or `--fork-session`, is read wrong from mv2's store. Claude writes the rows since that compaction again, under the same IDs, in another order and with two of them linked to other rows. A normalized read of the fork shows the compaction keeping nothing, and after "Summarize from here" its summary as a second compaction. Whichever of the fork and its original is stored first can make the other's stored read wrong too. The ordinary transcript read of such a fork is right. mv2 doesn't fork a Claude conversation itself: it takes a person typing `/branch`.
+- With a Claude session's file gone, a stored read at an earlier point can differ from the read with the file. It can miss the messages of a branch that a rewind left, leave out a later compaction that kept that point's message, or show the rest of the turn the point is in.
+- When a Claude conversation was first stored after a rewind, a compaction read at an earlier point on the branch the rewind left lists only the kept messages that are still on the current history. This holds with the file too.
+- Read at an earlier point that lies inside the messages one of Claude's own compactions kept, a kept tool result or command can already show text that was only added later, and its turn can already show how and when it ended.
+- Read at the boundary row of one of Claude's compactions, or at a row between the boundary and its summary, a stored read shows the compaction as it is once the summary is there. Claude writes these rows together, so a conversation doesn't stop there.
+- After a rewind that puts the next prompt on the boundary row of one of Claude's compactions, or on a row before its summary, the stored compaction can differ from Claude's file. Only `claude --resume-session-at` can do that: Claude's rewind list offers only prompts.
+- With a Claude session's file gone, a compaction made by "Summarize from here" can be listed as a turn of its own, and the turn before it as out of context. A command whose heading is the file's last row isn't listed as a turn.
+- A conversation that the version before this one stored keeps what that version stored. Once Claude's file is gone, a "Summarize from here" compaction it stored can stand in the wrong turn; with the file the read is right, and a conversation first stored by this version has only the limit above.
+- In a Claude fork made after a compaction that kept nothing, such as a plugin's, a read without the fork's file shows an empty opening turn and the compaction in the original's turn. If the fork was stored first, the original's read without its file has the compaction in the fork's opening turn, and can list turns out of order. With the files both read right.
+- A Claude fork that begins at a compaction doesn't have the rows from before it, so which wake-up a new one replaces, and what a call about an earlier background task was, can read otherwise in the fork than in the original.
+- In a Claude fork that begins at a typed `/compact` with instructions, both sessions show the compaction as the session that stored its boundary first has it: with the instructions if that was the original, without them if it was the fork, which lacks the command row they come from.
+- When a paginated Codex conversation is first stored after a rewind, the turns the rewind removed are not stored.
+- A turn that Codex itself wrote, read from mv2's store without its rollout files, is named by Codex's task ID, not by the ID a read with the files gives, so a turn ID saved earlier doesn't find it there. A turn mv2 wrote keeps its ID. An opening turn without entries is left out.
+- When mv2 reads a Codex conversation directly, not from its store, and a page ends between a tool call and its answer, the call reads as unanswered and the answer as a note.
+- Thinking written back within Claude is kept whatever the model, as Claude's own sessions keep it across a switch between Haiku, Sonnet, Opus and Fable. Another account, Bedrock and Vertex are untested.
+- After Claude cleaned up a session's file, a turn that a rewind had removed can come back on the history before Claude's summary, if nothing was sent after the rewind and "Summarize from here" came next. The clean-up removes the rows that would show the rewind.
 
 ## Commands for later
 

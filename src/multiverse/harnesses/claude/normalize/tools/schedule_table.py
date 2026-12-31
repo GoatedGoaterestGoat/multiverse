@@ -102,10 +102,10 @@ class ScheduleTable:
         """Know the schedules that `saved` gave, whose calls won't be read."""
         self._all.update((each['schedule_id'], Schedule(**each)) for each in schedules)
 
-    def fired(self, schedule_id, at):
-        """A schedule fired. Claude doesn't say which wake-up a firing came from, so None is the one that is pending."""
-        each = self._all.get(schedule_id) if schedule_id is not None else next(
-            (each for each in self.pending(at) if each.form == WAKEUP), None)
+    def fired(self, schedule_id, at, wakeup=False):
+        """A schedule fired. Claude doesn't say which wake-up a firing came from, so with `wakeup` None is the one that is pending.
+        A job that isn't named is not known."""
+        each = self._all.get(self.held(at) if wakeup and schedule_id is None else schedule_id)
         if each is None:
             return None
         if each.firings_left is not None:

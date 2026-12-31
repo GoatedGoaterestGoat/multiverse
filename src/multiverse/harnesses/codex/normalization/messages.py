@@ -64,6 +64,17 @@ def message(role, content, *, item_id=None, turn_id=None, phase=None, annotation
     return payload
 
 
+def extend_message(first, part):
+    """Append a freshly rendered fragment, keeping each block's annotation at the same index."""
+    fields = ('content_item_kinds', 'content_item_metadata')
+    if any(field not in payload.get(_METADATA, {}) for payload in (first, part) for field in fields):
+        return False
+    first['content'].extend(part['content'])
+    for field in fields:
+        first[_METADATA][field].extend(part[_METADATA][field])
+    return True
+
+
 def fragment(kind, text, *, role='user', provenance=None, item_id=None, turn_id=None):
     """Build one native contextual fragment with explicit non-prompt attribution."""
     if provenance is None:

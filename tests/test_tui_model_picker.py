@@ -30,6 +30,8 @@ class PickerCase(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             await pilot.pause()
             await self.app.workers.wait_for_complete()
+        while self.app.scanning:  # a dropped scan, or an action, ends by starting the next: not seen by the wait above
+            await self.app.workers.wait_for_complete()
         await pilot.pause()
 
     async def until(self, pilot, check, what, timeout=10.0):
@@ -293,7 +295,7 @@ class ModelPickerTests(PickerCase):
                     await pilot.press(*presses)
                     await self.until(pilot, lambda: not self.app.draft.reading() and self.menu(), "the menu")
 
-                    def shown():  # what the toast draws; read while it shows, since it goes after 5 seconds
+                    def shown():  # what the toast draws
                         found = self.app.screen.query("Toast")
                         if not found:
                             return ""
@@ -306,7 +308,9 @@ class ModelPickerTests(PickerCase):
                         return " ".join(" ".join(strip.text for strip in
                                                  self.app.screen._compositor.render_strips()).split())
 
+                    # A toast goes after 5 seconds, and a busy machine can take that long to draw it: keep it a minute.
                     with patch.object(self.backend, "spawn", side_effect=OSError(reason)), \
+                            patch.object(MultiverseApp, "NOTIFICATION_TIMEOUT", 60), \
                             patch.object(self.app, "notify", wraps=self.app.notify) as notify:
                         await pilot.press("enter")
                         if reopen == "dialog":

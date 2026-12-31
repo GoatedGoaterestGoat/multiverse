@@ -1125,8 +1125,8 @@ class LaunchIsolationTest(unittest.TestCase):
                    # A parent Antigravity CLI session's identity, embedded server address and CSRF token.
                    "ANTIGRAVITY_AGENT", "ANTIGRAVITY_AGENTAPI_EXE", "ANTIGRAVITY_APP_DATA_DIR",
                    "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS",
-                   "ANTIGRAVITY_LS_VERSION", "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_SOURCE_METADATA",
-                   "ANTIGRAVITY_TRAJECTORY_ID")
+                   "ANTIGRAVITY_LS_VERSION", "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+                   "ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_TRAJECTORY_ID")
         # CLAUDE_CODE_TMPDIR is the user's own choice, which Claude's errors tell them to make: it passes through. So
         # does a CLAUDE_CONFIG_DIR the parent session shares with its agents: it is where their transcripts are. And
         # so do the plugin folders and claude.ai Project a person names for their Claude sessions, although Claude

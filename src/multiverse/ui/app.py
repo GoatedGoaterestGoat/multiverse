@@ -83,6 +83,14 @@ class PluginCommands(Provider):
                 yield Hit(score, shown, callback, text=title, help=help_text)
 
 
+def callback_of(callback, inside):
+    """Whether `callback` is code of the module `inside(module)` names: a method of its object, or its function."""
+    while isinstance(callback, functools.partial):
+        callback = callback.func
+    owner = getattr(callback, "__self__", None)
+    return inside(type(owner).__module__ if owner is not None else getattr(callback, "__module__", None) or "")
+
+
 class ContainsPluginErrors:
     """For the app and its main screen, whose message loops are the dashboard. A plugin's failure that escapes one of
     their message handlers (a plugin widget's render() raising, or its text reading as broken markup, while Textual
@@ -658,15 +666,19 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
             pump._closing = True
 
     @staticmethod
-    async def _drain(pump):
+    async def _drain(pump, skip=lambda callback: False):
         """Run the callbacks still queued for a widget whose message loop has ended, as its loop would have: a wait
-        for every widget to settle (one began before it died) gets its answer. Other messages for it are dropped."""
+        for every widget to settle (one began before it died) gets its answer. Other messages for it are dropped, and
+        so are the callbacks `skip` names. Textual's loop may already have taken the next one out of the queue, to see
+        whether it could merge it with the one that failed: that one comes first."""
         from textual import events
         from textual._callback import invoke
         queue = pump._message_queue
-        while not queue.empty():
-            message = queue.get_nowait()
-            if isinstance(message, events.Callback):
+        pending, pump._pending_message = getattr(pump, "_pending_message", None), None
+        while pending is not None or not queue.empty():
+            message = pending if pending is not None else queue.get_nowait()
+            pending = None
+            if isinstance(message, events.Callback) and not skip(message.callback):
                 try:
                     await invoke(message.callback)
                 except Exception:
@@ -709,6 +721,8 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
                     self.workers.cancel_node(node)
                     self.silence(node, inside)
                     silenced.append(node)
+                    if not node.is_running:  # its loop ended with the failure: answer what was queued behind it
+                        await self._drain(node, skip=lambda callback: callback_of(callback, inside))
         self.unwatch(silenced)
         while len(self.screen_stack) > 1 and theirs(self.screen):
             await self.pop_screen()
@@ -750,13 +764,8 @@ class MultiverseApp(FleetView, TreeEditing, AgentCommands, ContainsPluginErrors,
                     yield owner, handler
 
         async def without_their_callbacks(message):
-            if isinstance(message, events.Callback):
-                callback = message.callback
-                while isinstance(callback, functools.partial):
-                    callback = callback.func
-                owner = getattr(callback, "__self__", None)
-                if inside(type(owner).__module__ if owner is not None else getattr(callback, "__module__", None) or ""):
-                    return
+            if isinstance(message, events.Callback) and callback_of(message.callback, inside):
+                return
             await dispatch(message)
 
         node._get_dispatch_methods = not_theirs

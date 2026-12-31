@@ -60,7 +60,7 @@ def _answer(call, result, ctx):
     facts = {} if call.tool == 'other_tool' else _facts(call.tool, result.detail, ctx)
     if facts.get('outcome') in PLAIN and (len(facts) > 1 or result.content):
         del facts['outcome']
-    told = facts.get('outcome') if len(facts) == 1 else to_json(facts) if facts else None
+    told = facts['outcome'] if [*facts] == ['outcome'] else to_json(facts) if facts else None
     parts = (*result.content, nt.TextPart(text=told)) if told else result.content
     return Native(media.to_content(parts, ctx), structured=text_of(parts) or '')
 

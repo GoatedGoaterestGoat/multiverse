@@ -270,6 +270,31 @@ class DamagedListingTests(PluginTestCase):
                 self.assertEqual(exited.exception.code, 1)
                 self.assertIn(said, err.getvalue())
 
+    def test_a_missing_saved_agent_id_leaves_the_fleet_and_selected_row_readable(self):
+        """Retirement relationships need saved IDs even for peers outside a one-agent listing."""
+        path = self.victim / "properties.json"
+        properties = read(path)
+        del properties["id"]
+        write(path, properties)
+
+        with self.subTest("recursive listing"):
+            rows = self.rows(recursive=True, usage=False)
+            self.assertEqual(set(rows), {self.healthy.name, self.other.name, self.victim.name})
+            victim = rows[self.victim.name]
+            self.assertEqual(victim["name"], "victim")
+            self.assertEqual(victim["damaged"]["file"], f"state/agents/{self.victim.name}/properties.json")
+            self.assertIn("id must be a non-empty string", victim["damaged"]["reason"])
+            self.assertNotIn("recover", victim["damaged"])
+            self.assertNotIn("damaged", rows[self.healthy.name])
+
+        with self.subTest("one healthy agent with a damaged peer"):
+            [healthy] = lifecycle.listing(self.root, only=self.healthy.name, usage=False)
+            self.assertEqual(healthy["id"], self.healthy.name)
+            self.assertEqual(healthy["summary"], "HEALTHY-MARKER")
+            self.assertNotIn("damaged", healthy)
+
+        self.assertEqual(read(path), properties)
+
     def test_a_damaged_agent_record_leaves_every_other_row_whole_and_names_the_file(self):
         """One damaged record, or one raising observer, is one marked row naming its file while every other row,
         subverses included, stays whole; fragile because every new field read or per-row adapter call is a new crash

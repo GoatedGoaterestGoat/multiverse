@@ -93,7 +93,7 @@ class RunsTest(BaseTest):
         before = {str(p): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
         code = ('import os,json,pathlib,stat\n'
                 'p=pathlib.Path.cwd()\n'
-                'print(json.dumps({"cwd":str(p),"mode":stat.S_IMODE(p.stat().st_mode),'
+                'print(json.dumps({"cwd":str(p),"mode":p.stat().st_mode & 0o777,'
                 '"input_mode":stat.S_IMODE((p/"input").stat().st_mode),"input":(p/"input").read_text(),'
                 '"pgid":os.getpgrp(),"pid":os.getpid(),"env":dict(os.environ),'
                 '"journal":json.loads((p/"run.json").read_text())}))\n')

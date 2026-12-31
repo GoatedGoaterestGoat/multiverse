@@ -1,5 +1,6 @@
 """Antigravity CLI's stored wordings, read and written by `harnesses/agy/norm_formats.py`."""
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
+import json
 from pathlib import Path
 import re
 import shlex
@@ -214,7 +215,7 @@ class NativeTexts(unittest.TestCase):
                 broken = change(text)
                 for read in readers:
                     with self.subTest(damage=number, text=text[:50]):
-                        repr(read(broken)).encode()
+                        self.store(read(broken))
         for parse, build, texts in ROUND_TRIPS.values():
             for text in texts:
                 # Python reads digits of other scripts as numbers, and would write them back as different text.
@@ -224,6 +225,14 @@ class NativeTexts(unittest.TestCase):
                 for change in damage:
                     if (parsed := parse(change(text))) is not None:
                         build(parsed)
+
+    def store(self, found):
+        """Encode what a parser found, as the transcript does. `repr` would hide half a surrogate pair, which can't be."""
+        def plain(value):
+            if is_dataclass(value):
+                return {each.name: plain(getattr(value, each.name)) for each in fields(value)}
+            return [plain(each) for each in value] if isinstance(value, (list, tuple)) else value
+        json.dumps(plain(found), ensure_ascii=False).encode()
 
     def test_go_spellings(self):
         """IDs and durations are in Go's `%q` and `Duration` forms, which Python's repr and timedelta nearly match."""
@@ -632,6 +641,52 @@ class Services(unittest.TestCase):
         """Antigravity's `domain` takes one site; the rest go into the query, or the search would ignore them."""
         self.assertEqual(agy.search_query('x', ['a.com']), ('x', 'a.com'))
         self.assertEqual(agy.search_query('x', ['a.com', 'b.com'], ['c.com']), ('x (site:a.com OR site:b.com) -site:c.com', None))
+
+    def test_spawned_accepts_pretty_printed_and_compact_json(self):
+        """Antigravity 1.5.30 pretty-prints invoke_subagent JSON across multiple lines, while older paths emit one line per row."""
+        pretty_one = (
+            'Created the following subagent:\n'
+            '{\n'
+            '  "conversationId":  "sub-1",\n'
+            '  "logAbsoluteUri":  "file:///logs/sub-1.jsonl",\n'
+            '  "workspaceUris":  [\n'
+            '    "file:///work/a",\n'
+            '    "file:///work/b"\n'
+            '  ]\n'
+            '}\n'
+            'The subagent will send you a message when it has completed its task or requires guidance. '
+            'There is no need to poll for its response.'
+        )
+        self.assertEqual(
+            agy.parse_spawned(pretty_one),
+            (agy.Spawned('sub-1', 'file:///logs/sub-1.jsonl', ('file:///work/a', 'file:///work/b')),),
+        )
+        pretty_two = (
+            'Created the following 2 subagents:\n'
+            '{\n  "conversationId": "sub-1"\n}\n'
+            '{\n  "conversationId": "sub-2",\n  "workspaceUris": ["file:///w"]\n}\n'
+            'The subagents will send you a message when they have completed their tasks or require guidance.'
+        )
+        self.assertEqual(
+            agy.parse_spawned(pretty_two),
+            (agy.Spawned('sub-1'), agy.Spawned('sub-2', None, ('file:///w',))),
+        )
+        # Escaped characters are read, and an ID that nothing can store leaves the whole result as it was.
+        self.assertEqual(agy.parse_spawned(pretty_one.replace('sub-1', r'\ud83d\ude00'))[0].conversation_id, '😀')
+        for broken in (r'\ud800', r'\uDE00\uD83D', r'a\ud83d'):
+            self.assertIsNone(agy.parse_spawned(pretty_one.replace('sub-1', broken)))
+        compact = agy.build_spawned((agy.Spawned('sub-1', 'file:///l'),))
+        self.assertEqual(agy.parse_spawned(compact), (agy.Spawned('sub-1', 'file:///l'),))
+        self.assertIsNone(agy.parse_spawned('Created the following subagent:\n[]\nThe subagent will send you a message when done.'))
+        self.assertIsNone(agy.parse_spawned('Created the following subagent:\n{"conversationId":"sub-1"} extra\nThe subagent will send you a message when done.'))
+
+    def test_scheduled_accepts_bare_duration_for_fired_timer(self):
+        """Antigravity 1.5.30 stores a fired timer result as only 'Duration: <dur>'."""
+        for text in ('Duration: 30s', 'Duration: 1m0s', 'Duration: 1m31s'):
+            with self.subTest(text=text):
+                self.assertEqual(agy.parse_scheduled(text), agy.Scheduled('timer', 'fired'))
+        self.assertIsNone(agy.parse_scheduled('Duration: not-a-duration'))
+        self.assertIsNone(agy.parse_scheduled(''))
 
     def test_memory_failures_say_what_to_do(self):
         """A conflict carries the current version another harness needs to retry; a refusal must not look like one."""

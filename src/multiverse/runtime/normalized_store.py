@@ -1430,6 +1430,7 @@ def _ensure_session_turn_ord(
     known_turns_in_batch: set[str],
     *,
     allocate_rseq: bool = False,
+    fixed_rseq: int | None = None,
 ) -> int | None:
     if turn_id in known_turns_in_batch:
         return None
@@ -1440,10 +1441,13 @@ def _ensure_session_turn_ord(
     ord_idx = sess_pos['turn_count']
     sess_pos['turn_count'] = ord_idx + 1
     known_turns_in_batch.add(turn_id)
-    declared_rseq = position['next_row_seq']
-    if allocate_rseq:
-        position['next_row_seq'] = declared_rseq + 1
-        position['last_row_seq'] = declared_rseq
+    if fixed_rseq is not None:
+        declared_rseq = fixed_rseq
+    else:
+        declared_rseq = position['next_row_seq']
+        if allocate_rseq:
+            position['next_row_seq'] = declared_rseq + 1
+            position['last_row_seq'] = declared_rseq
     rec = {'op': 'turn_ord', 'native_id': native_id, 'ord': ord_idx, 'turn_id': turn_id, 'rs': declared_rseq}
     log_items.append(rec)
     lookup.add_pending(normalized_index.turn_ord_key(native_id, ord_idx), {'k': 'to', 't': turn_id, 'rs': declared_rseq})
@@ -1719,6 +1723,33 @@ def _apply_batch(
             else:
                 copied_unassigned_rows.setdefault(src_nid, set()).add(row_id)
 
+        # Pre-allocate turn ordinal 0 with row_seq 0 for an opening preamble declared in result.turns
+        # BEFORE 0a (matched_rows) and 3 (rows), so both originals and single-sync forks order their
+        # own opening block first and strictly before any copied or native rows/compactions (row_seq >= 1).
+        preallocated_rseq: dict[str, int] = {}
+        if sess_pos['turn_count'] == 0 and sess_pos.get('written_from_session') is None:
+            for tmeta in result.turns:
+                if isinstance(tmeta, NormalizedTurnMeta) and tmeta.id == 'preamble':
+                    copies_written_preamble = False
+                    for r_id in result.matched_rows:
+                        if not isinstance(r_id, str) or not r_id:
+                            continue
+                        own = _owner_in_conv(r_id)
+                        if matched_owners is not None and own is None:
+                            continue
+                        fnd = lookup.find_row_anywhere(position, own or native_id, r_id)
+                        if fnd is not None and fnd[1].get('written_ord') is not None and fnd[1].get('turn_id') == 'preamble':
+                            copies_written_preamble = True
+                            break
+                    if not copies_written_preamble:
+                        prseq = _ensure_session_turn_ord(
+                            lookup, position, sess_pos, native_id, 'preamble',
+                            log_items, known_turns_in_batch, fixed_rseq=0,
+                        )
+                        if prseq is not None:
+                            preallocated_rseq['preamble'] = prseq
+                    break
+
         # 0a. Alias matched copied rows (from /branch, --fork-session, etc.) scoped strictly to `native_id`.
         for row_id in result.matched_rows:
             if not isinstance(row_id, str) or not row_id:
@@ -1796,21 +1827,30 @@ def _apply_batch(
             found = lookup.find_row_anywhere(position, native_id, target_row)
             if found is not None:
                 src_nid, src_info = found
+                concrete_nid, concrete_row = lookup.resolve_concrete(src_nid, target_row)
+                alias_tid = src_info['turn_id']
                 alias_rec = {
                     'op': 'alias',
                     'native_id': native_id,
                     'alias_row': alias_row,
-                    'target_native_id': src_nid,
-                    'target_row': target_row,
+                    'target_native_id': concrete_nid,
+                    'target_row': concrete_row,
                     'kind': 'rotate',
                     'row_seq': src_info['row_seq'],
-                    'turn_id': src_info['turn_id'],
+                    'turn_id': alias_tid,
+                    **({'written_ord': src_info['written_ord']} if src_info.get('written_ord') is not None else {}),
                 }
                 log_items.append(alias_rec)
                 lookup.add_pending(normalized_index.row_key(native_id, alias_row), {
-                    'k': 'a', 'to_nid': src_nid, 'to_row': target_row, 'kind': 'rotate',
-                    'rs': src_info['row_seq'], 't': src_info['turn_id'],
+                    'k': 'a', 'to_nid': concrete_nid, 'to_row': concrete_row, 'kind': 'rotate',
+                    'rs': src_info['row_seq'], 't': alias_tid,
                 })
+                if alias_tid:
+                    lookup.add_pending(normalized_index.turn_rows_key(native_id, alias_tid), {
+                        'k': 'tr', 'row': alias_row, 'rs': src_info['row_seq'],
+                        'to_nid': concrete_nid,
+                        **({'wo': src_info['written_ord']} if src_info.get('written_ord') is not None else {}),
+                    })
 
         # 1. Rewinds FIRST (before any new rows, updates or turn metadata).
         for rewind in result.rewinds:
@@ -2248,6 +2288,8 @@ def _apply_batch(
             tid = _resolve_tid(tmeta.id) or tmeta.id
             declared_rseq = _ensure_session_turn_ord(
                 lookup, position, sess_pos, native_id, tid, log_items, known_turns_in_batch, allocate_rseq=True)
+            if declared_rseq is None:
+                declared_rseq = preallocated_rseq.get(tid)
             rows_key = normalized_index.turn_rows_key(native_id, tid)
             mine = [r['rs'] for r in lookup.pending.get(rows_key, ())] or [r['rs'] for r in lookup.idx.get_all(rows_key)[-1:]]
             meta_rseq = min(mine) if mine else (declared_rseq if declared_rseq is not None else position['last_row_seq'])
@@ -3021,7 +3063,11 @@ def _load_session_active_turns_for_write(
 def _with_unwritten_entries(boundary, active_turns):
     """The boundary with a link for every source entry the writer gave none: the written row before it, or the first one.
     The entry stays stored, and in the turn of that row, with the native file and without it."""
-    given = {(link.turn_index, link.entry_index) for link in boundary.rows if link.turn_index is not None and link.entry_index is not None}
+    given = {
+        (link.turn_index, link.entry_index)
+        for link in boundary.rows
+        if link.turn_index is not None and link.entry_index is not None and link.kept_index is None
+    }
     missing = [(t, e) for t, (_, entries) in enumerate(active_turns) for e in range(len(entries)) if (t, e) not in given]
     if not missing:
         return boundary
@@ -3141,8 +3187,8 @@ def record_written_session(
                             _, active_entries = active_turns[link.turn_index]
                             if link.entry_index is not None and 0 <= link.entry_index < len(active_entries):
                                 seq_id = active_entries[link.entry_index].seq
-                                linked_seqs.add(seq_id)
                                 if link.kept_index is None:
+                                    linked_seqs.add(seq_id)
                                     first_link_by_seq.setdefault(seq_id, idx_i)
                                     if link.turn_ref is not None and seq_id not in entry_owning_link_idx:
                                         entry_owning_link_idx[seq_id] = idx_i
@@ -4259,6 +4305,7 @@ def _find_vanished_turn_specs(
     is_cause_active,
     *,
     has_rotate: bool = True,
+    view_has_idless_preamble: bool = False,
     reader=None,
 ) -> tuple[list[tuple[int, str, tuple[str, ...]]], dict[str, tuple[str, tuple[str, ...], int]]]:
     """Rule 2(b): collect vanished turns and vanished prefixes of partially-vanished turns without reading log.jsonl."""
@@ -4274,6 +4321,15 @@ def _find_vanished_turn_specs(
             continue
         tid = to_recs[-1]['t']
         tr_recs = idx.get_all(normalized_index.turn_rows_key(native_id, tid))
+        if not tr_recs:
+            if tid == 'preamble' and not view_has_idless_preamble:
+                tm_recs = idx.get_all(normalized_index.turn_meta_key(native_id, tid))
+                if tm_recs:
+                    drseq = to_recs[-1].get('rs')
+                    meta_rseq = tm_recs[0].get('rs', drseq)
+                    if meta_rseq is not None and not _is_row_abandoned('', meta_rseq, None, False, rewinds):
+                        vanished.append((meta_rseq, tid, ()))
+            continue
         missing_rows: list[str] = []
         present_history_rows: list[str] = []
         for tr in tr_recs:
@@ -4284,6 +4340,9 @@ def _find_vanished_turn_specs(
                 present_history_rows.append(rname)
         if not missing_rows:
             continue
+        own_preamble_meta = (
+            tid == 'preamble' and bool(idx.get_all(normalized_index.turn_meta_key(native_id, tid)))
+        )
         deduped_rows: list[str] = []
         seen_rows: set[str] = set()
         min_rseq: int | None = None
@@ -4314,6 +4373,8 @@ def _find_vanished_turn_specs(
                 elif k == 'row':
                     rseq = r.get('rs', 0)
                     if not _is_row_abandoned(rname, rseq, None, False, rewinds):
+                        if own_preamble_meta:
+                            has_active = True
                         min_rseq = rseq if min_rseq is None else min(min_rseq, rseq)
         if not has_active or min_rseq is None:
             continue
@@ -4336,7 +4397,7 @@ _VANISHED_CACHE_LOCK = threading.Lock()
 _VANISHED_CACHE: OrderedDict[
     tuple[int, int, str, str, str],
     tuple[
-        tuple[int, int, int, int, int, bool, bytes, bytes],
+        tuple[int, int, int, int, int, bool, bool, bytes, bytes],
         int,
         tuple[tuple[int, str, tuple[str, ...]], ...],
         tuple[tuple[str, tuple[str, tuple[str, ...], int]], ...],
@@ -4413,6 +4474,7 @@ def _find_vanished_turn_specs_cached(
     is_cause_active,
     *,
     has_rotate: bool = True,
+    view_has_idless_preamble: bool = False,
     reader=None,
 ) -> tuple[list[tuple[int, str, tuple[str, ...]]], dict[str, tuple[str, tuple[str, ...], int]]]:
     """Bounded exact cache around `_find_vanished_turn_specs` so paging a large view pays the scan once."""
@@ -4432,6 +4494,7 @@ def _find_vanished_turn_specs_cached(
         sess_pos.get('row_count', 0),
         len(rewinds),
         bool(has_rotate),
+        bool(view_has_idless_preamble),
         all_digest,
         hist_digest,
     )
@@ -4442,7 +4505,8 @@ def _find_vanished_turn_specs_cached(
             return list(cached[2]), dict(cached[3])
     vanished, partial_by_view_row = _find_vanished_turn_specs(
         idx, sess_pos, native_id, all_view_row_ids, history_row_ids,
-        rewinds, is_cause_active, has_rotate=has_rotate, reader=reader,
+        rewinds, is_cause_active, has_rotate=has_rotate,
+        view_has_idless_preamble=view_has_idless_preamble, reader=reader,
     )
     van_tuple = tuple(vanished)
     part_tuple = tuple(partial_by_view_row.items())
@@ -4676,6 +4740,28 @@ def _combined_item_matches_turn_id(item: tuple[Any, ...], target_tid: str) -> bo
     return item[1].id == target_tid
 
 
+def _combined_turn_cursor(loaded, combined, pos, edge):
+    item = combined[pos]
+    if item[0] == 'view':
+        return transcripts._turn_cursor(loaded, item[1], item[2], edge)
+    overlap = None
+    if edge == 'after':
+        end = max((loaded.history_places[i] for i in item[3]), default=-1) if item[0] == 'partial' else -1
+        last = end
+        for earlier in range(pos):
+            loaded.snapshot.reader._check_deadline()
+            prior = combined[earlier]
+            indexes = prior[2] if prior[0] == 'view' else prior[3] if prior[0] == 'partial' else ()
+            if indexes:
+                last = max(last, max(loaded.history_places[i] for i in indexes))
+        if last > end:
+            overlap = transcripts._overlap_position(loaded, loaded.view.history[last])
+    return _pack_norm_cursor(
+        loaded.snapshot.universe_id, loaded.session.agent_id, loaded.generation,
+        turn_id=item[1], edge=edge, overlap=overlap,
+    )
+
+
 def _resolve_combined_boundary(
     loaded,
     groups,
@@ -4712,30 +4798,16 @@ def _resolve_combined_boundary(
         )
         if prev_pos is None:
             return transcripts._cursor(loaded)
-        item = combined[prev_pos]
-        if item[0] == 'view':
-            return transcripts._cursor(loaded, item[2][-1], history=True, turn=item[1].id, edge='after')
-        return _pack_norm_cursor(
-            loaded.snapshot.universe_id, loaded.session.agent_id,
-            loaded.generation, turn_id=item[1], edge='after',
-        )
-
-    def _cursor_at_turn(item, edge: str) -> str:
-        if item[0] == 'view':
-            return transcripts._turn_cursor(loaded, item[1], item[2], edge)
-        return _pack_norm_cursor(
-            loaded.snapshot.universe_id, loaded.session.agent_id,
-            loaded.generation, turn_id=item[1], edge=edge,
-        )
+        return _combined_turn_cursor(loaded, combined, prev_pos, 'after')
 
     def _resume_from_view_row(index: int | None) -> str | None:
         place = loaded.history_places.get(index)
         if place is None:
             return None
-        for item in combined:
+        for pos, item in enumerate(combined):
             indexes = item[2] if item[0] == 'view' else item[3] if item[0] == 'partial' else ()
             if any(loaded.history_places[i] >= place for i in indexes):
-                return _cursor_at_turn(item, 'before')
+                return _combined_turn_cursor(loaded, combined, pos, 'before')
         return None
 
     def _resume_from_stored_opening(turn_id: str) -> str | None:
@@ -4743,41 +4815,53 @@ def _resolve_combined_boundary(
         # a turn with a row at or beyond the old opening must be read again.
         if loaded.view.source.refs_reused or not combined:
             return None
+        reader = loaded.snapshot.reader
+        reader._check_deadline()
         _, opening, _, _, written_order = _fallback_row_lookup(idx, native_id, turn_id)
         if opening is None or written_order is not None:
             return None
+
         def _needs_replay(ref: str | None) -> bool:
+            reader._check_deadline()
             if ref is None:
                 return True
             row, row_seq, seq, _, written_order = _fallback_row_lookup(idx, native_id, ref)
             if row_seq is None or written_order is not None or row_seq >= opening:
                 return True
             # A row whose history membership changed may have been absent when the cursor was minted.
-            return any(
-                _is_row_abandoned(row or '', row_seq, seq, False, [rewind])
-                or not _is_row_abandoned(row or '', row_seq, seq, True, [rewind])
-                for rewind in rewinds
-            )
+            for rewind in rewinds:
+                reader._check_deadline()
+                if (_is_row_abandoned(row or '', row_seq, seq, False, [rewind])
+                        or not _is_row_abandoned(row or '', row_seq, seq, True, [rewind])):
+                    return True
+            return False
 
-        for item in combined:
+        for pos, item in enumerate(combined):
+            reader._check_deadline()
             indexes = item[2] if item[0] == 'view' else item[3] if item[0] == 'partial' else ()
             stored_rows = item[2] if item[0] != 'view' else ()
             if (any(_needs_replay(row) for row in stored_rows)
                     or any(_needs_replay(_view_row_id(loaded.view, i)) for i in indexes)):
-                return _cursor_at_turn(item, 'before')
-        return _cursor_at_turn(combined[-1], 'after')
+                return _combined_turn_cursor(loaded, combined, pos, 'before')
+        return _combined_turn_cursor(loaded, combined, len(combined) - 1, 'after')
 
-    def _resume_in_combined(resume: str | None, turn_id: str) -> str | None:
+    def _resume_in_combined(resume: str | None, saved: dict) -> str | None:
+        turn_id = saved['t']
+        last = transcripts._overlap_row(loaded, saved)
+        # If the page gave a later row that is gone, the opening alone cannot
+        # rule out a shortened earlier turn.
+        opening_proves_resume = 'l' not in saved or last in loaded.analysis.history_set
         recovered = transcripts._turn_anchor(resume)
         if recovered is None:
-            return _resume_from_stored_opening(turn_id)
+            return _resume_from_stored_opening(turn_id) if opening_proves_resume else None
         index = loaded.positions.get(recovered['p'])
         if recovered['e'] == 'after':
-            for item in combined:
+            for pos, item in enumerate(combined):
                 if item[0] == 'partial' and index in item[3]:
-                    return _cursor_at_turn(item, 'after')
+                    return _combined_turn_cursor(loaded, combined, pos, 'after')
             return resume
-        return _resume_from_view_row(index) or _resume_from_stored_opening(turn_id)
+        return (_resume_from_view_row(index)
+                or (_resume_from_stored_opening(turn_id) if opening_proves_resume else None))
 
     def _is_stored_row_rewound(nrow: str | None, row_seq: int, seq: int | None, wo: int | None) -> bool:
         if _is_row_abandoned(nrow or '', row_seq, seq, False, rewinds, written_ord=wo):
@@ -4786,6 +4870,18 @@ def _resolve_combined_boundary(
             if not _row_in_view_set(idx, native_id, nrow, history_row_ids, has_rotate=has_rotate):
                 return True
         return False
+
+    def _stored_overlap_retained(saved: dict) -> bool:
+        if 'l' not in saved or transcripts._overlap_row(loaded, saved) is not None:
+            return False
+        ref = None if loaded.view.source.refs_reused else transcripts._overlap_ref(saved)
+        if ref is not None:
+            row, row_seq, seq, _, wo = _fallback_row_lookup(idx, native_id, ref)
+            if row is not None and row_seq is not None:
+                if _is_stored_row_rewound(row, row_seq, seq, wo):
+                    raise transcripts.Changed('diverged', None, loaded.generation)
+                return True
+        raise transcripts.Changed('rewritten', None, loaded.generation)
 
     if isinstance(cursor, str) and cursor.startswith(NORM_CURSOR_PREFIX):
         start_cursor = _pack_norm_cursor(
@@ -4798,6 +4894,11 @@ def _resolve_combined_boundary(
         target_tid = payload.get('t')
         if payload.get('e') == 'start' or target_tid is None:
             return len(combined) if before else 0
+        if not before and 'l' in payload and not _stored_overlap_retained(payload):
+            last = transcripts._overlap_row(loaded, payload)
+            if last not in loaded.analysis.history_set:
+                resume = transcripts._lost_turn_resume(loaded, target_tid, None, last)
+                raise transcripts.Changed('diverged', _resume_in_combined(resume, payload), loaded.generation)
         for pos, item in enumerate(combined):
             if _combined_item_matches_turn_id(item, target_tid):
                 edge = payload.get('e')
@@ -4852,8 +4953,11 @@ def _resolve_combined_boundary(
         index = transcripts._resolve(loaded, cursor, history=True, forward_turn=forward_turn)
     except transcripts.Changed as exc:
         if forward_turn and exc.reason == 'diverged':
-            resume = _resume_in_combined(exc.resume, saved['t'])
+            resume = _resume_in_combined(exc.resume, saved)
             raise transcripts.Changed('diverged', resume, loaded.generation) from None
+        if forward_turn and exc.reason == 'rewritten' and exc.resume is None:
+            if _stored_overlap_retained(saved) and saved['p'] in loaded.positions:
+                raise transcripts.Changed('diverged', None, loaded.generation) from None
         if (exc.reason == 'rewritten' and exc.resume is None
                 and saved is not None and saved.get('r') is not None
                 and not loaded.view.source.refs_reused):
@@ -4861,8 +4965,9 @@ def _resolve_combined_boundary(
             if nrow is not None and rseq is not None:
                 if _is_stored_row_rewound(nrow, rseq, seq, wo):
                     if forward_turn:
-                        resume = transcripts._lost_turn_resume(loaded, saved['t'], None)
-                        resume = _resume_in_combined(resume, saved['t'])
+                        last = transcripts._overlap_row(loaded, saved)
+                        resume = transcripts._lost_turn_resume(loaded, saved['t'], None, last)
+                        resume = _resume_in_combined(resume, saved)
                     else:
                         resume = _resume_before_rseq(rseq)
                     raise transcripts.Changed('diverged', resume, loaded.generation) from None
@@ -4871,7 +4976,7 @@ def _resolve_combined_boundary(
                         and any(_combined_item_matches_turn_id(it, saved['t']) for it in combined)):
                     resume = _pack_norm_cursor(
                         loaded.snapshot.universe_id, loaded.session.agent_id,
-                        loaded.generation, turn_id=saved['t'], edge=saved['e'],
+                        loaded.generation, turn_id=saved['t'], edge=saved['e'], overlap=saved.get('l'),
                     )
                 else:
                     resume = transcripts._pack(transcripts.CURSOR_PREFIX, {
@@ -4903,17 +5008,21 @@ def _resolve_combined_boundary(
 
     if saved is not None and 't' in saved:
         tid, edge = saved['t'], saved['e']
-        for pos, item in enumerate(combined):
-            if _combined_item_matches_turn_id(item, tid):
-                return pos + (1 if edge == 'after' else 0)
+        combined_pos = next((pos for pos, item in enumerate(combined) if _combined_item_matches_turn_id(item, tid)),
+                            None)
         group_ids = {item.id: n for n, (item, _) in enumerate(groups)}
+        if not before and not _stored_overlap_retained(saved):
+            change = transcripts._forward_turn_change(
+                loaded, saved, index, turn_survives=combined_pos is not None or tid in group_ids)
+            if change is not None:
+                resume = _resume_in_combined(change.resume, saved) if change.reason == 'diverged' else None
+                raise transcripts.Changed(change.reason, resume, loaded.generation)
+        elif not before and combined_pos is None and tid not in group_ids:
+            raise transcripts.Changed('diverged', None, loaded.generation)
+        if combined_pos is not None:
+            return combined_pos + (1 if edge == 'after' else 0)
         if tid not in group_ids:
-            resume = None
-            if index in row_to_pos:
-                if before:
-                    resume = transcripts._cursor(loaded, index, history=True)
-                else:
-                    resume = _resume_from_view_row(index)
+            resume = transcripts._cursor(loaded, index, history=True) if index in row_to_pos else None
             raise transcripts.Changed('diverged', resume, loaded.generation)
         if index is not None and index in row_to_pos:
             return row_to_pos[index] + (1 if edge == 'after' else 0)
@@ -5060,8 +5169,36 @@ def _read_view_backed(
                         conv_fd, position, conv_id, harness,
                         idx, sess_pos, native_id,
                         all_view_row_seq, history_row_seq, all_view_row_ids, history_row_ids,
-                        rewinds, _is_cause_active, has_rotate=has_rotate, reader=snapshot.reader,
+                        rewinds, _is_cause_active, has_rotate=has_rotate,
+                        view_has_idless_preamble=False, reader=snapshot.reader,
                     )
+                    # Suppress a rowless vanished 'preamble' only when the view's opening 'preamble' group
+                    # survives _build_combined_view_turns (untouched by partial_by_view_row, or retaining a
+                    # named row not owned by a non-preamble stored turn); anonymous-only remainders on a
+                    # touched group ([mode, cp1] or [cp1, mode]) are discarded there, so the stored preamble returns.
+                    if (groups and groups[0][0].id == 'preamble'
+                            and any(vtid == 'preamble' and not vrows for _, vtid, vrows in vanished_specs)):
+                        touched = False
+                        rem_named: list[str] = []
+                        for i in groups[0][1]:
+                            rid = _view_row_id(loaded.view, i)
+                            if rid is None:
+                                continue
+                            if rid in partial_by_view_row:
+                                touched = True
+                            else:
+                                rem_named.append(rid)
+                        if not touched or any(
+                            not any(
+                                r.get('t') not in (None, 'preamble')
+                                for r in idx.get_all(normalized_index.row_key(native_id, rid))
+                            )
+                            for rid in rem_named
+                        ):
+                            vanished_specs = [
+                                spec for spec in vanished_specs
+                                if not (spec[1] == 'preamble' and not spec[2])
+                            ]
                     use_combined = bool(vanished_specs or partial_by_view_row or is_norm_cursor)
                     if not use_combined:
                         try:
@@ -5090,6 +5227,7 @@ def _read_view_backed(
                         )
                         total_count = len(combined)
                     else:
+                        combined = None
                         slice_groups = (
                             groups[max(0, boundary - limit):boundary] if before is not None
                             else groups[boundary:boundary + limit]
@@ -5102,6 +5240,7 @@ def _read_view_backed(
                         return _assemble_view_page(
                             loaded, conv_fd, position, sess_pos, rewinds, _is_cause_active, idx,
                             total_count=total_count, boundary=boundary, window=window,
+                            combined=combined,
                             history_row_ids=history_row_ids, all_view_row_ids=all_view_row_ids,
                             vanished_present=bool(vanished_specs or partial_by_view_row),
                             after=after, before=before, max_bytes=max_bytes,
@@ -5148,6 +5287,7 @@ def _assemble_view_page(
     total_count: int,
     boundary: int,
     window: list[tuple[Any, ...]],
+    combined: list[tuple[Any, ...]] | None,
     history_row_ids: set[str],
     all_view_row_ids: set[str],
     vanished_present: bool = False,
@@ -5194,9 +5334,28 @@ def _assemble_view_page(
                 else:
                     vanished_covered_refs.update(c for c in covers if isinstance(c, str))
 
+        view_ctx_rseq: int | None = None
+        view_ctx_wo: int | None = None
+        view_ctx_all_out = False
+        if vanished_present and loaded.view.context_from > 0:
+            if loaded.view.context_from >= len(loaded.view.history):
+                view_ctx_all_out = True
+            else:
+                ctx_rid = _view_row_id(loaded.view, loaded.view.history[loaded.view.context_from])
+                if ctx_rid is not None:
+                    _, view_ctx_rseq, _, _, view_ctx_wo = _fallback_row_lookup(idx, native_id, ctx_rid)
+                if view_ctx_rseq is None and view_ctx_wo is None:
+                    view_ctx_all_out = True
+
         def _vanished_entry_in_context(le: _LoadedEntry) -> bool:
-            if loaded.view.context_from > 0:
+            if view_ctx_all_out:
                 return False
+            if view_ctx_wo is not None:
+                if le.written_ord is not None and le.written_ord < view_ctx_wo:
+                    return False
+            elif view_ctx_rseq is not None:
+                if le.written_ord is not None or le.row_seq < view_ctx_rseq:
+                    return False
             if vanished_written_ord is not None and le.written_ord is not None:
                 return le.written_ord >= vanished_written_ord
             if vanished_ctx_boundary is not None and le.row_seq < vanished_ctx_boundary:
@@ -5284,8 +5443,8 @@ def _assemble_view_page(
                         reader=snapshot.reader,
                     )
                 elif item[0] == 'partial':
-                    # Partially-vanished stored turn: combine vanished stored rows (out of context)
-                    # and surviving view rows in stored entry order so middle/tail cleanup preserves order.
+                    # Partially-vanished stored turn: combine vanished stored rows and surviving view
+                    # rows in stored entry order so middle/tail cleanup preserves order and context.
                     _, ptid, prows, p_view_indexes = item
                     combined_entries: list[tuple[_LoadedEntry, str, bool]] = []
                     seen_seqs = set()
@@ -5301,7 +5460,7 @@ def _assemble_view_page(
                                     le,
                                     _fallback_entry_cursor(
                                         snapshot.universe_id, session.agent_id, loaded.generation, le, ptid),
-                                    False,
+                                    _vanished_entry_in_context(le),
                                 ))
                         for i in p_view_indexes:
                             rid = _view_row_id(loaded.view, i)
@@ -5381,16 +5540,40 @@ def _assemble_view_page(
                                 tr['row'], tr.get('rs', 0), None, False, rewinds, written_ord=tr.get('wo'))
                         ]
                     keep_written_empty = bool(active_vanished_written)
-                    if not ventries and not keep_written_empty:
+                    keep_own_empty_preamble = (
+                        not ventries
+                        and vtid == 'preamble'
+                        and bool(vmeta)
+                        and (
+                            not vrows
+                            or any(
+                                r.get('k') in ('row', 'a') and r.get('wo') is None
+                                and not _is_row_abandoned(rname, r.get('rs', 0), None, False, rewinds)
+                                for rname in vrows
+                                for r in idx.get_all(normalized_index.row_key(native_id, rname))
+                            )
+                        )
+                    )
+                    if not ventries and not keep_written_empty and not keep_own_empty_preamble:
                         chosen_positions.append(pos)
                         continue
                     vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness)
-                    vanished_empty_in_context = (
-                        loaded.view.context_from == 0
-                        and any(tr['wo'] >= (vanished_written_ord or 0) for tr in active_vanished_written)
-                        if keep_written_empty
-                        else None
-                    )
+                    if keep_written_empty:
+                        vanished_empty_in_context = (
+                            not view_ctx_all_out
+                            and (view_ctx_rseq is None or view_ctx_wo is not None)
+                            and any(tr['wo'] >= max(vanished_written_ord or 0, view_ctx_wo or 0) for tr in active_vanished_written)
+                        )
+                    elif keep_own_empty_preamble:
+                        vanished_empty_in_context = (
+                            loaded.view.context_from == 0
+                            and not view_ctx_all_out
+                            and vanished_ctx_boundary is None
+                            and vanished_written_ord is None
+                            and not any(rn in vanished_covered_refs for rn in vrows)
+                        )
+                    else:
+                        vanished_empty_in_context = None
                     turn_obj, actual_bytes = _materialize_loaded_turn(
                         vtid,
                         ventries,
@@ -5399,7 +5582,7 @@ def _assemble_view_page(
                         include_media=include_media,
                         rewinds=rewinds,
                         entry_in_context=[_vanished_entry_in_context(le) for le in ventries],
-                        default_kind='prompt' if keep_written_empty else None,
+                        default_kind='preamble' if keep_own_empty_preamble else ('prompt' if keep_written_empty else None),
                         default_in_context=vanished_empty_in_context,
                         cursor_scope=(snapshot.universe_id, session.agent_id, loaded.generation),
                         view_history_row_ids=history_row_ids,
@@ -5427,8 +5610,8 @@ def _assemble_view_page(
             next_cursor = transcripts._cursor(
                 loaded, last_item[2][-1], history=True, turn=last_item[1].id, edge='after')
         else:
-            next_cursor = _pack_norm_cursor(
-                snapshot.universe_id, session.agent_id, loaded.generation, turn_id=last_item[1], edge='after')
+            start = max(0, boundary - len(window)) if before is not None else boundary
+            next_cursor = _combined_turn_cursor(loaded, combined, start + chosen_positions[-1], 'after')
         if first_item[0] == 'view':
             previous = transcripts._cursor(
                 loaded, first_item[2][0], history=True, turn=first_item[1].id, edge='before')
@@ -5473,8 +5656,13 @@ def _assemble_view_page(
 # ---------------------------------------------------------------------------
 
 
-def _pack_norm_cursor(universe_id: str, agent_id: str, generation: str, *, turn_id: str | None, edge: str) -> str:
+def _pack_norm_cursor(
+    universe_id: str, agent_id: str, generation: str, *,
+    turn_id: str | None, edge: str, overlap=None,
+) -> str:
     payload = {'u': universe_id, 'a': agent_id, 'g': generation, 't': turn_id, 'e': edge}
+    if overlap is not None:
+        payload['l'] = overlap
     return transcripts._pack(NORM_CURSOR_PREFIX, payload)
 
 
@@ -5488,6 +5676,7 @@ def _unpack_norm_cursor(
     start_cursor: str | None = None,
 ) -> dict[str, Any]:
     data = transcripts._unpack(value, NORM_CURSOR_PREFIX)
+    transcripts._validate_overlap(data)
     if data.get('u') != universe_id or data.get('a') != agent_id:
         raise ValueError('Transcript cursor belongs to a different agent or universe')
     if data.get('g') != generation:
@@ -5771,6 +5960,7 @@ def _read_store_only(
                     target_tid: str | None = None
                     target_ref: str | None = None
                     edge: str | None = None
+                    data = {}
                     if value.startswith(NORM_CURSOR_PREFIX):
                         data = transcripts._unpack(value, NORM_CURSOR_PREFIX)
                         if data.get('u') != snapshot.universe_id or data.get('a') != session.agent_id:
@@ -5799,6 +5989,19 @@ def _read_store_only(
                     else:
                         target_tid = value
                         target_ref = value
+
+                    transcripts._validate_overlap(data)
+                    if before is None and 'l' in data:
+                        ref = transcripts._overlap_ref(data)
+                        if ref is None:
+                            raise transcripts.Changed('rewritten', None, selected_generation)
+                        row, rs, seq, _, wo = _fallback_row_lookup(idx, native_id, ref)
+                        if row is None or rs is None:
+                            raise transcripts.Changed('rewritten', None, selected_generation)
+                        active = (branch_filter(row, rs, seq, False, wo) if branch_filter is not None else
+                                  not _is_row_abandoned(row, rs, seq, False, rewinds, written_ord=wo))
+                        if not active or (tip_row_seq is not None and rs > tip_row_seq):
+                            raise transcripts.Changed('diverged', None, selected_generation)
 
                     ord_found, drseq = _find_turn_ord(target_tid) if target_tid is not None else (None, None)
                     if ord_found is None and target_ref is not None:
@@ -5939,20 +6142,55 @@ def _read_store_only(
                                     )
                                 ]
                             keep_written_empty = bool(active_written_trs)
-                            if not turn_entries and tr_recs and not keep_written_empty:
+                            active_own_preamble_trs = [
+                                tr for tr in tr_recs
+                                if tr.get('wo') is None
+                                and (
+                                    branch_filter(tr['row'], tr.get('rs', 0), None, False, None)
+                                    if branch_filter is not None
+                                    else (
+                                        (tip_row_seq is None or tr.get('rs', 0) <= tip_row_seq)
+                                        and not _is_row_abandoned(tr['row'], tr.get('rs', 0), None, False, rewinds)
+                                    )
+                                )
+                            ] if (not turn_entries and tid == 'preamble' and meta and tr_recs) else []
+                            keep_own_empty_preamble = (
+                                not turn_entries and tid == 'preamble' and bool(meta)
+                                and (not tr_recs or bool(active_own_preamble_trs))
+                            )
+                            if not turn_entries and tr_recs and not keep_written_empty and not keep_own_empty_preamble:
                                 chosen_ords.append(o)
                                 chosen_tid_by_ord[o] = tid
                                 continue
                             meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness)
-                            empty_in_context = (
-                                any(tr['wo'] >= (context_written_ord or 0) for tr in active_written_trs)
-                                if keep_written_empty
-                                else None
-                            )
+                            if keep_written_empty:
+                                empty_in_context = any(
+                                    tr['wo'] >= (context_written_ord or 0) for tr in active_written_trs
+                                )
+                            elif keep_own_empty_preamble:
+                                if active_own_preamble_trs:
+                                    empty_in_context = any(
+                                        (context_boundary_row_seq is None or tr.get('rs', 0) >= context_boundary_row_seq)
+                                        and (not covered_refs or tr['row'] not in covered_refs)
+                                        for tr in active_own_preamble_trs
+                                    )
+                                else:
+                                    _, drseq = _turn_ord_info(o)
+                                    empty_in_context = (
+                                        context_boundary_row_seq is None
+                                        or (drseq is not None and drseq >= context_boundary_row_seq)
+                                    )
+                                if context_written_ord == sys.maxsize:
+                                    empty_in_context = False
+                            else:
+                                empty_in_context = None
                             turn_obj, actual_bytes = _materialize_loaded_turn(
                                 tid, turn_entries, meta, media_fd,
                                 include_media=include_media, rewinds=rewinds,
-                                default_kind=('preamble' if tid == 'preamble' else 'prompt') if keep_written_empty else None,
+                                default_kind=(
+                                    'preamble' if keep_own_empty_preamble
+                                    else (('preamble' if tid == 'preamble' else 'prompt') if keep_written_empty else None)
+                                ),
                                 default_in_context=empty_in_context,
                                 context_boundary_row_seq=context_boundary_row_seq,
                                 context_written_ord=context_written_ord,

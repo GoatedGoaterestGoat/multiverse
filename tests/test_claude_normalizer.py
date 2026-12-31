@@ -29,8 +29,8 @@ class ClaudeNormalizerTest(BaseTest):
         project.mkdir(parents=True, exist_ok=True)
         self.path, self.agent = project / f'{self.native}.jsonl', self.root / 'state' / 'agents' / str(uuid4())
 
-    def stored(self, source, begins=0):
-        self.path.write_bytes(b''.join(source.lines()[begins:]))
+    def stored(self, source, begins=0, end=None):
+        self.path.write_bytes(b''.join(source.lines()[begins:end]))
         write(self.agent / 'properties.json', {
             'id': self.agent.name, 'name': 'worker', 'harness': 'claude', 'workspace': str(self.work),
             'native_session_id': self.native, 'native_session_home': str(self.storage)})
@@ -122,11 +122,12 @@ class ClaudeNormalizerTest(BaseTest):
         self.stored(session())
         adapter = harnesses.load(self.root, 'claude')
         read = normalization.read_normalized(self.root, self.agent).transcript
-        made = [normalization.write_normalized(self.root, adapter, read, cwd=str(self.work), native_id=self.native,
+        fresh = str(uuid4())
+        made = [normalization.write_normalized(self.root, adapter, read, cwd=str(self.work), native_id=fresh,
                                                model='haiku', home=str(self.storage)) for _ in range(2)]
         self.assertEqual(made[0], made[1])
         file, = made[0].files
-        self.assertEqual((self.storage / file.path, made[0].native_id), (self.path, self.native))
+        self.assertEqual((self.storage / file.path, made[0].native_id), (self.path.with_name(f'{fresh}.jsonl'), fresh))
         rows = [json.loads(line) for line in file.content.splitlines()]
         self.assertEqual(sent(rows), sent(session().rows))
         with self.assertRaises(ValueError):

@@ -8,7 +8,7 @@ import threading
 from unittest.mock import patch
 from uuid import uuid4
 
-from multiverse import harnesses
+from multiverse import harnesses, store
 from multiverse.universe import agents
 from multiverse.runtime import lifecycle
 from multiverse.runtime import native, runner
@@ -167,7 +167,8 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
         so deliver --check can confirm it or call it lost later; a break goes unnoticed because the wake just stays
         unconfirmed forever."""
         executable = self.work / 'sleeping-claude'
-        executable.write_text(f'#!{sys.executable}\nimport time\ntime.sleep(30)\n')
+        executable.write_text(f'#!{sys.executable}\nimport sys, time\n'
+                              'if "--version" in sys.argv: sys.exit(print("2.1.348 (Claude Code)"))\ntime.sleep(30)\n')
         executable.chmod(0o755)
         spec = read(self.root / 'harnesses/claude/harness.json')
         spec['settings'] = {'executable': str(executable), 'inbox_bridge': False}
@@ -197,8 +198,10 @@ class LaunchDiagnosticTerminalTest(TerminalBase):
         --check exits non-zero while it waits; a break goes unnoticed because messages sit in submitting or
         pending forever (qa-claude e75b3b1)."""
         # The real startup check: its stand-ins must fail during startup, and with interpreter startup they can
-        # take more than the fast check's 0.2 s. The real check ends as soon as they exit.
+        # take more than the fast check's 0.2 s. The real check ends as soon as they exit. Only that: the retries for
+        # a missing record, which real timings bring too, stay without a sleep.
         self.enterContext(patch.dict(os.environ, {'MV2_TEST_TIMINGS': 'real'}))
+        self.enterContext(patch.object(store, 'MISSING_DELAY', 0))
         self.failing_claude('fake-claude')
         with self.subTest(wake='uncertain'):
             first = lifecycle.start(self.root, 'wake-error', harness='claude', socket_path=self.socket,

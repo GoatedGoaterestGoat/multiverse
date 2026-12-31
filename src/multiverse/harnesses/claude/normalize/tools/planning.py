@@ -493,9 +493,17 @@ def _goal_record(args, detail, parts, ctx):
         ctx.lost(args.tool_name, 'remaining_tokens')
     if detail.outcome in ('refused', 'no_goal'):
         return Failure(text_of(parts) or (NO_GOAL if detail.outcome == 'no_goal' else None))
+    if goal.status not in (None, 'active', 'paused') and getattr(args, 'status', 'paused') == 'paused':  # else told for the call
+        ctx.lost(args.tool_name, 'status')
     objective = goal.objective or getattr(args, 'objective', None)
     status = None if goal.status is None else 'active' if goal.status == 'active' else 'paused'
     return GoalResult(detail.outcome, objective, status, getattr(detail, 'last_reason', None))
+
+
+def _write_goal(call, result, native, ctx):
+    """Claude has no words for a goal that is complete: it would call it paused."""
+    goal = result and getattr(result.detail, 'goal', None)
+    return None if goal and goal.status == 'complete' else NotImplemented
 
 
 ARGS = {
@@ -515,3 +523,4 @@ DETAILS = {
                  _goal_record),
     'update_goal': (lambda args, record, ctx: (nt.UpdateGoalDetail(outcome='ok', goal=_goal(record)), ()), _goal_record),
 }
+WRITE = {name: _write_goal for name in ('set_goal', 'get_goal', 'update_goal')}

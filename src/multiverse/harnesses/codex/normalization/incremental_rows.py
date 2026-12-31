@@ -60,6 +60,11 @@ def written_boundary(history, content, transcript):
     state = dict(native_id=history.native_id, segments=[history.native_id], settings=settings, pending=pending,
                  through=through, digest=entries[-1].digest, chain=chain, end_offset=offset,
                  header=header_fields(history.rows[0]['payload']))
+    # The watermark and tool lookup above count physical rows. Several
+    # normalized parts can share a single native message and ordinal.
+    if history.joined_entries:
+        links = [replace(link, entry_index=j) for i, link in enumerate(links)
+                 for j in history.joined_entries.get(i, (link.entry_index,))]
     return NormalizedWriteBoundary(through=through, rows=tuple(links), state=state,
                                    preamble_started_at=facts[0].at)
 

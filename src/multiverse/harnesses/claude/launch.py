@@ -5,7 +5,7 @@ its live connection. A definition's `args`, `spawn_args` and `resume_args` may r
 may add text to the instructions and more settings. Anything that would change what mv2 starts is refused, by name.
 Every other flag goes to Claude unchanged, in order.
 
-The table is Claude Code 2.1.346's, with most of its hidden flags, so a value that looks like a flag is never taken for
+The table is Claude Code 2.1.347's, with most of its hidden flags, so a value that looks like a flag is never taken for
 one. A flag the table lacks is read as unknown.
 """
 from dataclasses import dataclass

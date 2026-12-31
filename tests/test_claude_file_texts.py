@@ -12,7 +12,11 @@ CUT = ('<system-reminder>[Truncated: PARTIAL view — showing lines 1-2 of 9 tot
        'limit=2 for the next page, or Grep to find a specific section. Do NOT answer from this page alone if the answer may be '
        'further in the file.]</system-reminder>\n\n')
 NOT_UTF8 = ('\n\n[This file is not valid UTF-8. Edit and Write will refuse it: change it with a shell command that keeps its '
-            'encoding, or ask the user whether to convert it to UTF-8.]')
+            'encoding, or ask the user whether to convert it to UTF-8.]')  # up to 2.1.346
+WHY = ('is not valid UTF-8: it uses a legacy encoding such as Windows-1252, Shift-JIS or GBK, it is UTF-8 with damaged or cut-off '
+       'characters, or it is binary. Its undecodable bytes show above as U+FFFD')
+NOT_UTF8_347 = (f'\n\n[This file {WHY}. Edit and Write will refuse it: to change it, use a shell command that keeps its encoding '
+                'and other bytes, or ask the user whether to convert it to UTF-8 or repair it.]')
 IMAGE = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'AAAA'}}
 PDF = {'type': 'document', 'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': 'AAAA'}}
 
@@ -38,7 +42,10 @@ class FileTextTest(unittest.TestCase):
                 ('1:\tone\n2:two', {'content': '\tone\ntwo', 'separator': ':'}),
                 (AGED + '1\ta', {'content': 'a', 'memory_days': 12}),
                 (CUT + '1\ta\n2\tb', {'content': 'a\nb', 'end_line': 2}),
-                ('1\ta\n2\t' + NOT_UTF8, {'content': 'a\n', 'note': ('not text', {'why': 'is not valid UTF-8', 'if_image': None})}),
+                ('1\ta\n2\t' + NOT_UTF8, {'content': 'a\n', 'note': (
+                    'not text', {'why': 'is not valid UTF-8', 'if_image': None, 'edition': '2.1.346'})}),
+                ('1\ta\n2\t' + NOT_UTF8_347, {'content': 'a\n', 'note': (
+                    'not text', {'why': WHY, 'if_image': None, 'edition': None})}),
                 ('<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>', {'kind': 'empty'}),
                 ('<system-reminder>Warning: the file exists but is shorter than the provided offset (50). The file has 4 lines.'
                  '</system-reminder>', {'kind': 'past_end', 'start_line': 50, 'total_lines': 4, 'end_line': None})):
@@ -58,6 +65,16 @@ class FileTextTest(unittest.TestCase):
             self.assertEqual((read.content, read.total_lines, edited.hunks), ('a', None, ()))
         call = {'file_path': '/a.py', 'old_string': None, 'new_string': 3}
         self.assertEqual(files.render_edit(call, edited).structured['filePath'], '/a.py')
+
+    def test_a_note_claude_reworded_is_read_in_both_forms_and_written_in_todays(self):
+        """Stored sessions hold the old words. Read in only one form, the other would stay raw; written in the old one, a new
+        session would tell the model what Claude no longer says."""
+        old, new = files.parse_read({}, Native('1\ta' + NOT_UTF8)), files.parse_read({}, Native('1\ta' + NOT_UTF8_347))
+        self.assertEqual(files.render_read({}, old).content, '1\ta' + NOT_UTF8)
+        self.assertEqual(files.render_read({}, new).content, '1\ta' + NOT_UTF8_347)
+        fields = {'why': WHY, 'if_image': None}  # what a note without its form, such as one built anew, comes back as
+        built = files.ReadResult('text', 'a', 1, note=('not text', fields))
+        self.assertEqual(files.render_read({}, built).content, '1\ta' + NOT_UTF8_347)
 
     def test_media_and_notebooks_keep_their_blocks(self):
         """A PDF's size and page count stand in a text beside its pages, and only the pages are content."""

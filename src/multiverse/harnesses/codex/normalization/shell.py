@@ -362,6 +362,7 @@ def _read_command_item(item, *, ctx) -> n.ScriptAction | None:
         tool_call = n.ToolCall(
             call_id=call_id,
             arguments=n.TaskControlArgs(action=action, task_id=str(process_id), input=text_in),
+            native=ctx.opaque('codex.write_stdin', {}),
         )
         agg = item.get('aggregated_output')
         content = (n.TextPart(text=agg),) if isinstance(agg, str) and agg else ()
@@ -658,6 +659,7 @@ def _read_write_stdin(call, output, *, ctx) -> n.ScriptAction | None:
             wait_ms=args['yield_time_ms'] if _is_int(args.get('yield_time_ms')) else None,
             max_output_tokens=args['max_output_tokens'] if _is_int(args.get('max_output_tokens')) else None,
         ),
+        native=ctx.opaque('codex.write_stdin', {}),
     )
     if output is None:
         return n.ScriptAction(call=tool_call, result=None)
@@ -877,6 +879,11 @@ def _write_shell(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> tuple
                   and detail.state != 'running' and detail.chunk_id is None and detail.original_token_count is None)
     if legacy:
         timed_out_ms = out_meta.get('timed_out_ms') if detail.exit_code == 124 else None
+        in_script = bool(ctx.target and ctx.target.use_script(native_call))
+        if detail.state == 'timed_out' and (timed_out_ms is None or in_script):
+            ctx.lost.append('shell timed_out state')
+        elif detail.state == 'killed':
+            ctx.lost.append('shell killed state')
         exec_out = ExecOutput(
             text, seconds, exit_code=detail.exit_code, legacy=True,
             total_lines=out_meta.get('total_lines'), timed_out_ms=timed_out_ms,
@@ -884,8 +891,10 @@ def _write_shell(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -> tuple
         rendered = render(exec_out)
         nested = _pty_nested(ExecOutput(text, seconds, exit_code=detail.exit_code))
     else:
-        if detail.state == 'timed_out' and detail.exit_code is None:
+        if detail.state == 'timed_out':
             ctx.lost.append('shell timed_out state')
+        elif detail.state == 'killed':
+            ctx.lost.append('shell killed state')
         session_id = detail.task_id if detail.state == 'running' else None
         exec_out = ExecOutput(
             text, seconds, exit_code=detail.exit_code, session_id=session_id,
@@ -953,6 +962,12 @@ def _write_task_control(call: n.ToolCall, result: n.ToolResult | None, *, ctx) -
         return (Native(call=native_call, output=out_body, wall_time_ms=wall_time_ms),)
 
     if args.action not in ('poll', 'send_input', 'kill'):
+        return None
+    if args.action == 'kill' and not (
+        args.task_id in ctx.shell_task_ids
+        or _native_json(call.native, 'codex.write_stdin') is not None
+        or (result is not None and _native_json(result.native, 'codex.shell_output') is not None)
+    ):
         return None
     session_wire = _session_id_wire(args.task_id)
     arguments = {'session_id': session_wire}

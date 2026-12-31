@@ -206,6 +206,32 @@ def inventory(start):
     return units
 
 
+def _without_asyncio_debug():
+    """unittest runs async tests in asyncio's debug mode, which records a call stack for every task and callback: half
+    the CPU of the dashboard's tests. Keep the one check whose fault could otherwise pass unseen, that the loop is
+    called from its own thread. A run with the real waits, as the nightly job's, keeps them all."""
+    loaded = sys.modules.get("unittest.async_case")  # only if a test module uses it: asyncio is slow to import
+    if loaded is None:
+        return
+    case = loaded.IsolatedAsyncioTestCase
+    setup = case._setupAsyncioRunner
+
+    def checked(call, owner, current=threading.get_ident):
+        def from_its_thread(*args, **kwargs):
+            if current() != owner:
+                raise RuntimeError("An event loop was called from another thread: use call_soon_threadsafe")
+            return call(*args, **kwargs)
+        return from_its_thread
+
+    def quiet(test):
+        setup(test)
+        loop = test._asyncioRunner.get_loop()
+        loop.set_debug(False)
+        for name in ("call_soon", "call_at"):  # what schedules on the loop; call_later uses call_at
+            setattr(loop, name, checked(getattr(loop, name), threading.get_ident()))
+    case._setupAsyncioRunner = quiet
+
+
 def worker(start, target, shard, shards, report, verbosity, watch, grace):
     os.setpriority(os.PRIO_PROCESS, 0, max(NICE, os.getpriority(os.PRIO_PROCESS, 0)))  # never higher than started
     tracked, worker_pid = os.environ.get("MV2_TEST_TRACKED"), os.getpid()
@@ -249,6 +275,8 @@ def worker(start, target, shard, shards, report, verbosity, watch, grace):
     if suite is None:
         suite = (loader.loadTestsFromModule(sys.modules[module], pattern=PATTERN) if module == target
                  else loader.loadTestsFromName(target))
+    if os.environ.get("MV2_TEST_TIMINGS") != "real":
+        _without_asyncio_debug()
     tests = [test for index, test in enumerate(_tests(suite)) if index % shards == shard]
     for test in tests:
         _mark_interruptible(test)

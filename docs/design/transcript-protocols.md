@@ -80,28 +80,34 @@ When history changed under a cursor, the read raises
 | --- | --- | --- |
 | `replaced` | The cursor's generation is no longer the agent's | The current generation's start |
 | `rewritten` | The bytes before the cursor changed | The same place, found again by the nearest ref, or none. None where the harness reuses refs |
-| `diverged` | A history read's row is no longer on the history (a rewind) | After the last row both histories share, or before its turn when the rewind cut into that turn and its row is still there |
+| `diverged` | A row that was read is no longer on the history (a rewind) | A row read resumes from shared history. A forward turn read resumes before the first unread or shortened turn |
 
-A turn-page cursor can also diverge when its row stays on the history but the
-turn it named is gone. Going forwards, resume before the first turn that
-contains that row or a later one. Going backwards, resume just after the
-surviving row, so you read every turn that started by that point. If the row
-itself leaves the history, a forward turn read goes on before the first turn
-that holds the named turn's opening row or a later one. If the opening row went
-too, it goes on after what both histories share up to there. That can be inside
-an earlier turn which the rewind cut into, and that turn isn't given again, so
-read the last prompt turn before the resume place, and any turn after it, once
-more. Without proof there is no resume cursor.
-The resume cursor names a turn, as a page's own cursors do,
-so a second rewind before you use it is handled the same way.
+A turn-page cursor names its turn and the last row its pages gave, so it
+diverges whenever one of those turns lost a row, also when the cursor's own row
+stays: a prompt's turn can go on after a command that ran inside it, and the
+rewind can cut there. Going forwards, resume before the first turn that those
+pages never gave, or gave with a row that is gone. They gave every turn that
+began up to the named turn's opening row. If that row is gone too, they gave
+what both histories share before it. A late row, such as a command's output,
+proves nothing: it can follow turns they never gave. So no turn before the
+resume place lost a row (it can still have gained new ones). The follower drops
+the turns it kept after that place. A backward turn read whose cursor row
+survives resumes just after that row. Without proof there is no resume cursor.
+A forward resume is itself a turn-page cursor, so a second rewind before you
+use it is handled the same way.
 
 A place to resume is proved or not given. With none, read again from the
 start: the cursor's place is gone, and a guess could skip new rows without a
-sign. A harness that can give a new row an old row's ref sets
-`TranscriptSource.refs_reused`, and core then never looks a cursor's place up
-by ref. If the cursor's row is still stored, the resume is after the last row on
-the history that was stored before it, or before that row's turn when the turn
-goes on or lost rows. Otherwise there is none.
+sign. When a provider looks up an old history by ref, core checks the stored
+row positions before using that history. For a prior ref to prove the branch,
+its stored row must be off the current history. A harness that can give a new row
+an old row's ref sets `TranscriptSource.refs_reused`, and core then never
+looks a cursor's place up by ref. If the cursor's row is still stored, the
+resume is after the last row on the history that was stored before it, or
+before that row's turn when the turn goes on or lost rows. A forward turn read
+restarts when the stored prefix contains a command. The command can overlap a
+prompt turn whose later rows the rewind removed. A cursor whose row is gone
+from storage also has no resume.
 
 ## Copies
 
@@ -201,21 +207,32 @@ neither change nor unpack native files.
 - Foreign calls keep their namespace and use JSON objects for arguments. The writer prefixes names that could dispatch to a Codex tool with `foreign_`. It also prefixes an MCP namespace that would route the call to a server.
 - A turn event's `ref` is the input's own row, labelled `prompt` or `mid_turn`, never its echo. Codex stores an input as a user `response_item/message`, then an `item_completed` echo, and only the echo carries the item ID a running Codex reports. The echo's input is the one `prompt` or `mid_turn` row stored before it in the same stretch of the same native turn that no earlier echo has taken; where both texts can be compared they must be equal. With no such row, or more than one, the event is unresolved. Events recorded before plugin API 1.23 name the echo, the row right after the input's; they are never rewritten, and reading from them still works.
 - For a foreign tool result, Codex keeps the readable content and appends the public result details as JSON. Media blocks stay in order.
+- If the source no longer contains a result’s call, the Codex writer omits that result and records the omission in `lost`. All other pairs keep their place.
 - Native `inter_agent_communication` is `prompt` with source `peer` when `trigger_turn` is true, and `mid_turn` otherwise. In the newer two-row form, `inter_agent_communication_metadata` supplies that flag for the immediately following `response_item/agent_message`. The message carries the turn reference and a rollback removes both rows together. Assistant messages, reasoning and tool calls are `response`. Tool outputs are `tool_result`, with their native `call_id`. Other events are `meta`; `turn_aborted` is `injected`.
 - `task_complete` (also read as `turn_complete`) and `turn_aborted` end the active native turn only when their `turn_id` matches its recorded start. A final assistant message alone proves no end. Core still requires a usable timestamp at or after the prompt.
+- The Codex writer maps `newer_turn` to `replaced`. Replacements and review endings have an abort event without a user interrupt message. When a stop such as `shutdown` has no Codex equivalent, the writer records a generic interruption, omits the user interrupt message and reports the loss of the reason in `lost`.
 - A `compacted` row and a response marked `metadata.compaction_output` are `compaction`. Its replacement history stays inside the checkpoint and opens no turns. In that history, plain legacy user messages without provenance remain prompts. Inherited messages and recognized harness instructions stay separate. Context starts at the latest surviving `compacted` boundary.
+- The writer reports omitted compaction instructions, task notice usage and model-visible commands without an expansion in `lost`. For an interrupted tool it lists the fields the native message cannot preserve.
 - A normalized page can start after the native turn's opening events. The reader checks the header, preceding turn start, settings and any adjacent peer metadata. An earlier turn can supply the workspace and model without supplying its start time, effort or usage. The reader keeps core's row cursors. A prompt or steer counts as `mv2` only when its paired user item carries a client ID confirmed for this thread and unique across the pinned history. The reader checks off-page echoes for duplicates without retaining their message bodies.
 - A read with rendered PDF pages or multiple images keeps its text and images together in a foreign pair. Codex’s `view_image` represents a single image.
-- The Codex writer builds a new paginated rollout in memory. It resolves MCP names across the tools present in the transcript, including retained checkpoint entries and recorded script actions. It does not contact servers to discover unused tools. Code Mode uses direct rows for raw web and image results that contain blocks the script cannot reproduce.
+- The Codex writer builds a new paginated rollout in memory. Codex stores conversation titles in a separate session index, so the writer reports an omitted title in `lost`. It resolves MCP names across the tools present in the transcript, including retained checkpoint entries and recorded script actions. It does not contact servers to discover unused tools. Code Mode uses direct rows for raw web and image results that contain blocks the script cannot reproduce.
 - Staged writes and edits stay [foreign pairs](normalized-tools.md#conventions). Their results explain what awaits review without reporting a completed file change.
+- An append preserves the existing content, so `overwrite=False` counts as a loss only on a plain write.
 - The [stored transcript](transcript-normalization.md#the-stored-transcript) tracks each paginated row by physical rollout ID and ordinal, including rows with no entries. In legacy files it uses the item ID or a line digest with an occurrence count. The writer links each emitted row to its source and takes its new turn ID and kind from the same opening row as the Codex view. Rows before the first prompt belong to `preamble`. Later reads start after the generated prefix.
+- When writing back to Codex, the writer rejoins adjacent context and note parts from the same native message. Each part keeps its annotation and its own link to the shared row.
 - When a worktree exit explains why the worktree was kept, the writer preserves that explanation and emits no removal command.
 - Instructions before the first prompt or command belong to the Codex preamble even if the native task has already started. The preamble keeps its harness provenance and starts at its first row’s timestamp, if present. Task timing, model, effort and usage stay with the task.
 - On a direct Codex target, a script poll or cancellation stays a foreign pair. A running task keeps its session or cell ID. An acknowledgement without output, exit code or timing keeps its recorded status.
+- A non-script `task_control` kill writes `write_stdin` with Ctrl-C only when earlier non-abandoned history at that position—across turns, nested script actions or retained checkpoint entries—or Codex `write_stdin` provenance affirmatively identifies the task as a shell, with no future lookahead. Unknown and non-shell tasks stay foreign pairs.
+- Modern Codex `exec_command` output has no field for `killed` or `timed_out` shell states, so the writer reports those state losses even when an exit code is present; only a direct legacy shell output with a recorded `timed_out_ms` preserves `timed_out`.
 - When a script's result arrives, the reader fills the script's reserved position. Later display items can extend that result. If the turn closes without a result, the call stays unanswered and completed inner actions stand on their own. A tool answer, a usage record or a turn end revises the original entry or turn. Each revision identifies the row that supplied it so a rewind can undo it.
 - The Codex reader and writer use UTC for direct and JSON clock results. They treat bare clock timestamps as UTC and convert explicit offsets before adding the UTC suffix.
 - A replacement rollout cuts at the last retained ancestor row, or before the first row for an empty replacement. A legacy `thread_rolled_back` event cuts at the native input boundary, which can be a steer. If a saved position disappears without a recorded cut, the reader reports the gap and leaves the stored history intact.
 - The Codex `web.run` result includes cited URLs missing from the summary so the model can see them even without the display record.
+- Only turns sourced from Codex may emit `file_id`-backed image or audio blocks (and `ImageGeneration.fileId` display references). Foreign or unknown-provenance media parts with only a `file_id` are omitted as unavailable text with a loss record across messages, compactions and tool outputs.
+- Multi-part injected Codex messages classify each part by its own annotation and split contiguous runs whenever parts differ in normalized kind, event or topic, so harness notes are not swallowed by a leading session context block and session context does not leak through a leading harness note.
+- When one Codex row yields several entries, direct and stored reads use the same native row ID as their `group_id`. A public cursor can change across agents or generations without changing that group.
+- When the Codex writer re-encodes an image at unchanged dimensions without flattening animation (for example, converting a BMP to JPEG or a static GIF to PNG), it records one re-encoding loss. Images that pass through with unchanged bytes record no loss, and resized or flattened animated images keep their resize or animation loss without a duplicate re-encoding notice.
 - A Codex tool search can return an app namespace and a member named `_search`. The normalized match uses an explicit separator, as in `mcp__codex_apps__my_drive__search`, and keeps `_search` in the original definition. A result stored only as a flat name stays as written because the app boundary is unknown.
 - `thread_rolled_back.num_turns` removes the newest non-contextual native input boundaries and their following rows, including steers within one public prompt turn. These boundaries are tracked separately from public turn grouping. The cut moves backward over immediately preceding contextual developer/user model messages, as native `trim_pre_turn_context_updates` does; rollout bookkeeping and response records filtered by native `is_api_message` (system messages, unowned configuration updates, compaction triggers and `Other`) do not block it. Harness-authored configuration updates and other actual model items still act as barriers. Context before the first ordinary input and context separated by a non-context model item stay. An unknown fragment or malformed context shape makes trimming unreadable rather than preserving guessed instructions. Supported native input/context predicates, ordinary-user provenance and unambiguous plain-text legacy echoes establish the boundaries; native inter-agent items also count. Context-looking legacy text cannot gain a rollback boundary from its echo alone. Uncertain input boundaries make a rollback history unreadable rather than deleting an earlier proven prompt. A compaction checkpoint whose tail cannot be proved a non-context barrier is also unreadable when trimming would reach it, because its replacement history is one stored row. Raw reads retain these abandoned rows. A native item ref can select the stored history before that rollback. An unknown tip falls back to the current history with its actual tip and no gap. An in-place rewrite changes positions instead.
 - Copies of one physical rollout must agree byte for byte through the older copy's complete rows. Every other copy must be a prefix of the selected file. Without a committed selection the newest copy wins. Every identity-bearing session header must name the recorded thread under the same strict duplicate-key parsing as the first header; an ambiguous later header remains an invalid identity record. Other ambiguous records remain unreadable metadata and cannot supply rollback or model-membership proof. A completed metadata scan is validated before publication or caching; a changed file needs a stable open-file prefix proof, so mixed scans never release previews. Conflicting copies, unreadable storage, links and unsupported matching filenames report an error rather than guessed history. Body reads permit concurrent appends, re-proving the indexed prefix on the opened file when its signature changes; a rewrite hidden by growth still fails. Earlier-generation readability uses these same consistency and history checks, returning unknown for unsupported or inconsistent storage.
@@ -237,7 +254,7 @@ generation still works.
 
 ### Antigravity transcript rules
 
-Antigravity reads `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` under the agent's recorded `~/.gemini/antigravity-cli` home and enriches it read-only from `conversations/<uuid>.db` (including a live `-wal` file, without creating `-shm` or writing under Antigravity's home). When `transcript_full.jsonl` is absent, mv2 reads `conversations/<uuid>.db` (format `agy-db-v1`) if it holds steps, and falls back to `transcript.jsonl` only when the database is absent or empty. Path components below the recorded home are opened with `O_NOFOLLOW`; symlinks and unreadable files report an error rather than absence, while missing storage reports unavailable with `retry=True`.
+Antigravity reads `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` under the agent's recorded `~/.gemini/antigravity-cli` home and enriches it read-only from `conversations/<uuid>.db` (including a live `-wal` file, without creating `-shm` or writing under Antigravity's home). When `transcript_full.jsonl` is absent, mv2 reads `conversations/<uuid>.db` (format `agy-db-v1`) if it holds steps, falls back to `transcript.jsonl` when the database is absent or has no steps, and treats a valid 0-step database with no log beside it as an empty conversation rather than absent. Path components below the recorded home are opened with `O_NOFOLLOW`; symlinks and unreadable files report an error rather than absence, while missing storage reports unavailable with `retry=True`.
 
 - Every complete newline-terminated JSONL line is one row; an unfinished last line waits for its newline, and damaged rows remain `meta` with no body. Unique nonnegative `step_index` values form refs `step-<n>`. Positions chain the SHA-256 digests of preceding line bytes and take nothing from the database; body reads re-prove the prefix on concurrent growth and raise `TranscriptRowsChanged` on rewrites.
 - On the JSONL path, `conversations/<uuid>.db` supplies `RowFact.call_id` (and `call_id` in row bodies) for matching `GENERIC` steps, plus the final status, output, error and `full_output_uri` once a backgrounded or mismatched `GENERIC` step reaches a terminal database status (`DONE`, `INVALID`, `CANCELED`, `ERROR` or `INTERRUPTED`). Steps that are still non-terminal in the database leave the JSONL row as it is until they finish. A row can say more once its step finishes, at the same position, so the source sets `stable_rows` to false. `CLEARED` steps never overwrite preserved JSONL content, and steps whose database type no longer matches `GENERIC` after a rewind are ignored. If the database has an unknown `user_version`, table/column schema or `step_format`, or a live WAL snapshot exceeds the 512 MiB limit while `transcript_full.jsonl` is readable, mv2 reads `transcript_full.jsonl` without database enrichment (recording the reason on `TranscriptSource.reason`); transient concurrent changes, symlinks and corrupt databases still fail closed rather than flipping positions.
@@ -296,7 +313,9 @@ result of a copied call stays with the copy.
   the summary replaced, and the summary. Only a rewind takes rows off the
   history. A compaction never does: what it replaced stays, out of context.
   - The replaced rows start after the last kept row (`logicalParentUuid`), on
-    the history as it stood before the boundary. They end where that history
+    the history as it stood before the boundary. A tool's result counts right
+    after its call there, as in Claude's session: a message typed while the tool
+    ran can be stored before it. They end where that history
     ended, or right before a person's message (a mid-turn one too): a rewind
     with nothing sent after it isn't stored, so the last rows can be rewound
     ones. The boundary's `messagesSummarized` counts the messages that were
@@ -318,18 +337,21 @@ result of a copied call stays with the copy.
   failed for a while), or a link back into rows the history already holds, as
   when an automatic compaction's boundary links to a row Claude stored after
   its summary. It is reported on the read. When a Claude compaction lies
-  between the tip and the gap, the history starts at Claude's summary instead,
-  with the boundary's `preservedMessages` rows right after it in their order
-  (after "Summarize from here", before it and the rows it replaced), as Claude
-  itself resumes the session, and no gap is reported. A compaction
-  here is a boundary with Claude's summary under it: directly, for a manual
-  `/compact`, or under the attachment rows (the turn's instructions, session
-  context and date) that a compaction run as a turn starts stores between
-  them, never under a message row. The read names that summary instead
-  (`summary`, 1.14): it is then the only record of what came before. After
-  "Summarize from here" that summary is named too, although the rows it
-  replaced are on the history: tree compaction then has them twice, where a
-  gap would stop it for the rest of the session.
+  between the tip and the gap, no gap is reported, and the read names that
+  compaction's summary instead (`summary`, 1.14): it stands for what is missing.
+  Every row the links still reach stays on the history, before the compaction
+  too, since only a rewind takes rows off. So the summary isn't always the first
+  row, and it can repeat turns that are there. Tree compaction puts it first and
+  has those turns twice, where a gap would stop it for the rest of the session.
+  This is also how a session reads whose old rows a clean-up removed. A
+  compaction here is a boundary with Claude's summary under it: directly, for a
+  manual `/compact`, or under the attachment rows (the turn's instructions,
+  session context and date) that a compaction run as a turn starts stores
+  between them, never under a message row. A fork (`--fork-session`, `/branch`)
+  is the one exception. It stores the rows since the last boundary in the order
+  the session has them: the kept rows come after their boundary, and after
+  "Summarize from here" the summary hangs on the last of them (2.1.347). That
+  summary is the boundary's too.
 - The typed `/compact` row stays on the history, although the boundary's link
   skips it. It is the last one typed after the previous boundary in the file, so
   one that an earlier compaction answered never comes back. The rewind list's

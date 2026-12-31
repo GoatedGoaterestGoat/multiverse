@@ -1,0 +1,42 @@
+[
+ {
+  "name": "new session",
+  "note": "idle after its first reply. A real capture from claude-check's 2.1.347 check; its folder is renamed and the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.347",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.347\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Cogitated for 1s · done 4:18 PM\n\n\n\n\n                                                            ◐ medium · /effort\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 44k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.347\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Cogitated for 1s · done 4:18 PM"
+ },
+ {
+  "name": "draft",
+  "note": "a typed draft in the box, after its first reply. A real capture from claude-check's 2.1.347 check; its folder is renamed and the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.347",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.347\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Cogitated for 1s · done 4:18 PM\n\n\n\n\n                                                            ◐ medium · /effort\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ a draft I am typing\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 44k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.347\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Cogitated for 1s · done 4:18 PM"
+ },
+ {
+  "name": "shell mode",
+  "note": "the box in shell mode, after its first reply. A real capture from claude-check's 2.1.347 check; its folder is renamed and the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.347",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.347\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Cogitated for 1s · done 4:18 PM\n\n\n\n\n                                                  ctrl+y to paste deleted text\n──────────────────────────────────────────────────────────────────────────── q ─\n! \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 44k · 5% used | weekly 00% left\n  ! for shell mode",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.347\n▝▜██████▀  Haiku 5.5 · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Cogitated for 1s · done 4:18 PM"
+ },
+ {
+  "name": "after a question",
+  "note": "idle after a question answered through mv2. A real capture from claude-check's 2.1.347 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.347",
+  "width": 80,
+  "text": "\n\n⏺ CHARLIE\n\n✻ Brewed for 0s · done 4:18 PM\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice in one word.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ Blue\n\n✻ Cooked for 1s · done 4:19 PM\n\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 55k · 6% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n\n⏺ CHARLIE\n\n✻ Brewed for 0s · done 4:18 PM\n\n› Prompt from the multiverse plugin\n❯ Use the AskUserQuestion tool to ask me one question: which color, Red or\n  Blue. Then reply with my choice in one word.\n\n⏺ Answered Claude's questions:\n  ⎿  · Which color do you choose? → Blue\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ Blue\n\n✻ Cooked for 1s · done 4:19 PM"
+ },
+ {
+  "name": "permission dialog",
+  "note": "a permission dialog, which stays whole. A real capture from claude-check's 2.1.347 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.347",
+  "width": 80,
+  "text": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n⏺ Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n──────────────────────────────────────────────────────────────────────────── q ─",
+  "shown": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n⏺ Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n──────────────────────────────────────────────────────────────────────────── q ─"
+ }
+]

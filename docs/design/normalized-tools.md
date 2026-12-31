@@ -2,7 +2,7 @@
 
 The tool catalog of the [normalized transcript](transcript-normalization.md): one entry per normalized tool, with its arguments, its result and how each harness writes it. This is catalog version 1.
 
-The catalog was designed against Claude Code 2.1.337 to 2.1.346, Codex 0.174.0 and Antigravity CLI 1.5.25 to 1.5.29. A harness version check compares each harness's tool list with this page ([version checks](transcript-normalization.md#version-checks)).
+The catalog was designed against Claude Code 2.1.337 to 2.1.347, Codex 0.174.0 and Antigravity CLI 1.5.25 to 1.5.29. A harness version check compares each harness's tool list with this page ([version checks](transcript-normalization.md#version-checks)).
 
 ## Conventions
 
@@ -66,6 +66,7 @@ Covers Claude `Write`, a successful Claude `Edit` with an empty `old_string`, An
 
 - **Arguments:** `path` (required), `content` (required), `overwrite`, `append`, `artifact_metadata` (Antigravity), `environment_id` (Codex).
 - **Result (`WriteFileDetail`):** `outcome` (created, updated, appended, staged), `staged_wording`, `user_modified`, `wall_time_ms`, `request_feedback`.
+- **`overwrite`** set to false is a write that must not replace a file. Claude and Codex have no form for it, so it is named in `lost`.
 - **`append`** into Claude is a shell append. Into Codex it is an `apply_patch` when the content ends with a newline, and a shell `printf` otherwise, so the bytes are exact.
 
 ### `edit_file`
@@ -191,7 +192,7 @@ Cover Claude `SetGoal`, `GetGoal` and `PauseGoal`, and Codex `create_goal`, `get
 - **`get_goal`:** no arguments. Result `outcome` (ok), `goal`, `last_reason` (Claude), `remaining_tokens` (Codex).
 - **`update_goal`:** arguments `status` (required: paused, blocked, complete), `reason` (Claude). Result `outcome` (ok, no_goal), `goal`, `remaining_tokens`, `completion_report`.
 - **`goal`** holds `objective`, `status` (as the source spelled it), `token_budget`, `tokens_used`, `time_used_seconds`, `created_at`, `updated_at`.
-- Values the other harness lacks are dropped with `lost`. A Codex status Claude lacks is written as paused or active. A Codex `complete` is a foreign pair on Claude, whose model cannot complete a goal.
+- Values the other harness lacks are dropped with `lost`. A Codex status Claude lacks is written as paused, with `lost`. A Codex `complete` is a foreign pair on Claude, as the new status and in a result: Claude's model cannot complete a goal, and its result would call a finished one paused.
 
 ## Subagents and messaging
 
@@ -298,6 +299,7 @@ Covers Claude `ScheduleWakeup` and `CronCreate`, and Antigravity `schedule`. A f
 - **Arguments:** `prompt` (required), exactly one of `delay_seconds` and `cron`, `recurring`, `max_iterations`, `end_early_on`, `outlive_task`, `exact_timing`, `reason`, `quiet`, `replaces` (the pending wake-up this call replaced).
 - **Result (`SchedulePromptDetail`):** `outcome` (scheduled, fired, completed, cancelled, cancelled_early), `schedule_id`, `next_fire_at`, `human_schedule`, `expires_after_ms`, `clamped_delay_seconds`, `iterations`, `cancelled_by`, `log_path`.
 - A Claude wake-up and an Antigravity timer map to each other. So do a recurring Claude cron job and an Antigravity cron. A one-shot Claude cron job is an Antigravity cron limited to one firing.
+- On Antigravity, a result that holds only a duration means the timer fired, when its step is `DONE` and has a task ID.
 - **An Antigravity timer into Claude** is a `ScheduleWakeup` only when it is the one timer pending and its delay is 60 seconds to an hour; otherwise it is a one-shot `CronCreate`.
 - **`replaces`** into Antigravity: the replaced timer is cancelled first, then the new one is scheduled.
 

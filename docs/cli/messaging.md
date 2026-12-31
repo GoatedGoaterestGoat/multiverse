@@ -247,11 +247,12 @@ On a verified checked Codex bridge, mv2 also records delivery as it happens:
 starting or completing a native user-message item confirms its exact saved
 submission ID. The receipt is durable in mv2, so future checks omit it without
 reading native history again. Duplicate events do not create another delivery,
-and a receipt for an older attempt never confirms a newer retry. This does not
+and a receipt for an older attempt never confirms a newer retry. Receipts still
+work as saved inbox records grow past 8 MiB. A receipt does not
 mark the inbox read or prove that the model acted on the message.
 
 Messages consumed without an mv2 relay connected, or before this feature, still
-need the existing lookup. Unreadable, oversized or ambiguous delivery records
+need the existing lookup. Unreadable or ambiguous delivery records
 (including retries sharing one old client ID), receipt-write failures, bounded
 observation capacity
 and a relay exiting before publication can also leave no saved confirmation.

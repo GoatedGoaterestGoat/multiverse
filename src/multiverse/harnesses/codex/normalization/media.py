@@ -223,14 +223,21 @@ def prepare_image(data, mime_type=None, *, detail=None, path=None, lost=None):
         webp_lossless=True,
     )
     if result.ok:
-        if (lost is not None and result.original_width is not None and result.original_height is not None
-                and (result.width, result.height) != (result.original_width, result.original_height)):
-            lost.append(
-                f'Resized image{_location(path)} from {result.original_width}x{result.original_height} '
-                f'to {result.width}x{result.height} for Codex'
+        if lost is not None:
+            resized = (
+                result.original_width is not None and result.original_height is not None
+                and (result.width, result.height) != (result.original_width, result.original_height)
             )
-        if lost is not None and result.animated and result.changed:
-            lost.append(f'Converted animated image{_location(path)} to static {result.mime_type} for Codex')
+            flattened = bool(result.animated and result.changed)
+            if resized:
+                lost.append(
+                    f'Resized image{_location(path)} from {result.original_width}x{result.original_height} '
+                    f'to {result.width}x{result.height} for Codex'
+                )
+            if flattened:
+                lost.append(f'Converted animated image{_location(path)} to static {result.mime_type} for Codex')
+            if result.changed and result.data != data and not resized and not flattened:
+                lost.append(f'Re-encoded image{_location(path)} as {result.mime_type} for Codex')
         return result.mime_type, result.data, effective_detail
 
     if lost is not None:
@@ -385,15 +392,22 @@ def write_parts(parts, *, ctx, tagged=False, allow_media=True, allow_encrypted=T
             elif 'image' not in inputs:
                 ctx.lost.append(f'Omitted image{_location(part.path)} because target model {model_id or "unknown"} does not accept image input')
                 rendered.append(({'type': 'input_text', 'text': omission_text(mime, path=part.path, missing=False)}, None))
-            elif part.missing or (part.data is None and part.file_id is None):
+            elif part.missing or (part.data is None and not part.file_id):
                 ctx.lost.append(f'Omitted unavailable image{_location(part.path)}')
                 rendered.append(({'type': 'input_text', 'text': omission_text(mime, path=part.path, missing=True)}, None))
             elif part.data is None:
-                detail = _normalize_detail(part.detail, ctx.lost)
-                block = {'type': 'input_image', 'file_id': part.file_id}
-                if detail is not None:
-                    block['detail'] = detail
-                rendered.append((block, part.path))
+                if not ctx.allows_file_id():
+                    ctx.lost.append(
+                        f'Omitted foreign image reference{_location(part.path)} '
+                        f'because Codex cannot resolve non-Codex file IDs'
+                    )
+                    rendered.append(({'type': 'input_text', 'text': omission_text(mime, path=part.path, missing=True)}, None))
+                else:
+                    detail = _normalize_detail(part.detail, ctx.lost)
+                    block = {'type': 'input_image', 'file_id': part.file_id}
+                    if detail is not None:
+                        block['detail'] = detail
+                    rendered.append((block, part.path))
             else:
                 prepared = prepare_image(part.data, part.mime_type, detail=part.detail, path=part.path, lost=ctx.lost)
                 if prepared is None:
@@ -409,11 +423,18 @@ def write_parts(parts, *, ctx, tagged=False, allow_media=True, allow_encrypted=T
             elif 'audio' not in inputs:
                 ctx.lost.append(f'Omitted audio{_location(part.path)} because target model {model_id or "unknown"} does not accept audio input')
                 rendered.append(({'type': 'input_text', 'text': omission_text(mime, path=part.path, missing=False)}, None))
-            elif part.missing or (part.data is None and part.file_id is None):
+            elif part.missing or (part.data is None and not part.file_id):
                 ctx.lost.append(f'Omitted unavailable audio{_location(part.path)}')
                 rendered.append(({'type': 'input_text', 'text': omission_text(mime, path=part.path, missing=True)}, None))
             elif part.data is None:
-                rendered.append(({'type': 'input_audio', 'file_id': part.file_id}, part.path))
+                if not ctx.allows_file_id():
+                    ctx.lost.append(
+                        f'Omitted foreign audio reference{_location(part.path)} '
+                        f'because Codex cannot resolve non-Codex file IDs'
+                    )
+                    rendered.append(({'type': 'input_text', 'text': omission_text(mime, path=part.path, missing=True)}, None))
+                else:
+                    rendered.append(({'type': 'input_audio', 'file_id': part.file_id}, part.path))
             else:
                 canonical = canonical_audio_mime(part.mime_type)
                 if canonical is None:

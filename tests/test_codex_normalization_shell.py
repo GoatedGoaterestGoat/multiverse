@@ -285,10 +285,13 @@ class ShellNormalizationTest(unittest.TestCase):
         self.assertEqual(reread.result.detail, poll_res.detail)
         self.assertEqual(reread.result.content, poll_res.content)
 
-        # Numeric session ID send_input + kill with not_running.
+        # Numeric session ID send_input + kill with not_running requires affirmative shell evidence.
         kill_call = n.ToolCall(call_id='k1', arguments=n.TaskControlArgs(action='kill', task_id='731'))
         kill_res = n.ToolResult(call_id='k1', detail=n.TaskControlDetail(outcome='not_running'))
-        written_kill = shell.write(kill_call, kill_res, ctx=ctx)[0]
+        self.assertIsNone(shell.write(kill_call, kill_res, ctx=ctx))
+        shell_ctx = Context(cwd='/work', model='gpt-6.1-terra', provider='openai', account='acct-1',
+                            shell_task_ids=frozenset({'731'}))
+        written_kill = shell.write(kill_call, kill_res, ctx=shell_ctx)[0]
         self.assertEqual(json.loads(written_kill.call['arguments']), {'session_id': 731, 'chars': '\x03'})
         self.assertEqual(written_kill.output, 'write_stdin failed: Unknown process id 731')
         reread_kill = shell.read(
@@ -298,6 +301,9 @@ class ShellNormalizationTest(unittest.TestCase):
         )
         self.assertEqual(reread_kill.call.arguments, kill_call.arguments)
         self.assertEqual(reread_kill.result.detail.outcome, 'not_running')
+        # Codex-read write_stdin kill retains shell provenance even without an earlier exec_command in context.
+        round_tripped_kill = shell.write(reread_kill.call, reread_kill.result, ctx=self._ctx())[0]
+        self.assertEqual(json.loads(round_tripped_kill.call['arguments']), {'session_id': 731, 'chars': '\x03'})
 
         # List action is foreign on Codex.
         list_call = n.ToolCall(call_id='l1', arguments=n.TaskControlArgs(action='list'))
@@ -309,7 +315,9 @@ class ShellNormalizationTest(unittest.TestCase):
             call = n.ToolCall(call_id='c', arguments=n.TaskControlArgs(
                 action=action, task_id='712', script=script))
             result = n.ToolResult(call_id='c', detail=n.TaskControlDetail(outcome='ok', state=state))
-            return shell.write(call, result, ctx=self._ctx())[0]
+            ctx = Context(cwd='/work', model='gpt-6.1-terra', provider='openai', account='acct-1',
+                          shell_task_ids=frozenset({'712'}) if action == 'kill' and not script else frozenset())
+            return shell.write(call, result, ctx=ctx)[0]
 
         poll = write(state='RUNNING')
         self.assertIn('Process running with session ID 712', poll.output)
@@ -392,8 +400,57 @@ class ShellNormalizationTest(unittest.TestCase):
         for expected in (
             'shell description', 'shell background flag', 'shell daemon flag', 'shell notification_timeout_s',
             'shell signal', 'shell output_file_path', 'shell original_size_bytes', 'shell cwd_reset_to',
+            'shell killed state',
         ):
             self.assertIn(expected, ctx.lost)
+
+        # Both killed and timed_out report state loss even when exit_code is present (and without signal).
+        simple_call = n.ToolCall(call_id='s2', arguments=n.ShellArgs(command='sleep 10'))
+        for state, exit_code, expected_loss in (
+            ('timed_out', 124, 'shell timed_out state'),
+            ('timed_out', None, 'shell timed_out state'),
+            ('killed', 137, 'shell killed state'),
+            ('killed', None, 'shell killed state'),
+        ):
+            with self.subTest(state=state, exit_code=exit_code):
+                case_ctx = self._ctx()
+                case_res = n.ToolResult(
+                    call_id='s2',
+                    detail=n.ShellDetail(state=state, exit_code=exit_code, wall_time_ms=500),
+                    content=(n.TextPart(text='partial'),),
+                )
+                case_native = shell.write(simple_call, case_res, ctx=case_ctx)[0]
+                self.assertEqual(case_native.item['status'], 'failed')
+                self.assertIn(expected_loss, case_ctx.lost)
+
+        # Direct legacy timeout with recorded timed_out_ms preserves timed_out without reporting loss,
+        # while Code Mode (which drops legacy timeout text) and legacy killed still report loss.
+        from multiverse.harnesses.codex.normalization import target
+        legacy_ctx = self._ctx()
+        legacy_res = n.ToolResult(
+            call_id='s2',
+            detail=n.ShellDetail(state='timed_out', exit_code=124, wall_time_ms=1100),
+            content=(n.TextPart(text='partial'),),
+            native=legacy_ctx.opaque('codex.shell_output', {'legacy': True, 'timed_out_ms': 1107}),
+        )
+        legacy_native = shell.write(simple_call, legacy_res, ctx=legacy_ctx)[0]
+        self.assertIn('command timed out after 1107 milliseconds', legacy_native.output)
+        self.assertNotIn('shell timed_out state', legacy_ctx.lost)
+
+        cm_ctx = Context(cwd='/work', model='gpt-6.1-terra', provider='openai', account='acct-1',
+                         target=target.resolve(model='gpt-6.1-terra', settings={}))
+        shell.write(simple_call, legacy_res, ctx=cm_ctx)
+        self.assertIn('shell timed_out state', cm_ctx.lost)
+
+        legacy_kill_ctx = self._ctx()
+        legacy_kill_res = n.ToolResult(
+            call_id='s2',
+            detail=n.ShellDetail(state='killed', exit_code=137, wall_time_ms=500),
+            content=(n.TextPart(text='partial'),),
+            native=legacy_kill_ctx.opaque('codex.shell_output', {'legacy': True}),
+        )
+        shell.write(simple_call, legacy_kill_res, ctx=legacy_kill_ctx)
+        self.assertIn('shell killed state', legacy_kill_ctx.lost)
 
         interrupted_res = n.ToolResult(
             call_id='s1', tool='shell', detail=None,

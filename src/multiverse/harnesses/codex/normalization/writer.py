@@ -5,7 +5,7 @@ from pathlib import Path
 
 from multiverse import normalized_transcript as n
 
-from . import fragments, tool_writer
+from . import fragments, messages, tool_writer
 from .context import Context
 from .rollout import Rollout
 from ..transcripts import mapping, string
@@ -13,6 +13,8 @@ from ..transcripts import mapping, string
 
 def _checkpoint(entry, ctx, conversation, handlers):
     checkpoint = entry.body
+    if checkpoint.instructions:
+        ctx.lost.append('Codex checkpoints cannot carry compaction instructions')
     replacement, metadata = [], []
     message = checkpoint.summary
     opaque = checkpoint.opaque
@@ -41,7 +43,36 @@ def _checkpoint(entry, ctx, conversation, handlers):
         'replacement_history': replacement, 'replacement_history_metadata': metadata}}
 
 
-def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers=None):
+def _entries(entries, ctx, conversation, plan, **options):
+    """Reassemble adjacent parts of one native message, retaining all their source positions."""
+    pending = None
+    for row, at, index in _rows(entries, ctx, conversation, plan, **options):
+        entry = entries[index] if index is not None else None
+        payload = row['payload']
+        part = (entry is not None and entry.group_id and entry.part_index is not None
+                and row['type'] == 'response_item' and payload.get('type') == 'message'
+                and payload.get('role') in ('developer', 'system', 'user')
+                and conversation.injected_message_part(entry))
+        if pending:
+            first, _, indexes = pending
+            prev = entries[indexes[-1]]
+            if (part and index == indexes[-1] + 1 and entry.group_id == prev.group_id
+                    and entry.part_index == prev.part_index + 1 and entry.ref == prev.ref
+                    and first['payload']['role'] == payload['role'] and first.get('metadata') == row.get('metadata')
+                    and messages.extend_message(first['payload'], payload)):
+                indexes.append(index)
+                continue
+            yield pending
+            pending = None
+        if part:
+            pending = row, at, [index]
+        else:
+            yield row, at, index
+    if pending:
+        yield pending
+
+
+def _rows(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers=None, checkpoints=None):
     for i, entry in enumerate(entries):
         if markers:
             for item in markers.get(i, ()):
@@ -58,7 +89,8 @@ def _entries(entries, ctx, conversation, plan, *, offset=0, handlers=(), markers
         elif isinstance(entry.body, n.Compaction):
             if markers is not None:
                 raise ValueError('Nested compaction inside a Codex replacement history')
-            yield _checkpoint(entry, ctx, conversation, handlers), entry.at, i
+            cp_ctx = replace(ctx, shell_task_ids=checkpoints[offset + i]) if checkpoints and offset + i in checkpoints else ctx
+            yield _checkpoint(entry, cp_ctx, conversation, handlers), entry.at, i
         else:
             if isinstance(entry.body, n.Prompt) and entry.body.reply_to in ctx.question_ids:
                 reply = replace(entry.body, reply_to=ctx.question_ids[entry.body.reply_to])
@@ -77,8 +109,11 @@ def _output(history, row, at, *, turn_index, entry_index, turn_id):
     elif row['type'] == 'event_msg' and payload.get('type') == 'item_completed':
         history.display(payload['item'], at=at, turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
     else:
-        history.append(row['type'], payload, metadata=row.get('metadata'), at=at,
-                       turn_index=turn_index, entry_index=entry_index, turn_id=turn_id)
+        indexes = entry_index if isinstance(entry_index, list) else [entry_index]
+        ordinal = history.append(row['type'], payload, metadata=row.get('metadata'), at=at,
+                                 turn_index=turn_index, entry_index=indexes[0], turn_id=turn_id)
+        if len(indexes) > 1:
+            history.joined_entries[ordinal] = indexes
 
 
 def _usage(value):
@@ -146,20 +181,26 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
         raise ValueError('Codex normalization needs a fresh session ID')
     base = Context(cwd=str(cwd), model=destination.model, provider=destination.provider,
                    account=account, thread_id=history.native_id, target=destination)
+    if transcript.title:
+        base.lost.append('Codex stores the conversation title outside the rollout')
     if account:
         history.rows[0]['payload']['creator_account_id'] = account
     totals = {}
     # A background tool may finish after a later prompt has started.
     entries = [entry for turn in transcript.turns for entry in turn.entries]
+    sources = [turn.source_harness for turn in transcript.turns for _ in turn.entries]
     base.mcp_names = tool_writer.mcp_names(entries, destination)
-    plan = tool_writer.project(entries, base, handlers)
+    checkpoints = {}
+    plan = tool_writer.project(entries, base, handlers, sources=sources, checkpoints=checkpoints)
     offset = 0
     for turn_index, turn in enumerate(transcript.turns):
         start = offset
         offset += len(turn.entries)
         same = turn.source_harness == 'codex'
-        ctx = base if turn.kind == 'preamble' else replace(base, turn_id=base.new_id())
-        rendered = list(_entries(turn.entries, ctx, conversation, plan, offset=start, handlers=handlers))
+        ctx = (replace(base, source_harness=turn.source_harness) if turn.kind == 'preamble'
+               else replace(base, turn_id=base.new_id(), source_harness=turn.source_harness))
+        rendered = list(_entries(turn.entries, ctx, conversation, plan, offset=start, handlers=handlers,
+                                 checkpoints=checkpoints))
         if not rendered:
             continue
         if turn.kind == 'preamble':
@@ -180,12 +221,19 @@ def build(transcript, *, cwd, destination, conversation, handlers, account=None,
             _output(history, row, at, turn_index=turn_index, entry_index=entry_index, turn_id=turn.id)
         if same:
             _record_usage(history, turn, ctx, totals, turn_index=turn_index)
+        reason = turn.end_reason
         if turn.end_state == 'interrupted':
-            developer = destination.multi_agent_version in ('v2', 'v3') or turn.end_reason == 'budget_limited'
-            history.append('response_item', fragments.turn_aborted(developer=developer), at=turn.ended_at,
-                           turn_index=turn_index, turn_id=turn.id)
+            if reason == 'newer_turn':
+                reason = 'replaced'
+            elif reason in (None, 'user', 'interrupted', 'budget_limited'):
+                developer = destination.multi_agent_version in ('v2', 'v3') or reason == 'budget_limited'
+                history.append('response_item', fragments.turn_aborted(developer=developer), at=turn.ended_at,
+                               turn_index=turn_index, turn_id=turn.id)
+            elif reason not in ('replaced', 'review_ended'):
+                # A shutdown or other foreign stop does not prove a deliberate user interrupt.
+                ctx.lost.append('Codex could not preserve the turn interruption reason')
         if turn.end_state:
-            history.finish(turn.end_state, reason=turn.end_reason, last_message=last, at=turn.ended_at)
+            history.finish(turn.end_state, reason=reason, last_message=last, at=turn.ended_at)
         else:
             history.leave_open()
     return history, tuple(base.lost)

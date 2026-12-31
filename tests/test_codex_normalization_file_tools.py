@@ -290,16 +290,18 @@ class FileToolsNormalizationTest(unittest.TestCase):
         self.assertEqual(n2.nested['exit_code'], 0)
 
         # Append with trailing LF -> apply_patch Update EOF; without trailing LF -> shell printf >>
-        w3 = n.ToolCall(call_id='w3', arguments=n.WriteFileArgs(path='log.txt', content='line\n', append=True))
+        ctx = self._ctx()
+        w3 = n.ToolCall(call_id='w3', arguments=n.WriteFileArgs(path='log.txt', content='line\n', append=True, overwrite=False))
         r3 = n.ToolResult(call_id='w3', detail=n.WriteFileDetail(outcome='appended', wall_time_ms=100))
-        n3 = file_tools.write(w3, r3, ctx=self._ctx())[0]
+        n3 = file_tools.write(w3, r3, ctx=ctx)[0]
         self.assertEqual(n3.call['name'], 'apply_patch')
         self.assertIn('*** End of File', n3.call['input'])
         self.assertEqual(n3.nested, {})
 
-        w4 = n.ToolCall(call_id='w4', arguments=n.WriteFileArgs(path='log.txt', content='part', append=True))
+        w4 = n.ToolCall(call_id='w4', arguments=n.WriteFileArgs(path='log.txt', content='part', append=True, overwrite=False))
         r4 = n.ToolResult(call_id='w4', detail=n.WriteFileDetail(outcome='appended'))
-        n4 = file_tools.write(w4, r4, ctx=self._ctx())[0]
+        n4 = file_tools.write(w4, r4, ctx=ctx)[0]
+        self.assertFalse(ctx.lost)
         self.assertEqual(n4.call['name'], 'exec_command')
         self.assertEqual(json.loads(n4.call['arguments'])['cmd'], "printf '%s' part >> log.txt")
 

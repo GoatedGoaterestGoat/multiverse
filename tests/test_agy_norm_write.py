@@ -1,8 +1,10 @@
 """Writing a normalized transcript as an Antigravity conversation, read back from the database bytes it returns."""
+from collections import Counter
 from dataclasses import fields, replace
 import io
 from itertools import product
 import json
+import random
 import re
 import struct
 import unittest
@@ -13,6 +15,7 @@ import zlib
 from isolation import isolate
 
 from multiverse import normalized_transcript as nt
+from multiverse.normalized_transcript.codec import transcript_from_data, transcript_to_data
 from multiverse.harnesses.agy import db, norm_formats as fmt, norm_media, norm_read, norm_write, proto, storage
 
 try:
@@ -47,6 +50,32 @@ def pair(args, detail=None, content=(), call_id='call', *, interruption=None, na
         nt.Entry(body=nt.ToolCall(call_id=call_id, arguments=args, native=native), role='assistant', at=AT, **facts),
         nt.Entry(body=nt.ToolResult(call_id=call_id, tool=args.tool_name, detail=detail, content=content, native=result_native,
                                     interruption=interruption), role='harness', at=AT)]
+
+
+SCRIPT_OUTPUT = 'line "one"\nline two'
+
+
+def script_launch(outer=(), detail=nt.ShellDetail(state='completed', exit_code=0), content=text(SCRIPT_OUTPUT), cell='7', **result):
+    """A Codex script that still ran when Codex answered, with the one command it had started."""
+    inner = nt.ScriptAction(call=nt.ToolCall(call_id='inner', arguments=nt.ShellArgs(command='make')), result=nt.ToolResult(
+        call_id='inner', detail=detail, content=content, **result))
+    return pair(nt.RunScriptArgs(source='js'), nt.RunScriptDetail(outcome='running', cell_id=cell, actions=(inner,)), outer)
+
+
+def script_poll(words=SCRIPT_OUTPUT, task='7', call_id='poll', *, script=True, outcome='ok', action='poll', **result):
+    return pair(nt.TaskControlArgs(action=action, task_id=task, script=script), nt.TaskControlDetail(outcome=outcome),
+                words if isinstance(words, tuple) else text(words), call_id=call_id, **result)
+
+
+def sample_args(spec):
+    """The least a call of a catalog tool can say."""
+    sample = {'str': 'x', 'int': 1, 'bool': True, 'tuple': ()}
+    needed = {each.name: sample.get(str(each.type).partition('[')[0].partition(' ')[0], 'x')
+              for each in fields(spec.args_type) if each.default is each.default_factory}
+    if spec.name in ('task_control', 'plan_mode', 'task_board', 'update_goal'):
+        needed = {next(iter(needed)): {'task_control': 'poll', 'plan_mode': 'enter', 'task_board': 'list',
+                                       'update_goal': 'paused'}[spec.name]}
+    return spec.args_type(**needed)
 
 
 NO_PILLOW = {'PIL': None, 'PIL.Image': None, 'PIL.ImageOps': None}
@@ -393,6 +422,11 @@ class EntryTests(unittest.TestCase):
             ('cleared by command', [goal(), goal('clear', 'Goal cleared')], False),
             ('cleared, then set', [goal('old one'), goal('clear'), goal()], True),
             ('replaced', [goal('old one'), goal()], True),
+            ('running in compaction kept', [nt.Entry(body=nt.Compaction(kept=(goal(),)), role='harness')], True),
+            ('paused in compaction kept',
+             [nt.Entry(body=nt.Compaction(kept=(goal(), note('goal_paused'))), role='harness')], False),
+            ('paused by kept note after pre-compaction goal',
+             [goal(), nt.Entry(body=nt.Compaction(kept=(note('goal_paused'),)), role='harness')], False),
         )
         for name, entries, armed in cases:
             with self.subTest(name):
@@ -403,6 +437,237 @@ class EntryTests(unittest.TestCase):
                                  [('/goal ship it', fmt.GOAL_EXPANSION, 1)] if armed else [])
                 self.assertIn(('/goal ship it', 4), written.prompts())
                 self.assertNotIn(('/goal clear', 4), written.prompts())
+
+    def test_what_a_compaction_kept_is_no_news_of_a_goal(self):
+        """A compaction carries old messages along. Taken for new ones, a finished `/goal` would set an agent off again, and an
+        old `goal met` would end the goal it works on."""
+        def goal(ref, args='ship it'):
+            return nt.Entry(body=nt.UserCommand(name='goal', args=args, model_saw=True), role='user', ref=ref)
+
+        def note(ref, event):
+            return nt.Entry(body=nt.HarnessNote(content=text(event), topic='goal', event=event), role='harness', ref=ref)
+        done = nt.Entry(body=nt.Text(parts=text(fmt.GOAL_COMPLETE)), role='assistant', ref='done')
+        first, met, second = goal('g1'), note('n1', 'goal_met'), goal('g2', 'tidy up')
+        paused, on = note('n2', 'goal_paused'), note('n3', 'goal_continue')
+        cancelled = tuple(replace(each, ref=ref) for each, ref in zip(
+            pair(nt.UpdateGoalArgs(status='complete'), nt.UpdateGoalDetail(outcome='ok')), ('u1', 'u2')))
+        # What came before, what was kept, what came after, and which of the goals are armed, in their order.
+        cases = (
+            ('met', (first, met), (first,), (), (0, 0)),
+            ('ended by a reply', (first, done), (first,), (), (0, 0)),
+            ('ended by a call', (first, *cancelled), (first,), (), (0, 0)),
+            ('paused', (first, paused), (first,), (), (0, 0)),
+            ('paused, then gone on', (first, paused), (first,), (on,), (0, 1)),
+            ('running', (first,), (first,), (), (0, 1)),
+            ('running, then met', (first,), (first,), (met,), (0, 0)),
+            ('an old one, while another runs', (first, met, second), (first,), (), (0, 1, 0)),
+            ('an old one with its end, and the one that runs', (first, met, second), (first, met, second), (), (0, 0, 0, 1)),
+            ('an old one and its reply', (first, done, second), (first, done, second), (), (0, 0, 0, 1)),
+            ('an old one and its call', (first, *cancelled, second), (first, *cancelled, second), (), (0, 0, 0, 1)),
+            ('typed again', (first, met, goal('g3')), (goal('g3'),), (), (0, 0, 1)),
+            ('first seen here', (), (first,), (), (1,)),
+            ('first seen here, with its end', (), (first, met), (), (0,)),
+            ('another one first seen here', (first, met), (second,), (), (0, 1)),
+        )
+
+        def copied(entries, how):  # the entry itself, as Claude keeps it, or a copy from another row or from none
+            return entries if how == 'itself' else tuple(
+                replace(each, ref=None if how == 'no row' else f'new-{each.ref}') for each in entries)
+        for (name, before, kept, after, armed), how, stored in product(cases, ('itself', 'other row', 'no row'), (False, True)):
+            with self.subTest(name, how=how, stored=stored):
+                if how == 'no row':
+                    before = copied(before, how)
+                compaction = nt.Entry(body=nt.Compaction(trigger='plugin', kept=copied(kept, how)), role='harness')
+                turn = nt.Turn(entries=(*before, compaction, *after), source_harness='claude')
+                if stored:
+                    turn, = transcript_from_data(transcript_to_data(nt.NormalizedTranscript(turns=(turn,)))).turns
+                written = Written(turn)
+                self.assertEqual(self.armed(written), armed)
+
+        def keeping(*kept):
+            return nt.Entry(body=nt.Compaction(trigger='plugin', kept=kept), role='harness')
+        again = goal('g3')
+        for name, entries, armed in (
+                ('kept twice', (first, keeping(replace(first, ref='a')), keeping(replace(first, ref='b'))), (0, 0, 1)),
+                ('in a compaction that was kept', (first, met, keeping(keeping(first))), (0, 0)),
+                ('its row says which of two it is', (first, met, again, keeping(first)), (0, 1, 0)),
+                ('the same row in other words', (first, met, keeping(goal('g1', 'ship'))), (0, 0))):
+            with self.subTest(name):
+                self.assertEqual(self.armed(Written(entries)), armed)
+
+    def test_a_new_end_of_a_goal_is_told_from_an_old_one(self):
+        """The ends of two goals read alike. Taken for the old one, a new end would let an agent go on with a finished goal. Taken
+        for a new one, the old end would stop the goal that runs. A later time alone can't tell them apart: Claude gives what a
+        compaction kept the time of the compaction."""
+        def entry(body, ref, second, role='harness'):
+            return nt.Entry(body=body, role=role, ref=ref, at=None if second is None else f'2026-12-14T12:00:{second:02d}Z')
+
+        def goal(args, ref, second):
+            return entry(nt.UserCommand(name='goal', args=args, model_saw=True), ref, second, 'user')
+        first, second = goal('ship it', 'g1', 0), goal('tidy up', 'g2', 2)
+        for kind, body in (('note', nt.HarnessNote(topic='goal', event='goal_met', content=text('Goal complete'))),
+                           ('pause', nt.HarnessNote(topic='goal', event='goal_paused', content=text('Goal paused'))),
+                           ('reply', nt.Text(parts=text(fmt.GOAL_COMPLETE))),
+                           ('clear', nt.UserCommand(name='/goal', args='clear', model_saw=True)),
+                           ('typed pause', nt.UserCommand(name='goal', args=' Pause ', model_saw=True))):
+            def end(ref, at):
+                return entry(body, ref, at, {'user_command': 'user', 'text': 'assistant'}.get(body.entry_kind, 'harness'))
+            again = replace(second, ref='g2b', at='2026-12-14T12:00:09Z')
+            for name, kept, armed in (
+                    ('the old end itself', (end('e1', 1),), (0, 1)),
+                    ('its row, with the time of the compaction', (end('e1', 9),), (0, 1)),
+                    ('its time, in another row', (end('e2', 1),), (0, 1)),
+                    ('a new end', (end('e2', 3),), (0, 0)),
+                    ('an end without a time', (end('e2', None),), (0, 0)),
+                    ('an end before the goal that runs', (end('e2', 9), said('on it'), again), (0, 0, 1)),
+                    ('a new end, kept by a compaction that was kept', (
+                        nt.Entry(body=nt.Compaction(kept=(end('e2', 9),)), role='harness'),), (0, 0)),
+                    ('the same without rows and times', (end(None, None), goal('tidy up', None, None)), (0, 0, 1)),
+                    ('the same, kept by a compaction that was kept', (
+                        nt.Entry(body=nt.Compaction(kept=(end('e2', 9),)), role='harness'), again), (0, 0, 1)),
+                    ('an end after it', (again, end('e2', 9)), (0, 0, 0)),
+                    ('both ends', (end('e2', 9), again, end('e3', 9)), (0, 0, 0))):
+                for stored in (False, True):
+                    with self.subTest(kind, name=name, stored=stored):
+                        turn = nt.Turn(source_harness='claude', entries=(
+                            first, end('e1', 1), second, nt.Entry(body=nt.Compaction(trigger='plugin', kept=kept), role='harness')))
+                        if stored:
+                            turn, = transcript_from_data(transcript_to_data(nt.NormalizedTranscript(turns=(turn,)))).turns
+                        self.assertEqual(self.armed(Written(turn)), armed)
+
+        # Antigravity has no command that ends a goal, so there `/goal clear` is a goal with that text.
+        clear = entry(nt.UserCommand(name='goal', args='clear', model_saw=True), 'g1', 0, 'user')
+        self.assertEqual([self.armed(Written([clear], harness=harness)) for harness in ('agy', 'claude')], [(1,), ()])
+
+    def test_goals_come_out_of_a_compaction_as_they_went_in(self):
+        """Copies of what was said about a goal look like news about it. Read one by one, they switched off goals that ran and
+        started ones that were over, in orders nobody had thought of. So this compares with histories whose end is known."""
+        def entry(kind, ref, at):
+            if kind in ('one', 'two', 'clear', 'pause'):
+                body, role = nt.UserCommand(name='goal', args=kind, model_saw=True), 'user'
+            elif kind == 'reply':
+                body, role = nt.Text(parts=text(fmt.GOAL_COMPLETE)), 'assistant'
+            else:
+                body, role = nt.HarnessNote(topic='goal', event=f'goal_{kind}', content=text(kind)), 'harness'
+            return nt.Entry(body=body, role=role, ref=ref, at=f'2026-12-14T12:{at // 60:02d}:{at % 60:02d}Z')
+
+        def running(kinds):
+            goal, paused = None, False
+            for kind in kinds:
+                if kind in ('one', 'two'):
+                    goal, paused = kind, False
+                elif kind in ('clear', 'met', 'cleared', 'reply') or kind == 'set' and paused:
+                    goal = None
+                elif kind in ('pause', 'paused'):
+                    paused = True
+                elif kind in ('continue', 'not_met'):
+                    paused = False
+            return None if paused else goal
+
+        def flat(entries):
+            return [each for entry in entries for each in (entry, *flat(getattr(entry.body, 'kept', ())))]
+
+        def armed(entries):
+            goals = norm_write._goal_commands([nt.Turn(entries=tuple(entries), source_harness='claude')])
+            found = [each for each in flat(entries) if id(each) in goals]
+            for goal in found:  # the model sees only the newest copy, unless other goals had the same words
+                same, typed = ([each for each in group if getattr(each.body, 'args', None) == goal.body.args]
+                               for group in (flat(entries), entries))
+                self.assertTrue(goal is same[-1] or len(typed) > 1)
+            return {goal.body.args for goal in found}
+        # `=` is a copy with its row, `~` one with another row and the compaction's time, and `+` something said only there.
+        for said_before, kept, after in (
+                ('one clear two paused', 'clear+', 'continue'), ('one clear two paused', 'clear=', 'continue'),
+                ('one clear two', 'clear+', ''), ('two paused continue', 'two~ paused~ continue~', ''),
+                ('two paused continue paused', 'paused~ continue~', ''), ('two paused', 'two~ paused~', 'continue'),
+                ('one set paused', 'one~ set~ paused~', 'continue'), ('one set two paused', 'two~ paused~ set+', 'continue'),
+                ('cleared', 'two+ cleared+', ''), ('one reply pause one', 'one= reply= pause~ one~', ''),
+                ('one paused', 'reply+', 'continue'), ('one paused continue', 'paused~ continue=', ''),
+                ('one set paused', 'set+', 'continue'), ('one set continue paused', 'continue~ set+ not_met+', ''),
+                ('one continue set paused', 'continue~ set+', 'continue')):
+            with self.subTest(before=said_before, kept=kept, after=after):
+                before, after = said_before.split(), after.split()
+                items = [(each[:-1], each[-1]) for each in kept.split()]
+                entries = [
+                    *(entry(kind, f'r{number}', number) for number, kind in enumerate(before)),
+                    nt.Entry(body=nt.Compaction(kept=tuple(entry(
+                        kind, f'r{before.index(kind)}' if how == '=' else f'k{number}', before.index(kind) if how == '=' else 60)
+                        for number, (kind, how) in enumerate(items))), role='harness'),
+                    *(entry(kind, f's{number}', 70 + number) for number, kind in enumerate(after))]
+                goal = running([*before, *(kind for kind, how in items if how == '+'), *after])
+                self.assertEqual(armed(entries), {goal} if goal else set())
+
+        def compaction(*kept):
+            return nt.Entry(body=nt.Compaction(kept=kept), role='harness')
+
+        # Neither a row that is new in this compaction nor what an inner one kept tells the age of the entries before it.
+        said_before = [entry(kind, kind, number) for number, kind in enumerate(('one', 'clear', 'paused', 'continue', 'two'))]
+        clear, pause = entry('clear', 'k0', 60), entry('paused', 'k0', 60)
+        goal, going, again = entry('two', 'k1', 60), entry('continue', 'k2', 60), entry('continue', 'k2', 60)
+        known_row, known_goal = entry('continue', 'continue', 3), entry('two', 'two', 4)
+        for name, kept, runs in (
+                ('a new row twice', (clear, going, again), False), ('again in an inner one', (clear, going, compaction(again)), False),
+                ('a known row in an inner one', (clear, compaction(known_row)), False),
+                ('the goal in an inner one', (clear, compaction(known_goal)), False),
+                ('an older start of it in an inner one', (pause, compaction(goal, going)), False),
+                ('a known row after it', (clear, known_row), True), ('the goal after an inner one', (compaction(clear), goal), True),
+                ('rewound', (replace(clear, abandoned=True),), True)):
+            with self.subTest(name):
+                self.assertEqual(armed([*said_before, compaction(*kept)]), {'two'} if runs else set())
+        # A goal goes on from its newest copy, also where a new pause was read before that copy.
+        self.assertEqual(armed([*said_before, compaction(pause, compaction(goal)), entry('continue', 'later', 90)]), {'two'})
+
+        ends = ('clear', 'pause', 'met', 'paused', 'cleared', 'continue', 'not_met', 'set', 'reply')
+        every = ('one', 'two', 'one', *ends)
+        def copies(kinds, first, part):
+            how = choose.randrange(3)
+            return [entry(kinds[at], (f'r{at}', f'k{part}-{at}', None)[how], 60 * part + 59)
+                    for at in range(first, len(kinds)) if choose.random() > 0.08]
+
+        choose = random.Random(7)
+        seen = Counter()
+        for number in range(4_000):
+            kinds, entries, whole = [], [], True
+            for part in range(choose.randrange(1, 4)):
+                for _ in range(choose.randrange(5)):
+                    entries.append(entry(choice := choose.choice(every), f'r{len(kinds)}', 60 * part + len(kinds)))
+                    kinds.append(choice)
+                if not kinds or choose.random() < 0.25:
+                    continue
+                goals = [at for at, kind in enumerate(kinds) if kind in ('one', 'two')]
+                first = goals[-1] if goals and choose.random() < 0.6 else choose.randrange(len(kinds))
+                whole = whole and not (goals and first > goals[-1])
+                kept = copies(kinds, first, part)
+                whole = whole and len(kept) == len(kinds) - first
+                for unseen in range(choose.choice((0, 0, 0, 1, 2, 3))):  # said only there. A goal in old words would pass for a copy
+                    whole = False
+                    if unseen and choose.random() < 0.5:
+                        kept.append(compaction(*copies(kinds, choose.randrange(len(kinds)), part)))
+                    else:
+                        kept.append(entry(kind := choose.choice(ends), f'r{len(kinds)}', 60 * part + 59))
+                        kinds.append(kind)
+                entries.append(compaction(*kept))
+            found, goal = armed(entries), running(kinds)
+            self.assertLessEqual(found, {goal}, (number, kinds))
+            if goal and whole:
+                self.assertEqual(found, {goal}, (number, kinds))
+            seen[goal is not None, whole] += 1
+        self.assertTrue(len(seen) == 4 and min(seen.values()) > 100, seen)
+
+    def test_a_long_compaction_is_searched_once_for_goals(self):
+        """Each copy once searched all that was kept after it, so a long conversation took minutes though the result was right."""
+        def note(ref):
+            return nt.Entry(body=nt.HarnessNote(topic='goal', event='goal_continue', content=text('on')), role='harness', ref=ref)
+        goal = nt.Entry(body=nt.UserCommand(name='goal', args='one', model_saw=True), role='user', ref='goal')
+        kept = tuple(note(f'k{number}') for number in range(300))
+        turn = nt.Turn(entries=(goal, note('n'), nt.Entry(body=nt.Compaction(kept=kept), role='harness')), source_harness='claude')
+        with patch.object(norm_write, '_goal_news', side_effect=norm_write._goal_news) as looked:
+            self.assertEqual(norm_write._goal_commands([turn]), {id(goal)})
+        self.assertLess(looked.call_count, 10 * len(kept))
+
+    def armed(self, written):
+        """For each prompt in order, 1 if it is a command and 0 if it is plain text."""
+        return tuple(int(any(item.get('item') for item in step.get('user_input').get('items'))) for step in written.of(USER))
 
     def test_notices_read_back_as_what_they_were(self):
         """Antigravity tells its system messages apart by sender, event type and title alone."""
@@ -425,6 +690,24 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(notes[2].notice.status, 'cancelled')
         self.assertEqual((notes[3].envelope.sender, notes[3].text), ('scout', 'found it'))
         self.assertEqual((notes[4].schedule, notes[4].iteration, notes[4].text), ('cron', 3, 'check CI'))
+
+    def test_prompt_sources_round_trip_without_conflating_harness_and_mv2(self):
+        """A harness-injected prompt must write as USER_IMPLICIT so reading it back yields 'harness', not 'mv2'."""
+        entries = [
+            nt.Entry(body=nt.Prompt(parts=text('from person'), source='person'), role='user', at=AT),
+            said('ok 1'),
+            nt.Entry(body=nt.Prompt(parts=text('from harness'), source='harness'), role='user', at=AT),
+            said('ok 2'),
+            nt.Entry(body=nt.Prompt(parts=text('from mv2'), source='mv2'), role='user', at=AT),
+            said('ok 3'),
+        ]
+        written = Written(entries)
+        self.assertEqual(written.prompts(), [('from person', 4), ('from harness', 3), ('from mv2', 6)])
+        back = norm_read.read_normalized_bytes(
+            written.files[f'conversations/{written.id}.db'], native_id=written.id).transcript
+        sources = [entry.body.source for turn in back.turns for entry in turn.entries if isinstance(entry.body, nt.Prompt)]
+        self.assertEqual(sources, ['person', 'harness', 'mv2'])
+        self.assertEqual([turn.source for turn in back.turns], ['person', 'harness', 'mv2'])
 
     def test_a_compaction_keeps_its_place(self):
         """The model sees only what follows the newest checkpoint, so a misplaced one hides or repeats history."""
@@ -604,6 +887,13 @@ class ToolTests(unittest.TestCase):
              '{"outcome":"ok","resources":[],"content":"said"}'),
             ('claude_run_workflow', nt.RunWorkflowArgs(script='js'), nt.RunWorkflowDetail(outcome='started'),
              {'script': 'js'}, '{"outcome":"started","content":"said"}'),
+            ('patch_files', nt.PatchFilesArgs(operations=(nt.PatchUpdate(path='/f', hunks=()),)),
+             nt.PatchFilesDetail(outcome='applied'),
+             {'operations': [{'op': 'update', 'path': '/f', 'hunks': []}]}, '{"outcome":"applied","content":"said"}'),
+            ('patch_files', nt.PatchFilesArgs(operations=(nt.PatchUpdate(path='/f', hunks=(nt.PatchHunk(lines=(' same',)),)),)),
+             nt.PatchFilesDetail(outcome='applied'),
+             {'operations': [{'op': 'update', 'path': '/f', 'hunks': [{'lines': [' same']}]}]},
+             '{"outcome":"applied","content":"said"}'),
             ('run_script', nt.RunScriptArgs(source='js'), nt.RunScriptDetail(outcome='completed'),
              {'source': 'js'}, '{"outcome":"completed","actions":[],"content":"said"}'),
             ('claude_read_file', nt.OtherToolArgs(name='read_file', arguments={'a': 1}), nt.OtherToolDetail(outcome='ok'),
@@ -707,14 +997,8 @@ class ToolTests(unittest.TestCase):
 
     def test_every_catalog_tool_is_written(self):
         """A tool the writer trips over, with any outcome or with no details at all, would stop a whole conversion."""
-        sample = {'str': 'x', 'int': 1, 'bool': True, 'tuple': ()}
         for spec in nt.TOOL_SPECS.values():
-            needed = {each.name: sample.get(str(each.type).partition('[')[0].partition(' ')[0], 'x')
-                      for each in fields(spec.args_type) if each.default is each.default_factory}
-            if spec.name in ('task_control', 'plan_mode', 'task_board', 'update_goal'):
-                needed = {next(iter(needed)): {'task_control': 'poll', 'plan_mode': 'enter', 'task_board': 'list',
-                                               'update_goal': 'paused'}[spec.name]}
-            args = spec.args_type(**needed)
+            args = sample_args(spec)
             hints = nt.codec._hints(spec.detail_type)
             name = 'state' if 'state' in hints and spec.name == 'shell' else 'outcome'
             for outcome in hints[name].__args__:
@@ -724,6 +1008,162 @@ class ToolTests(unittest.TestCase):
             for kind in ('cancelled', 'rejected', 'blocked', 'timed_out'):
                 with self.subTest(tool=spec.name, interruption=kind):
                     self.assertTrue(Written(pair(args, interruption=nt.Interruption(kind=kind))).results())
+
+    def test_a_failed_result_drops_nothing_unsaid(self):
+        """Only the words of a result that failed, couldn't be read or was interrupted are written. A detail that is neither
+        among them nor in `lost` is gone, and nobody is told."""
+        values = {str: 'marker', int: 7654321, float: 7654321.5, bool: True}
+        stopped = nt.Interruption(kind='cancelled', by='user', started=True)
+        checked = 0
+        for spec in nt.TOOL_SPECS.values():
+            args = sample_args(spec)
+            hints = nt.codec._hints(spec.detail_type)
+            state = 'state' if spec.name == 'shell' else 'outcome'
+            for each in fields(spec.detail_type):
+                kinds = getattr(hints[each.name], '__args__', (hints[each.name],))
+                value = next((value for kind, value in values.items() if kind in kinds), None)
+                if each.name in (state, 'native', 'wall_time_ms', 'duration_ms') or value is None:
+                    continue
+                for outcome, interruption in (('error', None), ('raw', None), ('raw', stopped)):
+                    if outcome not in hints[state].__args__:
+                        continue
+                    with self.subTest(tool=spec.name, field=each.name, outcome=outcome, interrupted=bool(interruption)):
+                        written = Written(pair(args, spec.detail_type(**{state: outcome, each.name: value}), text('said'),
+                                               interruption=interruption))
+                        said = any(str(value).encode() in step.to_bytes() for step in written.of(TOOL)) or value is True and any(
+                            f'"{each.name}":true'.encode() in step.to_bytes() for step in written.of(TOOL))
+                        self.assertTrue(said or any(line.endswith(f': {each.name}') for line in written.lost), written.lost)
+                        checked += 1
+        self.assertGreater(checked, 300)
+        timed = Written(pair(nt.ShellArgs(command='ls'), nt.ShellDetail(state='error', wall_time_ms=5, truncated=False), text('no')))
+        self.assertEqual(timed.lost, ())
+
+    def test_a_running_script_s_command_keeps_its_output(self):
+        """Codex shows the model a command's output only once the script prints it. Told at the launch as well, the model would
+        read it twice. Told nowhere, it would never learn what the command did."""
+        output = SCRIPT_OUTPUT
+        poll, launch = script_poll, script_launch
+
+        def script(polls=(), outer=(), **more):
+            asked = [poll(words, task, f'poll-{number}') for number, (task, words) in enumerate(polls)]
+            return Written([*launch(outer, **more), *(each for entries in asked for each in entries)], harness='codex')
+        for name, polls, outer, shown in (
+                ('never asked about', (), (), output),
+                ('not printed', (('7', 'still going'),), (), output),
+                ('printed later', (('7', 'still going'), ('7', f'Done:\n{output}\n')), (), ''),
+                ('printed later as JSON', (('7', json.dumps({'output': output, 'exit_code': 0})),), (), ''),
+                ('printed by another script', (('8', output),), (), output),
+                ('beside what the script printed', (), text('so far'), f'so far\n{output}'),
+                ('in what the script printed', (), text(f'so far: {output}'), f'so far: {output}')):
+            with self.subTest(name):
+                written = script(polls, outer)
+                self.assertEqual(written.results()[0].result, fmt.build_background(fmt.Background('7', output=shown)))
+                self.assertEqual(written.lost, ('run_script: source',))
+        for polls in ((), (('7', output),)):
+            failed = script(polls, detail=nt.ShellDetail(state='completed', exit_code=2), interruption=nt.Interruption(kind='cancelled'))
+            self.assertEqual(failed.lost, ('run_script: source', 'shell: exit_code', 'run_script: interruption of its command'))
+
+        # An image has no words to look for, so it is looked for itself.
+        image = nt.ImagePart(data=png(1, 1), mime_type='image/png')
+        missing = nt.ImagePart(mime_type='image/png', path='/gone.png', missing=True)
+        for name, content, entries, media, shown, lost in (
+                ('alone', (image,), [], 1, '', False), ('with words', (*text(output), image), [], 1, output, False),
+                ('with words printed later', (*text(output), image), poll(output), 1, '', False),
+                ('shown later', (image,), poll((image,)), 0, '', False),
+                ('gone', (missing,), [], 0, None, True)):
+            with self.subTest(image=name):
+                written = Written([*launch(content=content), *entries], harness='codex')
+                result = written.of(TOOL)[0].get('generic').get('result')
+                self.assertEqual(len(result.get('media')), media)
+                if shown is not None:
+                    self.assertEqual(result.get('result'), fmt.build_background(fmt.Background('7', output=shown)))
+                self.assertEqual((sum('/brain/' in f'/{path}' for path in written.files), len(written.lost)),
+                                 (1 if image in content else 0, 2 if lost else 1))
+        both, = Written(launch(outer=(image,), content=(image,)), harness='codex').of(TOOL)
+        self.assertEqual(len(both.get('generic').get('result').get('media')), 1)
+
+    def test_only_an_answer_the_model_is_shown_replaces_a_script_s_output(self):
+        """The output of a running script's command is left out where a later answer has it. An answer that comes earlier, is
+        about something else or is hidden from the model would leave it out for good."""
+        image = nt.ImagePart(data=png(1, 1), mime_type='image/png')
+        stopped = nt.Interruption(kind='cancelled', by='user')
+
+        def keeping(*entries):
+            return nt.Entry(body=nt.Compaction(kept=tuple(entries)), role='harness')
+        launch, poll = script_launch, script_poll
+        picture = launch(content=(*text(SCRIPT_OUTPUT), image))
+        for name, turns, words, images in (  # whether the launch holds the words, and the image
+                ('later', [launch(), poll()], False, 0),
+                ('before the launch', [[*poll(), prompt('go'), *launch()]], True, 0),
+                ('in an earlier turn', [poll(), launch()], True, 0),
+                ('about a command with that ID', [[*launch(), *poll(script=None)]], True, 0),
+                ('about all tasks', [[*launch(), *poll(action='list')]], True, 0),
+                ('about a script without an ID', [[*launch(cell=None), *poll(task=None)]], True, 0),
+                ('cut short', [[*launch(), *poll(interruption=stopped)]], True, 0),
+                ('with the image', [[*picture, *poll((*text(SCRIPT_OUTPUT), image))]], False, 0),
+                ('with the image, but cut short', [[*picture, *poll((*text(SCRIPT_OUTPUT), image), interruption=stopped)]], True, 1),
+                ('with the image, but failed', [[*picture, *poll((*text(SCRIPT_OUTPUT), image), outcome='error')]], False, 1),
+                ('kept with the launch', [[keeping(*launch(), *poll())]], False, 0),
+                ('kept before the launch', [[keeping(*poll(), prompt('go'), *launch())]], True, 0),
+                ('kept in a compaction that was kept', [[keeping(prompt('go'), keeping(*launch(), *poll()))]], False, 0),
+                ('after a compaction that kept the launch', [[keeping(*launch()), *poll()]], False, 0),
+                ('before a compaction that kept the launch', [[prompt('go'), *poll(), keeping(*launch())]], True, 0)):
+            with self.subTest(name):
+                written = Written(*turns, harness='codex')
+                at, = (index for index, (call, _) in enumerate(written.calls()) if call == 'run_command')
+                result = written.of(TOOL)[at].get('generic').get('result')
+                self.assertEqual((fmt.parse_background(result.get('result')).output, len(result.get('media'))),
+                                 (SCRIPT_OUTPUT if words else '', images))
+
+    def test_an_answer_about_a_task_says_how_it_stands(self):
+        """Told that a script still runs, the model waits for it again, and without a word it can't know that it failed. What
+        was printed last is shown beside the state."""
+        image = nt.ImagePart(data=png(1, 1), mime_type='image/png')
+        for outcome, state, words, shown in (
+                ('ok', 'running', '', 'RUNNING'), ('ok', None, '', 'RUNNING'), ('ok', 'completed', 'printed', 'DONE'),
+                ('failed', 'failed', 'printed', 'ERROR'), ('failed', None, '', 'ERROR'), ('terminated', 'terminated', '', 'CANCELED'),
+                ('terminated', None, 'printed', 'CANCELED'), ('not_running', None, '', 'DONE')):
+            with self.subTest(outcome=outcome, state=state, words=words):
+                written = Written(pair(nt.TaskControlArgs(action='poll', task_id='7', script=True), nt.TaskControlDetail(
+                    outcome=outcome, state=state), (*text(*([words] if words else [])), image)))
+                self.assertEqual(written.results(), [fmt.StepText(DONE, fmt.build_task_status(
+                    fmt.TaskStatus('7', shown, output=words)), '')])
+                self.assertEqual((len(written.of(TOOL)[0].get('generic').get('result').get('media')), written.lost), (1, ()))
+
+    def test_only_what_was_done_to_a_task_is_said_to_be_done(self):
+        """A stop that failed without a word once read as "cancelled", so the model would go on as if the task were gone."""
+        stands = {'failed': 'ERROR', 'terminated': 'CANCELED', 'not_running': 'DONE'}
+        for action, outcome, words, shown in (
+                *(('send_input', outcome, '', fmt.build_task_status(fmt.TaskStatus('7', state))) for outcome, state in stands.items()),
+                ('kill', 'failed', '', fmt.build_task_status(fmt.TaskStatus('7', 'ERROR'))),
+                ('kill', 'failed', 'No such task', 'No such task'), ('send_input', 'failed', 'No such task', 'No such task'),
+                ('list', 'failed', '', 'the call failed; no error text was recorded'), ('list', 'failed', 'Refused', 'Refused'),
+                ('list', 'ok', 'One task runs', 'One task runs'), ('list', 'ok', '', fmt.NO_TASKS),
+                ('kill', 'ok', '', fmt.build_task_kill(fmt.TaskKill('7'))), ('send_input', 'ok', '', fmt.build_task_input('7'))):
+            with self.subTest(action=action, outcome=outcome, words=words):
+                written = Written(pair(nt.TaskControlArgs(action=action, task_id='7'), nt.TaskControlDetail(outcome=outcome),
+                                       text(*([words] if words else []))))
+                self.assertEqual(written.results(), [fmt.StepText(DONE, shown, '')])
+
+    def test_a_schedule_is_over_only_if_it_was_cancelled(self):
+        """One that a failed cancel took off the list is left out when all are cancelled later, and goes on in Antigravity."""
+        timer = pair(nt.SchedulePromptArgs(prompt='look', delay_seconds=90),
+                     nt.SchedulePromptDetail(outcome='scheduled', schedule_id='w'), call_id='timer')
+        stop_all = pair(nt.CancelScheduleArgs(all_pending=True), nt.CancelScheduleDetail(outcome='cancelled'), call_id='all')
+        cancel, kill = nt.CancelScheduleArgs(schedule_id='w'), nt.TaskControlArgs(action='kill', task_id='w')
+        refused = nt.Interruption(kind='rejected', by='user', started=False)
+        for name, over, attempt in (
+                *((outcome, outcome in ('cancelled', 'not_running', 'not_found'),
+                   pair(cancel, nt.CancelScheduleDetail(outcome=outcome), call_id='try'))
+                  for outcome in ('cancelled', 'not_running', 'not_found', 'error', 'raw')),
+                ('refused', False, pair(cancel, interruption=refused, call_id='try')),
+                ('unanswered', False, pair(cancel, nt.CancelScheduleDetail(outcome='raw'), call_id='try')[:1]),
+                ('killed', True, pair(kill, nt.TaskControlDetail(outcome='ok'), call_id='try')),
+                ('kill failed', False, pair(kill, nt.TaskControlDetail(outcome='failed'), call_id='try'))):
+            with self.subTest(name):
+                self.assertEqual(Written([*timer, *attempt, *stop_all]).calls()[-1],
+                                 ('cancel_schedule', {'all_pending': True}) if over else (
+                                     'manage_task', {'Action': 'kill', 'TaskId': 'w'}))
 
     def test_interruptions_keep_native_status(self):
         """The status decides what the model is told, so a refusal stored as done reads as a success."""
@@ -893,9 +1333,84 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(written.call_ids(), ['call_0', 'call_1'])
         self.assertEqual(written.kinds(), [PLANNER, TOOL, TOOL, SYSTEM])
         running = nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make,))
-        self.check(Written(pair(script, running), harness='codex'), [run('make', 500)], [fmt.build_background(fmt.Background('7'))])
+        self.check(Written(pair(script, running), harness='codex'), [run('make', 500)],
+                   [fmt.build_background(fmt.Background('7', output='full output'))])
         self.check(Written(pair(script, replace(running, actions=(make, wait)), text('so far')), harness='codex'),
                    [('run_script', {'source': 'js'})], ['Script running with cell ID 7\nso far'])
+
+    def test_unrepresented_fields_are_reported_in_lost(self):
+        """Fields Antigravity cannot represent must be recorded in lost rather than dropped silently."""
+        def action(args, detail, content=()):
+            return nt.ScriptAction(call=nt.ToolCall(call_id='inner', arguments=args),
+                                   result=nt.ToolResult(call_id='inner', detail=detail, content=content))
+        make = action(nt.ShellArgs(command='make'), nt.ShellDetail(state='completed', exit_code=0), text('ok'))
+        wait = action(nt.PauseArgs(duration_ms=1000), nt.PauseDetail(outcome='completed'))
+        script = nt.RunScriptArgs(source='js', yield_time_ms=500, max_output_tokens=100)
+        expanded = Written(pair(script, nt.RunScriptDetail(outcome='completed', actions=(make,)), text('summary')),
+                           harness='codex')
+        self.assertLessEqual(
+            {'run_script: source', 'run_script: yield_time_ms', 'run_script: max_output_tokens', 'run_script: output'},
+            set(expanded.lost),
+        )
+        cut_short = Written(pair(script, nt.RunScriptDetail(outcome='failed', actions=(make,)),
+                                 interruption=nt.Interruption(kind='cancelled', by='user')), harness='codex')
+        self.assertLessEqual({'run_script: outcome', 'run_script: interruption'}, set(cut_short.lost))
+        self.assertFalse({'run_script: outcome', 'run_script: interruption'} & set(expanded.lost))
+        running_multi = Written(pair(script, nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make, wait)),
+                                     text('so far')), harness='codex')
+        self.assertIn('run_script: actions', running_multi.lost)
+        linked = Written(pair(script, nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make, wait)),
+                              (nt.ResourceLinkPart(uri='x://y'),)), harness='codex')
+        self.assertIn('a link to an MCP resource: x://y', linked.lost)  # once
+        running_single = Written(pair(script, nt.RunScriptDetail(outcome='running', cell_id='7', actions=(make,))),
+                                 harness='codex')
+        self.assertLessEqual({'run_script: source', 'run_script: yield_time_ms', 'run_script: max_output_tokens'},
+                             set(running_single.lost))
+
+        question = nt.QuestionItem(id='q1', question='Secret?', kind='text', description='desc', is_secret=True,
+                                   options=(nt.QuestionOption(label='A'),))
+        answer = nt.QuestionAnswer(question_id='q1', selected=('A',), selected_preview='preview')
+        tx = nt.NormalizedTranscript(
+            schema_version=1, catalog_version=1, title='Session Title',
+            turns=(nt.Turn(id='t0', kind='prompt', source='person', source_harness='claude', entries=(
+                nt.Entry(role='user', body=nt.Prompt(parts=text('hi'), question='Why?')),
+                nt.Entry(role='harness', body=nt.TaskNotice(task_id='b1', status='completed', workspace='/w',
+                                                            content=text('done'))),
+                *pair(nt.WriteFileArgs(path='/a', content='x'),
+                      nt.WriteFileDetail(outcome='created', user_modified=True)),
+                *pair(nt.EditFileArgs(path='/a', edits=(nt.TextEdit(old_string='x', new_string='y'),)),
+                      nt.EditFileDetail(outcome='updated', user_modified=True, stale_recovered=True,
+                                        content_not_in_context=True)),
+                *pair(nt.AskQuestionArgs(questions=(question,)),
+                      nt.AskQuestionDetail(outcome='answered', answers=(answer,))),
+                *pair(nt.PlanModeArgs(action='exit', plan='p'),
+                      nt.PlanModeDetail(outcome='approved', plan_was_edited=True, is_agent=True,
+                                        awaiting_leader_approval=True, request_id='req-1')),
+                *pair(nt.MemoryListArgs(),
+                      nt.MemoryListDetail(outcome='ok', stores=('project',), next_cursor='c2', truncated=True)),
+            )),),
+        )
+        written = norm_write.write_normalized_session(tx, home=HOME)
+        self.assertEqual(set(written.lost), {
+            'conversation title',
+            'prompt: question without answer',
+            'task_notice: workspace',
+            'write_file: user_modified',
+            'edit_file: user_modified',
+            'edit_file: stale_recovered',
+            'edit_file: content_not_in_context',
+            'ask_question: is_secret',
+            'ask_question: kind',
+            'ask_question: description',
+            'ask_question: selected_preview',
+            'plan_mode: plan_was_edited',
+            'plan_mode: is_agent',
+            'plan_mode: awaiting_leader_approval',
+            'plan_mode: request_id',
+            'memory_list: stores',
+            'memory_list: next_cursor',
+            'memory_list: truncated',
+        })
 
 
 class SameHarnessTests(unittest.TestCase):
@@ -1032,6 +1547,49 @@ class SameHarnessTests(unittest.TestCase):
                 self.assertEqual((answer.get('metadata').get('modified_tool_call').get('arguments_json'),
                                   answer.get('generic').get('result').get('tool_result_step').get('call_id')),
                                  (LS['arguments_json'], 'call'))
+
+    def test_same_harness_round_trip_adds_no_lost_entries(self):
+        """A same-harness Antigravity round trip (including native title checkpoint, prompts, tools, notices) adds no lost."""
+        def tc(cid, name, args):
+            return proto.ChatToolCall.build(id=cid, name=name, arguments_json=json.dumps(args))
+        c_write = tc('c1', 'write_file', {'Path': '/a', 'Content': 'x\n'})
+        c_edit = tc('c2', 'edit_file', {'Path': '/a', 'Target': 'x', 'Replacement': 'y'})
+        c_ask = tc('c3', 'ask_question', {'questions': [{'question': 'Q?', 'options': ['A'], 'is_multi_select': False}]})
+        c_plan = tc('c4', 'exit_plan_mode', {'plan': 'do it'})
+        c_mem = tc('c5', 'memory_search', {'query': '*', 'list': True})
+        notice_msg = fmt.build_task_notice(fmt.TaskNotice('t1', 'completed', 'done', '/log'))
+        steps = (
+            dict(type=USER, metadata={'source': 4}, user_input={'user_response': 'go', 'items': [{'text': 'go'}]}),
+            dict(type=PLANNER, metadata={'source': 2, 'generator_model': 1535}, planner_response={
+                'response': 'doing it', 'thinking': 'hm', 'thinking_signature': b'sig',
+                'tool_calls': [c_write, c_edit, c_ask, c_plan, c_mem], 'stop_reason': 2}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_write},
+                 generic={'result': {'result': fmt.build_write()}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_edit},
+                 generic={'result': {'result': fmt.build_edit(fmt.Edited('/a', 1, 1, 1, 1))}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_ask},
+                 generic={'result': {'result': 'A1: A'}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_plan},
+                 generic={'result': {'result': fmt.build_plan_result('approved', 'Go ahead.')}}),
+            dict(type=TOOL, metadata={'source': 2, 'tool_call': c_mem},
+                 generic={'result': {'result': fmt.build_memory_search([fmt.MemoryMatch('m.md', 'project')])}}),
+            dict(type=SYSTEM, metadata={'source': 1}, system_message={
+                'message': notice_msg, 'event_type': 'task_notification', 'agent_message': {'sender': 't1'}}),
+            dict(type=USER, metadata={'source': 4}, user_input={
+                'user_response': fmt.question_reply_prompt('Proceed?', 'yes'),
+                'items': [{'text': fmt.question_reply_prompt('Proceed?', 'yes')}]}),
+            dict(type=CHECKPOINT, metadata={'source': 1}, checkpoint={
+                'session_summary': 'Summary.', 'conversation_title': 'My Antigravity Title',
+                'included_step_index_end': 9, 'render_latest_checkpoint': True}),
+        )
+        rows = [db.StepRow.from_step(index, proto.CortexStep.build(status=DONE, **step))
+                for index, step in enumerate(steps)]
+        native = str(UUID(int=2))
+        read = norm_read.read_normalized_bytes(
+            db.write_database(db.TrajectoryMeta('t', native, 4), rows), native_id=native).transcript
+        self.assertEqual(read.title, 'My Antigravity Title')
+        written = norm_write.write_normalized_session(read, home=HOME)
+        self.assertEqual(written.lost, ())
 
     def test_usage_without_a_payload_is_written_as_antigravity_counts_it(self):
         """Antigravity counts cached input apart, so the normalized total would count it twice."""
@@ -1212,6 +1770,46 @@ class SameHarnessTests(unittest.TestCase):
                 self.assertEqual((tuple(item.get('text') for item in checkpoint.get('captured_user_requests')),
                                   checkpoint.get('user_requests')), expected)
                 self.assertFalse(checkpoint.get('captured_parent_messages'))
+
+    def test_an_edited_prompt_source_is_written(self):
+        """The stored prompt is put back whole, with who sent it. An edited source that is ignored would let a message from
+        mv2 or a harness pass for one a person typed, or the other way round."""
+        names = {None: 'person', 0: 'person', 4: 'person', 6: 'mv2', 3: 'harness', 5: 'harness'}  # a stored source, as it reads
+        new = {'person': 4, 'mv2': 6, 'harness': 3}
+        native = str(UUID(int=1))
+        for stored, edit, command in product(names, ('unchanged', None, 'person', 'mv2', 'harness'), (False, True)):
+            with self.subTest(stored=stored, edit=edit, command=command):
+                items = [{'item': {'slash_command': {'info': {'name': 'review', 'model_facing_text': 'Review it.', 'type': 2}}}},
+                         {'text': 'main'}] if command else [{'text': 'hi'}]
+                step = proto.CortexStep.build(
+                    type=USER, status=DONE, metadata=None if stored is None else {'created_at': {'seconds': 5}, 'source': stored},
+                    user_input={'user_response': '/review main' if command else 'hi', 'items': items, 'client_message_id': 'kept'})
+                turn, = norm_read.read_normalized_bytes(db.write_database(
+                    db.TrajectoryMeta('t', native, 4), [db.StepRow.from_step(0, step)]), native_id=native).transcript.turns
+                read, = (entry.body.source for entry in turn.entries if isinstance(entry.body, nt.Prompt))
+                self.assertEqual(read, names[stored])
+                if edit != 'unchanged':
+                    turn = replace(turn, entries=tuple(
+                        replace(entry, body=replace(entry.body, source=edit)) if isinstance(entry.body, nt.Prompt) else entry
+                        for entry in turn.entries))
+                same = edit in ('unchanged', None, names[stored])
+                for changed in (False, True):  # the words too, so that the prompt is written anew
+                    if changed:
+                        turn = replace(turn, entries=tuple(replace(entry, body=replace(entry.body, expansion='Other.')) if isinstance(
+                            entry.body, nt.UserCommand) else entry if command else replace(
+                                entry, body=replace(entry.body, parts=text('new'))) for entry in turn.entries))
+                    written, = Written(turn).of(USER)
+                    source = written.get('metadata').get('source')
+                    self.assertEqual(written.get('user_input').get('client_message_id', ''), '' if changed else 'kept')
+                    if changed:
+                        self.assertEqual(source, new[names[stored] if edit == 'unchanged' else edit or 'person'])
+                    else:
+                        self.assertEqual(source, new[edit] if not same else 4 if stored is None else stored)
+        # A goal that is over is written as plain text, from the same sender.
+        over = Written([
+            nt.Entry(body=nt.UserCommand(name='goal', args='ship', expansion='Go.', model_saw=True), role='user', ref='s'),
+            prompt('ship', 'mv2', ref='s'), nt.Entry(body=nt.HarnessNote(topic='goal', event='goal_met'), role='harness')], harness='agy')
+        self.assertEqual(over.prompts(), [('/goal ship', 6)])
 
     def test_goals_antigravity_ended_itself_stay_commands(self):
         """Turned into plain text, a finished goal would lose its command though nothing can start it again."""

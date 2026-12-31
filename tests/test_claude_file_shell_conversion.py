@@ -330,7 +330,10 @@ class WritingTest(unittest.TestCase):
                 (nt.ShellArgs(command='x', tty=True, login=False, sandbox_mode='require_escalated', prefix_rule=('git',)),
                  nt.ShellDetail(state='completed', chunk_id='c', wall_time_ms=3), {'command': 'x', 'dangerouslyDisableSandbox': True},
                  {'shell: tty', 'shell: login', 'shell: prefix_rule', 'shell: chunk_id', 'shell: wall_time_ms'}),
-                (nt.ShellArgs(command='x', tty=False, sandbox_mode='use_default'), nt.ShellDetail(state='completed'), {'command': 'x'}, set()),
+                (nt.ShellArgs(command='x', tty=False, daemon=False, sandbox_mode='use_default'), nt.ShellDetail(state='completed'),
+                 {'command': 'x'}, set()),
+                (nt.ShellArgs(command='x', daemon=True), nt.ShellDetail(state='running', task_id='7'),
+                 {'command': 'x', 'run_in_background': True}, {'shell: daemon'}),
                 (nt.ShellArgs(command='x', shell='/bin/fish', sandbox_mode='other'), nt.ShellDetail(state='completed'), {'command': 'x'},
                  {'shell: shell', 'shell: sandbox_mode'}),
                 (nt.PauseArgs(duration_ms=9000), nt.PauseDetail(outcome='interrupted', duration_ms=7), {'command': 'sleep 9'},
@@ -341,7 +344,11 @@ class WritingTest(unittest.TestCase):
                  {'read_file: image_detail'}),
                 (nt.ReadFileArgs(path='/a'), nt.ReadFileDetail(start_line=1, end_line=1, truncated=True), {'file_path': '/a'},
                  {'read_file: truncated'}),
-                (nt.WriteFileArgs(path='/a', content='x', append=True, environment_id='e'),
+                (nt.WriteFileArgs(path='/a', content='x', overwrite=False), nt.WriteFileDetail(outcome='created'),
+                 {'file_path': '/a', 'content': 'x'}, {'write_file: overwrite'}),
+                (nt.WriteFileArgs(path='/a', content='x', overwrite=True), nt.WriteFileDetail(outcome='updated'),
+                 {'file_path': '/a', 'content': 'x'}, set()),
+                (nt.WriteFileArgs(path='/a', content='x', overwrite=False, append=True, environment_id='e'),
                  nt.WriteFileDetail(outcome='appended', wall_time_ms=1), {'command': "printf '%s' x >> /a"},
                  {'write_file: environment_id', 'write_file: wall_time_ms'}),
                 (nt.EditFileArgs(path='/a', edits=(ok,)), nt.EditFileDetail(outcome='updated', replacement_count=1),
@@ -468,6 +475,35 @@ class WritingTest(unittest.TestCase):
             self.assertEqual(ctx.tasks, {})
         (step,), _ = script(Context(harness='codex'), action(), outcome='completed')
         self.assertEqual(step.name, 'run_script')
+
+    def test_what_a_running_script_printed_is_shown_or_named(self):
+        """It is all that the Codex model saw of the command. Dropped without a word, the next model has an empty result there."""
+        picture = (nt.ImagePart(mime_type='image/png', data=base64.b64decode(PIXEL)),)
+        output, words = 'run_script: output is left out', text('3 failed')
+        stopped = 'the output of a command up to where it was stopped is left out'
+        for recorded, state, content, shown, lost in (
+                ('1 ok\n3 failed\nbye', 'completed', words, '1 ok\n3 failed\nbye', ()),
+                ('1 ok', 'completed', words, '1 ok', (output,)), ('1 ok', 'completed', (), '1 ok', ()),
+                ('', 'completed', words, '3 failed', ()), ('', 'terminated', words, None, (stopped,)),
+                ('1 ok', 'failed', words, '1 ok\n3 failed', ()), ('', 'failed', words, '3 failed', ())):
+            with self.subTest(recorded, state=state):
+                ctx = Context(harness='codex')
+                command = nt.ScriptAction(call=nt.ToolCall(call_id='e1', arguments=nt.ShellArgs(command='make')), result=nt.ToolResult(
+                    call_id='e1', tool='shell', detail=nt.ShellDetail(state='completed', exit_code=0), content=text(recorded)))
+                write(nt.RunScriptArgs(source=''), nt.RunScriptDetail(outcome='running', cell_id='7', actions=(command,)), ctx=ctx)
+                ctx.take()
+                step, named = self.one(nt.TaskControlArgs(action='poll', task_id='7', script=True), nt.TaskControlDetail(
+                    outcome='ok', state=state), ctx=ctx, content=content)
+                said = json.loads(step.result.content).get('result', {}).get('content', [{}])[0].get('text')
+                self.assertEqual((said, named), (shown, lost))
+                self.assertEqual('Exited with code 0.' in step.result.content, state == 'completed')  # the script failed, not `make`
+        for args, detail, kept in (
+                (nt.ShellArgs(command='make'), nt.ShellDetail(state='running', task_id='7'), 'running in background with ID: 7'),
+                (nt.TaskControlArgs(action='poll', task_id='7'), nt.TaskControlDetail(outcome='ok', state='completed'), 'Exited')):
+            step, named = self.one(args, detail, content=picture)  # a result that Claude has only as a text
+            self.assertIn(kept, step.result.content)
+            self.assertIn('[Image left out', step.result.content)
+            self.assertTrue(any('image' in line.casefold() for line in named), named)
 
     def test_a_call_claude_has_no_single_tool_for_becomes_several(self):
         """Each part needs its own result, in order, or the API refuses the session."""

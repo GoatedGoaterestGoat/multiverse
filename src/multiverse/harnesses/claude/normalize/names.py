@@ -55,6 +55,7 @@ CLAUDE_TOOLS = {  # a normalized tool -> the Claude tools it covers. One with tw
 FALLBACK = frozenset({
     # Waiting, the session and reviews
     'Yield', 'Poll', 'wait', 'EndConversation', 'MarkChapter', 'WrapUp', 'ReportFindings', 'LSP', 'GitStatusCheck',
+    'CodeHost',
     # What a subagent sent its caller in 2.1.309 to 2.1.318
     'SubagentHandback',
     # Files and messages through claude.ai

@@ -95,7 +95,7 @@ class DeliveryPublisher:
                 # Canonical snapshots include retired-field normalization and
                 # legacy receipt merging, exactly as the final inbox-locked CAS.
                 matched = []
-                for logical, state in mailbox.delivery_observation_snapshot(directory).items():
+                for logical, state in mailbox.delivery_observation_snapshot(directory, growing=True).items():
                     attempts = state.get('attempts', [])
                     owner = queued_prompts._context_owner(state, attempts, logical)
                     for index, attempt in enumerate(attempts):

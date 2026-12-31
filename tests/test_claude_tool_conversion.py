@@ -176,6 +176,52 @@ class ToolConversionTest(unittest.TestCase):
             self.assertEqual((result.detail, result.content),
                              (nt.StopAgentDetail(outcome='none_active', previous_status='completed'), ()))
 
+    def test_the_only_fact_of_a_foreign_result_reaches_the_model(self):
+        """The outcome is left out where it says nothing beside another fact. That fact went with it, so a result that had no
+        content either was empty, and nothing was told as lost."""
+        detail = nt.GenerateImageDetail(outcome='ok', saved_paths=('/a.png',))
+        for parts, content in (((), '{"saved_paths":["/a.png"]}'), (text('Made.'), [
+                {'type': 'text', 'text': 'Made.'}, {'type': 'text', 'text': '{"saved_paths":["/a.png"]}'}])):
+            (step,), lost = write(nt.GenerateImageArgs(prompt='A cat'), detail, content=parts)
+            self.assertEqual((step.result.content, lost), (content, ()))
+        (step,), _ = write(nt.GenerateImageArgs(prompt='A cat'), nt.GenerateImageDetail(outcome='ok'))
+        self.assertEqual(step.result.content, 'ok')
+
+    def test_a_goal_status_claude_lacks_is_told_as_lost_and_a_finished_goal_is_not_called_paused(self):
+        """Claude's goals are active or paused. Its words for a paused one say that the goal goes on with the next message, and
+        nothing would show that a goal was finished, or had stopped for another reason."""
+        def told(args, kind, status):
+            goal = nt.GoalRecord(objective='Tests pass', status=status)
+            (step,), lost = write(args, kind(outcome='ok', goal=goal))
+            return step, lost
+        for status in ('active', 'paused'):
+            self.assertEqual(told(nt.GetGoalArgs(), nt.GetGoalDetail, status)[1], ())
+        for status in ('blocked', 'usageLimited', 'budgetLimited'):
+            for args, kind in ((nt.GetGoalArgs(), nt.GetGoalDetail), (nt.UpdateGoalArgs(status='paused'), nt.UpdateGoalDetail),
+                               (nt.UpdateGoalArgs(status='blocked'), nt.UpdateGoalDetail)):
+                with self.subTest(status=status, args=args):
+                    step, lost = told(args, kind, status)
+                    self.assertIn('paused', step.result.content)
+                    self.assertEqual(lost, (f'{args.tool_name}: status is left out',))  # once, also when the call has it
+        for args, kind in ((nt.GetGoalArgs(), nt.GetGoalDetail), (nt.UpdateGoalArgs(status='complete'), nt.UpdateGoalDetail)):
+            step, lost = told(args, kind, 'complete')
+            self.assertEqual((step.name, json.loads(step.result.content)['goal']['status'], lost), (args.tool_name, 'complete', ()))
+
+    def test_an_mcp_result_with_nothing_in_it_has_claudes_sentence_for_that(self):
+        """Claude never gives its model an empty result: it says that the tool had no output. In another harness the sentence would
+        name a tool of Claude's, so there it is an empty result again."""
+        said = '(mcp__notes__save completed with no output)'
+        args, ok = nt.McpCallArgs(server='notes', tool='save'), nt.McpCallDetail(outcome='ok')
+        for parts in ((), text(''), text('', ' \n')):
+            (step,), lost = write(args, ok, content=parts)
+            self.assertEqual((step.result.content, step.result.is_error, lost), (said, None, ()))
+        for stored in ('', [], [{'type': 'text', 'text': ''}]):  # what the server gave, for Claude's screen
+            _, result, _ = self.assert_kept('mcp__notes__save', {'a': 1}, Native(said, None, stored))
+            self.assertEqual((result.detail.outcome, result.content), ('ok', ()))
+        # One that is no success, or that holds something, says so itself.
+        self.assertEqual(write(args, nt.McpCallDetail(outcome='tool_error'))[0][0].result.content, '')
+        self.assertEqual(write(args, nt.McpCallDetail(outcome='ok', structured_content={'n': 0}))[0][0].result.content, '{"n":0}')
+
     def test_an_encrypted_item_of_an_mcp_result_says_that_it_is_lost(self):
         """Without the sentence the model is told that the tool gave nothing, or only a part without a sign that more was there."""
         sealed = nt.OpaquePayload(format='codex-mcp-content-v1', data=b'{"encrypted_content": "x"}', harness='codex')

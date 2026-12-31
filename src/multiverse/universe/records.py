@@ -122,8 +122,19 @@ def properties(path, *, harness_optional=False):
             path.lstat()
         except OSError:
             raise error from None  # A missing record has a separate guarded removal path.
-        raise RecordError(path, f'{error.reason}; {path}: repair it from a backup, or restore an intact copy',
-                          error.data) from None
+        raise _properties_error(path, error.reason, error.data) from None
+
+
+def _properties_error(path, reason, data):
+    return RecordError(path, f'{reason}; {path}: repair it from a backup, or restore an intact copy', data)
+
+
+def require_agent_id(path, properties):
+    """Return the saved ID for a reader that needs to identify the agent."""
+    identity = properties.get('id')
+    if not isinstance(identity, str) or not identity.strip():
+        raise _properties_error(path, 'id must be a non-empty string', properties)
+    return identity
 
 
 def runtime(path, *, required=False):

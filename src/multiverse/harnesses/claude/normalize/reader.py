@@ -69,6 +69,8 @@ _SAID = ('user', 'assistant', 'attachment', 'system/compact_boundary')  # rows t
 MISFIT = registry.MISFIT
 STOPPED = 'cost-state'  # the last row of a Claude that exits. It has no name and no time
 _NUMBERS = re.compile(r'\d+')
+# What is known of the rows before the first prompt, which are a turn also when none of them has an entry.
+OPENING = {'kind': 'preamble', 'source': 'harness', 'source_harness': 'claude', 'source_format': FORMAT}
 LATE = 1000  # more than the entries that a row can have of its own
 LOCAL_SENT = (2, 1, 285)  # the first Claude known to send the model its `local_command` rows
 
@@ -810,7 +812,8 @@ class Reader:
         timer = 'loop' in (fire.get('taskKind'), fire.get('cronKind')) or row.get('wakeupSource') == 'loop_wakeup'
         schedule = row.get('scheduledTaskId')
         # A wake-up's firing has an ID that its call never got, so the table says which one was pending.
-        made = self._schedules.fired(None if timer else schedule, self.ctx.at)
+        # What a compaction stored again is no second firing: the table at hand is then an empty one.
+        made = self.ctx.schedules.fired(None if timer else schedule, self.ctx.at, wakeup=timer)
         if timer:
             schedule = made.schedule_id if made is not None else None
         self._add(nt.ScheduledPrompt(

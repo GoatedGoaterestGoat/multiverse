@@ -12,8 +12,8 @@ import re
 from ..... import normalized_transcript as nt
 from .. import media
 from ..context import Task
-from ..results import Interruption, Native, parse_size, render_size, text_of
-from ..rows import ID_LENGTH
+from ..results import EMPTY, Interruption, Native, parse_size, render_size, text_of
+from ..rows import ID_LENGTH, _blank
 from ..wording import Wording, first, to_json
 
 # --- Names ---
@@ -167,6 +167,9 @@ def parse_call(call_input, native, name):
     if native.is_error:
         return _parse_failed(native)
     text = native.text or ''
+    if text == EMPTY.render(tool=name):  # what the server gave is only beside it
+        given = native.structured
+        return CallResult('ok', given if isinstance(given, (str, list)) and _blank(given) else '', **_beside(native))
     if text.startswith('MCP tool "') and (found := first(BACKGROUNDED, text)) is not None:
         form, fields = found
         kept = {key: fields.pop(key, None) for key in ('task_id', 'server_task_id', 'server_note', 'advice')}
@@ -235,7 +238,8 @@ def render_call(call_input, record, name):
             lines=None if record.lines is None else f'{record.lines:,}', unit='line' if record.lines == 1 else 'lines',
             advice=record.advice or '')
     error = record.outcome == 'tool_error'
-    return Native(content, True if error else None,
+    shown = EMPTY.render(tool=name) if record.outcome == 'ok' and _blank(content) else content  # the screen gets what there was
+    return Native(shown, True if error else None,
                   f'Error: {content}' if error and isinstance(content, str) else content, row)
 
 
@@ -509,7 +513,7 @@ def _call_out(args, record, ctx):
     if record.saved_path is not None:  # the whole notice: it says how to read the file
         parts = media.to_parts(render_call({}, record, join_name(args.server, args.tool)).content)
     else:
-        parts = () if record.outcome == 'backgrounded' else _parts(record.content, args.server)
+        parts = () if record.outcome == 'backgrounded' or _blank(record.content) else _parts(record.content, args.server)
     kinds = {link.get('uri'): link.get('mimeType') for link in record.links}
     parts = tuple(replace(part, mime_type=kinds.get(part.uri)) if part.kind == 'resource_link' else part for part in parts)
     return nt.McpCallDetail(
