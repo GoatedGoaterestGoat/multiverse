@@ -75,6 +75,12 @@ OPENING = {'kind': 'preamble', 'source': 'harness', 'source_harness': 'claude', 
 LOCAL_SENT = (2, 1, 285)  # the first Claude known to send the model its `local_command` rows
 
 
+def unanswered(item, row):
+    """Claude's "No response requested.", which it writes under a prompt or command that got no reply once the session goes
+    on. It belongs to the turn its row hangs in, which the labels needn't give: after a command, they give the turn before."""
+    return item.model == '<synthetic>' and transcripts._text((row.get('message') or {}).get('content')) == entries.NO_RESPONSE
+
+
 def read(lines, *, tip=None, subagent=False, launches=(), check=None):
     """The transcript in `lines`, the file's lines as bytes: its history up to `tip`, else up to its newest row."""
     items, at, chain = [], 0, ''
@@ -238,6 +244,7 @@ class Reader:
         self._labels, self._count, self._queue = transcripts.LabelState(), 0, deque()
         self._anchors = turn_anchors(iter(self._queue.popleft, None))
         self._by_anchor, self._refs, self._last = {}, {}, None
+        self._anchors_of = {}  # a row: the row its turn began with
         # Calls by their ID, those with a result by its row, and results before their call.
         self._calls, self._answered, self._early = {}, {}, {}
         # What later rows can add to: the reply, the compaction, the command and the shell escape. Then the rows that
@@ -257,6 +264,9 @@ class Reader:
         them and passes only some rows. Otherwise the reader works them out, and has to get every row, here or by `skip`."""
         item, self._changed, row = _main(item, self.subagent), {}, self._sound(item, row)
         labels, anchor, order = placed or self._labelled(item)
+        if placed is None and unanswered(item, row):
+            anchor = self._anchors_of.get(item.parent, anchor)
+        self._anchors_of[item.ref] = anchor
         self._at, label = _Here(item, labels, anchor, order, cursor), labels.label
         if not labels.span:  # the stretch is over, so one that opens on another branch isn't this compaction's
             self._open = None
@@ -496,7 +506,10 @@ class Reader:
                 self._turns[index].native['error'] = {'marks': carried(row), 'message': _facts(message)}
                 self._set(index, end_state='error', end_reason=transcripts._text(content) or None, ended_at=item.at)
             return
-        if item.model == '<synthetic>' and transcripts._text(content) == entries.NO_RESPONSE:
+        if unanswered(item, row):
+            if not self._within():  # Claude's word for a turn that got no reply, written when the session went on after it
+                self._turns[index].native['unanswered'] = {'marks': carried(row), 'message': _facts(message)}
+                self._changed[index, None] = None  # it places no entry: the store hears of it as of the turn
             return
         if self._turns[index].facts.get('end_state') == 'error' and not self._within():  # it went on after all
             self._turns[index].native.pop('error', None)

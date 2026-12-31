@@ -639,7 +639,10 @@ A Claude session the adapter writes from a normalized transcript is written
 for the Claude Code version the caller names in `settings`, else for the one
 the target agent is launched with. That one is read with `claude --version`,
 once per binary per process, waiting at most two seconds; when it can't be
-read, the session names no version, as before.
+read, the session names no version, as before. A session written for a version
+that numbers turns is numbered on past a plugin's compaction, where Claude
+itself stops numbering; nothing reads otherwise for it, and a resumed Claude
+goes on numbering from there.
 
 ## Models
 
@@ -813,6 +816,11 @@ CLAUDE -p --resume RUN_ID --no-session-persistence --tools ''
   since their last compaction, with its summary. It doesn't get the context that
   a harness adds to its sessions, such as the folder and the date, since the run
   has its own. What Claude can't be given is in the reply's `lost`.
+  A turn that got no reply ends as Claude ends one, so that the next prompt
+  doesn't join it: a failed one with Claude's API error reply, which the model
+  is never sent, and one with no end of its own, when another turn follows,
+  with "No response requested.", as Claude writes it when a session goes on
+  after such a turn (2.1.358).
   The last turn may have ended without a reply, in an interruption or a tool's
   result: Claude puts "No response requested." between that and the prompt. One
   that ends with a prompt is refused, since the model would answer both.

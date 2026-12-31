@@ -290,6 +290,50 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
                     self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
 
+    def test_a_fork_that_shares_no_response_has_it_in_the_commands_turn(self):
+        """Claude's "No response requested." after a command belongs to the command's turn, which the labels don't give. A fork
+        that shares the row is told its turn by the row's own reader: by the labels' turn the original and the fork would place
+        it otherwise, and a stored read would not be the direct one. Both stored, in both orders, with and without the file."""
+        original = Stored()
+        original.prompt('One', **HUMAN)
+        original.say('m1', text('Done one'))
+        original.add('system', subtype='turn_duration', durationMs=5)
+        original.hidden(entries.CAVEAT.render(), isMeta=True)
+        original.hidden(entries.render_command(entries.Command('model')))
+        original.hidden(entries.render_command_output(entries.CommandOutput('Set model')))
+        original.say('mx', text(entries.NO_RESPONSE))
+        original.rows[-1]['message']['model'] = '<synthetic>'
+        shared = len(original.rows)
+        original.prompt('Two', **HUMAN)
+        original.say('m2', text('Done two'))
+        fork = Stored()
+        fork.rows = [dict(row) for row in original.rows[:shared]]
+        fork.prompt('Again', **HUMAN)
+        fork.rows[-1]['uuid'] = 'zF1'
+        fork.say('m9', text('More'))
+        fork.rows[-1].update(uuid='zF2', parentUuid='zF1')
+        made = {'O': original.rows, 'F': fork.rows}
+        def replay(order):
+            self.renew(); folder, natives, reads = self.path.parent, {name: str(uuid4()) for name in made}, {}
+            def use(name):
+                self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in made[name]]
+                self.stored(source); t._transcripts.clear(); return source
+            for name in order:
+                use(name); self.sync()
+            for name in order:
+                source = use(name); reads[name] = plain(self.read().turns), plain(reader.read(source.lines()).turns)
+            with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+                for name in order:
+                    use(name); reads[name] += (plain(self.without_the_file()),)
+            return reads
+        for order in ('OF', 'FO'):
+            reads = replay(order)
+            for name in order:
+                with self.subTest(first=order[0], session=name):
+                    self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
+                    self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
+
     def test_a_shared_row_that_a_rewind_left_stands_in_its_branchs_turn(self):
         """A copy shares the rows of a branch that a rewind left before either session was stored. They are read on their own
         branch, so each is given its turn there, in both sessions. None is said to be in no turn: that is only for a row
@@ -497,6 +541,40 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 t._transcripts.clear()
                 self.sync()
                 self.same(source)
+
+    def test_a_turn_that_got_no_reply_is_told_to_the_store_wherever_a_sync_stops(self):
+        """Claude's "No response requested." places no entry, so the store never heard of it; and after a command, whose
+        output it hangs on, it went to the turn before the command. It belongs to the turn its row hangs in, and the store
+        has it as the direct read does: stored whole, in slices cut before and after it, and read without the file."""
+        source = Stored()
+        source.prompt('One', **HUMAN)
+        source.say('m1', text('Done one'))
+        source.add('system', subtype='turn_duration', durationMs=5)
+        source.hidden(entries.CAVEAT.render(), isMeta=True)
+        source.hidden(entries.render_command(entries.Command('model')))
+        source.hidden(entries.render_command_output(entries.CommandOutput('Set model')))
+        source.say('mx', text(entries.NO_RESPONSE))
+        source.rows[-1]['message']['model'] = '<synthetic>'
+        source.prompt('Two', **HUMAN)
+        source.say('m2', text('Done two'))
+        whole = source.rows
+        direct = reader.read(source.lines())
+        self.assertEqual([sorted(writer.kept(turn.native)) for turn in direct.turns], [['ended'], ['unanswered'], []])
+        for cut in range(1, len(whole) + 1):
+            with self.subTest(cut=cut):
+                self.renew()
+                source.rows = whole[:cut]
+                self.stored(source)
+                self.sync()
+                source.rows = whole
+                self.stored(source)
+                t._transcripts.clear()
+                self.sync()
+                self.same(source)
+        with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+            self.path.unlink()
+            t._transcripts.clear()
+            self.same(source)
 
     def test_a_sync_reads_the_new_rows_and_the_turn_they_go_on_from(self):
         """It runs after every turn. Read whole each time, a long conversation would take seconds of it, and nobody would

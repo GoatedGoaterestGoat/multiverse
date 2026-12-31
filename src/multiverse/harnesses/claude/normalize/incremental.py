@@ -27,7 +27,7 @@ from ...transcript_groups import turn_anchors
 from ...types import (NormalizedEntryUpdate, NormalizedResultLink, NormalizedRewind, NormalizedRowRecord, NormalizedTurnMeta,
                       NormalizeIncrementalResult)
 from .. import transcripts
-from .reader import FORMAT, OPENING, STOPPED, Reader, _row, labelled
+from .reader import FORMAT, OPENING, STOPPED, Reader, _row, labelled, unanswered
 
 LATEST = 32  # how many rows the state names, to find the place again in a file that Claude rewrote
 OPEN = 4  # at how many compactions it says which turns were open: a rewind can go back to before the latest
@@ -344,7 +344,11 @@ class _Run:
                     reader.go_on(anchor, nt.turn_from_data(turn))
             elif i >= self.run[0] and rows.items[i].kind == 'system/compact_boundary':
                 self.open[rows.items[i].ref] = self._open_at(reader, i)
-            return reader.feed(rows.items[i], _row(line(rows.items[i])), placed=(rows.labels[i], self.history.anchor(i), i))
+            item, row = rows.items[i], _row(line(rows.items[i]))
+            anchor = self.history.anchor(i)
+            if unanswered(item, row) and (parent := rows.refs.get(item.parent)) is not None and parent in self.history.on:
+                anchor = self.history.anchor(parent)  # the turn its row hangs in, as the direct read has it
+            return reader.feed(item, row, placed=(rows.labels[i], anchor, i))
 
         for i in _needed(rows, self.history, self.run, state.get('tracked', ())):
             feed(i)

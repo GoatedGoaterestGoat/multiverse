@@ -183,6 +183,79 @@ class ClaudeSessionTest(unittest.TestCase):
         models = {row['message']['model'] for row in built if row['type'] == 'assistant'}
         self.assertEqual(models, {'claude-haiku-5-5', '<synthetic>'})  # its own, and Claude's for an error
 
+    def test_a_turn_that_got_no_reply_ends_as_claude_ends_it(self):
+        """Written back, a prompt that got no reply was followed at once by the next turn's prompt, and prompts that hang on
+        each other with nothing between are one request to Claude, so the two turns read back as one. Claude 2.1.358 writes
+        an API error under such a prompt, or "No response requested." once the session goes on after it (recorded live);
+        another harness's failed turn was written as a note, which ends nothing. The last turn gets no such reply."""
+        def synthetic(source, words, **marks):
+            source.add('assistant', message={'id': 'mz', 'role': 'assistant', 'model': '<synthetic>', 'usage': {},
+                                             'content': [{'type': 'text', 'text': words}], 'stop_reason': 'stop_sequence'}, **marks)
+        ends = {'an API error': lambda source: synthetic(source, 'API Error: 500', isApiErrorMessage=True),
+                'no reply, and the session went on': lambda source: synthetic(source, entries.NO_RESPONSE)}
+        for name, end in ends.items():
+            source = Stored()
+            source.prompt('A', **HUMAN)
+            end(source)
+            source.prompt('B', **HUMAN)
+            source.say('m2', text('Ok'))
+            read = reader.read(source.lines())
+            other = replace(read, turns=tuple(replace(turn, source_harness='codex', entries=tuple(
+                replace(entry, native=None) for entry in turn.entries)) for turn in read.turns))
+            for harness, transcript in (('claude', read), ('codex', other)):
+                with self.subTest(name, harness=harness):
+                    built = writer.write(transcript, cwd='/new')[0]
+                    replies = [row for row in built if row['type'] == 'assistant']
+                    self.assertEqual([(row['message']['model'], bool(row.get('isApiErrorMessage')),
+                                       row['message']['content'][0]['text']) for row in replies[:1]],
+                                     [('<synthetic>', name == 'an API error', transcript.turns[0].end_reason or entries.NO_RESPONSE)])
+                    again = reader.read(rows.encode(built).splitlines(keepends=True))
+                    self.assertEqual([[entry.kind for entry in turn.entries] for turn in again.turns], [['prompt'], ['prompt', 'text']])
+                    # the model is sent what Claude's own file sends: an API error reply never, "No response requested." once
+                    # (from another harness, one assistant message more than before, when its turn had no end of its own)
+                    words = lambda made: [[{**each, 'effort': None} if isinstance(each, dict) else each for each in said]
+                                          for said, _ in sent(made)]  # another harness's turn has no effort to give
+                    self.assertEqual(words(built), words(source.rows))
+        source = Stored()
+        source.prompt('A', **HUMAN)
+        read = reader.read(source.lines())
+        other = replace(read, turns=tuple(replace(turn, source_harness='codex') for turn in read.turns))
+        self.assertEqual([row['type'] for row in writer.write(other, cwd='/new')[0]], ['user'])
+        # another harness's turn whose reply was only a call is answered: no "No response requested." after its call
+        source = Stored()
+        source.prompt('A', **HUMAN)
+        asked = source.say('m1', call('c1', 'Bash', command='ls'))
+        source.result('c1', 'a', asked, {'stdout': 'a', 'stderr': '', 'interrupted': False})
+        source.prompt('B', **HUMAN)
+        source.say('m2', text('Ok'))
+        read = reader.read(source.lines())
+        other = replace(read, turns=tuple(replace(turn, source_harness='codex', entries=tuple(
+            replace(entry, native=None) for entry in turn.entries)) for turn in read.turns))
+        built = writer.write(other, cwd='/new')[0]
+        self.assertNotIn(entries.NO_RESPONSE, json.dumps(sent(built)))  # what the model is sent
+        self.assertEqual([row['message']['model'] for row in built if row['type'] == 'assistant' and
+                          row['message'].get('model') == '<synthetic>'], [])
+
+    def test_no_response_after_a_command_goes_back_where_claude_wrote_it(self):
+        """Claude writes "No response requested." under a command's output when the session goes on, and sends it. Taken for
+        the turn before the command, it was written back before the command, so the model got it in another place."""
+        s = Stored()
+        s.prompt('One', **HUMAN)
+        s.say('m1', text('Done one'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        s.hidden(entries.CAVEAT.render(), isMeta=True)
+        s.hidden(entries.render_command(entries.Command('model')))
+        s.hidden(entries.render_command_output(entries.CommandOutput('Set model')))
+        s.say('mx', text(entries.NO_RESPONSE))
+        s.rows[-1]['message']['model'] = '<synthetic>'
+        s.prompt('Two', **HUMAN)
+        s.say('m2', text('Done two'))
+        built = writer.write(reader.read(s.lines()), cwd='/new')[0]
+        self.assertEqual(sent(built), sent(s.rows))  # what the model is sent, and where
+        order = lambda made: ['no response' if row['message'].get('model') == '<synthetic>' else row['type']
+                              for row in made if row['type'] in ('user', 'assistant')]
+        self.assertEqual(order(built), order(s.rows))
+
     def test_claudes_own_words_are_told_from_what_was_said(self):
         """Read as a prompt or a note, they go into every other harness: as something the person said, or as an order
         not to answer messages that aren't there."""

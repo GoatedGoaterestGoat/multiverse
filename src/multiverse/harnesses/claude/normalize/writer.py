@@ -541,8 +541,14 @@ class _Writer:
         at = turn.ended_at
         if part == 'interrupted':
             self.session.note(_stopped(what['text']), at=at, marks=what['marks'])
-        elif part == 'error' and what is None:
-            self.session.aside(turn.end_reason, at=at)
+        elif part == 'unanswered':  # what Claude writes under a prompt that got no reply, once the session goes on
+            self._settle()
+            self.session.text(entries.NO_RESPONSE, at=at, group=('unanswered', turn.id), marks=(what or {}).get('marks'),
+                              message={**(what or {}).get('message', {}), 'model': '<synthetic>'})
+        elif part == 'error' and what is None:  # another harness's: as Claude's API error, which the model is never sent
+            self._settle()
+            self.session.text(turn.end_reason, at=at, group=('error', turn.id), marks={'isApiErrorMessage': True},
+                              message={'model': '<synthetic>'})
         elif part == 'error':
             self._settle()
             self.session.text(turn.end_reason, at=at, group=('error', turn.id), marks=what['marks'],
@@ -608,7 +614,7 @@ def _in_order(turns):
     for turn in turns:
         own = _harness(turn) == 'claude'
         refs = {entry.ref for entry in turn.entries if entry.ref}
-        for end in _ends(turn, own):
+        for end in _ends(turn, own, goes_on=turn is not turns[-1]):
             after = end[1].get('after') if own else None
             behind.setdefault(after if after in refs else (id(turn), 'end'), []).append((turn, end))
         for entry in turn.entries:
@@ -636,10 +642,14 @@ def _in_order(turns):
     return said + [each for left in behind.values() for each in left]
 
 
-def _ends(turn, own):
-    """What happened to a turn, as Claude has a row for it."""
+def _ends(turn, own, goes_on=False):
+    """What happened to a turn, as Claude has a row for it. A turn that got no reply and nothing else to end it is
+    followed by Claude's words for that, as Claude writes them when the session goes on: else the next prompt hangs on
+    this one with nothing between, which is how Claude stores prompts it sent in one request."""
     if own:
         native = kept(turn.native)
+        if 'unanswered' in native:
+            yield 'unanswered', native['unanswered']
         yield from (('interrupted', each) for each in native.get('interrupted') or ())
         if 'error' in native and turn.end_reason:
             yield 'error', native['error']
@@ -654,6 +664,9 @@ def _ends(turn, own):
         yield 'error', None
     elif turn.end_state == 'finished' and turn.kind == 'prompt' and timed:
         yield 'ended', {'marks': {'durationMs': stop - start}}
+    elif goes_on and turn.kind == 'prompt' and not any(isinstance(entry.body, (nt.Text, nt.Thinking, nt.ToolCall))
+                                                       for entry in turn.entries):
+        yield 'unanswered', None
 
 
 def _stopped(text):
