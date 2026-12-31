@@ -59,6 +59,8 @@ _PINNED_ISOLATION_SEEDS = (
     198,  # Rotating a retained alias preserves kind='rotate' equivalence (no phantom vanished turn)
 )
 ISOLATION_SEEDS = int(os.environ.get('MV2_ISOLATION_SEEDS') or (500 if os.environ.get('MV2_TEST_TIMINGS') == 'real' else 10))
+# Default 20 seeds (~2.5 s); 100 with MV2_TEST_TIMINGS=real; override with MV2_RAW_CURSOR_SEEDS=N.
+RAW_CURSOR_SEEDS = int(os.environ.get('MV2_RAW_CURSOR_SEEDS') or (100 if os.environ.get('MV2_TEST_TIMINGS') == 'real' else 20))
 
 
 def _prompt_entry(text: str, *, ref: str | None = None, media: bytes | None = None) -> nt.Entry:
@@ -16211,6 +16213,245 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             cur_partial_idless = transcripts._cursor(loaded2, 0, history=True, side='before')
             self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag2, after=cur_partial_idless).transcript.turns], ['p_next'])
             self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag2, before=cur_partial_idless).transcript.turns], ['preamble'])
+
+        # 3. Partial turn whose vanished stored row lies AFTER its surviving opener (middle/tail cleanup, reviewer-II probe):
+        #    side='before' on a leading idless row before the surviving opener must NOT duplicate 'preamble' on both sides.
+        ag3, nid3 = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir3 = ag3 / 'launches' / 'launch-1'
+        cdir3.mkdir(parents=True, exist_ok=True)
+        write_json(cdir3 / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad3 = FakeIncrementalAdapter(self.work / 'native-home')
+        stage3 = [0]
+
+        def _view3(session, *args, **kwargs):
+            if stage3[0] == 0:
+                facts = (
+                    RowFact(position='t0', ref=None, kind='system', label='meta'),
+                    RowFact(position='t1', ref='pre1', kind='system', label='meta'),
+                    RowFact(position='t2', ref='pre2', kind='system', label='meta'),
+                    RowFact(position='t3', ref='p_next', kind='user', label='prompt'),
+                )
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(ad3.home), format='fixture'),
+                    rows=facts, history=(0, 1, 2, 3), context_from=0, tip='p_next', gap=None, history_version=0,
+                )
+            # Tail row pre2 vanished; t0 (idless) and pre1 survive ahead of pre2.
+            facts = (
+                RowFact(position='t0', ref=None, kind='system', label='meta'),
+                RowFact(position='t1', ref='pre1', kind='system', label='meta'),
+                RowFact(position='t3', ref='p_next', kind='user', label='prompt'),
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(ad3.home), format='fixture'),
+                rows=facts, history=(0, 1, 2), context_from=0, tip='p_next', gap=None, history_version=1,
+            )
+
+        ad3.transcript_view = _view3
+        ad3.queue(nid3, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='preamble', kind='preamble', source='harness'),
+                NormalizedTurnMeta(id='p_next', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='pre1', turn_id='preamble', entries=(_text_entry('kept pre', ref='pre1'),)),
+                NormalizedRowRecord(native_row='pre2', turn_id='preamble', entries=(_text_entry('vanished later', ref='pre2'),)),
+                NormalizedRowRecord(native_row='p_next', turn_id='p_next', entries=(_prompt_entry('next', ref='p_next'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad3):
+            normalization.read_normalized(self.root, ag3)
+            stage3[0] = 1
+            loaded3 = transcripts._load(self.root, ag3, for_normalization=True)
+            cur_before_t0 = transcripts._cursor(loaded3, 0, history=True, side='before')
+            cur_before_pre1 = transcripts._cursor(loaded3, 1, history=True, side='before')
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag3, after=cur_before_t0).transcript.turns], ['preamble', 'p_next'])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag3, before=cur_before_t0).transcript.turns], [])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag3, after=cur_before_pre1).transcript.turns], ['preamble', 'p_next'])
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag3, before=cur_before_pre1).transcript.turns], [])
+
+    def test_combined_view_raw_row_cursor_cleanup_sweep(self):
+        """Randomized sweep: raw row cursors (transcripts.rows previous/next and normalized Entry.cursor) on named and idless rows through clean-ups (vanished, partial, and intact turns) must match the original-turn-start boundary oracle in both after= and before= reads."""
+        import random
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        for seed in range(RAW_CURSOR_SEEDS):
+            rng = random.Random(f'raw-cursor-cleanup-{seed}')
+            ag, nid = self._make_agent(runtime_extra={'state': 'stopped'})
+            cdir = ag / 'launches' / 'launch-1'
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_json(cdir / 'cleanup.json', {
+                'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+            })
+            ad = FakeIncrementalAdapter(self.work / 'native-home')
+
+            all_facts: list[RowFact] = []
+            turn_metas: list[NormalizedTurnMeta] = []
+            row_records: list[NormalizedRowRecord] = []
+            orig_turns: list[tuple[int, str]] = []
+            ref_to_orig: dict[str, int] = {}
+            has_orig_preamble = rng.random() < 0.5
+            pos_counter = 0
+
+            def _add_fact(ref: str | None, kind: str, label: str) -> int:
+                nonlocal pos_counter
+                idx = len(all_facts)
+                all_facts.append(RowFact(position=f'pos-{pos_counter}', ref=ref, kind=kind, label=label))
+                if ref is not None:
+                    ref_to_orig[ref] = idx
+                pos_counter += 1
+                return idx
+
+            if has_orig_preamble:
+                pre_start = _add_fact('pre0', 'system', 'meta')
+                turn_metas.append(NormalizedTurnMeta(id='preamble', kind='preamble', source='harness'))
+                row_records.append(NormalizedRowRecord(
+                    native_row='pre0', turn_id='preamble', entries=(_text_entry('pre-0', ref='pre0'),),
+                ))
+                orig_turns.append((pre_start, 'preamble'))
+                for j in range(rng.randint(0, 2)):
+                    mode = rng.choice(('idless', 'named', 'unmapped_named'))
+                    if mode == 'idless':
+                        _add_fact(None, 'system', 'meta')
+                    elif mode == 'named':
+                        rn = f'pre{j + 1}'
+                        _add_fact(rn, 'system', 'meta')
+                        row_records.append(NormalizedRowRecord(
+                            native_row=rn, turn_id='preamble', entries=(_text_entry(f'pre-{j + 1}', ref=rn),),
+                        ))
+                    else:
+                        rn = f'pre_m{j + 1}'
+                        _add_fact(rn, 'system', 'meta')
+                        row_records.append(NormalizedRowRecord(native_row=rn, turn_id=None, entries=()))
+
+            n_prompt_turns = rng.randint(2, 4)
+            for t_idx in range(n_prompt_turns):
+                open_idless = rng.random() < 0.45
+                open_ref = None if open_idless else f'p{t_idx}'
+                t_start = _add_fact(open_ref, 'user', 'prompt')
+                stored_tid = f'p{t_idx}'
+                orig_turns.append((t_start, stored_tid))
+                turn_metas.append(NormalizedTurnMeta(id=stored_tid, kind='prompt', source='person'))
+                has_named_entry = False
+                if open_ref is not None:
+                    row_records.append(NormalizedRowRecord(
+                        native_row=open_ref, turn_id=stored_tid, entries=(_prompt_entry(f'prompt-{t_idx}', ref=open_ref),),
+                    ))
+                    has_named_entry = True
+                n_extra = rng.randint(1, 3)
+                for j in range(n_extra):
+                    force_named = (j == n_extra - 1 and not has_named_entry)
+                    if not force_named and rng.random() < 0.45:
+                        _add_fact(None, 'assistant', rng.choice(('response', 'meta')))
+                    else:
+                        rn = f'r{t_idx}_{j}'
+                        _add_fact(rn, 'assistant', 'response')
+                        row_records.append(NormalizedRowRecord(
+                            native_row=rn, turn_id=stored_tid, entries=(_text_entry(f'reply-{t_idx}-{j}', ref=rn),),
+                        ))
+                        has_named_entry = True
+
+            # Choose a prefix clean-up cut removing at least one stored named row and keeping at least one named row,
+            # excluding two non-real shapes by construction:
+            # - cutting strictly between an idless prompt opener and its turn's first named row (no stored row of that turn vanished);
+            # - cutting to a leading anonymous-only run before a prompt turn when no original preamble existed (would synthesize a new empty preamble).
+            bad_cuts: set[int] = set()
+            for k, (ts, _) in enumerate(orig_turns):
+                t_end = orig_turns[k + 1][0] if k + 1 < len(orig_turns) else len(all_facts)
+                if all_facts[ts].ref is None:
+                    first_named = next(i for i in range(ts, t_end) if all_facts[i].ref is not None)
+                    for c in range(ts + 1, first_named + 1):
+                        bad_cuts.add(c)
+                if not has_orig_preamble:
+                    last_named = max(i for i in range(ts, t_end) if all_facts[i].ref is not None)
+                    for c in range(last_named + 1, t_end):
+                        bad_cuts.add(c)
+            named_indices = [i for i, f in enumerate(all_facts) if f.ref is not None]
+            cut_candidates = [
+                c for c in range(named_indices[0] + 1, named_indices[-1] + 1)
+                if c not in bad_cuts
+                and any(f.ref is not None for f in all_facts[:c])
+                and any(f.ref is not None for f in all_facts[c:])
+            ]
+            if not cut_candidates:
+                continue
+            cut = rng.choice(cut_candidates)
+            stage = [0]
+
+            def _view(session, *args, _facts=tuple(all_facts), _cut=cut, _stage=stage, _ad=ad, **kwargs):
+                rows = _facts if _stage[0] == 0 else _facts[_cut:]
+                tip = next((f.ref for f in reversed(rows) if f.ref is not None), None)
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                    rows=rows,
+                    history=tuple(range(len(rows))),
+                    context_from=0,
+                    tip=tip,
+                    gap=None,
+                    history_version=_stage[0],
+                )
+
+            ad.transcript_view = _view
+            ad.queue(nid, NormalizeIncrementalResult(
+                turns=tuple(turn_metas),
+                rows=tuple(row_records),
+                state={'s': 1},
+            ))
+            with patch('multiverse.harnesses.load', return_value=ad):
+                normalization.read_normalized(self.root, ag)
+                stage[0] = 1
+                full = normalization.read_normalized(self.root, ag)
+                full_ids = [t.id for t in full.transcript.turns]
+                self.assertEqual(len(full_ids), len(orig_turns), f'seed={seed} cut={cut} full_ids={full_ids}')
+                orig_starts = [s for s, _ in orig_turns]
+
+                # 1. Walk every surviving row via transcripts.rows(history=True, limit=1, bodies=False):
+                #    real raw row cursors (previous = side='before', next = side='after', no 't').
+                cur_row_after = None
+                surviving_len = len(all_facts) - cut
+                for local_idx in range(surviving_len):
+                    rpage = transcripts.rows(self.root, ag, history=True, after=cur_row_after, limit=1, bodies=False)
+                    self.assertEqual(len(rpage.rows), 1, f'seed={seed} local_idx={local_idx}')
+                    cur_row_after = rpage.next
+                    orig_idx = cut + local_idx
+                    for side, cur in (('before', rpage.previous), ('after', rpage.next)):
+                        self.assertIsNotNone(cur)
+                        expected_boundary = (
+                            sum(1 for s in orig_starts if s < orig_idx)
+                            if side == 'before'
+                            else sum(1 for s in orig_starts if s <= orig_idx)
+                        )
+                        got_after = [t.id for t in normalization.read_normalized(self.root, ag, after=cur).transcript.turns]
+                        got_before = [t.id for t in normalization.read_normalized(self.root, ag, before=cur).transcript.turns]
+                        self.assertEqual(
+                            got_after, full_ids[expected_boundary:],
+                            f'seed={seed} cut={cut} local_idx={local_idx} orig_idx={orig_idx} side={side} after mismatch',
+                        )
+                        self.assertEqual(
+                            got_before, full_ids[:expected_boundary],
+                            f'seed={seed} cut={cut} local_idx={local_idx} orig_idx={orig_idx} side={side} before mismatch',
+                        )
+
+                # 2. Entry.cursor from the normalized page itself (surviving view rows carry mv2-row-v1: side='after').
+                for turn in full.transcript.turns:
+                    for entry in turn.entries:
+                        if entry.cursor and entry.ref in ref_to_orig and ref_to_orig[entry.ref] >= cut:
+                            orig_idx = ref_to_orig[entry.ref]
+                            expected_boundary = sum(1 for s in orig_starts if s <= orig_idx)
+                            got_after = [t.id for t in normalization.read_normalized(self.root, ag, after=entry.cursor).transcript.turns]
+                            got_before = [t.id for t in normalization.read_normalized(self.root, ag, before=entry.cursor).transcript.turns]
+                            self.assertEqual(
+                                got_after, full_ids[expected_boundary:],
+                                f'seed={seed} cut={cut} entry={entry.ref} after mismatch',
+                            )
+                            self.assertEqual(
+                                got_before, full_ids[:expected_boundary],
+                                f'seed={seed} cut={cut} entry={entry.ref} before mismatch',
+                            )
 
 
 if __name__ == '__main__':

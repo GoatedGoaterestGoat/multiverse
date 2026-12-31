@@ -6789,18 +6789,25 @@ def _resolve_combined_boundary(
         raise
 
     # Map every surviving view row index (across BOTH intact 'view' items and reconstructed 'partial' items)
-    # to its exact position in `combined`.
+    # to its exact position in `combined`. A partial turn's first surviving view row opens the turn iff no
+    # vanished stored row of that turn precedes it in session order.
     row_to_pos: dict[int, int] = {}
     first_row_by_pos: dict[int, int] = {}
     for pos, item in enumerate(combined):
         if item[0] == 'view':
             row_idxs = item[2]
+            has_earlier_vanished = False
         elif item[0] == 'partial':
             row_idxs = item[3]
+            v_key = _group_min_order_key(idx, native_id, loaded.view, row_idxs) if row_idxs else None
+            has_earlier_vanished = bool(item[2]) and (
+                v_key is None
+                or any((rk := _row_order_key(idx, native_id, r)) is not None and rk < v_key for r in item[2])
+            )
         else:
             continue
         if row_idxs:
-            if item[0] == 'view' or not item[2]:
+            if not has_earlier_vanished:
                 first_row_by_pos[pos] = row_idxs[0]
             for i in row_idxs:
                 row_to_pos[i] = pos
@@ -6857,13 +6864,49 @@ def _resolve_combined_boundary(
     if index is None:
         return 0
 
+    # Place a raw row cursor by counting turns whose opener precedes `index` (or equals `index` on side='after').
+    # Turns whose opener is a surviving view row (pos in first_row_by_pos) compare exact history_places directly,
+    # keeping idless openers/mid-turn rows and overlapping turns aligned with transcripts._turn_boundary.
+    # Vanished turns and partial turns whose opener vanished compare session-order keys (or surviving-row order
+    # when the cursor points at a leading idless row with cursor_key None).
+    side_after = not saved or saved.get('s') == 'after'
+    cur_place = loaded.history_places.get(index)
     cursor_key = _view_row_order_key(idx, native_id, loaded, index)
+    if cur_place is not None:
+        nxt_pos: int | None = None
+        if cursor_key is None and row_to_pos:
+            for row_i in loaded.view.history[cur_place + 1:]:
+                if row_i in row_to_pos:
+                    nxt_pos = row_to_pos[row_i]
+                    break
+        boundary = 0
+        for pos, item_key in enumerate(combined_keys):
+            open_idx = first_row_by_pos.get(pos)
+            if open_idx is not None:
+                open_place = loaded.history_places.get(open_idx)
+                if open_place is not None:
+                    if open_place < cur_place or (open_place == cur_place and side_after):
+                        boundary = pos + 1
+                    continue
+            if cursor_key is not None:
+                if item_key is not None and (item_key < cursor_key or (item_key == cursor_key and side_after)):
+                    boundary = pos + 1
+            elif index in row_to_pos:
+                if pos <= row_to_pos[index]:
+                    boundary = pos + 1
+            elif nxt_pos is not None:
+                if pos < nxt_pos or (pos == nxt_pos and nxt_pos not in first_row_by_pos):
+                    boundary = pos + 1
+            else:
+                boundary = pos + 1
+        return boundary
+
     if cursor_key is not None:
-        return _boundary_for_key(cursor_key, side_after=(not saved or saved.get('s') == 'after'))
+        return _boundary_for_key(cursor_key, side_after=side_after)
 
     if index in row_to_pos:
         pos = row_to_pos[index]
-        if saved and saved.get('s') == 'before' and first_row_by_pos.get(pos) == index:
+        if not side_after and first_row_by_pos.get(pos) == index:
             return pos
         return pos + 1
 
