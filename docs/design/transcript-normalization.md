@@ -333,6 +333,7 @@ A version check of a harness covers, for this design:
 1. **The tool list.** Compare every model-facing tool with the last checked version. A new tool is mapped to the [catalog](normalized-tools.md) or given an entry.
 2. **Foreign pairs.** For each tool that is a foreign pair on that harness, look for a new native equivalent.
 3. **Fixed wordings.** Every sentence a reader recognises: cancel, reject, block and timeout texts, result templates, omission notes.
+   Still to record, kept raw until then: Claude's answer when a subagent's plan is approved, which tells it to put the plan in its report (`reportsToCaller`, new in 2.1.358: "User has approved the plan. Your caller has not seen it: ..."). It needs a subagent that has `ExitPlanMode`.
 4. **What chooses the tools.** Flags, models and settings that change which tools a session has. For Codex: its multi-agent versions, its feature flags, which models use Code Mode, and the display-rebuild code the reader follows.
 5. **Media.** Image size limits and accepted types. For Codex, check whether `rollout_image_blobs` is on by default and which fields can refer to external images, including replay originals and display items.
 6. **Stored forms** this page relies on: delivery marks, goal records, compaction rows, schedule records. For Antigravity: that it makes no conversation database before the first prompt (checked on 1.5.30). A database with no steps is read as an empty conversation, and a missing one as not written yet.
