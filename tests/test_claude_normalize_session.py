@@ -695,6 +695,38 @@ class ClaudeSessionTest(unittest.TestCase):
         self.assertEqual([(turn.kind, turn.source) for turn in read.turns],
                          [('prompt', 'person'), ('prompt', 'schedule'), ('prompt', 'schedule')])
 
+    def test_a_firing_takes_the_fire_row_it_hangs_on_wherever_claude_wrote_it(self):
+        """Claude can store a firing's fire row while another turn still replies, under that turn's end written after it.
+        Without it a wake-up read as a cron job's firing at its prompt's time, and written back it joined that turn (22cf6a98)."""
+        loop = {'taskKind': 'loop', 'cronKind': 'loop'}
+        command = '<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>Look</command-args>'
+        for form, marks, prompt, kind in (('a hidden wake-up', loop, 'Look', 'timer'), ('a /loop wake-up', loop, command, 'timer'),
+                                          ('a cron job', {}, 'Look', 'cron')):
+            with self.subTest(form=form):
+                s = Stored()
+                s.prompt('Go', **HUMAN)
+                s.say('m1', text('Working'))
+                fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                             isMeta=False, taskId='t9', prompt='Look', timestamp='2026-12-30T17:23:00Z', **marks)
+                s.say('m1', text('Still working'), parent='u1')
+                end = s.add('system', subtype='turn_duration', durationMs=5)
+                s.rows[int(fire[1:])]['parentUuid'] = end
+                s.prompts += 1
+                s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', timestamp='2026-12-30T17:24:00Z',
+                      message={'role': 'user', 'content': prompt},
+                      **({'isMeta': True} if prompt == 'Look' else {'wakeupSource': 'loop_wakeup', 'turnOrigin': 'scheduled'}))
+                if prompt != 'Look':  # the command form: the /loop command hangs on the fire row, its hidden prompt on it
+                    s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+                s.say('m2', text('Looked'))
+                read = reader.read(s.lines())
+                self.assertEqual([(turn.kind, turn.source) for turn in read.turns], [('prompt', 'person'), ('prompt', 'schedule')])
+                firing = next(entry.body for entry in read.turns[1].entries if entry.kind == 'scheduled_prompt')
+                self.assertEqual((firing.kind, firing.fired_at), (kind, '2026-12-30T17:23:00Z'))
+                built = writer.write(read, cwd='/new')[0]
+                again = reader.read(rows.encode(built).splitlines(keepends=True))
+                self.assertEqual(([(turn.kind, turn.source) for turn in again.turns], kinds(again)),
+                                 ([(turn.kind, turn.source) for turn in read.turns], kinds(read)))
+
     def test_a_reply_goes_back_with_what_only_claude_reads(self):
         """Claude sends a redacted block back as it is, and takes a null `perTurnEffort` as no effort at all. An entry
         that a rewind left behind was never sent again."""

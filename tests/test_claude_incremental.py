@@ -481,6 +481,32 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                         read()
                     self.assertIs(raised.exception.retry, retry)
 
+    def test_a_wakeup_claude_fired_while_another_turn_replied_is_stored_as_it_reads(self):
+        """The /loop command hangs on a fire row Claude stored back inside the turn before it: a run that starts at the
+        command must read that row too, or the stored read lost the firing the whole read has (22cf6a98's shape)."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Working'))
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)', isMeta=False,
+                     taskId='t9', taskKind='loop', cronKind='loop', prompt='Look', timestamp='2026-12-30T17:23:00Z')
+        s.say('m1', text('Still working'), parent='u1')
+        s.rows[int(fire[1:])]['parentUuid'] = s.add('system', subtype='turn_duration', durationMs=5)
+        s.prompts += 1
+        s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup', turnOrigin='scheduled',
+              message={'role': 'user', 'content': '<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                                                  '<command-args>Look</command-args>'})
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        s.say('m2', text('Looked'))
+        self.renew()
+        whole, s.rows = s.rows, []
+        for stop in range(1, len(whole) + 1):
+            s.rows = whole[:stop]
+            self.stored(s)
+            self.sync(max_rows=1)
+        self.same(s)
+        self.assertEqual(plain(self.without_the_file()), plain(reader.read(s.lines()).turns))
+        self.assertIn('scheduled_prompt', [entry.kind for turn in reader.read(s.lines()).turns for entry in turn.entries])
+
     def test_a_growing_transcript_reads_as_the_whole_one(self):
         """A row is read once, and later ones change what it was: wrong here, it stays wrong in the store for good. Where a
         rewind has left a row, what it changed must not show, and on its own branch it must."""

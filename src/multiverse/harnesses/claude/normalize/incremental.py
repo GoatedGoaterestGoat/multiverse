@@ -314,6 +314,8 @@ def _needed(rows, history, run, tracked):
             at -= 1
         if at >= 0 and history.rows[at] in fired:
             needed.add(history.rows[at])
+    # and the one a row hangs on, wherever Claude stored it: it can come while another turn still replies
+    needed.update(p for i in (*needed, *run) if (p := rows.refs.get(items[i].parent, first)) < first and p in fired)
     return sorted(needed)
 
 

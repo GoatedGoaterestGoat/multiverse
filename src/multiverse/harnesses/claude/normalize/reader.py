@@ -250,6 +250,7 @@ class Reader:
         # What later rows can add to: the reply, the compaction, the command and the shell escape. Then the rows that
         # wait for the next one: a schedule's firing, and the heading of a command.
         self._reply = self._open = self._command = self._shell = self._fire = self._caveat = None
+        self._fires = {}  # fire rows by their ref: Claude can store one while another turn still replies
         self._preserved, self._summarised, self._named = (), False, False
         self._stops = {}  # the rows that say a turn was interrupted, as an entry for a compaction that keeps them
         self._told = {}  # the row of a compaction's summary: its slot
@@ -471,6 +472,7 @@ class Reader:
             self._fire = None
             self._reply_row(item, row)
         elif kind == 'user':
+            self._fire = self._fires.pop(item.parent, self._fire)  # the fire row it hangs on, wherever Claude wrote it
             self._user_row(item, row, label)
         elif kind == 'attachment':
             self._attachment(item, row)
@@ -481,7 +483,7 @@ class Reader:
         elif kind == 'system/turn_duration':
             self._turn_end(item, row)
         elif kind == 'system/scheduled_task_fire':
-            self._fire = row
+            self._fire = self._fires[item.ref] = row
         elif kind in ('custom-title', 'ai-title'):
             title = row.get('customTitle') if kind == 'custom-title' else row.get('aiTitle')
             if isinstance(title, str) and (kind == 'custom-title' or not self._named):
