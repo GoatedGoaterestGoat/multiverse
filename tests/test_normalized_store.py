@@ -18316,7 +18316,9 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 c_split = Entry(role='assistant', ref='sr_m', body=ToolCall(call_id='c_split', arguments=ReadFileArgs(path='a.py'), unanswered=True))
                 c_pu = Entry(role='assistant', ref='s_pu', body=ToolCall(call_id='c_pu', arguments=ReadFileArgs(path='b.py'), unanswered=True))
                 ad.queue(s_src, NormalizeIncrementalResult(
-                    turns=(NormalizedTurnMeta(id='sp0', kind='prompt', source='person', source_harness='codex', model=f'gpt-{seed}', caused_by_row='sp0'),),
+                    turns=(NormalizedTurnMeta(id='sp0', kind='prompt', source='person', source_harness='codex',
+                                              source_format='codex-rollout', started_at='2026-12-01T09:00:00.000Z',
+                                              model=f'gpt-{seed}', caused_by_row='sp0'),),
                     rows=(
                         NormalizedRowRecord(native_row='sp0', turn_id='sp0', entries=(_prompt_entry('go', ref='sp0'),)),
                         NormalizedRowRecord(native_row='sr_m', turn_id='sp0', entries=(_text_entry('lead', ref='sr_m'), c_split)),
@@ -18419,8 +18421,22 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         extra_facts.append(RowFact(position='5', ref='f_ans', kind='user', label='tool_result'))
                     if add_reply:
                         extra_rows.append(NormalizedRowRecord(native_row='f_rep', turn_id='wr_p0', entries=(_text_entry('after', ref='f_rep', model='claude-sonnet-5-5'),)))
-                        extra_turns.append(NormalizedTurnMeta(id='wr_p0', model='claude-sonnet-5-5', caused_by_row='f_rep'))
+                        extra_turns.append(NormalizedTurnMeta(
+                            id='wr_p0', kind='command', source='harness', source_harness='claude',
+                            source_format='claude-jsonl', started_at='2026-12-02T10:00:00.000Z',
+                            model='claude-sonnet-5-5', caused_by_row='f_rep'))
                         extra_facts.append(RowFact(position=str(5 + len(extra_facts)), ref='f_rep', kind='assistant', label='reply'))
+                    claude_continued_w = rng.random() < 0.5
+                    if claude_continued_w:
+                        extra_rows.append(NormalizedRowRecord(native_row='w_cont', turn_id='w_cont', entries=(_prompt_entry('More in W', ref='w_cont'),)))
+                        extra_turns.extend((
+                            NormalizedTurnMeta(
+                                id='wr_p0', kind='prompt', source='person', source_harness='claude',
+                                source_format='claude-jsonl', started_at='2026-12-02T10:01:00.000Z',
+                                ended_at='2026-12-02T10:01:00.000Z', end_state='finished', caused_by_row='w_cont'),
+                            NormalizedTurnMeta(id='w_cont', kind='prompt', source='person', source_harness='claude', caused_by_row='w_cont'),
+                        ))
+                        extra_facts.append(RowFact(position=str(5 + len(extra_facts)), ref='w_cont', kind='user', label='prompt'))
                     if split_batches:
                         ad.queue(f_nid, NormalizeIncrementalResult(
                             turns=(NormalizedTurnMeta(id='wr_p0', kind='prompt', source='person', source_harness='claude', caused_by_row='wr_p0'),),
@@ -18458,6 +18474,142 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         expected_texts = ['lead', 'm1', 'm2', *(['after'] if add_reply else [])]
                         self.assertEqual([e.body.parts[0].text for e in t0.entries if e.kind == 'text'], expected_texts, f'seed={seed} hop={hop} mode={mode}')
                         self.assertEqual(t0.model, 'claude-sonnet-5-5' if add_reply else f'gpt-{seed}', f'seed={seed} hop={hop} mode={mode}')
+                        self.assertEqual(
+                            (t0.kind, t0.source, t0.source_harness, t0.source_format, t0.started_at),
+                            ('prompt', 'person', 'codex', 'codex-rollout', '2026-12-01T09:00:00.000Z'),
+                            f'seed={seed} hop={hop} mode={mode}',
+                        )
+
+    def test_unshared_written_fork_post_written_row_preserves_written_opener_fields_in_both_orders(self):
+        """When Claude continues in a written session before a fork, a post-written turn record on the last written turn must update end/model without overwriting kind, source, source_harness, source_format, or started_at in either storing order."""
+        from multiverse.harnesses.types import (
+            NormalizedFile, NormalizedWriteBoundary, NormalizeWriteResult,
+            RowFact, TranscriptSource, TranscriptView, WrittenRowLink,
+        )
+
+        for fork_first in (False, True):
+            with self.subTest(fork_first=fork_first):
+                ag, s_src = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+                ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+                ad.shares_rows = False
+                views: dict[str, tuple[RowFact, ...] | None] = {}
+
+                def _view(session, *args, _views=views, _ad=ad, **kwargs):
+                    facts = _views.get(session.native_id)
+                    if facts is None:
+                        raise transcripts.Unavailable('gone', native_absent=True)
+                    return TranscriptView(
+                        source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                        rows=facts, history=tuple(range(len(facts))), context_from=0,
+                        tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+                    )
+
+                ad.transcript_view = _view
+                props = read_json(ag / 'properties.json')
+                with patch('multiverse.harnesses.load', return_value=ad):
+                    # 1. Source Codex turn stored in agent's store, then written into W.
+                    ad.queue(s_src, NormalizeIncrementalResult(
+                        turns=(NormalizedTurnMeta(
+                            id='sp0', kind='prompt', source='person', source_harness='codex',
+                            source_format='codex-rollout', started_at='2026-12-01T09:00:00.000Z',
+                            ended_at='2026-12-01T09:00:30.000Z', end_state='finished', model='gpt-5',
+                            caused_by_row='sp0'),),
+                        rows=(
+                            NormalizedRowRecord(native_row='sp0', turn_id='sp0', entries=(_prompt_entry('ask', ref='sp0'),)),
+                            NormalizedRowRecord(native_row='sa1', turn_id='sp0', entries=(_text_entry('ans', ref='sa1'),)),
+                        ),
+                        state={'s': 1},
+                    ))
+                    views[s_src] = (
+                        RowFact(position='0', ref='sp0', kind='user', label='prompt'),
+                        RowFact(position='1', ref='sa1', kind='assistant', label='reply'),
+                    )
+                    normalization.read_normalized(self.root, ag)
+
+                    w_nid = str(uuid4())
+                    wr = NormalizeWriteResult(
+                        native_id=w_nid,
+                        files=(NormalizedFile(path=f'sessions/{w_nid}.jsonl', content=b'{}\n'),),
+                        written=NormalizedWriteBoundary(
+                            through='wr_a1',
+                            rows=(
+                                WrittenRowLink(native_row='wr_p0', turn_index=0, entry_index=0, turn_ref='wr_p0', turn_kind='prompt'),
+                                WrittenRowLink(native_row='wr_a1', turn_index=0, entry_index=1, turn_ref='wr_p0', turn_kind='prompt'),
+                            ),
+                            state={'w': 1},
+                        ),
+                    )
+                    normalized_store.record_written_session(
+                        ag, source_harness='claude', source_native_id=s_src, target_harness='claude', write_result=wr,
+                    )
+
+                    f_nid = str(uuid4())
+                    # Queue W's continuation (Claude went on in W) and F's fork (which copies wr_p0, wr_a1, w_next).
+                    ad.queue(w_nid, NormalizeIncrementalResult(
+                        turns=(
+                            NormalizedTurnMeta(id='wr_p0', ended_at='2026-12-01T09:00:30.000Z', end_state='finished', caused_by_row='w_next'),
+                            NormalizedTurnMeta(id='w_next', kind='prompt', source='person', source_harness='claude',
+                                               source_format='claude-jsonl', started_at='2026-12-02T10:00:00.000Z', caused_by_row='w_next'),
+                        ),
+                        rows=(
+                            NormalizedRowRecord(native_row='w_next', turn_id='w_next', entries=(_prompt_entry('More in W', ref='w_next'),)),
+                        ),
+                        state={'w': 2},
+                    ))
+                    views[w_nid] = (
+                        RowFact(position='0', ref='wr_p0', kind='user', label='prompt'),
+                        RowFact(position='1', ref='wr_a1', kind='assistant', label='reply'),
+                        RowFact(position='2', ref='w_next', kind='user', label='prompt'),
+                    )
+                    ad.queue(f_nid, NormalizeIncrementalResult(
+                        turns=(
+                            NormalizedTurnMeta(
+                                id='wr_p0', kind='prompt', source='person', source_harness='claude',
+                                source_format='claude-jsonl', started_at='2026-12-02T09:59:00.000Z', caused_by_row='wr_p0'),
+                            # Post-written row closing the copied written turn emits all fields + a clear attempt on opener fields.
+                            NormalizedTurnMeta(
+                                id='wr_p0', kind='command', source='harness', source_harness='claude',
+                                source_format='claude-jsonl', started_at='2026-12-02T09:59:59.000Z',
+                                ended_at='2026-12-02T10:00:05.000Z', end_state='finished', model='claude-sonnet-5-5',
+                                clear=('kind', 'source_harness'), caused_by_row='w_next'),
+                            NormalizedTurnMeta(
+                                id='w_next', kind='prompt', source='person', source_harness='claude',
+                                source_format='claude-jsonl', started_at='2026-12-02T10:00:00.000Z', caused_by_row='w_next'),
+                        ),
+                        rows=(
+                            NormalizedRowRecord(native_row='wr_p0', turn_id='wr_p0', entries=(_prompt_entry('lossy', ref='wr_p0'),)),
+                            NormalizedRowRecord(native_row='wr_a1', turn_id='wr_p0', entries=(_text_entry('lossy', ref='wr_a1'),)),
+                            NormalizedRowRecord(native_row='w_next', turn_id='w_next', entries=(_prompt_entry('More in W', ref='w_next'),)),
+                        ),
+                        state={'f': 1},
+                    ))
+                    views[f_nid] = (
+                        RowFact(position='0', ref='wr_p0', kind='user', label='prompt'),
+                        RowFact(position='1', ref='wr_a1', kind='assistant', label='reply'),
+                        RowFact(position='2', ref='w_next', kind='user', label='prompt'),
+                    )
+
+                    order = (f_nid, w_nid) if fork_first else (w_nid, f_nid)
+                    for nid in order:
+                        props['native_session_id'] = nid
+                        write_json(ag / 'properties.json', props)
+                        normalization.read_normalized(self.root, ag)
+
+                    props['native_session_id'] = f_nid
+                    write_json(ag / 'properties.json', props)
+                    for mode in ('with_file', 'without_file'):
+                        if mode == 'without_file':
+                            views[f_nid] = None
+                        tr_f = normalization.read_normalized(self.root, ag).transcript
+                        t0 = tr_f.turns[0]
+                        self.assertEqual(
+                            (t0.kind, t0.source, t0.source_harness, t0.source_format, t0.started_at),
+                            ('prompt', 'person', 'codex', 'codex-rollout', '2026-12-01T09:00:00.000Z'),
+                            f'fork_first={fork_first} mode={mode}',
+                        )
+                        self.assertEqual((t0.ended_at, t0.end_state, t0.model),
+                                         ('2026-12-02T10:00:05.000Z', 'finished', 'claude-sonnet-5-5'),
+                                         f'fork_first={fork_first} mode={mode}')
 
     def test_turn_public_id_persists_across_patches_rewinds_and_copied_openers(self):
         """NormalizedTurnMeta.public_id persists on active turns without altering read_normalized, survives None patches and discarded causes, stays excluded across written conversions, and allows copied/written openers to record a public_id-only fact."""

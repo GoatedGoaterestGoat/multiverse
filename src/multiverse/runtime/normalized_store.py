@@ -105,6 +105,7 @@ _CLEARABLE_TURN_FIELDS = frozenset({
     'started_at', 'ended_at', 'in_context',
     'end_state', 'end_reason', 'model', 'effort', 'usage', 'native', 'public_id',
 })
+_WRITTEN_OPENER_FIELDS = frozenset({'kind', 'source', 'source_harness', 'source_format', 'started_at'})
 
 
 # ---------------------------------------------------------------------------
@@ -3229,9 +3230,11 @@ def _apply_batch(
                     if tmeta.public_id is None:
                         continue
                     public_id_only = True
+            protect_written_opener = False
             if tmeta.id in copied_written_turns:
                 if tmeta.caused_by_row is None or tmeta.caused_by_row in written_all_set:
                     continue
+                protect_written_opener = True
             tid = _resolve_tid(tmeta.id) or tmeta.id
             declared_rseq = _ensure_session_turn_ord(
                 lookup, position, sess_pos, native_id, tid, log_items, known_turns_in_batch, allocate_rseq=True)
@@ -3249,9 +3252,13 @@ def _apply_batch(
                     invalid = [f for f in tmeta.clear if f not in _CLEARABLE_TURN_FIELDS]
                     if invalid:
                         raise transcripts.Unavailable(f'Invalid NormalizedTurnMeta.clear fields: {invalid}', state='error')
-                    item['clear'] = list(tmeta.clear)
+                    kept_clear = [f for f in tmeta.clear if not (protect_written_opener and f in _WRITTEN_OPENER_FIELDS)]
+                    if kept_clear:
+                        item['clear'] = kept_clear
                 for field_name in ('kind', 'source', 'source_harness', 'source_format', 'started_at', 'ended_at',
                                    'in_context', 'end_state', 'end_reason', 'model', 'effort', 'public_id'):
+                    if protect_written_opener and field_name in _WRITTEN_OPENER_FIELDS:
+                        continue
                     val = getattr(tmeta, field_name)
                     if val is not None:
                         item[field_name] = val
@@ -3259,6 +3266,8 @@ def _apply_batch(
                     item['usage'] = nt.to_data(tmeta.usage)
                 if tmeta.native is not None:
                     item['native'] = nt.to_data(tmeta.native)
+                if protect_written_opener and 'clear' not in item and not any(k in item for k in _CLEARABLE_TURN_FIELDS):
+                    continue
             if tmeta.caused_by_row is not None:
                 item['caused_by_row'] = tmeta.caused_by_row
                 caused_rseq = _caused_by_rseq(t_nid, tmeta.caused_by_row)
