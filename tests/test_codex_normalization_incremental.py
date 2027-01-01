@@ -334,6 +334,15 @@ class IncrementalTest(BaseTest):
         self.assertTrue(self.sync().rewinds[0].cut_before_first)
         self.assertFalse(self.sync().rewinds)
 
+    def test_new_setup_cannot_pass_setup_stored_by_an_older_reader(self):
+        """The older reader could already have opened a task on its first instruction."""
+        self.segment([event('task_started', turn_id='task'),
+                      message('first', role='developer'), message('next', role='developer')])
+        first = self.sync(max_rows=3)
+        self.assertEqual(first.rows[-1].turn_id, 'preamble')
+        state = dict(first.state, turns={'task': [first.rows[-1].native_row]})
+        self.assertEqual(self.sync(state=state).rows[0].turn_id, 'task')
+
     def test_late_echo_supplies_the_public_opener_but_usage_cannot_replace_it(self):
         """A split user input is only a prompt once its echo has authenticated it."""
         self.segment([event('task_started', turn_id='task'), message('ask', id='input'),
@@ -344,6 +353,8 @@ class IncrementalTest(BaseTest):
         first = self.sync(max_rows=3)
         self.assertEqual([(m.id, m.public_id, m.caused_by_row) for m in first.turns if m.public_id],
                          [('preamble', 'preamble', self.native + ':0')])
+        # A later echo updates the entry in place. Its original task slot must survive.
+        self.assertEqual(first.rows[-1].turn_id, 'task')
         echo = self.sync(max_rows=1)
         self.assertEqual([(m.id, m.public_id, m.caused_by_row) for m in echo.turns],
                          [('task', 'input', self.native + ':3')])
@@ -672,10 +683,13 @@ class IncrementalTest(BaseTest):
         """A cut before the prompt must not attach the resumed task or its end to the preceding turn."""
         self.segment([event('task_started', turn_id='t1'), message('one', id='u1'),
                       event('user_message', message='one'), event('task_complete', turn_id='t1'),
-                      event('task_started', turn_id='t2'), message('two', id='u2'),
-                      event('user_message', message='two'), event('task_complete', turn_id='t2')])
+                      event('task_started', turn_id='t2'),
+                      message('setup', internal_chat_message_metadata_passthrough={
+                          'content_item_metadata': [{'provenance': {'type': 'harness'}}]}),
+                      message('two', id='u2'), event('user_message', message='two'),
+                      event('task_complete', turn_id='t2')])
         result = self.sync(written_through=f'{self.native}:5')
-        self.assertEqual([row.turn_id for row in result.rows if row.entries], ['t2'])
+        self.assertEqual([row.turn_id for row in result.rows if row.entries], [f'{self.native}:2', 't2'])
         self.assertEqual([(turn.id, turn.end_state) for turn in result.turns if turn.end_state], [('t2', 'finished')])
 
     def test_late_answer_to_written_call_uses_source_id(self):

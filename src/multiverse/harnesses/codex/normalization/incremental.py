@@ -16,13 +16,19 @@ from .incremental_rows import header_fields, window
 
 _START = ('event_msg/task_started', 'event_msg/turn_started')
 _END = ('event_msg/task_complete', 'event_msg/turn_complete', 'event_msg/turn_aborted')
+_TASK_METADATA = _START + _END + (
+    'session_meta', 'turn_context', 'world_state', 'token_usage_record',
+    'event_msg/token_count', 'event_msg/thread_settings_applied',
+)
 
 
-def _turns(batch):
+def _turns(batch, prior):
     """Keep a native turn's identity across pages, steers, late results and usage."""
     active, prompted = 'preamble', False
-    turns, written = {}, {}
-    for i in batch.view.history:
+    leading = True
+    turns, written, setup = {}, {}, {}
+    labels = ((i, batch.view.rows[i].label) for i in batch.view.history)
+    for i, label, anchor in turn_anchors(labels):
         fact = batch.view.rows[i]
         if i < batch.written:
             if fact.kind in _START and fact.native_turn:
@@ -52,7 +58,27 @@ def _turns(batch):
             prompted = True
         addressed = fact.kind in _END or fact.kind == 'token_usage_record'
         turns[i] = (fact.native_turn or active) if addressed else active
-    return turns, written
+        if label == 'prompt':
+            leading = True
+        if prompted or not leading or active == 'preamble' or fact.kind in _TASK_METADATA:
+            continue
+        # Never pull setup ahead of a task entry, even across task starts.
+        # An earlier reader may already have opened this task on setup.
+        item = batch.entries[i]
+        saved = prior.get(active, ())
+        if isinstance(saved, str):
+            saved = (saved,)
+        confirmed = fact.kind == 'response_item/additional_tools' or (
+            fact.kind == 'response_item/message' and (
+                item.role in ('developer', 'system') or
+                item.role == 'user' and item.input_kind == 'injected'))
+        if label != 'injected' or not confirmed or batch.ids[i] in saved:
+            # A plain user input must keep its slot for a possible late echo.
+            leading = False
+            continue
+        setup[i] = ('preamble' if anchor is None else
+                    batch.ids[anchor] if anchor < batch.written else turns[anchor])
+    return turns, written, setup
 
 
 def _context(batch, previous, bodies, request):
@@ -255,7 +281,7 @@ def normalize(request, *, reader=None):
         loaded.update(missing)
 
     root = batch.view.history[0]
-    turns, written = _turns(batch)
+    turns, written, setup = _turns(batch, previous.get('turns', {}))
     matched_row_turns = dict.fromkeys(batch.matched)
     if batch.matched:
         # A native task can start before its public prompt. Only the public
@@ -314,7 +340,7 @@ def normalize(request, *, reader=None):
         if not realtime or t.string(t.mapping(row.get('payload')).get('input_item_id')) not in input_ids:
             items = decode._entries(bodies, i, tools, ctx, conversation, handlers, label=fact.label, source=source)
         turn = turns.get(i)
-        tid = written.get(turn, turn)
+        tid = setup.get(i, written.get(turn, turn))
         entries, pending, links = [], [], {}
         for j, item in enumerate(items):
             if realtime and item.ref:
@@ -335,7 +361,8 @@ def normalize(request, *, reader=None):
                 links[j] = link
             if isinstance(entry.body, n.ToolCall) and entry.body.unanswered:
                 pending.append(j)
-        if entries:
+        # Setup takes its settings from the task, but cannot open it.
+        if entries and i not in setup:
             emitted[i] = entries
         for cause, revised in revisions.get(i, ()):
             for j, body in enumerate(revised):
