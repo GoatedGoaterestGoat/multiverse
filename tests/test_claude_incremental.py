@@ -15,16 +15,16 @@ from multiverse.harnesses.types import (
 from multiverse.runtime import normalization, normalized_store, transcripts as core
 from multiverse.store import read as read_json, write
 from test_claude_normalize_session import HUMAN, Stored, at, call, session, text
-from test_claude_normalizer import ClaudeNormalizerTest
+from test_claude_normalizer import ClaudeNormalizerTest, counted
 
 
 def plain(turns):
-    """Turns as data, without what only core knows of them."""
+    """Turns as data, without what only core knows of them: every turn, as counted() counts them."""
     def bare(value):
         if isinstance(value, dict):
             return {key: bare(each) for key, each in value.items() if key not in ('cursor', 'in_context', 'size_bytes')}
         return list(map(bare, value)) if isinstance(value, (list, tuple)) else value
-    return {turn.id: bare(nt.to_data(turn)) for turn in turns if turn.entries}
+    return {turn.id: bare(nt.to_data(turn)) for turn in counted(turns)}
 
 
 def wake(source, reply, id):
@@ -1249,15 +1249,15 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                    'claude': reader.read(claude.lines()).turns}
 
         def facts(turns):
-            turn, = (turn for turn in turns if turn.entries)  # the one turn, which the reply goes on in
+            turn, = counted(turns)  # the one turn, which the reply goes on in
             return turn.model, turn.effort, turn.usage, turn.source_harness
 
         def opener(turns):
-            turn, = (turn for turn in turns if turn.entries)
+            turn, = counted(turns)
             return turn.kind, turn.source, turn.source_harness, turn.source_format, turn.started_at
 
         def reply_entry(turns):
-            turn, = (turn for turn in turns if turn.entries)
+            turn, = counted(turns)
             return next((entry.model, entry.effort, entry.usage) for entry in turn.entries if entry.kind == 'text')
 
         for harness, turns in sources.items():

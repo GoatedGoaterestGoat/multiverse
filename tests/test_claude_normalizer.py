@@ -15,6 +15,13 @@ from test_claude_normalize_session import HUMAN, Stored, call, kinds, sent, sess
 from test_multiverse import BaseTest
 
 
+def counted(turns):
+    """Every turn a comparison counts, those without entries too: a stray empty turn is a difference. The one place left out is
+    named: the declared empty opening turn (the rows before the first prompt, TN-2), which the store lists and the raw reader.read
+    leaves out."""
+    turns = list(turns)
+    return turns[1:] if turns and turns[0].kind == 'preamble' and not turns[0].entries else turns
+
 class ClaudeNormalizerTest(BaseTest):
     def setUp(self):
         super().setUp()
@@ -97,7 +104,8 @@ class ClaudeNormalizerTest(BaseTest):
                 whole, turns, page = reader.read(source.lines()).turns, [], None
                 while page is None or not page.at_end:
                     page = normalization.read_normalized(self.root, self.agent, after=page and page.next, limit=1)
-                    turns += [turn for turn in page.transcript.turns if turn.entries]
+                    turns += page.transcript.turns
+                turns = counted(turns)
                 self.assertEqual([tuple(map(bare, turn.entries)) for turn in turns],
                                  [tuple(map(bare, turn.entries)) for turn in whole])
                 # A kept message counts where the compaction holds it, and not in the turn it was said in as well.
