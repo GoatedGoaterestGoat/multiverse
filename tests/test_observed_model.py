@@ -1,10 +1,12 @@
 """A model observation belongs to one launch and conversation, separately from requested choices."""
 from copy import deepcopy
 from dataclasses import asdict
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
 from multiverse import display, harnesses
+from multiverse.harnesses.codex import observation as codex_observation
 from multiverse.harnesses.types import NativeResult, Usage
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.runtime import lifecycle, native
@@ -109,14 +111,28 @@ class ObservedModelTest(PluginTestCase):
             "def register(mv): mv.usage.adjust(adjust)\n"})
         self.enable('estimate')
         identity = str(uuid4())
-        directory = self.agent('worker', harness='codex', native_id=identity,
-                               runtime={'started_at': '2026-11-12T10:00:00Z'})
+        home = self.work / 'codex-home'
+        folder = home / 'sessions'
+        folder.mkdir(parents=True)
+        path = folder / f'rollout-2026-11-12T10-01-00-{identity}.jsonl'
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': identity}}) + '\n'
+                        + json.dumps({'type': 'turn_context', 'timestamp': '2026-11-12T10:01:00Z',
+                                      'payload': {'model': 'observed', 'effort': 'high'}}) + '\n')
+        directory = self.agent('worker', harness='codex', native_id=identity, native_session_home=str(home), runtime={
+            'started_at': '2026-11-12T10:00:00Z', 'native_versions': {'cli': '0.180.0', 'daemon': '0.180.0'},
+            'native_mode': {'mode': 'bridge'},
+            'usage': {'native_session_id': identity, 'source': 'codex-app-server', 'context': {'tokens': 10}},
+        })
         properties, facts = read(directory / 'properties.json'), read(directory / 'runtime.json')
-        measured = NativeResult('ok', value={'native_session_id': identity, 'context': {'tokens': 10}})
-        with patch.object(harnesses.CodexAdapter, 'get_usage', return_value=measured):
+        self.addCleanup(codex_observation._proof_budgets.clear)
+        with (patch.object(codex_observation, 'PROOF_BYTES_PER_MINUTE', 1),
+              patch.object(codex_observation, 'reserve_proof', wraps=codex_observation.reserve_proof) as reserve):
             reading = native.usage_snapshot(self.root, properties, facts, reconciled=True)
+        reserve.assert_called_once()
+        self.assertEqual(reading['state'], 'ok', reading)
         self.assertEqual(reading['value'], {
             'native_session_id': identity, 'context': {'tokens': 10},
+            'context_source': 'codex-app-server', 'context_reported_at': None,
             'model': None, 'effort': None, 'observed_at': None, 'observed': [None, None, None],
         })
         self.assertEqual(display.model_parts({

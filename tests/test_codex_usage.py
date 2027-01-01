@@ -472,6 +472,48 @@ class CodexUsageRuntimeTest(unittest.TestCase):
             self.assertEqual(self.adapter.get_usage(session).value['model'], 'older')
             self.assertEqual(prove.call_count, 3)
 
+    def test_large_observation_charges_growth_read_during_an_overtaken_scan(self):
+        """A writer can grow a file during a proof and shrink it before the next budget check."""
+        from multiverse.harnesses.codex import observation
+
+        identity = str(uuid4())
+        folder = self.root / 'sessions'
+        folder.mkdir()
+        path = folder / f'rollout-2026-11-12T10-00-00-{identity}.jsonl'
+
+        def line(kind, payload):
+            return (json.dumps({'type': kind, 'payload': payload, 'timestamp': '2026-11-12T10:01:00Z'}) + '\n').encode()
+
+        initial = line('session_meta', {'id': identity}) + line('turn_context', {'model': 'older', 'effort': 'high'})
+        growth = line('response_item', {'output': 'extra' * 2048})
+        rate = len(initial) // 2
+        path.write_bytes(initial)
+        parse = observation.State.row
+
+        def grow(state, row):
+            parse(state, row)
+            if state.rows == 1:
+                with path.open('ab') as stream:
+                    stream.write(growth)
+
+        self.addCleanup(observation._proof_budgets.clear)
+        with (patch.object(observation, 'PROOF_BYTES_PER_MINUTE', rate),
+              patch.object(observation.time, 'monotonic') as clock):
+            clock.return_value = 100
+            self.assertEqual(observation.read(self.root, identity), {})
+            admitted = 101 + 60 * len(initial) / rate
+            clock.return_value = admitted
+            with patch.object(observation.State, 'row', grow), self.assertRaises(observation.Unstable):
+                observation.read(self.root, identity)
+
+            path.write_bytes(initial.replace(b'older', b'newer'))
+            clock.return_value = admitted + 60 * len(initial) / rate + 1
+            with patch.object(observation, 'open_rollout', wraps=observation.open_rollout) as opened:
+                self.assertEqual(observation.read(self.root, identity), {})
+                opened.assert_not_called()
+            clock.return_value = admitted + 60 * (len(initial) + len(growth)) / rate + 1
+            self.assertEqual(observation.read(self.root, identity)['model'], 'newer')
+
     def test_proof_budget_uses_the_rollout_size_on_first_read(self):
         """A fixed cooldown still reads hundreds of MB each minute on a growing thread."""
         from multiverse.harnesses.codex import observation
