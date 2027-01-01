@@ -159,16 +159,23 @@ def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, p
     # establishes the preamble's format, independent of the first task.
     root = batch.view.history[0]
     if not batch.written and root in batch.new:
-        yield NormalizedTurnMeta(id='preamble', kind='preamble', source='harness',
+        yield NormalizedTurnMeta(id='preamble', public_id='preamble', kind='preamble', source='harness',
                                  source_harness='codex', source_format='codex-jsonl',
                                  started_at=facts[root].at, caused_by_row=batch.ids[root])
     for i, turn in turns.items():
         rid = batch.ids[i]
+        # A shared entry can belong to a different task in its source.
+        # Keep the reading session's own opener, including a copied header.
+        local = matched_row_turns.get(rid)
+        if local is not None and (i == root or facts[i].label in ('prompt', 'command')):
+            public_id = 'preamble' if i == root else facts[i].ref
+            if public_id:
+                yield NormalizedTurnMeta(id=local, public_id=public_id, caused_by_row=rid)
         if fields := batch.state['settings'].get(rid):
             efforts[turn] = fields['effort']
         if i in emitted:
             anchor_effort[i] = efforts.get(turn)
-        copied = matched_row_turns.get(rid) == turn and turn not in known and facts[i].label != 'meta'
+        copied = local == turn and turn not in known and facts[i].label != 'meta'
         if rid in prior.get(turn, ()) or copied:
             known[turn] = rid
         if i in emitted or i in batch.new:
@@ -195,6 +202,7 @@ def _metadata(batch, turns, written, emitted, contexts, starts, usage, bodies, p
             info = decode._finish(emitted[anchor], kind, turn, ctx, starts, {}, {}, None)
             yield NormalizedTurnMeta(id=tid, kind=kind, source=info.source, source_harness='codex',
                                      source_format='codex-jsonl', started_at=info.started_at, model=info.model,
+                                     public_id=facts[prompt].ref if prompt is not None else None,
                                      effort=anchor_effort[anchor],
                                      caused_by_row=batch.ids[inputs.get(anchor, anchor)])
         for i in indexes:

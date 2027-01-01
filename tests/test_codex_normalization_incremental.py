@@ -334,6 +334,22 @@ class IncrementalTest(BaseTest):
         self.assertTrue(self.sync().rewinds[0].cut_before_first)
         self.assertFalse(self.sync().rewinds)
 
+    def test_late_echo_supplies_the_public_opener_but_usage_cannot_replace_it(self):
+        """A split user input is only a prompt once its echo has authenticated it."""
+        self.segment([event('task_started', turn_id='task'), message('ask', id='input'),
+                      event('user_message', message='ask'),
+                      {'type': 'token_usage_record', 'payload': {
+                          'turn_id': 'task', 'turn_token_usage': {'input_tokens': 2}}},
+                      event('task_complete', turn_id='task')])
+        first = self.sync(max_rows=3)
+        self.assertEqual([(m.id, m.public_id, m.caused_by_row) for m in first.turns if m.public_id],
+                         [('preamble', 'preamble', self.native + ':0')])
+        echo = self.sync(max_rows=1)
+        self.assertEqual([(m.id, m.public_id, m.caused_by_row) for m in echo.turns],
+                         [('task', 'input', self.native + ':3')])
+        final = self.sync()
+        self.assertEqual([(m.id, m.public_id) for m in final.turns], [('task', None), ('task', None)])
+
     def test_empty_preamble_is_owned_by_its_root_header(self):
         """An unassigned header loses the preamble when the only other rows are copied or discarded."""
         path, base = self.segment([])
@@ -489,12 +505,12 @@ class IncrementalTest(BaseTest):
         """Sibling prompts after one task start must not overwrite each other's turn anchors."""
         _, base = self.segment([event('task_started', turn_id='t')])
         active, sibling = sorted((str(uuid4()), str(uuid4())))
-        rows = [message('active'), event('user_message', message='active')]
+        rows = [message('active', id='a'), event('user_message', message='active')]
         selected, _ = self.segment(rows, rollout=active, base=base)
-        self.segment([message('other'), event('user_message', message='other')], rollout=sibling, base=base)
+        self.segment([message('other', id='b'), event('user_message', message='other')], rollout=sibling, base=base)
         self.select_rollout(selected)
-        for _ in range(4):
-            self.sync()
+        facts = [m for _ in range(4) for m in self.sync().turns if m.id == 't']
+        self.assertEqual([(m.public_id, m.caused_by_row) for m in facts], [('a', active + ':3'), ('b', sibling + ':3')])
         self.segment([*rows, event('task_complete', turn_id='t')], rollout=active, base=base)
         end, = self.sync().turns
         self.assertEqual((end.id, end.caused_by_row), ('t', active + ':5'))
@@ -695,7 +711,7 @@ class IncrementalTest(BaseTest):
         known = t.view(self.session).row_ids
         sync = self.sync(known_rows=set(known))
         self.assertEqual(sync.matched_rows, known)
-        self.assertFalse(sync.turns)
+        self.assertEqual([(m.id, m.public_id) for m in sync.turns], [('preamble', 'preamble')])
         self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
 
         # Instructions after the start still belong to the preamble. A
@@ -704,7 +720,7 @@ class IncrementalTest(BaseTest):
         known = t.view(self.session).row_ids[:3]
         sync = self.sync(state=None, known_rows=set(known))
         self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
-        self.assertFalse(sync.turns)
+        self.assertEqual([(m.id, m.public_id) for m in sync.turns], [('preamble', 'preamble')])
 
     def test_rewind_retaining_only_a_matched_task_start_does_not_finish_a_turn(self):
         """A copied prompt on the discarded branch cannot make its task start an opener on the replacement."""
@@ -743,7 +759,8 @@ class IncrementalTest(BaseTest):
         self.assertEqual([sync.matched_row_turns[rid] for rid in known], ['preamble'] * 3 + ['a'] * 3)
         self.assertFalse(sync.rows[0].entries)
         self.assertEqual(sync.rows[1].entries[0].working_dir, '/one')
-        self.assertEqual([(m.source, m.end_state) for m in sync.turns], [(None, 'finished')])
+        self.assertEqual([(m.id, m.public_id, m.end_state) for m in sync.turns],
+                         [('preamble', 'preamble', None), ('a', None, 'finished')])
 
     def test_unchanged_tail_does_not_authenticate_a_rewritten_prefix(self):
         """A replacement in the same file is not a native rewind even when its last line stays identical."""

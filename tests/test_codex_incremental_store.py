@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import multiverse.normalized_transcript as nt
 from multiverse import harnesses
@@ -25,6 +25,11 @@ from test_codex_normalization_history import sample as usage_sample
 import test_codex_transcript_reading as fixtures
 from test_codex_transcript_reading import event, message
 from test_multiverse import BaseTest
+from test_normalized_store import stored_turn_public_ids
+
+
+# Test setup clears MV2_* before a case runs. Only explicitly staged copies are eligible.
+_ROLLOUT_COPIES = os.environ.get('MV2_CODEX_ROLLOUT_COPIES')
 
 
 def _prompt(text: str, *, item_id: str, turn_id: str, at: str) -> dict:
@@ -286,6 +291,81 @@ class CodexIncrementalStoreTest(BaseTest):
                          [source.native_id])
         self.assertEqual([(r['native_id'], r['turn_id']) for r in records
                           if r['op'] == 'alias' and r['alias_row'] == prompt], [(native, 'local')])
+
+        self.assertEqual([(r['turn_id'], r['public_id'], r['caused_by_row']) for r in records
+                          if r['op'] == 'turn' and r['native_id'] == native and r.get('public_id')],
+                         [('preamble', 'preamble', original.rows[0].native_row), ('local', 'p', prompt)])
+
+    def _stored_openers(self, agent, native):
+        session = SessionHandle(agent.name, 'codex', str(self.work), native_id=native, home=str(self.home))
+        normalized_store.sync_session(self.root, agent, self.adapter, session)
+        stored = stored_turn_public_ids(self.root, agent, native)
+        direct = []
+        after = None
+        while True:
+            page = transcripts.turns(self.root, agent, after=after, limit=200)
+            direct.extend(turn.id for turn in page.turns)
+            if page.at_end:
+                break
+            after = page.next
+        # A ref-less opener gets an agent- and generation-specific cursor in core.
+        refs = [ref for ref in direct if not ref.startswith('@' + transcripts.CURSOR_PREFIX)]
+        self.assertEqual(list(stored.values()), refs)
+        return list(stored.values())
+
+    def test_public_openers_survive_incremental_recording_pages(self):
+        """A task ID can look valid after a file disappears even though no saved turn uses that ID."""
+        pages = 0
+        for version in ('0.164.0', '0.166.0', '0.167.0'):
+            raw = (Path(__file__).parent / f'fixtures/codex/rollout-{version}.jsonl').read_bytes()
+            owner = json.loads(raw.splitlines()[0])['payload']['id']
+            for step in (1, 7, 200):
+                agent, native = self._agent(native_id=str(uuid4()))
+                path = self.path.with_name(f'rollout-2026-12-13T10-00-00-{native}.jsonl')
+                lines = raw.replace(owner.encode(), native.encode()).splitlines(keepends=True)
+                for start in range(0, len(lines), step):
+                    with path.open('ab') as stream:
+                        stream.writelines(lines[start:start + step])
+                    refs = self._stored_openers(agent, native)
+                    pages += 1
+                after = None
+                for i, ref in enumerate(refs):
+                    page = transcripts.turns(self.root, agent, after=after, limit=1)
+                    self.assertEqual([t.id for t in page.turns], [ref])
+                    after = page.next
+                    prior = transcripts.turns(self.root, agent, before=ref, limit=3)
+                    self.assertEqual([t.id for t in prior.turns], refs[max(0, i - 3):i])
+                    tip = transcripts.turns(self.root, agent, tip=ref, limit=200)
+                    self.assertEqual([t.id for t in tip.turns], refs[:len(tip.turns)])
+                    pages += 3
+                path.unlink()
+                self.assertEqual(list(stored_turn_public_ids(self.root, agent, native).values()), refs)
+        self.assertEqual(pages, 652)
+
+    @unittest.skipUnless(_ROLLOUT_COPIES, 'requires disposable rollout copies')
+    def test_saved_turn_ids_on_copied_rollouts(self):
+        """A recording alone misses ref-less openers and repeated task IDs after native recovery."""
+        import shutil
+
+        copies = Path(_ROLLOUT_COPIES)
+        # Each numbered case contains a thread.json selection and its copied rollout files.
+        cases = sorted(copies.glob('*/thread.json'))
+        self.assertTrue(cases)
+        for case in cases:
+            with self.subTest(case=case.parent.name):
+                info = json.loads(case.read_text())
+                self.native = str(UUID(info['id']))
+                self.home = self.work / f'copy-{case.parent.name}'
+                sessions = self.home / 'sessions'
+                sessions.mkdir(parents=True)
+                for path in case.parent.glob('rollout-*.jsonl'):
+                    shutil.copyfile(path, sessions / path.name)
+                if info.get('active'):
+                    self.select_rollout(sessions / Path(info['active']).name).close()
+                agent, _ = self._agent()
+                refs = self._stored_openers(agent, self.native)
+                shutil.rmtree(self.home)
+                self.assertEqual(list(stored_turn_public_ids(self.root, agent, self.native).values()), refs)
 
     def test_multipart_group_is_the_physical_row_in_direct_and_stored_reads(self):
         """A cursor can change between reads of the same parts without changing their group."""
