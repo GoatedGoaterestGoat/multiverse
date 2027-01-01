@@ -39,6 +39,8 @@ def _turns(batch):
         if fact.kind in _START:
             active, prompted = fact.native_turn or batch.ids[i], False
         elif fact.kind == 'turn_context' and fact.native_turn and active != fact.native_turn:
+            if active == 'preamble' and fact.native_turn.startswith('auto-compact-'):
+                continue
             active, prompted = fact.native_turn, False
         if fact.label in ('prompt', 'command'):
             if prompted or active == 'preamble':

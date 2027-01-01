@@ -411,6 +411,35 @@ class CodexIncrementalStoreTest(BaseTest):
         self._switch(db, self.native, reset)
         check()
 
+    def test_setup_after_compaction_stays_in_the_preamble_after_cleanup(self):
+        """Only a read without the rollout exposes a setup instruction stored as a prompt of its own."""
+        agent, _ = self._agent()
+        path, _ = self.segment([
+            {'type': 'response_item', 'payload': {'type': 'compaction', 'id': 'c', 'encrypted_content': 'opaque'}},
+            {'type': 'turn_context', 'payload': {'turn_id': 'auto-compact-1', 'cwd': '/setup'}},
+            message('setup instructions', role='developer', id='setup'),
+            event('task_started', turn_id='t'),
+            _prompt('go', item_id='t', turn_id='t', at='2026-12-13T10:00:01Z'),
+        ])
+        original = normalization.native.adapter_hook
+        with patch.object(normalization.native, 'adapter_hook',
+                          lambda a, name: None if name == 'normalize_incremental' else original(a, name)):
+            direct = normalization.read_normalized(self.root, agent).transcript.turns
+        self.assertEqual([t.kind for t in direct], ['preamble', 'prompt'])
+        self.assertEqual(direct[0].entries[-1].working_dir, '/setup')
+        self.assertEqual(normalization.read_normalized(self.root, agent).transcript.turns, direct)
+        write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
+        write_json(agent / 'launches/launch-1/cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete', 'errors': [],
+            'completed_at': '2026-12-13T10:02:00Z', 'pid': 1})
+        path.unlink()
+        gone = normalization.read_normalized(self.root, agent).transcript.turns
+
+        def without_cursors(turns):
+            return [replace(t, entries=tuple(replace(e, cursor=None) for e in t.entries)) for t in turns]
+
+        self.assertEqual(without_cursors(gone), without_cursors(direct))
+
     def test_instructions_after_start_keep_preamble_provenance(self):
         """A task can start before its instructions without owning the public preamble."""
         agent_dir, _ = self._agent()
