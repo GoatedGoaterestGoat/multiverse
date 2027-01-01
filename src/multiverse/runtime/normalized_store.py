@@ -7989,8 +7989,6 @@ def _assemble_view_page(
                     if not ventries and not keep_written_empty and not keep_own_empty_preamble:
                         chosen_positions.append(pos)
                         continue
-                    if is_pre:
-                        vmeta = {'source': 'harness', **vmeta}
                     vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness)
                     if keep_written_empty:
                         vanished_empty_in_context = (

@@ -16688,6 +16688,29 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             end_data = transcripts._unpack(end_cursor, transcripts.CURSOR_PREFIX)
             self.assertEqual(end_data.get('hp'), 'a:1')
 
+            # A missing-hp cursor presented to a combined view without position_tips must still fail closed
+            # with rewritten (never falling back to saved['r'], which names the abandoned raw tail).
+            def _view_combined_no_ptips(session, *args, _ad=ad, **kwargs):
+                facts = (RowFact(position='c:1', ref='present', kind='user', label='prompt'),)
+                return TranscriptView(
+                    source=TranscriptSource(
+                        state='supported', home=str(_ad.home), format='fixture',
+                        refs_reused=False, position_tips=False,
+                    ),
+                    rows=facts,
+                    history=(0,),
+                    context_from=0,
+                    tip='present',
+                    gap=None,
+                    history_version=0,
+                )
+
+            ad.transcript_view = _view_combined_no_ptips
+            with self.assertRaises(transcripts.Changed) as err_comb:
+                normalization.read_normalized(self.root, ag, after=end_cursor)
+            self.assertEqual((err_comb.exception.reason, err_comb.exception.resume), ('rewritten', None))
+
+            ad.transcript_view = _view
             absent[0] = True
             # Real hp cursor fails closed with rewritten (never falling back to r='discarded' -> diverged).
             with self.assertRaises(transcripts.Changed) as err_hp:
@@ -16863,7 +16886,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         ad2 = FakeIncrementalAdapter(self.work / 'native-home', family='codex')
         absent2: set[str] = set()
         views2: dict[str, tuple[RowFact, ...]] = {
-            src2: (RowFact(position=f'{src2}:0', ref='s1', kind='user', label='prompt'),),
+            src2: (),
             nid_w2: (
                 RowFact(position='child:0', ref=None, kind='session_meta', label='meta'),
                 RowFact(position='child:1', ref='u2', kind='user', label='prompt'),
@@ -16880,7 +16903,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 row_ids=tuple(f.ref or f.position for f in facts),
                 history=tuple(range(len(facts))),
                 context_from=0,
-                tip=facts[-1].ref,
+                tip=facts[-1].ref if facts else None,
                 gap=None,
                 history_version=0,
             )
@@ -16889,9 +16912,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         ad2.queue(src2, NormalizeIncrementalResult(
             turns=(
                 NormalizedTurnMeta(id='preamble', kind='preamble', source='harness', source_format='old-fmt'),
-                NormalizedTurnMeta(id='s1', kind='prompt', source='person'),
             ),
-            rows=(NormalizedRowRecord(native_row='s1', turn_id='s1', entries=(_prompt_entry('hi', ref='s1'),)),),
+            rows=(),
             state={'b': 1},
         ))
         ad2.queue(nid_w2, NormalizeIncrementalResult(
