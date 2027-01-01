@@ -1051,6 +1051,7 @@ class NormalizedRowRecord:
     digest: str | None = None             # optional verification digest (e.g. Codex)
     end_offset: int | None = None         # optional segment-local byte offset (e.g. Codex)
     shareable: bool = True                # set False when this row must never be offered to other sessions
+    line: Mapping[str, Any] | None = None  # Claude: where the row stands, from it and the rows before it (the tip fields: link, reply, ...)
 
 
 @dataclass(frozen=True, kw_only=True)

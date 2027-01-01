@@ -507,6 +507,65 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.assertEqual(plain(self.without_the_file()), plain(reader.read(s.lines()).turns))
         self.assertIn('scheduled_prompt', [entry.kind for turn in reader.read(s.lines()).turns for entry in turn.entries])
 
+    def test_each_row_says_where_it_stands_from_itself_and_the_rows_before_it(self):
+        """A read at an earlier point without the file has only these fields: one the reader doesn't tell is gone with the file."""
+        s = Stored()
+        s.prompt('One', **HUMAN)
+        s.say('m1', text('Said'))
+        s.say('m1', text('more'))  # the second block of one reply
+        s.prompt('Two', **HUMAN)
+        boundary = f'u{len(s.rows)}'
+        s.add('system', subtype='compact_boundary', parentUuid=None, logicalParentUuid='u3', compactMetadata={
+            'trigger': 'manual', 'preTokens': 9, 'messagesSummarized': 1,
+            'preservedMessages': {'anchorUuid': boundary, 'uuids': ['u0', 'u1', 'u2']}})
+        s.attach('date', 'Today')
+        s.add('user', isCompactSummary=True, message={'role': 'user', 'content': 'This session continues.'})
+        s.prompt('Three', **HUMAN)
+        s.say('m2', text('Done'))
+        s.prompt('/compact')  # typed, then answered by an automatic compaction (u10)
+        s.add('system', subtype='compact_boundary', parentUuid=None, logicalParentUuid='u12',  # a row Claude stores later
+              compactMetadata={'trigger': 'auto', 'preTokens': 9})
+        s.add('user', isCompactSummary=True, message={'role': 'user', 'content': 'This session continues.'})
+        s.prompt('Four', **HUMAN)
+        s.say('m3', call('c1'))
+        s.say('m4', call('c1'), parent='u12')  # the same ID again, on another branch: the walk takes the call above the result
+        s.add('user', parent='u13', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'ok'}]})
+        s.compact()  # Claude's own, keeping the result and not its call (in a plugin's install such a result has no record to link it)
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'uuids': ['u15'], 'anchorUuid': None}
+        s.rows[-1]['logicalParentUuid'] = 'u15'
+        s.hidden(entries.render_compaction(entries.Summary('It went on', True)), isCompactSummary=True)
+        s.say('m5', call('c2'))  # parallel calls: Claude writes each in a row of its own, so the first one's result hangs on
+        s.say('m5', call('c3'))  # the second's row, whose call it doesn't answer
+        s.add('user', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c2', 'content': 'ok'}]})
+        s.add('user', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c3', 'content': 'ok'}]})
+        s.add('user', parent='u23', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c9', 'content': 'ok'}]})
+        s.say('m6', call('c9'), parent='u21')  # u23: its call, stored after it; a later row says nothing of an earlier one's line
+        told, real = {}, incremental.normalize
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            told.update({record.native_row: record.line for record in result.rows})
+            return result
+        for step, rows in ((1, 2), (100, None)):  # the same however the rows come in
+            with self.subTest(step=step, batch=rows), patch.object(incremental, 'normalize', spy):
+                self.renew()
+                told.clear()
+                whole, source = s.rows, Stored()
+                for stop in range(step, len(whole) + step, step):
+                    source.rows = whole[:stop]
+                    if source.rows[-1].get('subtype') != 'compact_boundary':  # Claude writes what follows it at once
+                        self.stored(source)
+                        self.sync(max_rows=rows)
+                self.assertEqual({line['version'] for line in told.values()}, {incremental.LINE})
+                self.assertEqual((told['u2']['link'], told['u2']['reply'], told['u1']['reply'], told['u0']['reply']), ('u1', 'u1', 'u1', None))
+                self.assertEqual({name: told[boundary][name] for name in ('link', 'kept', 'kept_first', 'from_here', 'typed', 'replaced')},
+                                 {'link': 'u3', 'kept': ['u0', 'u1', 'u2'], 'kept_first': True, 'from_here': True, 'typed': None,
+                                  'replaced': ['u3']})
+                self.assertEqual((told['u6'].get('summary_of'), told['u5'].get('summary_of'), 'kept' in told['u3']), (boundary, None, False))
+                self.assertEqual((told['u10']['typed'], told['u10']['link'], told['u11']['summary_of']), ('u9', 'u12', 'u10'))
+                self.assertEqual((told['u15'].get('call_rows'), 'call_rows' in told['u13']), (['u13'], False))
+                self.assertEqual([told[ref].get('call_rows') for ref in ('u20', 'u21', 'u22')], [['u18'], ['u19'], None])
+
     def test_a_growing_transcript_reads_as_the_whole_one(self):
         """A row is read once, and later ones change what it was: wrong here, it stays wrong in the store for good. Where a
         rewind has left a row, what it changed must not show, and on its own branch it must."""

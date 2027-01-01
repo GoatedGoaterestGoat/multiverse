@@ -33,6 +33,7 @@ LATEST = 32  # how many rows the state names, to find the place again in a file 
 OPEN = 4  # at how many compactions it says which turns were open: a rewind can go back to before the latest
 TITLES = {'custom-title': 'customTitle', 'ai-title': 'aiTitle'}  # the first one found counts
 SNAPSHOT, FIRED = 'prompt_snapshot', 'system/scheduled_task_fire'
+LINE = 1  # the version of the rules that derive a row's line (the tip fields): up whenever they change
 ENDS = ('ended_at', 'end_state', 'end_reason')  # what a written row can say of a turn that mv2 wrote
 LATER = (*ENDS, 'model', 'effort', 'usage')  # and a row after the written part, a reply that goes on in it
 
@@ -136,12 +137,25 @@ class _History:
                          bisect_left(self.rows, prompts[at]) if at < len(prompts) else len(self.rows)]
 
 
+class _Before:
+    """Where a named row is in the file, for the rows before row `i` only: for typed_compact, without copying `refs`."""
+
+    def __init__(self, refs, i):
+        self.refs, self.i = refs, i
+
+    def get(self, ref, default=None):
+        at = self.refs.get(ref)
+        return at if at is not None and at <= self.i else default
+
+
 class _Rows:
     """What the rows of one transcript say of each other, while the file only grows."""
 
     def __init__(self, epoch):
         self.epoch, self.items, self.labels, self._state = epoch, [], [], transcripts.LabelState()
         self.refs, self.calls = {}, {}  # a row by its name, and the rows that make a call by its ID
+        self.replies = {}  # a reply's ID: the name of its first row
+        self.up = []  # the nearest row with calls from each row up its parents, as the walk finds a result's call
         self.named = {name: [] for name in (*TITLES, SNAPSHOT, FIRED, STOPPED)}  # the rows of these kinds
         self.left = []  # the rows that aren't on the current history
         self._keeps = False  # whether one of Claude's own compactions kept rows
@@ -166,6 +180,10 @@ class _Rows:
                 self.refs[item.ref] = i
             for call in item.calls:
                 self.calls.setdefault(call, []).append(i)
+            if item.response and item.ref and not item.sidechain:
+                self.replies.setdefault(item.response, item.ref)
+            named = item.ref and not item.sidechain
+            self.up.append(None if not named else i if item.calls else self._up(item.parent, i))
             if (name := item.attachment or item.kind) in self.named:
                 self.named[name].append(i)
             self._keeps = self._keeps or bool(item.preserved)
@@ -173,6 +191,40 @@ class _Rows:
         self._current = self._history(analysis.history.rows, analysis.history)
         self.left = [i for i in self.refs.values() if i not in self._current.on]
         return self._current
+
+    def _up(self, ref, i):
+        """The nearest row with calls from row `ref` up its parents, before row `i`, or None."""
+        at = self.refs.get(ref)
+        return self.up[at] if at is not None and at < i else None
+
+    def line(self, i):
+        """What row `i` says of where it stands, from it and the rows before it alone, so it holds once stored (the tip fields): the
+        row the walk goes on to, the first row of its reply, the boundary a summary is for, the call a result answers as the walk finds
+        it (the nearest above it up its parents, not the latest with its ID); of a boundary, the rows it kept and how, the rows
+        "Summarize from here" replaced, and the typed /compact it answers."""
+        item = self.items[i]
+        boundary = item.kind == 'system/compact_boundary'
+        line = {'version': LINE, 'link': item.logical if boundary else item.parent,
+                'reply': self.replies.get(item.response) if item.response else None}
+        if item.answers:  # a result a compaction took in has no link of its own, so its call is here: the walk's, not the latest
+            asked, at, passed = set(item.answers), self._up(item.parent, i), set()
+            while at is not None and at not in passed and not asked & set(self.items[at].calls):
+                passed.add(at)
+                at = self._up(self.items[at].parent, i)
+            if at is not None:
+                line['call_rows'] = [self.items[at].ref]
+        if item.summary:
+            link, passed = item.parent, set()
+            while (at := self.refs.get(link, i)) < i and self.items[at].kind == 'attachment' and link not in passed:
+                passed.add(link)
+                link = self.items[at].parent
+            if (at := self.refs.get(link, i)) < i and self.items[at].kind == 'system/compact_boundary':
+                line['summary_of'] = link
+        if boundary:  # the rows up to it only: what comes later doesn't change it (summarized_by reads only those)
+            line |= {'kept': list(item.preserved), 'kept_first': bool(item.kept_first), 'from_here': item.summarized is not None,
+                     'typed': transcripts.typed_compact(self.items, i, self.labels, _Before(self.refs, i)),
+                     'replaced': transcripts.summarized_by(self.items, i, self.labels) if item.summarized is not None else []}
+        return line
 
     def _above(self, i):
         item = self.items[i]
@@ -473,7 +525,7 @@ class _Run:
             if i > self.written and ref not in self.copied:
                 entries = self._entries.get(ref, {})
                 made.append(NormalizedRowRecord(
-                    native_row=ref, turn_id=self._turn_id(i) if i in self.history.on else None,
+                    native_row=ref, turn_id=self._turn_id(i) if i in self.history.on else None, line=self.rows.line(i),
                     entries=tuple(entry for entry, _ in entries.values()), parts=tuple(entries),
                     pending=tuple(part for part, (entry, _) in entries.items() if _open(entry)),
                     result_links={part: link for part, (_, link) in entries.items() if link is not None}))
