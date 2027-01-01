@@ -11,6 +11,7 @@ from uuid import uuid4
 from unittest.mock import patch
 
 import test_codex_launch as launch_tests
+from multiverse import display
 from isolation import isolate
 from multiverse.runtime import lifecycle, rpc
 from multiverse.universe import agents
@@ -367,6 +368,125 @@ class CodexUsageRuntimeTest(unittest.TestCase):
         self.assertEqual(len(observation._states), observation.CACHE_LIMIT)
         self.assertEqual(len(observation._copies), observation.CACHE_LIMIT)
         self.assertEqual(transcripts._indexes, {})
+
+    def test_large_observation_budgets_proofs_without_reusing_stale_fields(self):
+        """An overtaken prefix check must spend the budget, or a growing thread can reread gigabytes."""
+        from multiverse.harnesses.codex import observation
+
+        native = str(uuid4())
+        home = self.root / 'large-observations'
+        folder = home / 'sessions'
+        folder.mkdir(parents=True)
+        path = folder / f'rollout-2026-11-12T10-00-00-{native}.jsonl'
+        session = replace(self.session, native_id=native, home=str(home),
+                          native_versions={'cli': '0.180.0', 'daemon': '0.180.0'})
+        write(self.root / 'properties.json', {'native_session_id': native})
+        self.reset()
+        self.publish(notification(event(native), native))
+        self.addCleanup(observation._proof_budgets.clear)
+
+        def row(kind, payload):
+            return (json.dumps({'type': kind, 'payload': payload, 'timestamp': '2026-11-12T10:01:00Z'}) + '\n').encode()
+
+        header = row('session_meta', {'id': native, 'source': 'cli'})
+        initial = header + row('turn_context', {'model': 'older', 'effort': 'high'})
+        padding = row('response_item', {'output': 'x' * 4096})
+        noop = row('event_msg', {'type': 'noop'})
+
+        def append():
+            with path.open('ab') as stream:
+                stream.write(noop)
+
+        path.write_bytes(initial + padding)
+        now = 100
+        rate = len(padding) // 4
+        exact_prefix = observation.prefix_intact
+
+        def proof_seconds():
+            return 60 * path.stat().st_size / rate
+
+        def assert_fallback():
+            skipped = self.adapter.get_usage(session)
+            opened.assert_not_called()
+            self.assertEqual(skipped.state, 'ok')
+            self.assertEqual(skipped.value['context']['tokens'], 17457)
+            self.assertTrue({'model', 'effort', 'observed_at'}.isdisjoint(skipped.value))
+            self.assertEqual(display.model_parts({
+                'live': 'alive', 'model': 'configured', 'effort': 'low', 'usage': skipped.to_dict(),
+            }), ('configured', 'low'))
+
+        with (patch.object(observation, 'PROOF_BYTES_PER_MINUTE', rate),
+              patch.object(observation.time, 'monotonic', side_effect=lambda: now),
+              patch.object(observation, 'open_rollout', wraps=observation.open_rollout) as opened,
+              patch.object(observation, 'prefix_intact', wraps=observation.prefix_intact) as prove):
+            assert_fallback()
+            now += 230
+            assert_fallback()
+            now = 100 + proof_seconds() + 1
+            self.assertEqual(self.adapter.get_usage(session).value['model'], 'older')
+            opened.reset_mock()
+            first_proof = now
+            now += proof_seconds() + 1
+            self.assertEqual(self.adapter.get_usage(session).value['effort'], 'high')
+            opened.assert_not_called()
+
+            # A second eligible observation loses the race to a writer after hashing.
+            append()
+            now = first_proof + proof_seconds() + 1
+
+            def overtaken(handle, previous):
+                intact = exact_prefix(handle, previous)
+                append()
+                return intact
+
+            prove.side_effect = overtaken
+            self.assertNotIn('model', self.adapter.get_usage(session).value)
+            self.assertEqual(prove.call_count, 1)
+            prove.side_effect = None
+            opened.reset_mock()
+
+            now += 60
+            before = path.read_bytes()
+            after = before.replace(b'older', b'newer', 1)
+            self.assertEqual(after[-observation.TAIL_BYTES:], before[-observation.TAIL_BYTES:])
+            path.write_bytes(after)
+            append()
+            assert_fallback()
+            self.assertEqual(prove.call_count, 1)
+
+            now += proof_seconds() - 59
+            self.assertEqual(self.adapter.get_usage(session).value['model'], 'newer')
+            self.assertEqual(prove.call_count, 2)
+
+            # Re-reading a corrupt prefix costs both passes and extends the next wait.
+            append()
+            now += proof_seconds() + 1
+            opened.reset_mock()
+            assert_fallback()
+            self.assertEqual(prove.call_count, 2)
+
+            # The limit does not delay a small thread, even as it grows.
+            path.write_bytes(initial)
+            self.assertEqual(self.adapter.get_usage(session).value['model'], 'older')
+            append()
+            self.assertEqual(self.adapter.get_usage(session).value['model'], 'older')
+            self.assertEqual(prove.call_count, 3)
+
+    def test_proof_budget_uses_the_rollout_size_on_first_read(self):
+        """A fixed cooldown still reads hundreds of MB each minute on a growing thread."""
+        from multiverse.harnesses.codex import observation
+
+        self.addCleanup(observation._proof_budgets.clear)
+        for size, lower, upper in ((262_000_000, 234, 235), (1 << 30, 959, 960)):
+            with self.subTest(size=size), patch.object(observation.time, 'monotonic') as clock:
+                key = ('test', str(size))
+                clock.return_value = 100
+                self.assertIsNone(observation.reserve_proof(key, size))
+                for base in (100, 100 + upper):
+                    clock.return_value = base + lower
+                    self.assertIsNone(observation.reserve_proof(key, size))
+                    clock.return_value = base + upper
+                    self.assertIsNotNone(observation.reserve_proof(key, size))
 
     def test_observation_copy_identity_and_compressed_changes_are_reproved(self):
         """Cached observations must keep exact-copy identity and reject changed or inconsistent stored evidence."""

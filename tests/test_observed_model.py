@@ -4,7 +4,7 @@ from dataclasses import asdict
 from unittest.mock import patch
 from uuid import uuid4
 
-from multiverse import harnesses
+from multiverse import display, harnesses
 from multiverse.harnesses.types import NativeResult, Usage
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.runtime import lifecycle, native
@@ -98,6 +98,30 @@ class ObservedModelTest(PluginTestCase):
                 value = native.usage_snapshot(self.root, properties, facts, reconciled=True)['value']
             self.assertEqual([value[key] for key in ('model', 'effort', 'observed_at')], [None, None, None])
             self.assertNotIn('native_session_id', value)
+
+    def test_deferred_codex_observation_keeps_null_usage_fields_and_configured_display(self):
+        """Deferred observations must remain safe to index, and adjusters must not invent a model reading."""
+        self.write_plugin('estimate', {'module': 'plugin', 'extends': ['usage']}, {'plugin.py':
+            "def adjust(info, usage):\n"
+            "    observed = [usage[key] for key in ('model', 'effort', 'observed_at')]\n"
+            "    return {**usage, 'observed': observed,\n"
+            "            'model': 'guess', 'effort': 'high', 'observed_at': '2099-01-01T00:00:00Z'}\n"
+            "def register(mv): mv.usage.adjust(adjust)\n"})
+        self.enable('estimate')
+        identity = str(uuid4())
+        directory = self.agent('worker', harness='codex', native_id=identity,
+                               runtime={'started_at': '2026-11-12T10:00:00Z'})
+        properties, facts = read(directory / 'properties.json'), read(directory / 'runtime.json')
+        measured = NativeResult('ok', value={'native_session_id': identity, 'context': {'tokens': 10}})
+        with patch.object(harnesses.CodexAdapter, 'get_usage', return_value=measured):
+            reading = native.usage_snapshot(self.root, properties, facts, reconciled=True)
+        self.assertEqual(reading['value'], {
+            'native_session_id': identity, 'context': {'tokens': 10},
+            'model': None, 'effort': None, 'observed_at': None, 'observed': [None, None, None],
+        })
+        self.assertEqual(display.model_parts({
+            'live': 'alive', 'model': 'configured', 'effort': 'low', 'usage': reading,
+        }), ('configured', 'low'))
 
     def test_listing_keeps_default_and_observed_labels_separate_from_recorded_choices(self):
         """A missing model or an asynchronous usage update can otherwise inherit another row's label or default effort."""

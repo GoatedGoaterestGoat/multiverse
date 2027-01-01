@@ -1553,6 +1553,10 @@ estimate. A changed thread ID never inherits another thread's count.
 
 Codex usage keeps a bounded observation cache separate from transcript row indexes. Unchanged rollout stamps reuse the saved result without opening the rollout, including empty observations and failures read from a stable copy. Plain growth verifies the complete prior prefix in fixed-size chunks, then parses only the appended complete lines; rewrites and changed compressed copies are rescanned. Inconsistent copies never supply an observed model.
 
+For a large growing conversation, the dashboard shows the configured model and effort until mv2 verifies the current rollout. The first check waits too. Each process budgets full checks at 64 MiB per minute per thread, so a single 262 MB rollout takes about four minutes and a 1 GiB rollout takes about sixteen.
+
+If the conversation grows during the check, the attempt still counts. The saved context count stays visible. Plugins receive `None` for the observed model, effort and timestamp until verification succeeds. Small checks run immediately, and a cached unchanged rollout needs no file read.
+
 Context tokens are `tokenUsage.last.totalTokens`, not the cumulative `total`:
 cached input and reasoning output are already included and are not added again.
 The window is native `modelContextWindow`; a missing window stays unknown.
