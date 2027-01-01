@@ -219,7 +219,7 @@ def encode_entry(item):
     return [item.digest, fact, extra]
 
 
-def decode_entry(row, previous):
+def decode_entry(row, previous, suffix=''):
     if not isinstance(row, list) or len(row) != 3:
         raise transcript_index.InvalidIndex('Invalid index row shape')
     digest, fact, extra = row
@@ -247,7 +247,7 @@ def decode_entry(row, previous):
         raise transcript_index.InvalidIndex('Invalid row metadata')
     offset = previous.offset + previous.fact.size if previous else 0
     chain = hashlib.sha256(((previous.chain if previous else '') + ':' + digest).encode()).hexdigest()
-    return Entry(fact=CodexFact(position=f"{offset + fact['size']}:{chain}", native_turn=extra['turn'], **fact),
+    return Entry(fact=CodexFact(position=f"{offset + fact['size']}:{chain}{suffix}", native_turn=extra['turn'], **fact),
                  offset=offset, chain=chain, digest=digest, **extra)
 
 
@@ -409,7 +409,7 @@ def row_value(line):
         return None  # Ambiguous non-identity fields cannot prove native history facts.
 
 
-def entry(line, offset, previous):
+def entry(line, offset, previous, suffix=''):
     digest = hashlib.sha256(line).hexdigest()
     chain = hashlib.sha256((previous + ':' + digest).encode()).hexdigest()
     row = mapping(row_value(line))
@@ -510,7 +510,7 @@ def entry(line, offset, previous):
     user_item = echo and inner == 'item_completed'
     user_item_id, user_item_thread = completed_item.get('id'), payload.get('thread_id')
     terminal = outer == 'event_msg' and inner in ('task_complete', 'turn_complete', 'turn_aborted')
-    fact = CodexFact(position=f'{offset + len(line)}:{chain}', ref=string(payload.get('id'))
+    fact = CodexFact(position=f'{offset + len(line)}:{chain}{suffix}', ref=string(payload.get('id'))
                      if outer in ('response_item', 'inter_agent_communication') else None,
                      kind=kind, label=label, source='peer' if outer == 'inter_agent_communication' else None,
                      call_id=call, at=string(row.get('timestamp')), size=len(line),
@@ -577,7 +577,7 @@ def validate_scan(handle, entries, before, reader=None):
     return after
 
 
-def read_copy(path, reader=None, *, index_dir=None, native_id=None):
+def read_copy(path, reader=None, *, native_id, index_dir=None):
     check(reader)
     old_signature, old = _indexes.get(path, (None, ()))
     with open_regular(path) as handle:
@@ -588,6 +588,21 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
         stamp = signature(status)
         if stamp == old_signature:
             return old, old_signature
+        # Qualify paginated positions as we build the facts. The index omits
+        # positions, and a rewritten first row can change the history mode.
+        physical = ':' + _rollout_id(path, normalize_session_id(native_id))
+        suffix = ''
+
+        def header(item):
+            nonlocal suffix
+            suffix = '' if item.legacy else physical
+            if not suffix:
+                return item
+            return replace(item, fact=replace(item.fact, position=item.fact.position + suffix))
+
+        def decode(row, previous):
+            return decode_entry(row, previous, suffix) if previous else header(decode_entry(row, None))
+
         disk = index_dir is not None
         restored = ()
         remaining = getattr(reader, 'deadline', float('inf')) - time.monotonic()
@@ -598,7 +613,7 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
                 if time.monotonic() >= budget:
                     raise transcript_index.InvalidIndex('Index read budget expired')
 
-            restored = transcript_index.load(index_dir, path, decode_entry, check_index)
+            restored = transcript_index.load(index_dir, path, decode, check_index)
             old = restored
         scan_stamp = stamp
         out, offset, previous = [], 0, ''
@@ -611,9 +626,11 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
             if (number < len(old) and old[number].offset == offset
                     and old[number].digest == hashlib.sha256(line).hexdigest()):
                 item = old[number]
+                if not number:
+                    suffix = '' if item.legacy else physical
             else:
                 old = ()  # Every later position depends on the changed prefix.
-                item = entry(line, offset, previous)
+                item = entry(line, offset, previous, suffix) if number else header(entry(line, 0, ''))
             out.append(item)
             previous, offset = item.chain, offset + len(line)
         stamp = validate_scan(handle, out, stamp, reader)
@@ -661,7 +678,7 @@ def verify_copies(segment, paths, native_id, reader):
     for older in paths:
         if older == segment.path:
             continue
-        prior, _ = read_copy(older, reader)
+        prior, _ = read_copy(older, reader, native_id=native_id)
         verify_thread(prior, native_id)
         if len(prior) > len(entries) or any(a.chain != b.chain for a, b in zip(prior, entries)):
             raise Unreadable('Copies of the Codex rollout disagree')
@@ -897,10 +914,7 @@ def _positions(segments, reader):
     for segment in segments:
         physical = _rollout_id(segment.path, normalize_session_id(segment.entries[0].native_id))
         if segment.cut is None:
-            for item in segment.entries:
-                deadline(reader)
-                fact = replace(item.fact, position=f'{item.fact.position}:{physical}')
-                entries.append(replace(item, fact=fact))
+            entries.extend(segment.entries)
             continue
         parent = entries[segment.cut]
         offset = int(parent.fact.position.partition(':')[0])
@@ -1005,7 +1019,7 @@ def _row_facts(entries, reader):
                 # native attribution can finish this segment's current prompt.
                 if item.turn is not None and item.turn == active:
                     facts[number] = replace(facts[number], ends_turn=True)
-    facts = [replace(fact, preview='') if fact.label not in ('prompt', 'command') else fact for fact in facts]
+    facts = [replace(fact, preview='') if fact.preview and fact.label not in ('prompt', 'command') else fact for fact in facts]
     return facts, native_inputs, uncertain_inputs
 
 

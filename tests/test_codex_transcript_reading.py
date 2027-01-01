@@ -1241,6 +1241,35 @@ class CodexTranscriptReadingTest(BaseTest):
         self.assertEqual(len(t.view(self.session).history), 1)
         self.assertFalse((self.home / 'state_5.sqlite-wal').exists())
 
+    def test_paginated_positions_survive_index_reuse_append_and_header_change(self):
+        """A cached first row must not leave the next row unqualified or qualify a rewritten legacy file."""
+        Path(self.session.session_file).parent.mkdir()
+        rows = [message('go'), event('user_message', message='go')]
+        self.segment(rows)
+
+        parse = t.entry
+
+        def check_positions(suffix):
+            view = self.adapter.transcript_view(self.session)
+            offset, chain, logical = 0, '', []
+            for line in self.path.read_bytes().splitlines(keepends=True):
+                item = parse(line, offset, chain)
+                offset, chain = offset + len(line), item.chain
+                logical.append(item.fact.position)
+            self.assertEqual([f.position for f in view.rows], [p + suffix for p in logical])
+            self.assertEqual(view.position_aliases, tuple((p, i) for i, p in enumerate(logical)) if suffix else ())
+
+        suffix = ':' + self.native
+        check_positions(suffix)
+        t._indexes.clear()
+        with patch.object(t, 'entry', wraps=t.entry) as parsed:
+            check_positions(suffix)
+            parsed.assert_not_called()
+        self.segment([*rows, message('added', 'assistant')])
+        check_positions(suffix)
+        self.write(rows)
+        check_positions('')
+
     def test_saved_rollout_index_proves_prefix_before_reusing_rows(self):
         """A new reader skips proven rows, but a rewrite followed by an append changes the saved cursor."""
         directory = Path(self.session.session_file).parent
