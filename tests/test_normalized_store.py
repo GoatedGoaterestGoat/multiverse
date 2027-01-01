@@ -109,6 +109,91 @@ class FakeIncrementalAdapter:
         return NormalizeIncrementalResult(state=request.state)
 
 
+def stored_turn_public_ids(root: Path, agent_dir: Path | str, native_id: str) -> dict[str, str]:
+    """Read persisted `{internal_turn_id: public_id}` on the active branch in `turn_ord` order without native file access."""
+    from multiverse.runtime import normalized_index
+    from multiverse.universe import agents
+
+    if not isinstance(native_id, str) or not native_id:
+        return {}
+    directory = agent_dir if isinstance(agent_dir, Path) else agents.directory(root, agent_dir)
+    with normalized_store._store_lock(directory, create=False) as store_fd:
+        if store_fd is None:
+            return {}
+        registry = normalized_store._load_registry(store_fd)
+        sessions_map = registry.get('sessions') or {}
+        match = next(
+            ((k.partition(':')[0], cid) for k, cid in sessions_map.items() if k.partition(':')[2] == native_id),
+            None,
+        )
+        if match is None:
+            return {}
+        harness, conv_id = match
+        with normalized_store._conv_handle(store_fd, conv_id, create=False) as conv_fd:
+            if conv_fd is None:
+                return {}
+            position = normalized_store._load_position(conv_fd, conv_id)
+            sess_pos = normalized_store._session_entry(position, harness, native_id)
+            if sess_pos is None or position['log_offset'] <= 0:
+                return {}
+            rewinds = normalized_store._session_rewinds(position, native_id, conv_fd=conv_fd)
+            with normalized_index.open_index(
+                conv_fd, position['log_gen'], position['log_offset'], writable=False,
+            ) as idx:
+                log_fd = normalized_store._open_regular_at(conv_fd, 'log.jsonl', os.O_RDONLY)
+                try:
+                    has_rotate = bool(idx.get_all(normalized_index.rotate_alias_key(native_id)))
+                    written_fallbacks = normalized_store._written_source_fallbacks(
+                        position, sess_pos, native_id, conv_fd=conv_fd, idx=idx)
+                    row_state = normalized_store._SessionRowState(
+                        idx, position, sess_pos, native_id, rewinds,
+                        has_rotate=has_rotate, written_fallbacks=written_fallbacks,
+                    )
+                    written_reset_cut = (
+                        sess_pos.get('written_from_session') is not None
+                        and any(rw.get('mode') == 'cut' and rw.get('cut_written_ord') == 0 for rw in rewinds)
+                    )
+                    out: dict[str, str] = {}
+                    seen_tids: set[str] = set()
+                    for o in range(sess_pos.get('turn_count', 0)):
+                        to_recs = idx.get_all(normalized_index.turn_ord_key(native_id, o))
+                        if not to_recs:
+                            continue
+                        last = to_recs[-1]
+                        tid, drseq = last['t'], last.get('rs')
+                        if tid in seen_tids:
+                            continue
+                        seen_tids.add(tid)
+                        tr_recs = idx.get_all(normalized_index.turn_rows_key(native_id, tid))
+                        active_rseqs: list[int] = []
+                        for tr in tr_recs:
+                            rname, rs = tr['row'], tr.get('rs', 0)
+                            tr_so = (tr.get('so') if tr.get('so') is not None
+                                     else normalized_store._row_session_ord(idx, native_id, rname))
+                            if not normalized_store._is_row_abandoned(
+                                rname, rs, None, False, rewinds, written_ord=tr.get('wo'), session_ord=tr_so,
+                            ):
+                                active_rseqs.append(rs)
+                        if tr_recs and not active_rseqs:
+                            continue
+                        if not tr_recs and (
+                            (drseq is None and written_reset_cut)
+                            or (drseq is not None and normalized_store._is_row_abandoned('', drseq, None, False, rewinds))
+                        ):
+                            continue
+                        meta = normalized_store._load_turn_meta(
+                            idx, log_fd, native_id, tid,
+                            is_cause_active=row_state.is_cause_active, rewinds=rewinds,
+                            active_entry_rseqs=active_rseqs,
+                        )
+                        pub = meta.get('public_id')
+                        if isinstance(pub, str) and pub:
+                            out[tid] = pub
+                    return out
+                finally:
+                    os.close(log_fd)
+
+
 class StoredNormalizedTranscriptTests(BaseTest):
     def _make_agent(self, *, harness: str = 'claude', native_id: str | None = None,
                     runtime_extra: dict | None = None) -> tuple[Path, str]:
@@ -18113,6 +18198,181 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                         expected_texts = ['lead', 'm1', 'm2', *(['after'] if add_reply else [])]
                         self.assertEqual([e.body.parts[0].text for e in t0.entries if e.kind == 'text'], expected_texts, f'seed={seed} hop={hop} mode={mode}')
                         self.assertEqual(t0.model, 'claude-sonnet-5-5' if add_reply else f'gpt-{seed}', f'seed={seed} hop={hop} mode={mode}')
+
+    def test_turn_public_id_persists_across_patches_rewinds_and_copied_openers(self):
+        """NormalizedTurnMeta.public_id persists on active turns without altering read_normalized, survives None patches and discarded causes, stays excluded across written conversions, and allows copied/written openers to record a public_id-only fact."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        ag, nid = self._make_agent(harness='codex', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        self.assertEqual(stored_turn_public_ids(self.root, ag, nid), {})
+
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='codex')
+        absent = [False]
+        stage = [0]
+
+        def _view(session, *args, _absent=absent, _stage=stage, _ad=ad, **kwargs):
+            if _absent[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            if _stage[0] == 0:
+                facts = (
+                    RowFact(position='0', ref='pre0', kind='system', label='meta'),
+                    RowFact(position='1', ref='r1', kind='user', label='prompt'),
+                    RowFact(position='2', ref='r2', kind='assistant', label='response'),
+                    RowFact(position='3', ref='r3', kind='user', label='prompt'),
+                    RowFact(position='4', ref='r4', kind='user', label='prompt'),
+                )
+                hist = (0, 1, 2, 3, 4)
+            else:
+                # Rewind discards r2 (which tried to override task_1 public_id) and r4 (entire task_3 turn).
+                facts = (
+                    RowFact(position='0', ref='pre0', kind='system', label='meta'),
+                    RowFact(position='1', ref='r1', kind='user', label='prompt'),
+                    RowFact(position='3', ref='r3', kind='user', label='prompt'),
+                )
+                hist = (0, 1, 2)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                rows=facts, history=hist, context_from=0, tip=facts[hist[-1]].ref, gap=None, history_version=_stage[0],
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='preamble', kind='preamble', source='harness', public_id='preamble'),
+                NormalizedTurnMeta(id='task_1', kind='prompt', source='person', public_id='pub-1', caused_by_row='r1'),
+                # Later None patch leaves public_id intact; later r2 patch overrides until rewound.
+                NormalizedTurnMeta(id='task_1', model='gpt-5', public_id=None, caused_by_row='r1'),
+                NormalizedTurnMeta(id='task_1', public_id='pub-1-discarded', caused_by_row='r2'),
+                # Turn with unset public_id is omitted (no fallback to task_2).
+                NormalizedTurnMeta(id='task_2', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='task_3', kind='prompt', source='person', public_id='pub-3', caused_by_row='r4'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='pre0', turn_id='preamble', entries=(_text_entry('pre', ref='pre0'),)),
+                NormalizedRowRecord(native_row='r1', turn_id='task_1', entries=(_prompt_entry('one', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='task_1', entries=(_text_entry('ans', ref='r2'),)),
+                NormalizedRowRecord(native_row='r3', turn_id='task_2', entries=(_prompt_entry('two', ref='r3'),)),
+                NormalizedRowRecord(native_row='r4', turn_id='task_3', entries=(_prompt_entry('three', ref='r4'),)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            page0 = normalization.read_normalized(self.root, ag).transcript
+            self.assertEqual([t.id for t in page0.turns], ['preamble', 'r1', 'r3', 'r4'])
+            absent[0] = True
+            # Part A is persistence-only: store-only Turn.id remains the internal turn ID, not public_id.
+            page0_gone = normalization.read_normalized(self.root, ag).transcript
+            self.assertEqual([t.id for t in page0_gone.turns], ['preamble', 'task_1', 'task_2', 'task_3'])
+
+        # Read-only with no native file access: patch harnesses.load to fail if invoked.
+        with patch('multiverse.harnesses.load', side_effect=AssertionError('must not access harness')):
+            self.assertEqual(
+                list(stored_turn_public_ids(self.root, ag, nid).items()),
+                [('preamble', 'preamble'), ('task_1', 'pub-1-discarded'), ('task_3', 'pub-3')],
+            )
+
+        # Rewind discards r2 and r4: task_1 reverts to pub-1 and task_3 is omitted.
+        absent[0] = False
+        stage[0] = 1
+        ad.queue(nid, NormalizeIncrementalResult(
+            rewinds=(NormalizedRewind(off_rows=('r2', 'r4')),),
+            state={'s': 2},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+        with patch('multiverse.harnesses.load', side_effect=AssertionError('must not access harness')):
+            self.assertEqual(
+                list(stored_turn_public_ids(self.root, ag, nid).items()),
+                [('preamble', 'preamble'), ('task_1', 'pub-1')],
+            )
+
+        # Copied session inherits parent's public_id on cloning and can supply its own public_id-only fact after cloning.
+        nid_copy = str(uuid4())
+        props = read_json(ag / 'properties.json')
+        write_json(ag / 'properties.json', {**props, 'native_session_id': nid_copy})
+        ad.queue(nid_copy, NormalizeIncrementalResult(
+            matched_rows=('pre0', 'r1', 'r3'),
+            matched_row_turns={'pre0': 'preamble', 'r1': 'task_1', 'r3': 'task_2'},
+            turns=(
+                NormalizedTurnMeta(id='task_1', public_id='pub-1-copy', caused_by_row='r1'),
+                NormalizedTurnMeta(id='task_2', public_id='pub-2-copy', caused_by_row='r3'),
+            ),
+            state={'c': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+        self.assertEqual(
+            list(stored_turn_public_ids(self.root, ag, nid_copy).items()),
+            [('preamble', 'preamble'), ('task_1', 'pub-1-copy'), ('task_2', 'pub-2-copy')],
+        )
+
+        # Written session does NOT inherit source public_id across conversion, and a written opener can record its own
+        # public_id-only fact without overwriting carried-over model metadata.
+        nid_written = str(uuid4())
+        write_res = NormalizeWriteResult(
+            native_id=nid_written,
+            files=(NormalizedFile(path=f'sessions/{nid_written}.jsonl', content=b'{}\n'),),
+            written=NormalizedWriteBoundary(
+                through='w_r3',
+                rows=(
+                    WrittenRowLink(native_row='w_pre0', turn_index=0, entry_index=0),
+                    WrittenRowLink(native_row='w_r1', turn_index=1, entry_index=0),
+                    WrittenRowLink(native_row='w_r3', turn_index=2, entry_index=0),
+                ),
+                state={'w': 0},
+            ),
+        )
+        normalized_store.record_written_session(
+            ag,
+            source_harness='codex',
+            source_native_id=nid_copy,
+            target_harness='codex',
+            write_result=write_res,
+        )
+        self.assertEqual(stored_turn_public_ids(self.root, ag, nid_written), {})
+        write_json(ag / 'properties.json', {**props, 'native_session_id': nid_written})
+
+        def _wview(session, *args, _ad=ad, **kwargs):
+            wf = (
+                RowFact(position='0', ref='w_pre0', kind='system', label='meta'),
+                RowFact(position='1', ref='w_r1', kind='user', label='prompt'),
+                RowFact(position='2', ref='w_r3', kind='user', label='prompt'),
+            )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                rows=wf, history=(0, 1, 2), context_from=0, tip='w_r3', gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _wview
+        ad.queue(nid_written, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='w_r1', model='should-not-overwrite', public_id='pub-w1', caused_by_row='w_r1'),
+            ),
+            written_matched=True,
+            state={'w': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            w_page = normalization.read_normalized(self.root, ag).transcript
+        self.assertEqual(stored_turn_public_ids(self.root, ag, nid_written), {'task_1': 'pub-w1'})
+        w_t1 = next(t for t in w_page.turns if t.id == 'w_r1')
+        self.assertEqual(w_t1.model, 'gpt-5')
+
+        # Empty string public_id is rejected fail-closed.
+        ag_bad, nid_bad = self._make_agent(harness='codex', runtime_extra={'state': 'running'})
+        ad.transcript_view = _view
+        ad.queue(nid_bad, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='task_1', public_id=''),),
+            state={'b': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            with self.assertRaises(transcripts.Unavailable):
+                normalization.read_normalized(self.root, ag_bad)
 
 
 if __name__ == '__main__':

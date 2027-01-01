@@ -1102,6 +1102,7 @@ class NormalizedTurnMeta:
     effort: str | None = None
     usage: Any = None                     # TokenUsage | None
     native: Any = None                    # OpaquePayload | None
+    public_id: str | None = None          # optional public turn ID for this session's opener
     clear: tuple[str, ...] = ()           # optional field names to unset back to None
     caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
 

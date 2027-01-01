@@ -103,7 +103,7 @@ _STATE_READ_CHUNK = 256 * 1024
 _CLEARABLE_TURN_FIELDS = frozenset({
     'kind', 'source', 'source_harness', 'source_format',
     'started_at', 'ended_at', 'in_context',
-    'end_state', 'end_reason', 'model', 'effort', 'usage', 'native',
+    'end_state', 'end_reason', 'model', 'effort', 'usage', 'native', 'public_id',
 })
 
 
@@ -3214,15 +3214,21 @@ def _apply_batch(
         for tmeta in result.turns:
             if not isinstance(tmeta, NormalizedTurnMeta) or not isinstance(tmeta.id, str) or not tmeta.id:
                 raise transcripts.Unavailable('The harness returned invalid turn metadata', state='error')
+            if tmeta.public_id is not None and (not isinstance(tmeta.public_id, str) or not tmeta.public_id):
+                raise transcripts.Unavailable('Invalid NormalizedTurnMeta.public_id', state='error')
             t_nid = tmeta.native_id or native_id
             _assert_writable_owner(t_nid, require_owned=True)
+            public_id_only = False
             if _written_turn_of_parent(tmeta.id) is not None or tmeta.id in written_turns:
-                # A written session is never read back, nor is a copy of it: only a row of its own says more of the turn.
+                # A written session is never read back, nor is a copy of it: only a row of its own says more of the turn,
+                # except a written or copied opener may still record its own session-local public_id fact.
                 cause = lookup.row_info(native_id, tmeta.caused_by_row) if tmeta.caused_by_row is not None else None
                 if (tmeta.caused_by_row is None
                         or (cause is not None and cause.get('written_ord') is not None)
                         or (tmeta.caused_by_row is not None and lookup.is_retained(native_id, tmeta.caused_by_row))):
-                    continue
+                    if tmeta.public_id is None:
+                        continue
+                    public_id_only = True
             if tmeta.id in copied_written_turns:
                 if tmeta.caused_by_row is None or tmeta.caused_by_row in written_all_set:
                     continue
@@ -3236,20 +3242,23 @@ def _apply_batch(
             meta_rseq = min(mine) if mine else (declared_rseq if declared_rseq is not None else position['last_row_seq'])
             item: dict[str, Any] = {'op': 'turn', 'native_id': native_id, 'turn_id': tid,
                                     'row_seq': meta_rseq}
-            if tmeta.clear:
-                invalid = [f for f in tmeta.clear if f not in _CLEARABLE_TURN_FIELDS]
-                if invalid:
-                    raise transcripts.Unavailable(f'Invalid NormalizedTurnMeta.clear fields: {invalid}', state='error')
-                item['clear'] = list(tmeta.clear)
-            for field_name in ('kind', 'source', 'source_harness', 'source_format', 'started_at', 'ended_at',
-                               'in_context', 'end_state', 'end_reason', 'model', 'effort'):
-                val = getattr(tmeta, field_name)
-                if val is not None:
-                    item[field_name] = val
-            if tmeta.usage is not None:
-                item['usage'] = nt.to_data(tmeta.usage)
-            if tmeta.native is not None:
-                item['native'] = nt.to_data(tmeta.native)
+            if public_id_only:
+                item['public_id'] = tmeta.public_id
+            else:
+                if tmeta.clear:
+                    invalid = [f for f in tmeta.clear if f not in _CLEARABLE_TURN_FIELDS]
+                    if invalid:
+                        raise transcripts.Unavailable(f'Invalid NormalizedTurnMeta.clear fields: {invalid}', state='error')
+                    item['clear'] = list(tmeta.clear)
+                for field_name in ('kind', 'source', 'source_harness', 'source_format', 'started_at', 'ended_at',
+                                   'in_context', 'end_state', 'end_reason', 'model', 'effort', 'public_id'):
+                    val = getattr(tmeta, field_name)
+                    if val is not None:
+                        item[field_name] = val
+                if tmeta.usage is not None:
+                    item['usage'] = nt.to_data(tmeta.usage)
+                if tmeta.native is not None:
+                    item['native'] = nt.to_data(tmeta.native)
             if tmeta.caused_by_row is not None:
                 item['caused_by_row'] = tmeta.caused_by_row
                 caused_rseq = _caused_by_rseq(t_nid, tmeta.caused_by_row)
@@ -5368,7 +5377,7 @@ def record_written_session(
                     emitted_any = False
 
                     def _keep_field(name: str) -> bool:
-                        if name in _TURN_META_SYSTEM_FIELDS or name in excluded_fields:
+                        if name in _TURN_META_SYSTEM_FIELDS or name in excluded_fields or name == 'public_id':
                             return False
                         return allowed_fields is None or name in allowed_fields
 
