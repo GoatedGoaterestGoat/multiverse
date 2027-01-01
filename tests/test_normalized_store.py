@@ -19066,16 +19066,19 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
         w_t1 = next(t for t in w_page.turns if t.id == 'w_r1')
         self.assertEqual(w_t1.model, 'gpt-5')
 
-        # Empty string public_id is rejected fail-closed.
-        ag_bad, nid_bad = self._make_agent(harness='codex', runtime_extra={'state': 'running'})
-        ad.transcript_view = _view
-        ad.queue(nid_bad, NormalizeIncrementalResult(
-            turns=(NormalizedTurnMeta(id='task_1', public_id=''),),
-            state={'b': 1},
-        ))
-        with patch('multiverse.harnesses.load', return_value=ad):
-            with self.assertRaises(transcripts.Unavailable):
-                normalization.read_normalized(self.root, ag_bad)
+        # Empty string and non-string public_id values are rejected fail-closed by sync_session (never masked by Retry).
+        for bad_pid in ('', 123):
+            with self.subTest(bad_pid=bad_pid):
+                ag_bad, nid_bad = self._make_agent(harness='codex', runtime_extra={'state': 'running'})
+                ad.transcript_view = _view
+                ad.queue(nid_bad, NormalizeIncrementalResult(
+                    turns=(NormalizedTurnMeta(id='task_1', public_id=bad_pid),),
+                    state={'b': 1},
+                ))
+                sess_bad = normalized_store.SessionHandle(
+                    ag_bad.name, 'codex', str(self.work), native_id=nid_bad, home=str(ad.home))
+                with self.assertRaisesRegex(transcripts.Unavailable, 'Invalid NormalizedTurnMeta.public_id'):
+                    normalized_store.sync_session(self.root, ag_bad, ad, sess_bad, blocking=True)
 
 
 if __name__ == '__main__':
