@@ -333,7 +333,12 @@ result of a copied call stays with the copy.
 - A history read (`history=True`) returns the history's rows in order and
   takes an optional **tip**, a row ref. Right after a rewind,
   before the next prompt, only the live session knows which branch is
-  current. Without a stored tip, the history starts at the newest leaf.
+  current. Without a stored tip, the history starts at the newest leaf. A read
+  with a pinned `tip` is told what a read at the head is told, and no more:
+  `diverged` with a resume when a change takes its cursor's row off the history
+  walked from the tip. A compaction that keeps the tip's message changes the
+  history before the cursor without saying so, as one at the head does;
+  `history_version` rises.
 - A Claude compaction can keep the end of the last turn (the boundary's
   `preservedMessages`). The kept rows keep their old parents, before the
   boundary, but the live session holds them right after Claude's summary, so

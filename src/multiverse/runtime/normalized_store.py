@@ -1904,6 +1904,38 @@ def _validate_result_link(link: Any) -> dict[str, Any] | None:
     }
 
 
+def _validate_row_line(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise transcripts.Unavailable('NormalizedRowRecord.line must be a mapping', state='error')
+    ver, link, reply = raw.get('version'), raw.get('link'), raw.get('reply')
+    if (type(ver) is not int or ver <= 0 or (link is not None and not isinstance(link, str))
+            or (reply is not None and not isinstance(reply, str))):
+        raise transcripts.Unavailable('NormalizedRowRecord.line has invalid link fields', state='error')
+    out: dict[str, Any] = {'version': ver}
+    if link is not None:
+        out['link'] = link
+    if reply is not None:
+        out['reply'] = reply
+    if 'summary_of' in raw:
+        if not isinstance(raw['summary_of'], str) or not raw['summary_of']:
+            raise transcripts.Unavailable('NormalizedRowRecord.line has invalid summary_of', state='error')
+        out['summary_of'] = raw['summary_of']
+    if 'call_rows' in raw:
+        cr = raw['call_rows']
+        if not isinstance(cr, (list, tuple)) or any(not isinstance(x, str) or not x for x in cr):
+            raise transcripts.Unavailable('NormalizedRowRecord.line has invalid call_rows', state='error')
+        if cr:
+            out['call_rows'] = list(cr)
+    if 'kept' in raw:
+        kept, replaced, kf, fh, typed = (raw.get('kept'), raw.get('replaced'), raw.get('kept_first'), raw.get('from_here'), raw.get('typed'))
+        if (not isinstance(kept, (list, tuple)) or any(not isinstance(x, str) for x in kept)
+                or not isinstance(replaced, (list, tuple)) or any(not isinstance(x, str) for x in replaced)
+                or type(kf) is not bool or type(fh) is not bool or (typed is not None and not isinstance(typed, str))):
+            raise transcripts.Unavailable('NormalizedRowRecord.line has invalid boundary fields', state='error')
+        out.update(kept=list(kept), kept_first=kf, from_here=fh, replaced=list(replaced), typed=typed)
+    return out
+
+
 def _compact_result_link(link: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(link, Mapping):
         return None
@@ -2711,6 +2743,8 @@ def _apply_batch(
                 row_rec['end_offset'] = row.end_offset
             if row.shareable is False:
                 row_rec['shareable'] = False
+            if row.line is not None:
+                row_rec['line'] = _validate_row_line(row.line)
             log_items.append(row_rec)
             if resolved_turn and not emitted_seqs:
                 lookup.add_pending(normalized_index.turn_rows_key(row_nid, resolved_turn), {
@@ -4321,6 +4355,7 @@ def _materialize_loaded_turn(
     view_all_row_ids: set[str] | None = None,
     is_row_active=None,
     is_row_stored_anywhere=None,
+    walked_set: set[str] | frozenset[str] | None = None,
     reader=None,
 ) -> tuple[Any, int]:
     from .. import normalized_transcript as nt
@@ -4364,7 +4399,9 @@ def _materialize_loaded_turn(
                 if not isinstance(kept_item, dict):
                     continue
                 kref = kept_item.get('ref') if isinstance(kept_item.get('ref'), str) else None
-                if item.written_ord is None and kref is not None and is_row_active is not None:
+                if walked_set is not None and item.written_ord is None and kref is not None:
+                    is_ab = kref not in walked_set
+                elif item.written_ord is None and kref is not None and is_row_active is not None:
                     # Rule 8: a native/copied compaction's kept entry lives as long as its own row is on this
                     # session's history; one whose ref names no stored row stays, and off_kept/on_kept rewinds still count.
                     # Written compactions (written_ord is not None) keep their original written-row/rewind handling below.
@@ -7785,6 +7822,163 @@ def _fallback_row_lookup(
     return None, None, None, None, None
 
 
+_TIP_LINES_CACHE: OrderedDict[tuple[int, int, bytes, int, str], tuple[dict[str, dict[str, Any]], set[int]]] = OrderedDict()
+_TIP_LINES_CACHE_LOCK = threading.Lock()
+_TIP_LINES_CACHE_MAX = 4
+_TIP_LINES_CHUNK_BYTES = 1 << 20
+
+
+def _load_tip_lines_from_log(
+    idx: normalized_index.HashIndex, native_id: str, log_fd: int,
+) -> tuple[dict[str, dict[str, Any]], set[int]] | None:
+    """Scan `log.jsonl` up to `idx.log_offset` for `native_id` row lines, with a bounded immutable-prefix cache."""
+    if log_fd < 0 or idx.log_offset <= 0:
+        return None
+    st = os.fstat(log_fd)
+    cache_key = (st.st_dev, st.st_ino, idx.log_gen, idx.log_offset, native_id)
+    with _TIP_LINES_CACHE_LOCK:
+        if (cached := _TIP_LINES_CACHE.get(cache_key)) is not None:
+            _TIP_LINES_CACHE.move_to_end(cache_key)
+            return cached
+
+    F, versions, all_lines, aliases = {}, set(), {}, {}
+
+    def _put(row_id: str, fln: Any, rec: dict[str, Any], seq_i: int) -> bool:
+        if not isinstance(fln, dict) or type(fln.get('version')) is not int or fln['version'] <= 0:
+            return False
+        versions.add(fln['version'])
+        ord_v = rec['session_ord'] if rec.get('session_ord') is not None else rec.get('row_seq', 0)
+        f: dict[str, Any] = {'order': (ord_v, seq_i), 'link': fln.get('link'), 'reply': fln.get('reply'), 'boundary': 'kept' in fln,
+                             **({'summary_of': fln['summary_of']} if 'summary_of' in fln else {}),
+                             **({'call_rows': tuple(fln['call_rows'])} if fln.get('call_rows') else {})}
+        if f['boundary']:
+            f.update(kept=list(fln.get('kept') or ()), kept_first=bool(fln.get('kept_first')),
+                     from_here=bool(fln.get('from_here')), replaced=list(fln.get('replaced') or ()), typed=fln.get('typed'))
+        F[row_id] = f
+        return True
+
+    pos, limit, rem, seq_i, parsed = 0, idx.log_offset, b'', 0, 0
+    while pos < limit:
+        if idx.reader is not None:
+            idx.reader.check()
+        if not (chunk := os.pread(log_fd, min(_TIP_LINES_CHUNK_BYTES, limit - pos), pos)):
+            break
+        pos += len(chunk)
+        lines = (rem + chunk).split(b'\n')
+        rem = lines.pop()
+        if pos >= limit and rem:
+            lines.append(rem)
+            rem = b''
+        for raw in lines:
+            if not ((b'"op":"row"' in raw and b'"line":' in raw) or b'"op":"alias"' in raw):
+                continue
+            parsed += 1
+            if idx.reader is not None and parsed % 4096 == 0:
+                idx.reader.check()
+            try:
+                rec = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise transcripts.Unavailable('Stored normalized log is damaged', state='error') from None
+            op, nid = rec.get('op'), rec.get('native_id')
+            if op == 'row' and isinstance(ln := rec.get('line'), dict) and nid and (nrow := rec.get('native_row')):
+                all_lines[(nid, nrow)] = ln
+                if nid == native_id:
+                    if not _put(nrow, ln, rec, seq_i):
+                        return None
+                    seq_i += 1
+            elif op == 'alias' and rec.get('kind', 'match') == 'match' and nid and (arow := rec.get('alias_row')):
+                cur = (rec.get('target_native_id'), rec.get('target_row'))
+                if all(cur):
+                    aliases[(nid, arow)] = cur
+                    if nid == native_id:
+                        for _ in range(_MAX_ALIAS_DEPTH):
+                            if (tln := all_lines.get(cur)) is not None:
+                                if not _put(arow, tln, rec, seq_i):
+                                    return None
+                                seq_i += 1
+                                break
+                            if (cur := aliases.get(cur)) is None:
+                                break
+
+    result = (F, versions)
+    with _TIP_LINES_CACHE_LOCK:
+        _TIP_LINES_CACHE[cache_key] = result
+        _TIP_LINES_CACHE.move_to_end(cache_key)
+        while len(_TIP_LINES_CACHE) > _TIP_LINES_CACHE_MAX:
+            _TIP_LINES_CACHE.popitem(last=False)
+    return result
+
+
+def _walk_tip_from_lines(
+    idx: normalized_index.HashIndex, native_id: str, nrow: str, log_fd: int,
+) -> tuple[set[str], int | None, set[str]] | None:
+    """Rebuild the walked history at `nrow` from persisted `line` fields in `log.jsonl`."""
+    if (loaded := _load_tip_lines_from_log(idx, native_id, log_fd)) is None:
+        return None
+    F, versions = loaded
+    if not F or nrow not in F or versions != {1}:
+        return None
+
+    order = {r: f['order'] for r, f in F.items()}
+    summaries: dict[str, str] = {}
+    for r in sorted((r for r in F if 'summary_of' in F[r]), key=order.__getitem__):
+        summaries.setdefault(F[r]['summary_of'], r)
+    keepers: dict[str, list[str]] = {}
+    for b in summaries:
+        for kr in F[b]['kept']:
+            keepers.setdefault(kr, []).append(b)
+    anchors = {(b if F[b]['kept_first'] else s): b for b, s in summaries.items()}
+    held, dropped = {}, set()
+
+    def _hold(b: str, count: int) -> None:
+        held[b] = tuple(kr for kr in F[b]['kept'][:count] if kr not in dropped)
+        dropped.update(F[b]['kept'][count:])
+
+    def _moved(ref: str, until: str | None = None) -> str | None:
+        found = [b for b in keepers.get(ref, ()) if until is None or order[b] < order[until]]
+        if not found:
+            return None
+        k = max(found, key=order.__getitem__)
+        _hold(k, F[k]['kept'].index(ref) + 1)
+        return k if F[k]['kept_first'] else summaries[k]
+
+    current: str | None = _moved(nrow) or nrow
+    walked, seen, boundaries, written_wo = [], set(), [], None
+    while current in F and current not in seen:
+        seen.add(current)
+        f = F[current]
+        if current not in dropped:
+            walked.append(current)
+        if f['boundary']:
+            boundaries.append(current)
+            if current not in held and (summaries.get(current) in seen or current in anchors):
+                _hold(current, len(f['kept']))
+            for earlier in (kr for kr in held.get(current, ()) if kr in summaries):
+                dropped.update(set(F[earlier]['kept']) - set(f['kept']))
+            if f['link'] in anchors:
+                _hold(anchors[f['link']], 0)
+        link = f['link'] or (f['replaced'][-1] if f['boundary'] and f['from_here'] and f['replaced'] else None)
+        if link and link not in F and (link_recs := idx.get_all(normalized_index.row_key(native_id, link))):
+            wos = [x['wo'] for x in link_recs if x.get('k') == 'w' and x.get('wo') is not None]
+            if not wos:
+                return None
+            written_wo = max(wos) if written_wo is None else max(written_wo, max(wos))
+        current = (link and _moved(link, current)) or link
+
+    seen = set(walked) | {kr for b in boundaries for kr in held.get(b, ()) if kr in F}
+    replies = {F[r]['reply'] for r in seen if F[r]['reply'] is not None}
+    seen.update(r for r, f in F.items() if f['reply'] in replies)
+    seen.update(r for r, f in F.items() if any(cr in seen for cr in f.get('call_rows', ())))
+    live = set(seen)
+    for b in boundaries:
+        ends = [kr for kr in F[b]['kept'] if kr in F and 'summary_of' not in F[kr]]
+        left_out = any(ends and ends[-1] in held.get(later, ()) for later in boundaries if order[later] > order[b])
+        if F[b]['kept_first'] and b in live and (summaries.get(b) in live or left_out):
+            seen.update(kr for kr in F[b]['replaced'] if kr in F)
+    seen.update(F[b]['typed'] for b in boundaries if b in seen and not F[b]['from_here'] and F[b]['typed'])
+    return seen, written_wo, set(F)
+
+
 def _fallback_resolve_tip(
     idx: normalized_index.HashIndex,
     sess_pos: Mapping[str, Any],
@@ -7814,6 +8008,23 @@ def _fallback_resolve_tip(
         return None, None, None, None
 
     tip_so = _row_session_ord(idx, native_id, nrow)
+
+    if (walked := _walk_tip_from_lines(idx, native_id, nrow, log_fd)) is not None:
+        walked_set, written_wo, lined_rows = walked
+
+        def _line_branch_filter(
+            row_name: str, row_s: int, entry_seq: int | None, init_ab: bool, written_ord: int | None = None,
+        ) -> bool:
+            if not row_name:
+                return not _is_row_abandoned('', row_s, entry_seq, init_ab, rewinds, written_ord=written_ord)
+            if row_name in walked_set:
+                return True
+            return (written_ord is not None and row_name not in lined_rows and written_wo is not None
+                    and written_ord <= written_wo
+                    and not _is_row_abandoned(row_name, row_s, entry_seq, init_ab, rewinds, written_ord=written_ord))
+
+        _line_branch_filter.walked_set = walked_set  # type: ignore[attr-defined]
+        return rseq, tip, _line_branch_filter, tip_so
 
     # Check if tip is currently abandoned (on an old branch left by a rewind).
     if _is_row_abandoned(nrow, rseq, seq, False, rewinds, written_ord=tip_wo, session_ord=tip_so):
@@ -8333,6 +8544,7 @@ def _read_store_only(
                                 cursor_converted=is_converted,
                                 is_row_active=_is_row_active,
                                 is_row_stored_anywhere=_is_row_stored_anywhere,
+                                walked_set=getattr(branch_filter, 'walked_set', None),
                                 reader=snapshot.reader,
                             )
                             if hydrated_by_ord and used_bytes + actual_bytes > max_bytes:

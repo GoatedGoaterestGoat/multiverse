@@ -16862,6 +16862,311 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 expected2,
             )
 
+    def test_tip_fields_persist_rebuild_and_walk_abandoned_branches_and_kept_lists(self):
+        """Persisted row line fields survive index rebuild and aliases, rebuild abandoned branches and kept-list cuts at earlier tips, and fall back safely on PR #62 or mixed-version stores."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+        from multiverse.runtime import normalized_index
+
+        ag, nid = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        absent = [False]
+        call_entry = nt.Entry(
+            body=nt.ToolCall(call_id='c1', arguments=nt.ShellArgs(command='echo ok'), unanswered=True),
+            role='assistant', ref='a_call',
+        )
+        call2_entry = nt.Entry(
+            body=nt.ToolCall(call_id='c1', arguments=nt.ShellArgs(command='echo other'), unanswered=True),
+            role='assistant', ref='b_call',
+        )
+        res_entry = nt.Entry(
+            body=nt.ToolResult(call_id='c1', tool='shell', content=(nt.TextPart(text='ok'),),
+                               detail=nt.ShellDetail(state='completed', exit_code=0)),
+            role='harness', ref='a_res',
+        )
+        comp_entry = nt.Entry(
+            body=nt.Compaction(
+                trigger='harness', summary='kept-summary',
+                kept=(_prompt_entry('kept-1', ref='k1'), _prompt_entry('kept-2', ref='k2')),
+            ),
+            role='harness', ref='b1',
+        )
+        facts = (
+            RowFact(position='0', ref='root', kind='user', label='prompt'),
+            RowFact(position='1', ref='a1', kind='user', label='prompt'),
+            RowFact(position='2', ref='b_side', kind='user', label='prompt'),
+            RowFact(position='3', ref='b_call', kind='assistant', label='response'),
+            RowFact(position='4', ref='a_call', kind='assistant', label='response'),
+            RowFact(position='5', ref='a_blk2', kind='assistant', label='response'),
+            RowFact(position='6', ref='a_res', kind='user', label='tool_result'),
+            RowFact(position='7', ref='k1', kind='user', label='prompt'),
+            RowFact(position='8', ref='k2', kind='user', label='prompt'),
+            RowFact(position='9', ref='b1', kind='system', label='compaction'),
+            RowFact(position='10', ref='s1', kind='user', label='meta'),
+            RowFact(position='11', ref='live', kind='user', label='prompt'),
+        )
+
+        view_by_nid: dict[str, tuple[tuple[RowFact, ...], tuple[int, ...], str]] = {
+            nid: (facts, (0, 7, 8, 9, 10, 11), 'live'),
+        }
+
+        def _view(session, *args, _absent=absent, _ad=ad, _views=view_by_nid, **kwargs):
+            if _absent[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            f_rows, hist, v_tip = _views[session.native_id]
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                rows=f_rows, history=hist, context_from=0, tip=v_tip, gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='root', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='a1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='b_side', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='k1', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='k2', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='live', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='root', turn_id='root', entries=(_prompt_entry('root', ref='root'),),
+                                    line={'version': 1, 'link': None, 'reply': None}),
+                NormalizedRowRecord(native_row='a1', turn_id='a1', entries=(_prompt_entry('a1', ref='a1'),),
+                                    line={'version': 1, 'link': 'root', 'reply': None}),
+                NormalizedRowRecord(native_row='b_side', turn_id='b_side', entries=(_prompt_entry('b_side', ref='b_side'),),
+                                    line={'version': 1, 'link': 'root', 'reply': None}),
+                NormalizedRowRecord(native_row='b_call', turn_id='b_side', entries=(call2_entry,),
+                                    line={'version': 1, 'link': 'b_side', 'reply': 'b_call'}),
+                NormalizedRowRecord(native_row='a_call', turn_id='a1', entries=(call_entry,),
+                                    line={'version': 1, 'link': 'a1', 'reply': 'a_call'}),
+                NormalizedRowRecord(native_row='a_blk2', turn_id='a1', entries=(_text_entry('blk2', ref='a_blk2'),),
+                                    line={'version': 1, 'link': 'a_call', 'reply': 'a_call'}),
+                # Reused call_id 'c1' on both b_call and a_call; line.call_rows names a_call so tip='a_call' pulls
+                # a_res while tip='b_call' does not.
+                NormalizedRowRecord(native_row='a_res', turn_id='a1', entries=(res_entry,),
+                                    result_links={0: NormalizedResultLink(call_row='a_call', answers=True, in_call_turn=True)},
+                                    line={'version': 1, 'link': 'a_call', 'reply': None, 'call_rows': ['a_call']}),
+                NormalizedRowRecord(native_row='k1', turn_id='k1', entries=(_prompt_entry('kept-1', ref='k1'),),
+                                    line={'version': 1, 'link': 'root', 'reply': None}),
+                NormalizedRowRecord(native_row='k2', turn_id='k2', entries=(_prompt_entry('kept-2', ref='k2'),),
+                                    line={'version': 1, 'link': 'k1', 'reply': None}),
+                NormalizedRowRecord(native_row='b1', turn_id='k2', entries=(comp_entry,),
+                                    line={'version': 1, 'link': None, 'reply': None, 'kept': ['k1', 'k2'],
+                                          'kept_first': True, 'from_here': True, 'replaced': ['root'], 'typed': None}),
+                NormalizedRowRecord(native_row='s1', turn_id='k2', entries=(),
+                                    line={'version': 1, 'link': 'b1', 'reply': None, 'summary_of': 'b1'}),
+                NormalizedRowRecord(native_row='live', turn_id='live', entries=(_prompt_entry('live', ref='live'),),
+                                    line={'version': 1, 'link': 's1', 'reply': None}),
+            ),
+            rewinds=(NormalizedRewind(off_rows=('a1', 'b_side', 'b_call', 'a_call', 'a_blk2', 'a_res')),),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            normalization.read_normalized(self.root, ag)
+            # Delete index.dat to prove rebuild_index restores session_lines_key and lazy boundary pointers.
+            store_dir = ag / normalized_store.STORE_DIR
+            cid = read_json(store_dir / 'conversations.json')['sessions'][f'claude:{nid}']
+            (store_dir / cid / normalized_index.INDEX_NAME).unlink()
+
+            absent[0] = True
+            # 1. Abandoned tip on branch A pulls reply sibling (a_blk2) and parallel result (a_res), never interleaved b_side;
+            #    reused call_id 'c1' on b_call follows line.call_rows (not result_links), so tip='b_call' does NOT pull a_res.
+            a_page = normalization.read_normalized(self.root, ag, tip='a_call').transcript
+            self.assertEqual([t.id for t in a_page.turns], ['root', 'a1'])
+            self.assertEqual([e.ref for e in a_page.turns[1].entries], ['a1', 'a_call', 'a_blk2', 'a_res'])
+            b_page = normalization.read_normalized(self.root, ag, tip='b_call').transcript
+            self.assertEqual([t.id for t in b_page.turns], ['root', 'b_side'])
+            self.assertEqual([e.ref for e in b_page.turns[1].entries], ['b_side', 'b_call'])
+
+            # 2. Tip inside compaction kept rows (k1) follows from_here with link=None via replaced[-1] ('root')
+            #    and cuts Compaction.kept to ['k1'] (dropping 'k2').
+            k1_page = normalization.read_normalized(self.root, ag, tip='k1').transcript
+            self.assertEqual([t.id for t in k1_page.turns], ['root', 'k1', 'k2'])
+            comp_out = next(e for t in k1_page.turns for e in t.entries if e.kind == 'compaction')
+            self.assertEqual([k.ref for k in comp_out.body.kept], ['k1'])
+
+            # 3. Fork aliasing rows resolves physical target's line fields at an earlier tip.
+            nid_fork = str(uuid4())
+            view_by_nid[nid_fork] = (facts[:7], (0, 1, 4, 5, 6), 'a_res')
+            write_json(ag / 'properties.json', {**read_json(ag / 'properties.json'), 'native_session_id': nid_fork})
+            absent[0] = False
+            ad.queue(nid_fork, NormalizeIncrementalResult(
+                matched_rows=('root', 'a1', 'b_side', 'b_call', 'a_call', 'a_blk2', 'a_res'),
+                matched_row_turns={'root': 'root', 'a1': 'a1', 'b_side': 'b_side', 'b_call': 'b_side', 'a_call': 'a1', 'a_blk2': 'a1', 'a_res': 'a1'},
+                rewinds=(NormalizedRewind(off_rows=('a1', 'b_side', 'b_call', 'a_call', 'a_blk2', 'a_res')),),
+                state={'f': 1},
+            ))
+            normalization.read_normalized(self.root, ag)
+            absent[0] = True
+            fork_tip = normalization.read_normalized(self.root, ag, tip='a_call').transcript
+            self.assertEqual([t.id for t in fork_tip.turns], ['root', 'a1'])
+            self.assertEqual([e.ref for e in fork_tip.turns[1].entries], ['a1', 'a_call', 'a_blk2', 'a_res'])
+
+            # 3b. Syncing a new row between two earlier-point reads invalidates the immutable-prefix cache (never stale),
+            #     cache stays bounded at _TIP_LINES_CACHE_MAX, and an expired read deadline stops the log scan with Retry.
+            view_by_nid[nid_fork] = (
+                facts[:7] + (RowFact(position='7', ref='f_blk3', kind='assistant', label='response'),),
+                (0, 1, 4, 5, 6, 7), 'f_blk3',
+            )
+            absent[0] = False
+            ad.queue(nid_fork, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='f_blk3', turn_id='a1', entries=(_text_entry('blk3', ref='f_blk3'),),
+                                          line={'version': 1, 'link': 'a_blk2', 'reply': 'a_call'}),),
+                rewinds=(NormalizedRewind(off_rows=('a1', 'b_side', 'b_call', 'a_call', 'a_blk2', 'a_res', 'f_blk3')),),
+                state={'f': 2},
+            ))
+            normalization.read_normalized(self.root, ag)
+            absent[0] = True
+            fork_tip_after = normalization.read_normalized(self.root, ag, tip='a_call').transcript
+            self.assertEqual([e.ref for e in fork_tip_after.turns[1].entries], ['a1', 'a_call', 'a_blk2', 'a_res', 'f_blk3'])
+            self.assertLessEqual(len(normalized_store._TIP_LINES_CACHE), normalized_store._TIP_LINES_CACHE_MAX)
+
+            with normalized_store._TIP_LINES_CACHE_LOCK:
+                normalized_store._TIP_LINES_CACHE.clear()
+            orig_pread = os.pread
+            scan_chunks = [0]
+
+            def _expiring_check(self_reader, _orig=transcripts.ReadExecutor.check):
+                _orig(self_reader)
+                if scan_chunks[0] >= 2:
+                    raise transcripts._ReadDeadline('tip scan deadline')
+
+            def _counting_pread(fd, n, off):
+                if n <= 64:
+                    scan_chunks[0] += 1
+                return orig_pread(fd, n, off)
+
+            with (patch.object(normalized_store, '_TIP_LINES_CHUNK_BYTES', 64),
+                  patch.object(os, 'pread', side_effect=_counting_pread),
+                  patch.object(transcripts.ReadExecutor, 'check', _expiring_check)):
+                with self.assertRaises(transcripts.Retry):
+                    normalization.read_normalized(self.root, ag, tip='a_call')
+            self.assertEqual(len(normalized_store._TIP_LINES_CACHE), 0)
+
+            # 4. PR #62 store (no line fields) and version != 1 fall back safely; invalid line fails closed.
+            ag_old, nid_old = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+            view_by_nid[nid_old] = (facts[:1], (0,), 'root')
+            cdir_o = ag_old / 'launches' / 'launch-1'
+            cdir_o.mkdir(parents=True, exist_ok=True)
+            write_json(cdir_o / 'cleanup.json', {
+                'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+            })
+            absent[0] = False
+            ad.queue(nid_old, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='root', kind='prompt', source='person'),),
+                rows=(NormalizedRowRecord(native_row='root', turn_id='root', entries=(_prompt_entry('root', ref='root'),)),),
+                state={'o': 1},
+            ))
+            normalization.read_normalized(self.root, ag_old)
+            absent[0] = True
+            self.assertEqual([t.id for t in normalization.read_normalized(self.root, ag_old, tip='root').transcript.turns], ['root'])
+
+            absent[0] = False
+            ag_bad, nid_bad = self._make_agent(harness='claude', runtime_extra={'state': 'running'})
+            view_by_nid[nid_bad] = (facts[:1], (0,), 'root')
+            ad.queue(nid_bad, NormalizeIncrementalResult(
+                rows=(NormalizedRowRecord(native_row='root', turn_id='root', entries=(), line={'version': 0, 'link': None, 'reply': None}),),
+                state={'bad': 1},
+            ))
+            with self.assertRaises(transcripts.Unavailable):
+                normalization.read_normalized(self.root, ag_bad)
+
+    def test_pinned_tip_diverges_when_cursor_row_leaves_history_and_stays_silent_when_kept_compaction_changes_prefix(self):
+        """A pinned tip raises diverged with a resume when a change removes the cursor row from the tip history in both turns() and read_normalized(), and does not raise when a later compaction keeps the tip while raising history_version."""
+        from multiverse.harnesses.claude import transcripts as ct
+
+        claude_home = self.work.resolve() / 'claude-pinned-tip-home'
+        proj = claude_home / 'projects' / 'proj'
+        proj.mkdir(parents=True, exist_ok=True)
+        nid = str(uuid4())
+        jpath = proj / f'{nid}.jsonl'
+
+        def _u(uid, parent, text, at, **extra):
+            base = {'type': 'user', 'uuid': uid, 'parentUuid': parent, 'sessionId': nid, 'timestamp': at,
+                    'userType': 'external', 'message': {'role': 'user', 'content': text}, **extra}
+            if not extra.get('isCompactSummary'):
+                base.setdefault('origin', {'kind': 'human'})
+            return base
+
+        def _a(uid, parent, text, at):
+            return {'type': 'assistant', 'uuid': uid, 'parentUuid': parent, 'sessionId': nid, 'timestamp': at,
+                    'message': {'role': 'assistant', 'id': f'msg-{uid}', 'model': 'claude-sonnet-4-6',
+                                'content': [{'type': 'text', 'text': text}], 'stop_reason': 'end_turn'}}
+
+        def _write(rows):
+            jpath.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+            ct._transcripts.clear()
+
+        ag, _ = self._make_agent(harness='claude', runtime_extra={'state': 'running'})
+        write_json(ag / 'properties.json', {
+            **read_json(ag / 'properties.json'),
+            'native_session_id': nid, 'native_session_home': str(claude_home),
+        })
+
+        # 1. Untold case: pin tip='a2', read page 1 (cursor on p1), then a later compaction keeps p2..a2.
+        #    history_version rises, and page 2 goes on cleanly in both turns() and read_normalized().
+        base_rows = [
+            _u('p1', None, 'first', '2026-12-13T10:00:00Z'),
+            _a('a1', 'p1', 'ans1', '2026-12-13T10:00:01Z'),
+            _u('p2', 'a1', 'second', '2026-12-13T10:00:02Z'),
+            _a('a2', 'p2', 'ans2', '2026-12-13T10:00:03Z'),
+        ]
+        _write(base_rows)
+        hv0 = transcripts.info(self.root, ag).history_version
+        t_p1 = transcripts.turns(self.root, ag, tip='a2', limit=1)
+        n_p1 = normalization.read_normalized(self.root, ag, tip='a2', limit=1)
+        self.assertEqual([t.id for t in t_p1.turns], ['p1'])
+        self.assertEqual([t.id for t in n_p1.transcript.turns], ['p1'])
+
+        kept_comp = [
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'cb1', 'parentUuid': None,
+             'logicalParentUuid': 'a1', 'sessionId': nid, 'timestamp': '2026-12-13T10:00:04Z',
+             'compactMetadata': {'trigger': 'auto', 'preTokens': 9,
+                                 'preservedMessages': {'uuids': ['p2', 'a2'], 'anchorUuid': None}}},
+            _u('sum1', 'cb1', 'summary', '2026-12-13T10:00:05Z', isCompactSummary=True),
+        ]
+        _write(base_rows + kept_comp)
+        hv1 = transcripts.info(self.root, ag).history_version
+        self.assertGreater(hv1, hv0)
+        t_p2 = transcripts.turns(self.root, ag, tip='a2', after=t_p1.next)
+        n_p2 = normalization.read_normalized(self.root, ag, tip='a2', after=n_p1.next)
+        self.assertEqual([t.id for t in t_p2.turns], ['p2'])
+        self.assertEqual([t.id for t in n_p2.transcript.turns], ['p2'])
+
+        # 2. Told case: pin tip='p3' after cb1+sum1+p2+a2+p3, cursor rests on p2, then a later compaction
+        #    links to sum1 (dropping earlier kept rows p2..a2) and keeps p3 -> diverged with resume in both paths.
+        rows_b = base_rows + kept_comp + [
+            _u('p3', 'a2', 'third', '2026-12-13T10:00:06Z'),
+        ]
+        _write(rows_b)
+        t_c = transcripts.turns(self.root, ag, tip='p3', limit=2)
+        n_c = normalization.read_normalized(self.root, ag, tip='p3', limit=2)
+        self.assertEqual([t.id for t in t_c.turns], ['p1', 'p2'])
+        self.assertEqual([t.id for t in n_c.transcript.turns], ['p1', 'p2'])
+        drop_comp = [
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'cb2', 'parentUuid': None,
+             'logicalParentUuid': 'sum1', 'sessionId': nid, 'timestamp': '2026-12-13T10:00:07Z',
+             'compactMetadata': {'trigger': 'auto', 'preTokens': 9,
+                                 'preservedMessages': {'uuids': ['p3'], 'anchorUuid': None}}},
+            _u('sum2', 'cb2', 'summary2', '2026-12-13T10:00:08Z', isCompactSummary=True),
+        ]
+        _write(rows_b + drop_comp)
+        with self.assertRaises(transcripts.Changed) as err_t:
+            transcripts.turns(self.root, ag, tip='p3', after=t_c.next)
+        self.assertEqual(err_t.exception.reason, 'diverged')
+        self.assertIsNotNone(err_t.exception.resume)
+        with self.assertRaises(transcripts.Changed) as err_n:
+            normalization.read_normalized(self.root, ag, tip='p3', after=n_c.next)
+        self.assertEqual(err_n.exception.reason, 'diverged')
+        self.assertIsNotNone(err_n.exception.resume)
+
 
 if __name__ == '__main__':
     unittest.main()
