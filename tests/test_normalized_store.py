@@ -17430,7 +17430,7 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             self.assertEqual([t.id for t in t2_gone.turns], ['r1', 'r3'])
             self.assertEqual([e.ref for e in t2_gone.turns[0].entries], ['r1', 'r2'])
 
-            # Under 4a alone (before 4b), a fork of a written session reads its own file rather than W's carried details.
+            # With 4b landed, a fork of a written session copies W's carried entry and turn details into its own conversation.
             w_nid, f_w = str(uuid4()), str(uuid4())
             normalized_store.record_written_session(
                 ag, source_harness='claude', source_native_id=s1, target_harness='claude',
@@ -17453,8 +17453,8 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             ))
             views[f_w] = (RowFact(position='0', ref='wr1', kind='user', label='prompt'),)
             tr_fw = normalization.read_normalized(self.root, ag).transcript
-            self.assertIsNone(tr_fw.turns[0].model)
-            self.assertEqual(tr_fw.turns[0].entries[0].body.parts[0].text, 'own file')
+            self.assertEqual(tr_fw.turns[0].model, 'm1')
+            self.assertEqual(tr_fw.turns[0].entries[0].body.parts[0].text, 'hello')
 
         # An older PR #62 store with shared Claude alias rows still reads cleanly under shares_rows=False.
         ag_old, o1 = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
@@ -17507,6 +17507,612 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             tr_legacy = normalization.read_normalized(self.root, ag_old).transcript
             self.assertEqual([t.id for t in tr_legacy.turns], ['x1', 'x2'])
             self.assertEqual(tr_legacy.turns[0].entries[0].body.parts[0].text, 'shared')
+
+    def test_unshared_fork_and_fork_of_fork_copy_written_details_caused_by_own_rows(self):
+        """An unshared fork (and fork of a fork) of a written session copies written entries and turn details caused by its own rows, honoring tip reads, rewinds, and post-write replies."""
+        from multiverse.harnesses.types import (
+            NormalizedFile, NormalizedWriteBoundary, NormalizeWriteResult,
+            RowFact, TranscriptSource, TranscriptView, WrittenRowLink,
+        )
+        from multiverse.normalized_transcript import Entry, TokenUsage, UserCommand
+
+        ag, s_src = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        w_nid, f1_nid, f2_nid = str(uuid4()), str(uuid4()), str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        ad.shares_rows = False
+        views: dict[str, tuple[RowFact, ...] | None] = {}
+
+        def _view(session, *args, _views=views, _ad=ad, **kwargs):
+            facts = _views.get(session.native_id)
+            if facts is None:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                rows=facts, history=tuple(range(len(facts))), context_from=0,
+                tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        img_bytes = b'\x89PNG\r\n\x1a\nfake'
+        src_prompt = _prompt_entry('from codex', ref='sp1', media=img_bytes)
+        src_cmd = Entry(role='user', ref='sp2', body=UserCommand(name='cost', output='Total: 1', model_saw=True))
+        src_reply = _text_entry('converted reply', ref='sr1', model='gpt-5')
+        src_usage = TokenUsage(input_tokens=100, output_tokens=25, total_tokens=125)
+        ad.queue(s_src, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='sp1', kind='prompt', source='person', source_harness='codex',
+                                   source_format='codex-jsonl', started_at='2026-12-12T00:00:01Z',
+                                   caused_by_row='sp1'),
+                NormalizedTurnMeta(id='sp1', model='gpt-5', effort='high', usage=src_usage,
+                                   caused_by_row='sr1'),
+                NormalizedTurnMeta(id='sp1', ended_at='2026-12-12T00:00:05Z', end_state='finished',
+                                   caused_by_row='sr1'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='sp1', turn_id='sp1', entries=(src_prompt,)),
+                NormalizedRowRecord(native_row='sp2', turn_id='sp1', entries=(src_cmd,)),
+                NormalizedRowRecord(native_row='sr1', turn_id='sp1', entries=(src_reply,)),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            views[s_src] = (
+                RowFact(position='0', ref='sp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='sp2', kind='user', label='meta'),
+                RowFact(position='2', ref='sr1', kind='assistant', label='reply'),
+            )
+            normalization.read_normalized(self.root, ag)
+
+            # Record written session W with new written row UUIDs wp1, wp2, wr1.
+            wr = NormalizeWriteResult(
+                native_id=w_nid,
+                files=(NormalizedFile(path=f'sessions/{w_nid}.jsonl', content=b'{}\n'),),
+                written=NormalizedWriteBoundary(
+                    through='wr1',
+                    rows=(
+                        WrittenRowLink(native_row='wp1', turn_index=0, entry_index=0, turn_ref='wp1', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wp2', turn_index=0, entry_index=1, turn_ref='wp1', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr1', turn_index=0, entry_index=2, turn_ref='wp1', turn_kind='prompt'),
+                    ),
+                    state={'w': 1},
+                ),
+            )
+            normalized_store.record_written_session(
+                ag, source_harness='claude', source_native_id=s_src, target_harness='claude', write_result=wr,
+            )
+
+            # Fork F1 syncs written rows in 2 batches (lossy direct reader) + a post-write reply r_after.
+            props = read_json(ag / 'properties.json')
+            props['native_session_id'] = f1_nid
+            write_json(ag / 'properties.json', props)
+            ad.queue(f1_nid, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='wp1', kind='prompt', source='person', source_harness='claude',
+                                          source_format='claude-jsonl', caused_by_row='wp1'),),
+                rows=(
+                    NormalizedRowRecord(native_row='wp1', turn_id='wp1', entries=(_prompt_entry('lossy', ref='wp1'),),
+                                        line={'version': 1, 'link': None, 'reply': None}),
+                    NormalizedRowRecord(native_row='wp2', turn_id='wp1', entries=(),
+                                        line={'version': 1, 'link': 'wp1', 'reply': None}),
+                ),
+                has_more=True, state={'s': 1},
+            ))
+            ad.queue(f1_nid, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='wp1', model=None, end_state='finished', caused_by_row='wr1'),),
+                rows=(
+                    NormalizedRowRecord(native_row='wr1', turn_id='wp1', entries=(_text_entry('lossy reply', ref='wr1'),),
+                                        line={'version': 1, 'link': 'wp2', 'reply': 'wr1'}),
+                ),
+                has_more=False, state={'s': 2},
+            ))
+            views[f1_nid] = (
+                RowFact(position='0', ref='wp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='wp2', kind='user', label='meta'),
+                RowFact(position='2', ref='wr1', kind='assistant', label='reply'),
+            )
+            tr_f1 = normalization.read_normalized(self.root, ag, include_media=True).transcript
+            t0 = tr_f1.turns[0]
+            self.assertEqual(t0.id, 'wp1')
+            self.assertEqual((t0.source_harness, t0.effort, t0.model, t0.end_state, t0.usage),
+                             ('codex', 'high', 'gpt-5', 'finished', src_usage))
+            self.assertEqual([e.kind for e in t0.entries], ['prompt', 'user_command', 'text'])
+            self.assertEqual(t0.entries[0].body.parts[1].data, img_bytes)
+            self.assertEqual(t0.entries[1].body.output, 'Total: 1')
+            self.assertEqual(t0.entries[2].model, 'gpt-5')
+
+            # Condition 1 (tip read before wr1): wr1-caused model/effort/usage/end_state are absent at tip='wp1'.
+            views[f1_nid] = None
+            tr_tip = normalization.read_normalized(self.root, ag, tip='wp1').transcript
+            self.assertEqual((tr_tip.turns[0].source_harness, tr_tip.turns[0].model, tr_tip.turns[0].usage, tr_tip.turns[0].end_state),
+                             ('codex', None, None, None))
+
+            # Condition 2 (post-write Claude reply in the written turn updates turn model/usage, keeping source entry intact).
+            new_usage = TokenUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+            ad.queue(f1_nid, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='wp1', model='claude-sonnet-5-5', usage=new_usage, caused_by_row='r_after'),),
+                rows=(NormalizedRowRecord(native_row='r_after', turn_id='wp1', entries=(_text_entry('claude reply', ref='r_after', model='claude-sonnet-5-5'),),
+                                          line={'version': 1, 'link': 'wr1', 'reply': 'r_after'}),),
+                state={'s': 3},
+            ))
+            views[f1_nid] = (
+                RowFact(position='0', ref='wp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='wp2', kind='user', label='meta'),
+                RowFact(position='2', ref='wr1', kind='assistant', label='reply'),
+                RowFact(position='3', ref='r_after', kind='assistant', label='reply'),
+            )
+            tr_after = normalization.read_normalized(self.root, ag).transcript
+            self.assertEqual((tr_after.turns[0].model, tr_after.turns[0].usage), ('claude-sonnet-5-5', new_usage))
+            self.assertEqual([e.model for e in tr_after.turns[0].entries if e.kind == 'text'], ['gpt-5', 'claude-sonnet-5-5'])
+
+            # Condition 1 (rewind in F1 cutting wr1 & r_after drops their caused details).
+            ad.queue(f1_nid, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(on_rows=('wp1', 'wp2'), off_rows=('wr1', 'r_after')),),
+                state={'s': 4},
+            ))
+            views[f1_nid] = (
+                RowFact(position='0', ref='wp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='wp2', kind='user', label='meta'),
+            )
+            tr_rw = normalization.read_normalized(self.root, ag).transcript
+            self.assertEqual((tr_rw.turns[0].source_harness, tr_rw.turns[0].model, tr_rw.turns[0].usage, tr_rw.turns[0].end_state),
+                             ('codex', None, None, None))
+
+            # Condition 3 (fork of a fork F2): F1 has no written_from_session, yet F2 gets W's details and entries directly,
+            # and reads identically with both F2's and W's files gone.
+            props['native_session_id'] = f2_nid
+            write_json(ag / 'properties.json', props)
+            ad.queue(f2_nid, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='wp1', kind='prompt', source='person', source_harness='claude', caused_by_row='wp1'),),
+                rows=(
+                    NormalizedRowRecord(native_row='wp1', turn_id='wp1', entries=(_prompt_entry('lossy', ref='wp1'),)),
+                    NormalizedRowRecord(native_row='wp2', turn_id='wp1', entries=()),
+                    NormalizedRowRecord(native_row='wr1', turn_id='wp1', entries=(_text_entry('lossy', ref='wr1'),)),
+                ),
+                state={'s': 1},
+            ))
+            views[f2_nid] = (
+                RowFact(position='0', ref='wp1', kind='user', label='prompt'),
+                RowFact(position='1', ref='wp2', kind='user', label='meta'),
+                RowFact(position='2', ref='wr1', kind='assistant', label='reply'),
+            )
+            normalization.read_normalized(self.root, ag)
+            views[f2_nid] = None
+            views[w_nid] = None
+            tr_f2_gone = normalization.read_normalized(self.root, ag, include_media=True).transcript
+            self.assertEqual((tr_f2_gone.turns[0].source_harness, tr_f2_gone.turns[0].effort,
+                              tr_f2_gone.turns[0].model, tr_f2_gone.turns[0].usage, tr_f2_gone.turns[0].end_state),
+                             ('codex', 'high', 'gpt-5', src_usage, 'finished'))
+            self.assertEqual(tr_f2_gone.turns[0].entries[0].body.parts[1].data, img_bytes)
+            self.assertEqual(tr_f2_gone.turns[0].entries[1].body.output, 'Total: 1')
+            self.assertEqual(tr_f2_gone.turns[0].entries[2].model, 'gpt-5')
+
+    def test_unshared_fork_written_override_part_index_rewound_pu_and_zero_scan_for_ordinary_convs(self):
+        """Copied written entries use link order lo (so post-write part_index=0 updates match and multi-link rows don't collide), ignore rewound source patch_unanswered, and ordinary multi-conv Claude agents never scan prior convs."""
+        from multiverse.harnesses.types import (
+            NormalizedEntryUpdate, NormalizedFile, NormalizedRewind,
+            NormalizedWriteBoundary, NormalizeWriteResult,
+            RowFact, TranscriptSource, TranscriptView, WrittenRowLink,
+        )
+        from multiverse.normalized_transcript import Entry, ReadFileArgs, ToolCall
+
+        ag, s_src = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        w_nid, f_nid = str(uuid4()), str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        ad.shares_rows = False
+        views: dict[str, tuple[RowFact, ...] | None] = {}
+
+        def _view(session, *args, _views=views, _ad=ad, **kwargs):
+            facts = _views.get(session.native_id)
+            if facts is None:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                rows=facts, history=tuple(range(len(facts))), context_from=0,
+                tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        call_multi = Entry(role='assistant', ref='sr_multi', body=ToolCall(call_id='c_multi', arguments=ReadFileArgs(path='a.py'), unanswered=True))
+        call_rw = Entry(role='assistant', ref='s_rw', body=ToolCall(call_id='c_rw', arguments=ReadFileArgs(path='b.py'), unanswered=True))
+        call_ok = Entry(role='assistant', ref='s_ok', body=ToolCall(call_id='c_ok', arguments=ReadFileArgs(path='c.py'), unanswered=True))
+        ad.queue(s_src, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='sp0', kind='prompt', source='person', source_harness='codex', caused_by_row='sp0'),),
+            rows=(
+                NormalizedRowRecord(native_row='sp0', turn_id='sp0', entries=(_prompt_entry('go', ref='sp0'),)),
+                NormalizedRowRecord(native_row='sr_multi', turn_id='sp0', entries=(_text_entry('lead', ref='sr_multi'), call_multi)),
+                NormalizedRowRecord(native_row='s_a', turn_id='sp0', entries=(_text_entry('part A', ref='s_a'),)),
+                NormalizedRowRecord(native_row='s_b', turn_id='sp0', entries=(_text_entry('part B', ref='s_b'),)),
+                NormalizedRowRecord(native_row='s_ok', turn_id='sp0', entries=(call_ok,)),
+                NormalizedRowRecord(native_row='s_ok_ans', turn_id='sp0', entries=()),
+                NormalizedRowRecord(native_row='s_rw', turn_id='sp0', entries=(call_rw,)),
+                NormalizedRowRecord(native_row='s_rw_ans', turn_id='sp0', entries=()),
+            ),
+            updates=(
+                NormalizedEntryUpdate(native_row='s_ok', part_index=0, unanswered=False, caused_by_row='s_ok_ans'),
+                NormalizedEntryUpdate(native_row='s_rw', part_index=0, unanswered=False, caused_by_row='s_rw_ans'),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            views[s_src] = (
+                RowFact(position='0', ref='sp0', kind='user', label='prompt'),
+                RowFact(position='1', ref='sr_multi', kind='assistant', label='reply'),
+                RowFact(position='2', ref='s_a', kind='assistant', label='reply'),
+                RowFact(position='3', ref='s_b', kind='assistant', label='reply'),
+                RowFact(position='4', ref='s_ok', kind='assistant', label='reply'),
+                RowFact(position='5', ref='s_ok_ans', kind='user', label='tool_result'),
+                RowFact(position='6', ref='s_rw', kind='assistant', label='reply'),
+                RowFact(position='7', ref='s_rw_ans', kind='user', label='tool_result'),
+            )
+            normalization.read_normalized(self.root, ag)
+
+            # Rewind off s_rw_ans before writing W, so s_rw is unanswered=True in S and W while s_ok stays False.
+            ad.queue(s_src, NormalizeIncrementalResult(
+                rewinds=(NormalizedRewind(on_rows=('sp0', 'sr_multi', 's_a', 's_b', 's_ok', 's_ok_ans', 's_rw'), off_rows=('s_rw_ans',)),),
+                state={'s': 2},
+            ))
+            views[s_src] = views[s_src][:-1]
+            tr_src = normalization.read_normalized(self.root, ag).transcript
+            by_cid_src = {e.body.call_id: e.body.unanswered for e in tr_src.turns[0].entries if e.kind == 'tool_call'}
+            self.assertEqual(by_cid_src, {'c_multi': True, 'c_ok': False, 'c_rw': True})
+
+            # Write W: sr_multi[p=1] onto its own row wr_call (lo=0), s_a[p=0] + s_b[p=0] onto one row wr_two (lo=0,1).
+            wr = NormalizeWriteResult(
+                native_id=w_nid,
+                files=(NormalizedFile(path=f'sessions/{w_nid}.jsonl', content=b'{}\n'),),
+                written=NormalizedWriteBoundary(
+                    through='wr_rw',
+                    rows=(
+                        WrittenRowLink(native_row='wr_p0', turn_index=0, entry_index=0, turn_ref='wr_p0', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr_lead', turn_index=0, entry_index=1, turn_ref='wr_p0', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr_call', turn_index=0, entry_index=2, turn_ref='wr_p0', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr_two', turn_index=0, entry_index=3, turn_ref='wr_p0', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr_two', turn_index=0, entry_index=4, turn_ref='wr_p0', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr_ok', turn_index=0, entry_index=5, turn_ref='wr_p0', turn_kind='prompt'),
+                        WrittenRowLink(native_row='wr_rw', turn_index=0, entry_index=6, turn_ref='wr_p0', turn_kind='prompt'),
+                    ),
+                    state={'w': 1},
+                ),
+            )
+            normalized_store.record_written_session(
+                ag, source_harness='claude', source_native_id=s_src, target_harness='claude', write_result=wr,
+            )
+
+            # Fork F syncs W's rows and answers wr_call at part_index=0 in a post-write row f_ans.
+            props = read_json(ag / 'properties.json')
+            props['native_session_id'] = f_nid
+            write_json(ag / 'properties.json', props)
+            ad.queue(f_nid, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='wr_p0', kind='prompt', source='person', source_harness='claude', caused_by_row='wr_p0'),),
+                rows=(
+                    NormalizedRowRecord(native_row='wr_p0', turn_id='wr_p0', entries=(_prompt_entry('lossy', ref='wr_p0'),)),
+                    NormalizedRowRecord(native_row='wr_lead', turn_id='wr_p0', entries=(_text_entry('lossy', ref='wr_lead'),)),
+                    NormalizedRowRecord(native_row='wr_call', turn_id='wr_p0', entries=(call_multi,)),
+                    NormalizedRowRecord(native_row='wr_two', turn_id='wr_p0', entries=(_text_entry('lossy', ref='wr_two'),)),
+                    NormalizedRowRecord(native_row='wr_ok', turn_id='wr_p0', entries=(call_ok,)),
+                    NormalizedRowRecord(native_row='wr_rw', turn_id='wr_p0', entries=(call_rw,)),
+                    NormalizedRowRecord(native_row='f_ans', turn_id='wr_p0', entries=()),
+                ),
+                updates=(
+                    NormalizedEntryUpdate(native_row='wr_call', part_index=0, unanswered=False, caused_by_row='f_ans'),
+                ),
+                state={'s': 1},
+            ))
+            views[f_nid] = (
+                RowFact(position='0', ref='wr_p0', kind='user', label='prompt'),
+                RowFact(position='1', ref='wr_lead', kind='assistant', label='reply'),
+                RowFact(position='2', ref='wr_call', kind='assistant', label='reply'),
+                RowFact(position='3', ref='wr_two', kind='assistant', label='reply'),
+                RowFact(position='4', ref='wr_ok', kind='assistant', label='reply'),
+                RowFact(position='5', ref='wr_rw', kind='assistant', label='reply'),
+                RowFact(position='6', ref='f_ans', kind='user', label='tool_result'),
+            )
+            tr_f = normalization.read_normalized(self.root, ag).transcript
+            by_cid_f = {e.body.call_id: e.body.unanswered for e in tr_f.turns[0].entries if e.kind == 'tool_call'}
+            self.assertEqual(by_cid_f, {'c_multi': False, 'c_ok': False, 'c_rw': True})
+            texts_f = [e.body.parts[0].text for e in tr_f.turns[0].entries if e.kind == 'text']
+            self.assertEqual(texts_f, ['lead', 'part A', 'part B'])
+
+        # 3. Ordinary multi-conversation Claude agent (0 written sessions) does zero prior-conv opens,
+        #    and a legacy PR #62 conversation (no has_written key) is probed at most once across batches.
+        ag2, c0 = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        ad2 = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        ad2.shares_rows = False
+        views2: dict[str, tuple[RowFact, ...] | None] = {}
+
+        def _view2(session, *args, _views=views2, _ad=ad2, **kwargs):
+            facts = _views.get(session.native_id)
+            if facts is None:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                rows=facts, history=tuple(range(len(facts))), context_from=0,
+                tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+            )
+
+        ad2.transcript_view = _view2
+        props2 = read_json(ag2 / 'properties.json')
+        prior_nids = [c0, str(uuid4()), str(uuid4())]
+        with patch('multiverse.harnesses.load', return_value=ad2):
+            for idx_i, nid in enumerate(prior_nids):
+                props2['native_session_id'] = nid
+                write_json(ag2 / 'properties.json', props2)
+                rid = f'p{idx_i}'
+                ad2.queue(nid, NormalizeIncrementalResult(
+                    turns=(NormalizedTurnMeta(id=rid, kind='prompt', source='person', source_harness='claude'),),
+                    rows=(NormalizedRowRecord(native_row=rid, turn_id=rid, entries=(_prompt_entry(f'msg {idx_i}', ref=rid),)),),
+                    state={'s': 1},
+                ))
+                views2[nid] = (RowFact(position='0', ref=rid, kind='user', label='prompt'),)
+                normalization.read_normalized(self.root, ag2)
+
+            # Sync a 4th ordinary session in 2 batches and count _load_position calls on prior conv_ids.
+            reg_path = ag2 / normalized_store.STORE_DIR / 'conversations.json'
+            prior_cids = set(read_json(reg_path)['conversations'].keys())
+            self.assertEqual(len(prior_cids), 3)
+            c3 = str(uuid4())
+            props2['native_session_id'] = c3
+            write_json(ag2 / 'properties.json', props2)
+            ad2.queue(c3, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='q1', kind='prompt', source='person', source_harness='claude'),),
+                rows=(NormalizedRowRecord(native_row='q1', turn_id='q1', entries=(_prompt_entry('b1', ref='q1'),)),),
+                has_more=True, state={'s': 1},
+            ))
+            ad2.queue(c3, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='q2', kind='prompt', source='person', source_harness='claude'),),
+                rows=(NormalizedRowRecord(native_row='q2', turn_id='q2', entries=(_prompt_entry('b2', ref='q2'),)),),
+                has_more=False, state={'s': 2},
+            ))
+            views2[c3] = (
+                RowFact(position='0', ref='q1', kind='user', label='prompt'),
+                RowFact(position='1', ref='q2', kind='user', label='prompt'),
+            )
+            orig_load_pos = normalized_store._load_position
+            opened_prior: list[str] = []
+
+            def _spy_load_pos(cfd, cid, *args, **kwargs):
+                if cid in prior_cids:
+                    opened_prior.append(cid)
+                return orig_load_pos(cfd, cid, *args, **kwargs)
+
+            with patch.object(normalized_store, '_load_position', side_effect=_spy_load_pos):
+                normalization.read_normalized(self.root, ag2)
+            self.assertEqual(opened_prior, [])
+
+            # Legacy PR #62 conv (no has_written key): probed at most ONCE across a 2-batch sync.
+            reg_data = read_json(reg_path)
+            legacy_cid = next(iter(prior_cids))
+            reg_data['conversations'][legacy_cid].pop('has_written', None)
+            write_json(reg_path, reg_data)
+            c4 = str(uuid4())
+            props2['native_session_id'] = c4
+            write_json(ag2 / 'properties.json', props2)
+            ad2.queue(c4, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person', source_harness='claude'),),
+                rows=(NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('b1', ref='r1'),)),),
+                has_more=True, state={'s': 1},
+            ))
+            ad2.queue(c4, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='r2', kind='prompt', source='person', source_harness='claude'),),
+                rows=(NormalizedRowRecord(native_row='r2', turn_id='r2', entries=(_prompt_entry('b2', ref='r2'),)),),
+                has_more=False, state={'s': 2},
+            ))
+            views2[c4] = (
+                RowFact(position='0', ref='r1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r2', kind='user', label='prompt'),
+            )
+            opened_legacy: list[str] = []
+
+            def _spy_legacy(cfd, cid, *args, **kwargs):
+                if cid in prior_cids:
+                    opened_legacy.append(cid)
+                return orig_load_pos(cfd, cid, *args, **kwargs)
+
+            with patch.object(normalized_store, '_load_position', side_effect=_spy_legacy):
+                normalization.read_normalized(self.root, ag2)
+            self.assertEqual(opened_legacy, [legacy_cid])
+
+    def test_unshared_written_fork_randomized_chains(self):
+        """Randomized CHAIN_SEEDS sweep for unshared written forks: split multi-part calls patched after write, merged written rows, pre-write rewound patch_unanswered, post-write W rewinds, multi-batch syncs, fork-of-fork, and multi-conv zero-scan."""
+        import random
+        from multiverse.harnesses.types import (
+            NormalizedEntryUpdate, NormalizedFile, NormalizedRewind,
+            NormalizedWriteBoundary, NormalizeWriteResult,
+            RowFact, TranscriptSource, TranscriptView, WrittenRowLink,
+        )
+        from multiverse.normalized_transcript import Entry, ReadFileArgs, ToolCall
+
+        for seed in range(CHAIN_SEEDS):
+            rng = random.Random(f'unshared-written-fork-{seed}')
+            ag, s_first = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+            ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+            ad.shares_rows = False
+            views: dict[str, tuple[RowFact, ...] | None] = {}
+
+            def _view(session, *args, _views=views, _ad=ad, **kwargs):
+                facts = _views.get(session.native_id)
+                if facts is None:
+                    raise transcripts.Unavailable('gone', native_absent=True)
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                    rows=facts, history=tuple(range(len(facts))), context_from=0,
+                    tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+                )
+
+            ad.transcript_view = _view
+            props = read_json(ag / 'properties.json')
+            n_ordinary = rng.randint(0, 3)
+            with patch('multiverse.harnesses.load', return_value=ad), patch('os.fsync', lambda _fd: None):
+                prior_cids: set[str] = set()
+                for i in range(n_ordinary):
+                    nid = s_first if i == 0 else str(uuid4())
+                    props['native_session_id'] = nid
+                    write_json(ag / 'properties.json', props)
+                    rid = f'ord_{seed}_{i}'
+                    ad.queue(nid, NormalizeIncrementalResult(
+                        turns=(NormalizedTurnMeta(id=rid, kind='prompt', source='person', source_harness='claude'),),
+                        rows=(NormalizedRowRecord(native_row=rid, turn_id=rid, entries=(_prompt_entry(rid, ref=rid),)),),
+                        state={'s': 1},
+                    ))
+                    views[nid] = (RowFact(position='0', ref=rid, kind='user', label='prompt'),)
+                    normalization.read_normalized(self.root, ag)
+                if n_ordinary:
+                    prior_cids = set(read_json(ag / normalized_store.STORE_DIR / 'conversations.json')['conversations'])
+
+                # Sync source session S; while 0 written sessions exist, no prior ordinary conv may be opened.
+                s_src = s_first if n_ordinary == 0 else str(uuid4())
+                props['native_session_id'] = s_src
+                write_json(ag / 'properties.json', props)
+                c_split = Entry(role='assistant', ref='sr_m', body=ToolCall(call_id='c_split', arguments=ReadFileArgs(path='a.py'), unanswered=True))
+                c_pu = Entry(role='assistant', ref='s_pu', body=ToolCall(call_id='c_pu', arguments=ReadFileArgs(path='b.py'), unanswered=True))
+                ad.queue(s_src, NormalizeIncrementalResult(
+                    turns=(NormalizedTurnMeta(id='sp0', kind='prompt', source='person', source_harness='codex', model=f'gpt-{seed}', caused_by_row='sp0'),),
+                    rows=(
+                        NormalizedRowRecord(native_row='sp0', turn_id='sp0', entries=(_prompt_entry('go', ref='sp0'),)),
+                        NormalizedRowRecord(native_row='sr_m', turn_id='sp0', entries=(_text_entry('lead', ref='sr_m'), c_split)),
+                        NormalizedRowRecord(native_row='s_m1', turn_id='sp0', entries=(_text_entry('m1', ref='s_m1'),)),
+                        NormalizedRowRecord(native_row='s_m2', turn_id='sp0', entries=(_text_entry('m2', ref='s_m2'),)),
+                        NormalizedRowRecord(native_row='s_pu', turn_id='sp0', entries=(c_pu,)),
+                        NormalizedRowRecord(native_row='s_pu_ans', turn_id='sp0', entries=()),
+                    ),
+                    updates=(NormalizedEntryUpdate(native_row='s_pu', part_index=0, unanswered=False, caused_by_row='s_pu_ans'),),
+                    state={'s': 1},
+                ))
+                views[s_src] = (
+                    RowFact(position='0', ref='sp0', kind='user', label='prompt'),
+                    RowFact(position='1', ref='sr_m', kind='assistant', label='reply'),
+                    RowFact(position='2', ref='s_m1', kind='assistant', label='reply'),
+                    RowFact(position='3', ref='s_m2', kind='assistant', label='reply'),
+                    RowFact(position='4', ref='s_pu', kind='assistant', label='reply'),
+                    RowFact(position='5', ref='s_pu_ans', kind='user', label='tool_result'),
+                )
+                orig_load_pos = normalized_store._load_position
+                opened_prior: list[str] = []
+
+                def _spy(cfd, cid, *args, _prior=prior_cids, _out=opened_prior, _orig=orig_load_pos, **kwargs):
+                    if cid in _prior:
+                        _out.append(cid)
+                    return _orig(cfd, cid, *args, **kwargs)
+
+                with patch.object(normalized_store, '_load_position', side_effect=_spy):
+                    normalization.read_normalized(self.root, ag)
+                self.assertEqual(opened_prior, [], f'seed={seed} opened prior ordinary convs')
+
+                rewound_pu = rng.random() < 0.5
+                if rewound_pu:
+                    ad.queue(s_src, NormalizeIncrementalResult(
+                        rewinds=(NormalizedRewind(on_rows=('sp0', 'sr_m', 's_m1', 's_m2', 's_pu'), off_rows=('s_pu_ans',)),),
+                        state={'s': 2},
+                    ))
+                    views[s_src] = views[s_src][:-1]
+                    normalization.read_normalized(self.root, ag)
+
+                w_nid = str(uuid4())
+                wr = NormalizeWriteResult(
+                    native_id=w_nid,
+                    files=(NormalizedFile(path=f'sessions/{w_nid}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='wr_pu',
+                        rows=(
+                            WrittenRowLink(native_row='wr_p0', turn_index=0, entry_index=0, turn_ref='wr_p0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wr_lead', turn_index=0, entry_index=1, turn_ref='wr_p0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wr_call', turn_index=0, entry_index=2, turn_ref='wr_p0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wr_merged', turn_index=0, entry_index=3, turn_ref='wr_p0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wr_merged', turn_index=0, entry_index=4, turn_ref='wr_p0', turn_kind='prompt'),
+                            WrittenRowLink(native_row='wr_pu', turn_index=0, entry_index=5, turn_ref='wr_p0', turn_kind='prompt'),
+                        ),
+                        state={'w': 1},
+                    ),
+                )
+                normalized_store.record_written_session(
+                    ag, source_harness='claude', source_native_id=s_src, target_harness='claude', write_result=wr,
+                )
+
+                # Optionally rewind W after write (must not affect F's write-time copy).
+                if rng.random() < 0.5:
+                    props['native_session_id'] = w_nid
+                    write_json(ag / 'properties.json', props)
+                    ad.queue(w_nid, NormalizeIncrementalResult(
+                        rewinds=(NormalizedRewind(on_rows=('wr_p0', 'wr_lead', 'wr_call', 'wr_merged'), off_rows=('wr_pu',)),),
+                        state={'w': 2},
+                    ))
+                    views[w_nid] = (
+                        RowFact(position='0', ref='wr_p0', kind='user', label='prompt'),
+                        RowFact(position='1', ref='wr_lead', kind='assistant', label='reply'),
+                        RowFact(position='2', ref='wr_call', kind='assistant', label='reply'),
+                        RowFact(position='3', ref='wr_merged', kind='assistant', label='reply'),
+                    )
+                    normalization.read_normalized(self.root, ag)
+
+                n_hops = 2 if rng.random() < 0.5 else 1
+                for hop in range(n_hops):
+                    f_nid = str(uuid4())
+                    props['native_session_id'] = f_nid
+                    write_json(ag / 'properties.json', props)
+                    patch_call = rng.random() < 0.5
+                    add_reply = rng.random() < 0.5
+                    split_batches = rng.random() < 0.5
+                    base_rows = (
+                        NormalizedRowRecord(native_row='wr_p0', turn_id='wr_p0', entries=(_prompt_entry('lossy', ref='wr_p0'),)),
+                        NormalizedRowRecord(native_row='wr_lead', turn_id='wr_p0', entries=(_text_entry('lossy', ref='wr_lead'),)),
+                        NormalizedRowRecord(native_row='wr_call', turn_id='wr_p0', entries=(c_split,)),
+                        NormalizedRowRecord(native_row='wr_merged', turn_id='wr_p0', entries=(_text_entry('lossy', ref='wr_merged'),)),
+                        NormalizedRowRecord(native_row='wr_pu', turn_id='wr_p0', entries=(c_pu,)),
+                    )
+                    extra_rows = []
+                    extra_upds = []
+                    extra_turns = []
+                    extra_facts = []
+                    if patch_call:
+                        extra_rows.append(NormalizedRowRecord(native_row='f_ans', turn_id='wr_p0', entries=()))
+                        extra_upds.append(NormalizedEntryUpdate(native_row='wr_call', part_index=0, unanswered=False, caused_by_row='f_ans'))
+                        extra_facts.append(RowFact(position='5', ref='f_ans', kind='user', label='tool_result'))
+                    if add_reply:
+                        extra_rows.append(NormalizedRowRecord(native_row='f_rep', turn_id='wr_p0', entries=(_text_entry('after', ref='f_rep', model='claude-sonnet-5-5'),)))
+                        extra_turns.append(NormalizedTurnMeta(id='wr_p0', model='claude-sonnet-5-5', caused_by_row='f_rep'))
+                        extra_facts.append(RowFact(position=str(5 + len(extra_facts)), ref='f_rep', kind='assistant', label='reply'))
+                    if split_batches:
+                        ad.queue(f_nid, NormalizeIncrementalResult(
+                            turns=(NormalizedTurnMeta(id='wr_p0', kind='prompt', source='person', source_harness='claude', caused_by_row='wr_p0'),),
+                            rows=base_rows[:3], has_more=True, state={'f': 1},
+                        ))
+                        ad.queue(f_nid, NormalizeIncrementalResult(
+                            turns=tuple(extra_turns),
+                            rows=(*base_rows[3:], *extra_rows),
+                            updates=tuple(extra_upds),
+                            has_more=False, state={'f': 2},
+                        ))
+                    else:
+                        ad.queue(f_nid, NormalizeIncrementalResult(
+                            turns=(NormalizedTurnMeta(id='wr_p0', kind='prompt', source='person', source_harness='claude', caused_by_row='wr_p0'), *extra_turns),
+                            rows=(*base_rows, *extra_rows),
+                            updates=tuple(extra_upds),
+                            state={'f': 1},
+                        ))
+                    views[f_nid] = (
+                        RowFact(position='0', ref='wr_p0', kind='user', label='prompt'),
+                        RowFact(position='1', ref='wr_lead', kind='assistant', label='reply'),
+                        RowFact(position='2', ref='wr_call', kind='assistant', label='reply'),
+                        RowFact(position='3', ref='wr_merged', kind='assistant', label='reply'),
+                        RowFact(position='4', ref='wr_pu', kind='assistant', label='reply'),
+                        *extra_facts,
+                    )
+                    for mode in ('view', 'store'):
+                        if mode == 'store':
+                            views[f_nid] = None
+                            views[w_nid] = None
+                        tr = normalization.read_normalized(self.root, ag).transcript
+                        t0 = tr.turns[0]
+                        by_cid = {e.body.call_id: e.body.unanswered for e in t0.entries if e.kind == 'tool_call'}
+                        self.assertEqual(by_cid, {'c_split': not patch_call, 'c_pu': rewound_pu}, f'seed={seed} hop={hop} mode={mode}')
+                        expected_texts = ['lead', 'm1', 'm2', *(['after'] if add_reply else [])]
+                        self.assertEqual([e.body.parts[0].text for e in t0.entries if e.kind == 'text'], expected_texts, f'seed={seed} hop={hop} mode={mode}')
+                        self.assertEqual(t0.model, 'claude-sonnet-5-5' if add_reply else f'gpt-{seed}', f'seed={seed} hop={hop} mode={mode}')
 
 
 if __name__ == '__main__':
