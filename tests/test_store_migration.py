@@ -1492,6 +1492,49 @@ class StoreMigrationTests(unittest.TestCase):
                 normalization.read_normalized(self.root, ag_empty)
             self.assertNotIn('older transcript store', str(ctx_empty.exception))
 
+    def test_legacy_store_probe_pins_schema_malformed_session_entries_and_cross_harness_key(self):
+        """_legacy_store_has_session treats wrong schema (with valid sessions dict) and malformed 'harness:id'->nonempty-str entries as damaged, and matches a conversation stored under another harness prefix as found."""
+        ad_pending = _FakeAdapter('claude', mode='absent')
+        damaged_payloads = (
+            ('wrong_schema_valid_sessions', {'schema': 2, 'sessions': {}}),
+            ('key_without_colon', {'schema': 1, 'sessions': {'nocolon': 'conv-1'}}),
+            ('empty_value', {'schema': 1, 'sessions': {'claude:sid': ''}}),
+            ('non_str_value', {'schema': 1, 'sessions': {'claude:sid': 42}}),
+        )
+        def _stopped_agent():
+            ag, nid = self._make_agent(harness='claude', state='stopped')
+            write_json(ag / 'runtime.json', {'schema': 1, 'launch_id': 'launch-1', 'state': 'stopped'})
+            cdir = ag / 'launches' / 'launch-1'
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_json(cdir / 'cleanup.json', {
+                'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+            })
+            return ag, nid
+
+        for label, payload in damaged_payloads:
+            with self.subTest(case=label):
+                ag, _ = _stopped_agent()
+                (ag / 'normalized').mkdir(parents=True, exist_ok=True)
+                write_json(ag / 'normalized' / 'conversations.json', payload)
+                with patch('multiverse.harnesses.load', return_value=ad_pending):
+                    with self.assertRaises(transcripts.Unavailable) as ctx:
+                        normalization.read_normalized(self.root, ag)
+                    self.assertFalse(ctx.exception.retry)
+                    self.assertIn("can't read the older transcript store", str(ctx.exception))
+
+        # Conversation stored under a different harness prefix ('other:<nid>') still resolves as 'found'.
+        ag_cross, nid_cross = _stopped_agent()
+        (ag_cross / 'normalized').mkdir(parents=True, exist_ok=True)
+        write_json(ag_cross / 'normalized' / 'conversations.json', {
+            'schema': 1, 'sessions': {f'other-harness:{nid_cross}': 'conv-legacy-1'},
+        })
+        with patch('multiverse.harnesses.load', return_value=ad_pending):
+            with self.assertRaises(transcripts.Unavailable) as ctx_cross:
+                normalization.read_normalized(self.root, ag_cross)
+            self.assertFalse(ctx_cross.exception.retry)
+            self.assertIn('earlier version', str(ctx_cross.exception))
+
 
 if __name__ == '__main__':
     unittest.main()
