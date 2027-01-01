@@ -914,6 +914,8 @@ def _positions(segments, reader):
     for segment in segments:
         physical = _rollout_id(segment.path, normalize_session_id(segment.entries[0].native_id))
         if segment.cut is None:
+            # _read_branch requires a paginated header for every lineage segment;
+            # snapshot returns standalone legacy rollouts before calling _positions.
             entries.extend(segment.entries)
             continue
         parent = entries[segment.cut]
