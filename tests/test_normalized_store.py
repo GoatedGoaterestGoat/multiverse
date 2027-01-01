@@ -17185,6 +17185,91 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             with self.assertRaises(transcripts.Unavailable):
                 normalization.read_normalized(self.root, ag_bad)
 
+            # 5. Future line version (version=2) is not walked by version-1 rules: tip read without the file
+            #    falls back to row-sequence / rewind fallback (today's behaviour without fields).
+            ag_v2, nid_v2 = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+            cdir_v2 = ag_v2 / 'launches' / 'launch-1'
+            cdir_v2.mkdir(parents=True, exist_ok=True)
+            write_json(cdir_v2 / 'cleanup.json', {
+                'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+            })
+            v2_facts = (
+                RowFact(position='0', ref='root', kind='user', label='prompt'),
+                RowFact(position='1', ref='a1', kind='user', label='prompt'),
+                RowFact(position='2', ref='b_side', kind='user', label='prompt'),
+            )
+            view_by_nid[nid_v2] = (v2_facts[:2], (0, 1), 'a1')
+            absent[0] = False
+            ad.queue(nid_v2, NormalizeIncrementalResult(
+                turns=(
+                    NormalizedTurnMeta(id='root', kind='prompt', source='person'),
+                    NormalizedTurnMeta(id='a1', kind='prompt', source='person'),
+                    NormalizedTurnMeta(id='b_side', kind='prompt', source='person'),
+                ),
+                rows=(
+                    NormalizedRowRecord(native_row='root', turn_id='root', entries=(_prompt_entry('root', ref='root'),),
+                                        line={'version': 2, 'link': None, 'reply': None}),
+                    NormalizedRowRecord(native_row='a1', turn_id='a1', entries=(_prompt_entry('a1', ref='a1'),),
+                                        line={'version': 2, 'link': 'root', 'reply': None}),
+                    NormalizedRowRecord(native_row='b_side', turn_id='b_side', entries=(_prompt_entry('b_side', ref='b_side'),),
+                                        line={'version': 2, 'link': 'root', 'reply': None}),
+                ),
+                rewinds=(NormalizedRewind(off_rows=('b_side',)),),
+                state={'v2': 1},
+            ))
+            normalization.read_normalized(self.root, ag_v2)
+            absent[0] = True
+            # Fallback without fields cuts by row_seq <= b_side (including a1, which v1 walk of b_side->root omits).
+            v2_page = normalization.read_normalized(self.root, ag_v2, tip='b_side').transcript
+            self.assertEqual([t.id for t in v2_page.turns], ['root', 'a1', 'b_side'])
+
+            # 6. A non-from_here compaction boundary whose typed /compact command sits off the boundary's parent
+            #    chain keeps the typed command row on a store-only tip read past the boundary.
+            ag_tc, nid_tc = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+            cdir_tc = ag_tc / 'launches' / 'launch-1'
+            cdir_tc.mkdir(parents=True, exist_ok=True)
+            write_json(cdir_tc / 'cleanup.json', {
+                'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+                'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+            })
+            tc_facts = (
+                RowFact(position='0', ref='root', kind='user', label='prompt'),
+                RowFact(position='1', ref='c_typed', kind='user', label='command'),
+                RowFact(position='2', ref='b_tc', kind='system', label='compact'),
+                RowFact(position='3', ref='s_tc', kind='user', label='summary'),
+                RowFact(position='4', ref='p_after', kind='user', label='prompt'),
+            )
+            view_by_nid[nid_tc] = (tc_facts, (0, 1, 2, 3, 4), 'p_after')
+            absent[0] = False
+            tc_comp = nt.Entry(body=nt.Compaction(trigger='person', summary='typed-sum', kept=()), role='harness', ref='b_tc')
+            ad.queue(nid_tc, NormalizeIncrementalResult(
+                turns=(
+                    NormalizedTurnMeta(id='root', kind='prompt', source='person'),
+                    NormalizedTurnMeta(id='c_typed', kind='command', source='person'),
+                    NormalizedTurnMeta(id='b_tc', kind='prompt', source='harness'),
+                    NormalizedTurnMeta(id='p_after', kind='prompt', source='person'),
+                ),
+                rows=(
+                    NormalizedRowRecord(native_row='root', turn_id='root', entries=(_prompt_entry('root', ref='root'),),
+                                        line={'version': 1, 'link': None, 'reply': None}),
+                    NormalizedRowRecord(native_row='c_typed', turn_id='c_typed', entries=(_prompt_entry('/compact', ref='c_typed'),),
+                                        line={'version': 1, 'link': 'root', 'reply': None}),
+                    NormalizedRowRecord(native_row='b_tc', turn_id='b_tc', entries=(tc_comp,),
+                                        line={'version': 1, 'link': 'root', 'reply': None, 'kept': [],
+                                              'kept_first': False, 'from_here': False, 'replaced': [], 'typed': 'c_typed'}),
+                    NormalizedRowRecord(native_row='s_tc', turn_id='b_tc', entries=(),
+                                        line={'version': 1, 'link': 'b_tc', 'reply': None, 'summary_of': 'b_tc'}),
+                    NormalizedRowRecord(native_row='p_after', turn_id='p_after', entries=(_prompt_entry('after', ref='p_after'),),
+                                        line={'version': 1, 'link': 's_tc', 'reply': None}),
+                ),
+                state={'tc': 1},
+            ))
+            normalization.read_normalized(self.root, ag_tc)
+            absent[0] = True
+            tc_page = normalization.read_normalized(self.root, ag_tc, tip='s_tc').transcript
+            self.assertEqual([t.id for t in tc_page.turns], ['root', 'c_typed', 'b_tc'])
+
     def test_pinned_tip_diverges_when_cursor_row_leaves_history_and_stays_silent_when_kept_compaction_changes_prefix(self):
         """A pinned tip raises diverged with a resume when a change removes the cursor row from the tip history in both turns() and read_normalized(), and does not raise when a later compaction keeps the tip while raising history_version."""
         from multiverse.harnesses.claude import transcripts as ct

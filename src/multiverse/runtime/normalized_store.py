@@ -4669,7 +4669,6 @@ def _materialize_loaded_turn(
     view_all_row_ids: set[str] | None = None,
     is_row_active=None,
     is_row_stored_anywhere=None,
-    walked_set: set[str] | frozenset[str] | None = None,
     tip_kept_fn=None,
     reader=None,
 ) -> tuple[Any, int]:
@@ -4714,9 +4713,7 @@ def _materialize_loaded_turn(
                 if not isinstance(kept_item, dict):
                     continue
                 kref = kept_item.get('ref') if isinstance(kept_item.get('ref'), str) else None
-                if walked_set is not None and item.written_ord is None and kref is not None:
-                    is_ab = kref not in walked_set
-                elif item.written_ord is None and kref is not None and is_row_active is not None:
+                if item.written_ord is None and kref is not None and is_row_active is not None:
                     # Rule 8: a native/copied compaction's kept entry lives as long as its own row is on this
                     # session's history; one whose ref names no stored row stays, and off_kept/on_kept rewinds still count.
                     # Written compactions (written_ord is not None) keep their original written-row/rewind handling below.
@@ -8387,7 +8384,6 @@ def _fallback_resolve_tip(
                     and written_ord <= written_wo
                     and not _is_row_abandoned(row_name, row_s, entry_seq, init_ab, rewinds, written_ord=written_ord))
 
-        _line_branch_filter.walked_set = walked_set  # type: ignore[attr-defined]
         return rseq, tip, _line_branch_filter, tip_so
 
     # Check if tip is currently abandoned (on an old branch left by a rewind).
@@ -8909,7 +8905,6 @@ def _read_store_only(
                                 cursor_converted=is_converted,
                                 is_row_active=_is_row_active,
                                 is_row_stored_anywhere=_is_row_stored_anywhere,
-                                walked_set=getattr(branch_filter, 'walked_set', None),
                                 tip_kept_fn=tip_kept_fn,
                                 reader=snapshot.reader,
                             )
