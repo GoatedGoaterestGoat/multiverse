@@ -259,10 +259,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 if 'cut' in plan:  # read again with nothing new, the cut original still says it shares nothing
                     self.assertEqual((said['A'][-1].unshared, said['A'][-1].rows), (True, ()))
 
-    def test_a_shared_row_stands_in_the_turn_that_its_reader_gives_it(self):
-        """A fork after a compaction that kept nothing shares the original's rows, and the session that stored a shared row first
-        gave it its own turn. Borrowed by the other, without its file the original listed the fork's opening block (u0, u2,
-        preamble, u7), and the fork had its compaction in the original's turn. Turn details are each session's own."""
+    def test_a_fork_after_a_compaction_that_kept_nothing_reads_as_its_own_file(self):
+        """A fork after a compaction that kept nothing has the original's rows. Shared by ID, the session that stored one first
+        gave it its turn, and without its file the original listed the fork's opening block (u0, u2, preamble, u7), and the fork
+        had its compaction in the original's turn. Each stores them as its own, so each reads as its own file."""
         made = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'cgoat-fork.json').read_text())
         def listed(turns):
             return [(each.id, each.kind, len(each.entries)) for each in turns]
@@ -290,10 +290,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
                     self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
 
-    def test_a_fork_that_shares_no_response_has_it_in_the_commands_turn(self):
+    def test_a_fork_with_no_response_has_it_in_the_commands_turn(self):
         """Claude's "No response requested." after a command belongs to the command's turn, which the labels don't give. A fork
-        that shares the row is told its turn by the row's own reader: by the labels' turn the original and the fork would place
-        it otherwise, and a stored read would not be the direct one. Both stored, in both orders, with and without the file."""
+        has the row too, and by the labels' turn the original and the fork would place it otherwise, so a stored read would not
+        be the direct one. Both stored, in both orders, with and without the file."""
         original = Stored()
         original.prompt('One', **HUMAN)
         original.say('m1', text('Done one'))
@@ -334,32 +334,38 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
                     self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
 
-    def test_a_shared_row_that_a_rewind_left_stands_in_its_branchs_turn(self):
-        """A copy shares the rows of a branch that a rewind left before either session was stored. They are read on their own
-        branch, so each is given its turn there, in both sessions. None is said to be in no turn: that is only for a row
-        without entries, and these have them."""
+    def test_a_copy_reads_a_branch_that_a_rewind_left_as_its_own(self):
+        """A copy has the rows of a branch that a rewind left before either session was stored. Each session stores them as its
+        own and reads them on that branch, in both orders, at its end and at a point on the branch; none tells the store it
+        shares one, and a Claude session's sync asks the store for no known rows (ClaudeAdapter.shares_rows): that look-up costs
+        a fork's first sync and changes no read, so only this sees it. It was a shared row's turn that went wrong here."""
         source = Stored()
         source.prompt('One', **HUMAN); said = source.say('m1', text('Said one'))
-        two = source.prompt('Two', **HUMAN); left = source.say('m2', text('Said two'))
+        source.prompt('Two', **HUMAN); left = source.say('m2', text('Said two'))
         source.prompt('Three', parent=said, **HUMAN); source.say('m3', text('Said three'))
         claude, given = type(harnesses.load(self.root, 'claude')), {}
-        real = claude.normalize_incremental
+        real, looked = claude.normalize_incremental, []
+        real_known = normalized_store._all_known_rows
+        def known(*args, **options):
+            looked.append(1)
+            return real_known(*args, **options)
         def spy(adapter, request, **options):
             result = real(adapter, request, **options)
-            given.setdefault(request.session.native_id, {}).update(result.matched_row_turns)
+            given.setdefault(request.session.native_id, []).append((result.unshared, result.matched_rows))
             return result
         for order in (('original', 'copy'), ('copy', 'original')):
-            with self.subTest(first=order[0]), patch.object(claude, 'normalize_incremental', spy):
-                self.renew(); given.clear(); folder, natives = self.path.parent, {name: str(uuid4()) for name in order}
+            with self.subTest(first=order[0]), patch.object(claude, 'normalize_incremental', spy), \
+                    patch.object(normalized_store, '_all_known_rows', known):
+                self.renew(); given.clear(); looked.clear(); folder, natives = self.path.parent, {name: str(uuid4()) for name in order}
                 def use(name):
                     self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
                     copy = Stored(); copy.rows = [{**row, 'sessionId': self.native} for row in source.rows]
                     self.stored(copy); t._transcripts.clear(); return copy
                 for name in order:
                     use(name); self.sync()
-                second = given[natives[order[1]]]
-                self.assertEqual({row: second.get(row) for row in (two, left)}, {two: two, left: two})
-                self.assertNotIn(None, second.values())
+                for name in order:
+                    self.assertEqual(set(given[natives[name]]), {(True, ())})
+                self.assertEqual(looked, [])
                 for name in order:
                     copy = use(name)
                     self.same(copy)
@@ -1055,9 +1061,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     times = normalization._launch_times(self.agent)
                     self.assertEqual(plain(found), plain(reader.read(source.lines(), launches=times).turns))
 
-    def test_a_copy_of_a_conversation_shares_what_is_stored(self):
-        """Claude copies the rows since the last compaction under their names when it forks. Normalized again, they would be
-        there twice, and the copy can start inside a turn whose prompt it doesn't have."""
+    def test_a_copy_of_a_conversation_stores_what_it_copied_as_its_own(self):
+        """Claude copies the rows since the last compaction under their names when it forks, and the copy can start inside a
+        turn whose prompt it doesn't have. Each session stores them as its own and reads them as its file gives them, with the
+        same turn IDs and entry refs as its direct read, and the original isn't changed by the copy."""
         source = Stored()
         source.prompt('Start', **HUMAN)
         source.say('m1', text('Working'))
@@ -1079,10 +1086,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.rows = [*rows, {**source.rows[-1], 'uuid': 'on', 'sessionId': 'old'}]
         self.stored(source)
         self.same(source)
-        self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 1)
-        log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
-        self.assertEqual(sum(f'"caused_by_row":"{added}"' in line for line in log), 1)  # the copy doesn't tell it again
-        self.assertFalse([line for line in log if '"unanswered":false' in line])  # a read finds out which calls are answered
+        self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 2)
+        logs = [path.read_text().splitlines() for path in self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')]
+        self.assertEqual([sum(f'"caused_by_row":"{added}"' in line for line in log) for log in logs], [1, 1])  # once each
+        self.assertFalse([line for log in logs for line in log if '"unanswered":false' in line])  # a read finds out which calls are answered
 
     def test_a_fork_stored_in_any_order_reads_as_its_own_file(self):
         """A conversation and its fork are stored in turns, a few rows at a time, and each row is told by the one that comes to

@@ -48,28 +48,22 @@ def normalize(request, index, line, check=None):
     state = dict(request.state or {})
     current, items = rows.grow(index, check, state.get('open', {})), rows.items
     first, gone, unresolved = _place(rows, state)
-    # Claude writes a fork after one of its own compactions from the boundary on, and reads that boundary and the summary it
-    # moved otherwise than the original does; a clean-up can leave an original opening with such a boundary too. Such a file
-    # shares nothing: its rows are stored as the session's own, and the store offers them to no other session. It is said on
-    # every result, also one with nothing new, so a clean-up that brings no new entry still says it.
-    opening = next((x for x in items if x.ref and not x.sidechain), None)
-    unshared = opening is not None and opening.kind == 'system/compact_boundary' and bool(opening.preserved)
-
+    # A Claude session shares no row with another (the adapter's shares_rows): a fork's copied rows are stored again as its own,
+    # since the same row can read otherwise in a fork (its turn, what it hangs on, the marks Claude adds to a copy). Said on
+    # every result, also one with nothing new.
     # The rows that left the history since the store last heard of it, and those that came back.
     told, left = set(state.get('off', ())), [items[i].ref for i in rows.left[:bisect_left(rows.left, first)]]
     went = [*gone, *(ref for ref in left if ref not in told)]
     back = [ref for ref in state.get('off', ()) if rows.refs.get(ref) in current.on]
     if first == len(items) == state.get('count', 0) and not went and not back:
-        return NormalizeIncrementalResult(unshared=unshared)
+        return NormalizeIncrementalResult(unshared=True)
 
     run, history = _run(rows, current, first, request.max_rows, check)
     named = [i for i in run if items[i].ref]
-    known = frozenset() if unshared else request.known_rows
-    made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=known,
+    made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1),
                 delivered=request.delivered_ids, launches=request.launch_times)
     made.read(state, line, transcripts.ticker(check) or (lambda: None))
     stop = run[-1] + 1 if run else first
-    shared = {ref: None for i in named if (ref := items[i].ref) in known}  # in the order of the file
     more = stop < len(items) or any(i >= first for i in rows.left[:bisect_left(rows.left, stop)])
     rewinds = (NormalizedRewind(off_rows=tuple(went), on_rows=tuple(back), cut_by_row=items[named[0]].ref if named else None,
                                 at=items[named[0]].at if named else None),) if went or back else ()
@@ -78,20 +72,12 @@ def normalize(request, index, line, check=None):
               'tracked': [*state.get('tracked', ()), *made.tracked], 'cwd': state.get('cwd') or made.cwd,
               'open': rows.opened({**state.get('open', {}), **made.open})}
     said = {} if more else _envelope(rows, current, state, line)
-    # Which turn a shared row stands in is each session's own: the turn of its place on this run's history, which for a branch
-    # that a rewind left is that branch. An ID written again off that history has no place there and is left out, so the store
-    # keeps that row as this session's own. On a history every row is in a turn or the opening block: none is in no turn.
-    local = {}
-    for i in named:
-        if items[i].ref in shared and i in made.history.on:
-            local.setdefault(items[i].ref, made._turn_id(i))
     return NormalizeIncrementalResult(
         rewinds=rewinds, rows=made.records(named), updates=tuple(made.updates), turns=tuple(made.turns),
-        matched_rows=tuple(shared), matched_row_turns=local,
-        row_order=tuple(items[i].ref for i in named if i > made.written or items[i].ref in shared),
+        row_order=tuple(items[i].ref for i in named if i > made.written),
         schema_version=nt.SCHEMA_VERSION, catalog_version=nt.CATALOG_VERSION, gap=current.gap, summary=current.summary,
         lost=made.lost, state=state, has_more=more, unresolved=unresolved,
-        written_matched=request.written_through in rows.refs, unshared=unshared, **said)
+        written_matched=request.written_through in rows.refs, unshared=True, **said)
 
 
 # The rows of a transcript, and which of them belong together.
@@ -374,9 +360,9 @@ def _needed(rows, history, run, tracked):
 # What the rows of a run say.
 
 class _Run:
-    def __init__(self, rows, history, run, *, written, copied, delivered, launches):
+    def __init__(self, rows, history, run, *, written, delivered, launches):
         self.rows, self.history, self.run, self.delivered, self.launches = rows, history, run, delivered, launches
-        self.written, self.copied = written, copied  # the last row that mv2 wrote, and the names of rows the store has already
+        self.written = written  # the last row that mv2 wrote
         self.updates, self.turns, self.tracked, self.lost, self.cwd = [], [], [], (), None
         self._entries = {}  # a row of the run: its entries
         self._facts = {}  # a turn: what the store knows of it
@@ -423,7 +409,7 @@ class _Run:
                     self._facts[place[0]] = reader.facts(place[0])
                 elif place[1] is None:  # also of a copy: where it starts inside a turn, its turns are others
                     self._turn(reader, place[0], i)
-                elif ref not in self.copied:
+                else:
                     self._entry(reader, place, i)
             if rows.leads(i):
                 for turn in again:
@@ -522,7 +508,7 @@ class _Run:
         made = []
         for i in named:
             ref = self.rows.items[i].ref
-            if i > self.written and ref not in self.copied:
+            if i > self.written:
                 entries = self._entries.get(ref, {})
                 made.append(NormalizedRowRecord(
                     native_row=ref, turn_id=self._turn_id(i) if i in self.history.on else None, line=self.rows.line(i),

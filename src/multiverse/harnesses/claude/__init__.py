@@ -1684,6 +1684,7 @@ class LaunchInputs:
 class ClaudeAdapter(ConfiguredAdapter):
     resume_prompt_args = ('--', '{task}')
     delivery_attempt_ids = True  # each delivery attempt has its own message ID, so a receipt names one attempt
+    shares_rows = False  # a fork's copied rows are stored again as its own: the same row can read otherwise in a fork
     package = Path(__file__).parent
     supports_bridge = True
     family = 'claude'
