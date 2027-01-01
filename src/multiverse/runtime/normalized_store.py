@@ -7995,6 +7995,14 @@ def _walk_tip_from_lines(
     replies = {F[r]['reply'] for r in seen if F[r]['reply'] is not None}
     seen.update(r for r, f in F.items() if f['reply'] in replies)
     seen.update(r for r, f in F.items() if any(cr in seen for cr in f.get('call_rows', ())))
+    for rr, f in F.items():
+        if rr not in seen and f['reply'] is None and not f.get('call_rows') and f['link'] in seen:
+            for rec in idx.get_all(normalized_index.row_key(native_id, rr)):
+                cb = rec.get('cb')
+                if (rec.get('k') in ('e', 'u') and cb in seen and F[cb]['reply'] is not None and order[rr] < order[cb]
+                        and any(cr.get('k') == 'cr' and cr.get('row') == rr for cr in idx.get_all(normalized_index.call_results_key(cb)))):
+                    seen.add(rr)
+                    break
     live = set(seen)
     for b in boundaries:
         ends = [kr for kr in F[b]['kept'] if kr in F and 'summary_of' not in F[kr]]

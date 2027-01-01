@@ -17246,6 +17246,109 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                 later_comp = next(e for t in later_page.turns for e in t.entries if e.kind == 'compaction')
                 self.assertEqual(later_comp.body.kept[1].body.output, 'README.md')
 
+    def test_tip_walk_keeps_result_stored_before_its_call_in_same_reply(self):
+        """Without the file, a result stored before its call in the same reply stays on the walked history at every block of that reply and at tips continuing from the call, while head reads skip the tip walk."""
+        from multiverse.harnesses.types import (
+            NormalizedEntryUpdate, NormalizedResultLink, NormalizedRowRecord, NormalizedTurnMeta,
+            RowFact, TranscriptSource, TranscriptView,
+        )
+
+        ag, nid = self._make_agent(runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        absent = [False]
+        p0_e = nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='run tool'),)), role='user', ref='p0')
+        think_e = nt.Entry(body=nt.Thinking(text='thinking'), role='assistant', ref='r_think')
+        text_e = _text_entry('calling', ref='r_text')
+        call_e = nt.Entry(
+            body=nt.ToolCall(call_id='call_1', arguments=nt.ReadFileArgs(path='x.py'), unanswered=True),
+            role='assistant', ref='r_call',
+        )
+        res_e = nt.Entry(
+            body=nt.ToolResult(call_id='call_1', tool='read_file', content=(nt.TextPart(text='ok'),),
+                               detail=nt.ReadFileDetail(outcome='ok')),
+            role='user', ref='r_res',
+        )
+        after_e = nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text='next'),)), role='user', ref='r_after')
+        facts = (
+            RowFact(position='0', ref='p0', kind='user', label='prompt'),
+            RowFact(position='1', ref='r_think', kind='assistant', label='response'),
+            RowFact(position='2', ref='r_res', kind='user', label='tool_result'),
+            RowFact(position='3', ref='r_text', kind='assistant', label='response'),
+            RowFact(position='4', ref='r_call', kind='assistant', label='response'),
+            RowFact(position='5', ref='r_after', kind='user', label='prompt'),
+        )
+
+        def _view(session, *, tip=None, reader=None, _absent=absent, _ad=ad, _facts=facts):
+            if _absent[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            hist = (0, 1, 2, 3, 4) if tip in ('r_think', 'r_res', 'r_text', 'r_call') else (0, 1, 2, 3, 4, 5)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture'),
+                rows=_facts, history=hist, context_from=0, tip=tip or 'r_after', gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(nid, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='p0', kind='prompt', source='person'),
+                NormalizedTurnMeta(id='r_after', kind='prompt', source='person'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='p0', turn_id='p0', entries=(p0_e,),
+                                    line={'version': 1, 'link': None, 'reply': None}),
+                NormalizedRowRecord(native_row='r_think', turn_id='p0', entries=(think_e,),
+                                    line={'version': 1, 'link': 'p0', 'reply': 'r_think'}),
+                NormalizedRowRecord(native_row='r_res', turn_id='p0', entries=(),
+                                    line={'version': 1, 'link': 'r_think', 'reply': None}),
+                NormalizedRowRecord(native_row='r_text', turn_id='p0', entries=(text_e,),
+                                    line={'version': 1, 'link': 'r_think', 'reply': 'r_think'}),
+                NormalizedRowRecord(native_row='r_call', turn_id='p0', entries=(call_e,),
+                                    line={'version': 1, 'link': 'r_text', 'reply': 'r_think'}),
+                NormalizedRowRecord(native_row='r_after', turn_id='r_after', entries=(after_e,),
+                                    line={'version': 1, 'link': 'r_call', 'reply': None}),
+            ),
+            updates=(
+                NormalizedEntryUpdate(
+                    native_row='r_res', entry=res_e, caused_by_row='r_call',
+                    result_link=NormalizedResultLink(call_row='r_call', answers=True, in_call_turn=True),
+                ),
+            ),
+            state={'s': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad):
+            # Head reads (with and without file) never invoke _walk_tip_from_lines.
+            for gone in (False, True):
+                absent[0] = gone
+                with patch.object(normalized_store, '_walk_tip_from_lines', side_effect=AssertionError('must not run at head')):
+                    head_tr = normalization.read_normalized(self.root, ag).transcript
+                self.assertEqual([t.id for t in head_tr.turns], ['p0', 'r_after'])
+                t0_calls = [e for e in head_tr.turns[0].entries if e.kind == 'tool_call']
+                t0_results = [e for e in head_tr.turns[0].entries if e.kind == 'tool_result']
+                self.assertEqual(len(t0_calls), 1)
+                self.assertFalse(t0_calls[0].body.unanswered)
+                self.assertEqual([e.ref for e in t0_results], ['r_res'])
+
+            # At every block of the reply and at r_after (continuing from r_call), with and without the file,
+            # the call is answered and r_res is present.
+            for tip_row in ('r_think', 'r_res', 'r_text', 'r_call', 'r_after'):
+                for gone in (False, True):
+                    absent[0] = gone
+                    tr = normalization.read_normalized(self.root, ag, tip=tip_row).transcript
+                    want_turns = ['p0', 'r_after'] if tip_row == 'r_after' else ['p0']
+                    self.assertEqual([t.id for t in tr.turns], want_turns, f'tip={tip_row} gone={gone}')
+                    entries = tr.turns[0].entries
+                    calls = [e for e in entries if e.kind == 'tool_call']
+                    results = [e for e in entries if e.kind == 'tool_result']
+                    self.assertEqual(len(calls), 1, f'tip={tip_row} gone={gone}')
+                    self.assertFalse(calls[0].body.unanswered, f'tip={tip_row} gone={gone}')
+                    self.assertEqual([e.ref for e in results], ['r_res'], f'tip={tip_row} gone={gone}')
+
 
 if __name__ == '__main__':
     unittest.main()
