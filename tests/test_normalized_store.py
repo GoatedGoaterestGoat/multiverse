@@ -17270,6 +17270,159 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
             tc_page = normalization.read_normalized(self.root, ag_tc, tip='s_tc').transcript
             self.assertEqual([t.id for t in tc_page.turns], ['root', 'c_typed', 'b_tc'])
 
+    def test_store_synthesized_turn_fills_source_format_from_owning_session(self):
+        """A store-synthesized opening turn (or opener-less tip turn) without active op=turn metadata inherits source_format alongside source_harness from the owning session across Claude and Codex, with and without the file."""
+        from multiverse.harnesses.types import RowFact, TranscriptSource, TranscriptView
+
+        # 1. Claude: tip at a "Summarize from here" boundary whose walked history starts at a kept reply (no preamble op=turn).
+        ag_c, nid_c = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir_c = ag_c / 'launches' / 'launch-1'
+        cdir_c.mkdir(parents=True, exist_ok=True)
+        write_json(cdir_c / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad_c = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        absent_c = [False]
+        c_facts_all = (
+            RowFact(position='0', ref='p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='a1', kind='assistant', label='response'),
+            RowFact(position='2', ref='b1', kind='system', label='compact'),
+            RowFact(position='3', ref='s1', kind='user', label='summary'),
+        )
+
+        def _c_view(session, *args, tip=None, _ad=ad_c, _abs=absent_c, **kwargs):
+            if _abs[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            if tip == 'b1':
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(_ad.home), format='claude-jsonl'),
+                    rows=c_facts_all, history=(1, 2), context_from=1, tip='b1', gap=None, history_version=0,
+                )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='claude-jsonl'),
+                rows=c_facts_all, history=(0, 1, 2, 3), context_from=2, tip='s1', gap=None, history_version=0,
+            )
+
+        ad_c.transcript_view = _c_view
+        comp_e = nt.Entry(
+            body=nt.Compaction(trigger='person', summary='from-here', kept=(_text_entry('reply', ref='a1'),)),
+            role='harness', ref='b1',
+        )
+        ad_c.queue(nid_c, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='p1', kind='prompt', source='person',
+                                      source_harness='claude', source_format='claude-jsonl', caused_by_row='p1'),),
+            rows=(
+                NormalizedRowRecord(native_row='p1', turn_id='p1', entries=(_prompt_entry('hi', ref='p1'),),
+                                    line={'version': 1, 'link': None, 'reply': None}),
+                NormalizedRowRecord(native_row='a1', turn_id='p1', entries=(_text_entry('reply', ref='a1'),),
+                                    line={'version': 1, 'link': 'p1', 'reply': 'a1'}),
+                NormalizedRowRecord(native_row='b1', turn_id='p1', entries=(comp_e,),
+                                    line={'version': 1, 'link': None, 'reply': None, 'kept': ['a1'],
+                                          'kept_first': True, 'from_here': True, 'replaced': ['p1'], 'typed': None}),
+                NormalizedRowRecord(native_row='s1', turn_id='p1', entries=(),
+                                    line={'version': 1, 'link': 'b1', 'reply': None, 'summary_of': 'b1'}),
+            ),
+            state={'c': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_c):
+            head_c = normalization.read_normalized(self.root, ag_c).transcript
+            self.assertEqual([(t.id, t.source_harness, t.source_format) for t in head_c.turns],
+                             [('p1', 'claude', 'claude-jsonl')])
+            tip_with = normalization.read_normalized(self.root, ag_c, tip='b1').transcript
+            self.assertEqual([(t.id, t.kind, t.source, t.source_harness, t.source_format) for t in tip_with.turns],
+                             [('preamble', 'preamble', 'harness', 'claude', 'claude-jsonl')])
+            absent_c[0] = True
+            tip_gone = normalization.read_normalized(self.root, ag_c, tip='b1').transcript
+            self.assertEqual([(t.id, t.source_harness, t.source_format) for t in tip_gone.turns],
+                             [('p1', 'claude', 'claude-jsonl')])
+
+        # 2. Codex (shared path): store-made opening turn with the file and opener-less turn without the file.
+        ag_x, nid_x = self._make_agent(harness='codex', runtime_extra={'state': 'stopped'})
+        cdir_x = ag_x / 'launches' / 'launch-1'
+        cdir_x.mkdir(parents=True, exist_ok=True)
+        write_json(cdir_x / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad_x = FakeIncrementalAdapter(self.work / 'native-home', family='codex')
+        absent_x = [False]
+        x_facts = (
+            RowFact(position='0', ref='x_p1', kind='user', label='prompt'),
+            RowFact(position='1', ref='x_r1', kind='assistant', label='response'),
+        )
+
+        def _x_view(session, *args, tip=None, _ad=ad_x, _abs=absent_x, **kwargs):
+            if _abs[0]:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            if tip == 'x_r1':
+                return TranscriptView(
+                    source=TranscriptSource(state='supported', home=str(_ad.home), format='codex-jsonl'),
+                    rows=x_facts, history=(1,), context_from=1, tip='x_r1', gap=None, history_version=0,
+                )
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='codex-jsonl'),
+                rows=x_facts, history=(0, 1), context_from=0, tip='x_r1', gap=None, history_version=0,
+            )
+
+        ad_x.transcript_view = _x_view
+        ad_x.queue(nid_x, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='t1', kind='prompt', source='person',
+                                      source_harness='codex', source_format='codex-jsonl', caused_by_row='x_p1'),),
+            rows=(
+                NormalizedRowRecord(native_row='x_p1', turn_id='t1', entries=(_prompt_entry('go', ref='x_p1'),)),
+                NormalizedRowRecord(native_row='x_r1', turn_id='t1', entries=(_text_entry('ok', ref='x_r1'),)),
+            ),
+            rewinds=(NormalizedRewind(on_rows=('x_r1',), off_rows=('x_p1',)),),
+            state={'x': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_x):
+            normalization.read_normalized(self.root, ag_x)
+            x_with = normalization.read_normalized(self.root, ag_x, tip='x_r1').transcript
+            self.assertEqual([(t.id, t.kind, t.source, t.source_harness, t.source_format) for t in x_with.turns],
+                             [('preamble', 'preamble', 'harness', 'codex', 'codex-jsonl')])
+            absent_x[0] = True
+            x_gone = normalization.read_normalized(self.root, ag_x).transcript
+            self.assertEqual([(t.id, t.source_harness, t.source_format) for t in x_gone.turns],
+                             [('t1', 'codex', 'codex-jsonl')])
+
+        # 3. End-of-conversation shape (seed 37): head read with the file opens with a zero-entry non-prompt row
+        #    before the first prompt (synthesized empty opening preamble without a stored preamble op=turn).
+        ag_e, nid_e = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir_e = ag_e / 'launches' / 'launch-1'
+        cdir_e.mkdir(parents=True, exist_ok=True)
+        write_json(cdir_e / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        ad_e = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        e_facts = (
+            RowFact(position='0', ref='m0', kind='system', label='meta'),
+            RowFact(position='1', ref='ep1', kind='user', label='prompt'),
+        )
+        ad_e.transcript_view = lambda session, *a, _ad=ad_e, **kw: TranscriptView(
+            source=TranscriptSource(state='supported', home=str(_ad.home), format='claude-jsonl'),
+            rows=e_facts, history=(0, 1), context_from=0, tip='ep1', gap=None, history_version=0,
+        )
+        ad_e.queue(nid_e, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='ep1', kind='prompt', source='person',
+                                      source_harness='claude', source_format='claude-jsonl', caused_by_row='ep1'),),
+            rows=(
+                NormalizedRowRecord(native_row='m0', turn_id='preamble', entries=()),
+                NormalizedRowRecord(native_row='ep1', turn_id='ep1', entries=(_prompt_entry('hi', ref='ep1'),)),
+            ),
+            state={'e': 1},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_e):
+            head_e = normalization.read_normalized(self.root, ag_e).transcript
+            self.assertEqual(
+                [(t.id, t.kind, t.source, t.source_harness, t.source_format, len(t.entries)) for t in head_e.turns],
+                [
+                    ('preamble', 'preamble', 'harness', 'claude', 'claude-jsonl', 0),
+                    ('ep1', 'prompt', 'person', 'claude', 'claude-jsonl', 1),
+                ],
+            )
+
     def test_pinned_tip_diverges_when_cursor_row_leaves_history_and_stays_silent_when_kept_compaction_changes_prefix(self):
         """A pinned tip raises diverged with a resume when a change removes the cursor row from the tip history in both turns() and read_normalized(), and does not raise when a later compaction keeps the tip while raising history_version."""
         from multiverse.harnesses.claude import transcripts as ct

@@ -7529,17 +7529,26 @@ def _ensure_source_harness(
     position: Mapping[str, Any],
     native_id: str,
     default_harness: str,
+    idx: normalized_index.HashIndex | None = None,
+    log_fd: int = -1,
 ) -> dict[str, Any]:
-    """Always populate source_harness from the entry's owning session so cross-harness moved turns keep their origin."""
+    """Always populate source_harness (and source_format when turn metadata is absent) from the owning session."""
     if meta.get('source_harness') is not None:
         return meta
     owner = entries[0].native_id if entries else native_id
-    owner_harness = next(
-        (each.get('harness') for each in (position.get('sessions') or {}).values()
-         if each.get('native_id') == owner),
-        default_harness,
-    )
-    return {**meta, 'source_harness': owner_harness}
+    owner_sess = next((e for e in (position.get('sessions') or {}).values() if e.get('native_id') == owner), None)
+    out = {**meta, 'source_harness': (owner_sess.get('harness') if owner_sess else None) or default_harness}
+    if not (meta.keys() - {'source'}) and idx is not None and log_fd >= 0 and owner_sess is not None:
+        for o in range(min(owner_sess.get('turn_count', 0), 8)):
+            to = idx.get_all(normalized_index.turn_ord_key(owner, o))
+            tms = idx.get_all(normalized_index.turn_meta_key(owner, to[-1]['t'])) if to else ()
+            fmt = next((normalized_index.read_log_record_at(
+                log_fd, r['o'], r['l'], committed_offset=position['log_offset'], index=idx).get('source_format')
+                for r in tms), None)
+            if fmt is not None:
+                out['source_format'] = fmt
+                break
+    return out
 
 
 def _assemble_view_page(
@@ -7796,7 +7805,7 @@ def _assemble_view_page(
 
                     if turn_item.kind == 'preamble':
                         meta = {'source': 'harness', **meta}
-                    meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness)
+                    meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness, idx, log_fd)
 
                     turn_obj, actual_bytes = _materialize_loaded_turn(
                         turn_item.id,
@@ -7888,7 +7897,7 @@ def _assemble_view_page(
                         pmeta = {}
                     if is_pre:
                         pmeta = {'source': 'harness', **pmeta}
-                    pmeta = _ensure_source_harness(pmeta, turn_entries, position, native_id, session.harness)
+                    pmeta = _ensure_source_harness(pmeta, turn_entries, position, native_id, session.harness, idx, log_fd)
                     turn_obj, actual_bytes = _materialize_loaded_turn(
                         pub_ptid,
                         turn_entries,
@@ -7986,7 +7995,7 @@ def _assemble_view_page(
                     if not ventries and not keep_written_empty and not keep_own_empty_preamble:
                         chosen_positions.append(pos)
                         continue
-                    vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness)
+                    vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness, idx, log_fd)
                     if keep_written_empty:
                         vanished_empty_in_context = (
                             not view_ctx_all_out
@@ -8866,7 +8875,7 @@ def _read_store_only(
                                 chosen_ords.append(o)
                                 chosen_tid_by_ord[o] = pub_tid
                                 continue
-                            meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness)
+                            meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness, idx, log_fd)
                             if keep_written_empty:
                                 empty_in_context = any(
                                     tr['wo'] >= (context_written_ord or 0) for tr in active_written_trs
