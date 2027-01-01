@@ -140,14 +140,16 @@ class BaseTemplateTest(unittest.TestCase):
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
         for template in ("base", "Silicon23"):
             root = templates.create(self.work / template, template, template, self.work)
-            claude = "claude-opus-5-6" if template == "Silicon23" else "claude-opus-5-5"
+            claude = "claude-opus-5-6" if template == "Silicon23" else "opus"  # base: always the latest Opus (the user, 2027-01-01)
             for harness, default in (("claude", claude), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon")):
                 with self.subTest(f"{template} {harness}"):
                     adapter = harnesses.load(root, harness)
                     self.assertEqual(adapter.default_model, default)
                     model_choices.validate_settings(root, adapter, environment=environment)
-                    self.assertTrue(model_choices.check(root, adapter, default, environment=environment).ok)
-                    self.assertEqual(model_choices.for_launch(root, harness)["default_model"], default)
+                    checked = model_choices.check(root, adapter, default, environment=environment)
+                    self.assertTrue(checked.ok)
+                    # an alias, as base's `opus`, is offered as the model it resolves to here
+                    self.assertEqual(model_choices.for_launch(root, harness)["default_model"], checked.model)
                     if harness == "codex":
                         astra = "gpt-6.3-astra"
                         for operator in (False, True):
