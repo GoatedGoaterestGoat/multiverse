@@ -17349,6 +17349,165 @@ normalized_store.sync_session(root, agent_dir, ProcAdapter(), session, blocking=
                     self.assertFalse(calls[0].body.unanswered, f'tip={tip_row} gone={gone}')
                     self.assertEqual([e.ref for e in results], ['r_res'], f'tip={tip_row} gone={gone}')
 
+    def test_shares_rows_false_skips_known_rows_and_preserves_legacy_shared_reads(self):
+        """An adapter with shares_rows=False skips known-row scans, stores each fork in its own conversation with identical turn IDs and refs (a fork of a written session reads its own file under 4a until 4b lands), and still reads older shared stores."""
+        from multiverse.harnesses.types import (
+            NormalizedFile, NormalizedWriteBoundary, NormalizeWriteResult,
+            RowFact, TranscriptSource, TranscriptView, WrittenRowLink,
+        )
+
+        ag, s1 = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir = ag / 'launches' / 'launch-1'
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        s2 = str(uuid4())
+        ad = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        ad.shares_rows = False
+        views: dict[str, tuple[RowFact, ...] | None] = {}
+
+        def _view(session, *args, _views=views, _ad=ad, **kwargs):
+            facts = _views.get(session.native_id)
+            if facts is None:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                rows=facts, history=tuple(range(len(facts))), context_from=0,
+                tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+            )
+
+        ad.transcript_view = _view
+        ad.queue(s1, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='r1', kind='prompt', source='person', model='m1'),),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('hello', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('world', ref='r2'),)),
+            ),
+            state={'s': 1},
+        ))
+        ad.queue(s2, NormalizeIncrementalResult(
+            turns=(
+                NormalizedTurnMeta(id='r1', kind='prompt', source='person', model='m1'),
+                NormalizedTurnMeta(id='r3', kind='prompt', source='person', model='m1'),
+            ),
+            rows=(
+                NormalizedRowRecord(native_row='r1', turn_id='r1', entries=(_prompt_entry('hello', ref='r1'),)),
+                NormalizedRowRecord(native_row='r2', turn_id='r1', entries=(_text_entry('world', ref='r2'),)),
+                NormalizedRowRecord(native_row='r3', turn_id='r3', entries=(_prompt_entry('forked', ref='r3'),)),
+            ),
+            state={'s': 2},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad), \
+                patch.object(normalized_store, '_all_known_rows', side_effect=AssertionError('must not scan known rows')):
+            views[s1] = (
+                RowFact(position='0', ref='r1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r2', kind='assistant', label='reply'),
+            )
+            t1 = normalization.read_normalized(self.root, ag).transcript
+            props = read_json(ag / 'properties.json')
+            props['native_session_id'] = s2
+            write_json(ag / 'properties.json', props)
+            views[s2] = (
+                RowFact(position='0', ref='r1', kind='user', label='prompt'),
+                RowFact(position='1', ref='r2', kind='assistant', label='reply'),
+                RowFact(position='2', ref='r3', kind='user', label='prompt'),
+            )
+            t2 = normalization.read_normalized(self.root, ag).transcript
+            self.assertEqual([bool(r.known_rows) for r in ad.seen_requests], [False, False])
+            self.assertEqual([t.id for t in t2.turns], ['r1', 'r3'])
+            self.assertEqual([e.ref for e in t2.turns[0].entries], [e.ref for e in t1.turns[0].entries])
+            reg = read_json(ag / normalized_store.STORE_DIR / 'conversations.json')
+            c1 = reg['sessions'][f'claude:{s1}']
+            c2 = reg['sessions'][f'claude:{s2}']
+            self.assertNotEqual(c1, c2)
+            self.assertTrue(read_json(ag / normalized_store.STORE_DIR / c2 / 'position.json')['sessions'][f'claude:{s2}'].get('unshared'))
+            # Both files gone: fork still reads identically without its file or original's.
+            views[s1] = None
+            views[s2] = None
+            t2_gone = normalization.read_normalized(self.root, ag).transcript
+            self.assertEqual([t.id for t in t2_gone.turns], ['r1', 'r3'])
+            self.assertEqual([e.ref for e in t2_gone.turns[0].entries], ['r1', 'r2'])
+
+            # Under 4a alone (before 4b), a fork of a written session reads its own file rather than W's carried details.
+            w_nid, f_w = str(uuid4()), str(uuid4())
+            normalized_store.record_written_session(
+                ag, source_harness='claude', source_native_id=s1, target_harness='claude',
+                write_result=NormalizeWriteResult(
+                    native_id=w_nid,
+                    files=(NormalizedFile(path=f'sessions/{w_nid}.jsonl', content=b'{}\n'),),
+                    written=NormalizedWriteBoundary(
+                        through='wr1',
+                        rows=(WrittenRowLink(native_row='wr1', turn_index=0, entry_index=0, turn_ref='wr1', turn_kind='prompt'),),
+                        state={'w': 1},
+                    ),
+                ),
+            )
+            props['native_session_id'] = f_w
+            write_json(ag / 'properties.json', props)
+            ad.queue(f_w, NormalizeIncrementalResult(
+                turns=(NormalizedTurnMeta(id='wr1', kind='prompt', source='person', model=None),),
+                rows=(NormalizedRowRecord(native_row='wr1', turn_id='wr1', entries=(_prompt_entry('own file', ref='wr1'),)),),
+                state={'s': 1},
+            ))
+            views[f_w] = (RowFact(position='0', ref='wr1', kind='user', label='prompt'),)
+            tr_fw = normalization.read_normalized(self.root, ag).transcript
+            self.assertIsNone(tr_fw.turns[0].model)
+            self.assertEqual(tr_fw.turns[0].entries[0].body.parts[0].text, 'own file')
+
+        # An older PR #62 store with shared Claude alias rows still reads cleanly under shares_rows=False.
+        ag_old, o1 = self._make_agent(harness='claude', runtime_extra={'state': 'stopped'})
+        cdir2 = ag_old / 'launches' / 'launch-1'
+        cdir2.mkdir(parents=True, exist_ok=True)
+        write_json(cdir2 / 'cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete',
+            'pid': 1, 'errors': [], 'completed_at': '2026-12-13T00:00:00Z',
+        })
+        o2 = str(uuid4())
+        ad_old = FakeIncrementalAdapter(self.work / 'native-home', family='claude')
+        old_views: dict[str, tuple[RowFact, ...] | None] = {}
+
+        def _old_view(session, *args, _views=old_views, _ad=ad_old, **kwargs):
+            facts = _views.get(session.native_id)
+            if facts is None:
+                raise transcripts.Unavailable('gone', native_absent=True)
+            return TranscriptView(
+                source=TranscriptSource(state='supported', home=str(_ad.home), format='fixture', refs_reused=False),
+                rows=facts, history=tuple(range(len(facts))), context_from=0,
+                tip=facts[-1].ref if facts else None, gap=None, history_version=0,
+            )
+
+        ad_old.transcript_view = _old_view
+        ad_old.queue(o1, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='x1', kind='prompt', source='person'),),
+            rows=(NormalizedRowRecord(native_row='x1', turn_id='x1', entries=(_prompt_entry('shared', ref='x1'),)),),
+            state={'s': 1},
+        ))
+        ad_old.queue(o2, NormalizeIncrementalResult(
+            turns=(NormalizedTurnMeta(id='x2', kind='prompt', source='person'),),
+            matched_rows=('x1',),
+            matched_row_turns={'x1': 'x1'},
+            rows=(NormalizedRowRecord(native_row='x2', turn_id='x2', entries=(_prompt_entry('after', ref='x2'),)),),
+            state={'s': 2},
+        ))
+        with patch('multiverse.harnesses.load', return_value=ad_old):
+            old_views[o1] = (RowFact(position='0', ref='x1', kind='user', label='prompt'),)
+            normalization.read_normalized(self.root, ag_old)
+            props_old = read_json(ag_old / 'properties.json')
+            props_old['native_session_id'] = o2
+            write_json(ag_old / 'properties.json', props_old)
+            old_views[o2] = (
+                RowFact(position='0', ref='x1', kind='user', label='prompt'),
+                RowFact(position='1', ref='x2', kind='user', label='prompt'),
+            )
+            normalization.read_normalized(self.root, ag_old)
+            ad_old.shares_rows = False
+            old_views[o2] = None
+            tr_legacy = normalization.read_normalized(self.root, ag_old).transcript
+            self.assertEqual([t.id for t in tr_legacy.turns], ['x1', 'x2'])
+            self.assertEqual(tr_legacy.turns[0].entries[0].body.parts[0].text, 'shared')
+
 
 if __name__ == '__main__':
     unittest.main()

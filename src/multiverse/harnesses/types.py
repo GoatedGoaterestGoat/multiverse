@@ -1166,6 +1166,7 @@ class NormalizerProvider(Protocol):
 
 class IncrementalNormalizerProvider(Protocol):
     """Optional: row-by-row incremental normalization and rewind reporting for the stored transcript (observe)."""
+    shares_rows: bool = True  # False when this harness's sessions never share stored rows with other sessions
     def normalize_incremental(self, request: NormalizeIncrementalRequest, *,
                               reader: TranscriptReader | None = None) -> NormalizeIncrementalResult: ...
 

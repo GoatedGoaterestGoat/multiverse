@@ -1966,6 +1966,7 @@ def _apply_batch(
     result: NormalizeIncrementalResult,
     *,
     matched_owners: Mapping[str, list[tuple[str, str]]] | None = None,
+    shares_rows: bool = True,
     view=None,
     reader=None,
 ) -> tuple[bool, normalized_index.HashIndex]:
@@ -3000,8 +3001,9 @@ def _apply_batch(
     if last_row_id is not None:
         sess_pos['last_row'] = last_row_id
     sess_pos['unresolved'] = bool(result.unresolved)
-    unshared_flipped = bool(result.unshared) and not bool(sess_pos.get('unshared'))
-    if result.unshared:
+    eff_unshared = bool(result.unshared) or (not shares_rows)
+    unshared_flipped = eff_unshared and not bool(sess_pos.get('unshared'))
+    if eff_unshared:
         sess_pos['unshared'] = True
 
     # 7. Append to log.jsonl (fsynced), attach log pointers for compact rewinds/compactions,
@@ -5645,6 +5647,7 @@ def sync_session_slice(
         if reader is not None:
             reader.check()
         registry = _load_registry(store_fd, reader=reader)
+        shares_rows = getattr(adapter, 'shares_rows', True) is not False
         conv_id = _find_conversation_by_native_id(registry, harness, native_id)
         known_rows: Container[str] = frozenset()
         row_owners: dict[str, list[tuple[str, str]]] = {}
@@ -5685,7 +5688,7 @@ def sync_session_slice(
                     if isinstance(raw_sess, dict):
                         prior_state = _load_session_state(locked_conv_fd, raw_sess, reader=reader)
                         written_through = raw_sess.get('written_through')
-                        needs_known = (not bool(raw_sess.get('unshared'))) and (
+                        needs_known = shares_rows and (not bool(raw_sess.get('unshared'))) and (
                             bool(raw_sess.get('copy_matching'))
                             or (
                                 len(position.get('sessions') or {}) > 1
@@ -5709,7 +5712,7 @@ def sync_session_slice(
                                 unshared_nids=_unshared_nids(position),
                             )
                             known_rows = lazy_known
-                else:
+                elif shares_rows:
                     known_rows, row_owners, targets_by_conv = _all_known_rows(
                         store_fd, registry, harness, reader=reader)
 
@@ -5915,7 +5918,8 @@ def sync_session_slice(
                                 eff_owners = row_owners
                             batch_changed, idx = _apply_batch(
                                 locked_conv_fd, position, idx, harness, native_id, batch_res,
-                                matched_owners=eff_owners, view=view, reader=reader,
+                                matched_owners=eff_owners, shares_rows=shares_rows,
+                                view=view, reader=reader,
                             )
                             if lazy_known is not None:
                                 lazy_known.rebind(idx)
