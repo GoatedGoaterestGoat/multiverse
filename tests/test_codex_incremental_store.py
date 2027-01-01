@@ -430,6 +430,26 @@ class CodexIncrementalStoreTest(BaseTest):
         self.assertEqual(normalization.read_normalized(self.root, agent).transcript.turns, direct)
         self._assert_after_cleanup(agent, path, direct)
 
+    def test_auto_compact_context_after_task_start_keeps_prompt_effort(self):
+        """Ignoring every auto-compact context silently drops the next prompt's recorded effort."""
+        agent, _ = self._agent()
+        path, _ = self.segment([
+            event('task_started', turn_id='a'),
+            _prompt('first', item_id='a', turn_id='a', at='2026-12-13T10:00:01Z'),
+            event('task_complete', turn_id='a'),
+            event('task_started', turn_id='b'),
+            {'type': 'turn_context', 'payload': {'turn_id': 'auto-compact-2', 'model': 'gpt-6-luna', 'effort': 'high'}},
+            _prompt('next', item_id='b', turn_id='b', at='2026-12-13T10:00:02Z'),
+        ])
+        original = normalization.native.adapter_hook
+        with patch.object(normalization.native, 'adapter_hook',
+                          lambda a, name: None if name == 'normalize_incremental' else original(a, name)):
+            direct = normalization.read_normalized(self.root, agent).transcript.turns
+        warm = normalization.read_normalized(self.root, agent).transcript.turns
+        gone = self._after_cleanup(agent, path)
+        for turns in (direct, warm, gone):
+            self.assertEqual([t.effort for t in turns], [None, None, 'high'])
+
     def _after_cleanup(self, agent, path):
         write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
         write_json(agent / 'launches/launch-1/cleanup.json', {
