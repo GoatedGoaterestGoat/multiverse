@@ -543,13 +543,16 @@ class CodexIncrementalStoreTest(BaseTest):
         normalization.read_normalized(self.root, agent)
         self._append(branch, [message('more setup', role='developer', id='last'),
                               _prompt('next', item_id='b', turn_id='b', at='2026-12-13T10:00:02Z'),
-                              event('task_complete', turn_id='b')])
+                              event('task_complete', turn_id='b'),
+                              # The public prompt resets the fence for the next task's leading setup.
+                              event('task_started', turn_id='c'),
+                              message('new setup', role='developer', id='fresh')])
         current = normalization.read_normalized(self.root, agent).transcript.turns
         self.assertEqual([[e.ref for e in t.entries] for t in current],
-                         [[], ['a', 'first', 'middle', 'last'], ['b']])
+                         [[], ['a', 'first', 'middle', 'last'], ['b', 'fresh']])
         branch.unlink()
         self.assertEqual([[e.ref for e in t.entries] for t in self._after_cleanup(agent, path)],
-                         [[], ['a', 'first'], ['middle', 'last', 'b']])
+                         [[], ['a', 'first'], ['middle', 'last', 'b', 'fresh']])
 
     def test_quoted_setup_confirmed_by_late_echo_remains_the_prompt(self):
         """A person can quote setup text before the echo identifies it as the prompt."""
