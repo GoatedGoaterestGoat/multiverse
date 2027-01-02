@@ -6,6 +6,9 @@
         "model": "claude-sonnet-5-6"
       },
       "default": {
+        "scheduler": "recency_boosted",
+        "recency_ratio": 7.5,
+        "recency_half_life": 6.0,
         "budget": 150000
       }
     }

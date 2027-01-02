@@ -235,7 +235,8 @@ class Silicon23CompactionTest(unittest.TestCase):
     def test_claude_gets_the_templates_budget_and_everything_else_the_plugins_defaults(self):
         """The plugin ignores a key it doesn't know, so a misspelled key takes effect as nothing, with only a settings
         note to say why. Sonnet 4.6, the fallback both templates named, is the plugin's own default since 2026-12-06.
-        Silicon23 builds on Sonnet 5.6 by its ID, the model its `Sonnet` names (the user, 2026-12-31)."""
+        Silicon23 builds on Sonnet 5.6 by its ID, the model its `Sonnet` names (the user, 2026-12-31), and shares the
+        budget by recency (recency_boosted, ratio 7.5, half-life 6 turns; the user, 2027-01-02)."""
         support = plugin_module(COMPACTION, "support")
         used = {}
         for template, source in (("base", "base"), ("Silicon23", "Silicon23")):
@@ -250,7 +251,9 @@ class Silicon23CompactionTest(unittest.TestCase):
         (defaults, others), (claude, same) = used["base"], used["Silicon23"]
         self.assertFalse((templates.TEMPLATES / "base" / SETTINGS).exists())  # base: the plugin's own defaults
         self.assertEqual((defaults.default.budget, defaults.builder.fallback_model), (0, "claude-sonnet-4-6"))
-        self.assertEqual(claude, replace(defaults, default=replace(defaults.default, budget=150000),
+        schedule = replace(defaults.default, budget=150000, scheduler="recency_boosted", recency_ratio=7.5,
+                           recency_half_life=6.0)
+        self.assertEqual(claude, replace(defaults, default=schedule,
                                          builder=replace(defaults.builder, model="claude-sonnet-5-6")))
         self.assertEqual(same, others)
 
