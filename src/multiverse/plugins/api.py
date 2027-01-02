@@ -1385,8 +1385,9 @@ class Model:
 
 @dataclass(frozen=True, kw_only=True)
 class ModelCatalog:
-    """A harness's models (1.13). Treat a source, provider, input or effort you don't know as an opaque name:
-    later minors may add them."""
+    """A harness's models (1.13).
+    The catalog preserves mv2's table order even with `settings.models`, oldest first within each Claude Code family.
+    Treat a source, provider, input or effort you don't know as an opaque name: later minors may add them."""
     models: tuple                    # Model; only those offered on `provider`
     free_form: bool                  # the harness also takes model IDs it doesn't list
     source: str                      # "table" (kept by mv2) or "native" (asked of the harness)

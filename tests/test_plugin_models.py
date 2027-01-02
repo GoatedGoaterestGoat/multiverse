@@ -128,6 +128,11 @@ class HarnessModelsTest(PluginTestCase):
                 refused = claude.check(model, effort=effort)
                 self.assertFalse(refused.ok, (model, effort))
                 self.assertTrue(refused.reason, (model, effort))
+        with self.subTest("plugins take the last Sonnet as the newest allowed, regardless of settings order"):
+            choose({"claude-opus-5-5": {}, "claude-sonnet-5-5": {}, "claude-sonnet-4-6": {}})
+            self.assertEqual([(item.family, item.id) for item in claude.models().models],
+                             [("sonnet", "claude-sonnet-4-6"), ("sonnet", "claude-sonnet-5-5"),
+                              ("opus", "claude-opus-5-5")])
         with self.subTest("the list's default effort, which a run without an effort uses"):
             choose({"haiku": {"efforts": ["low", "high"], "default_effort": "high"}})
             self.assertEqual([item.default_effort for item in claude.models().models], ["high"])
