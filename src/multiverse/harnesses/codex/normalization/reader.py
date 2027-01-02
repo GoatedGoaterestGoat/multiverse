@@ -165,11 +165,16 @@ def read(selected, *, conversation, handlers, header=None, generation=None, part
     initial = replace(base, cwd=string((inherited or {}).get('cwd')) or base.cwd,
                       model=turn_settings(inherited or {})[0])
     contexts, starts, ends, usage = _settings(rows, selected, initial)
+    for i, fact in enumerate(selected):
+        if (settings := getattr(fact, 'pair_context', None)) is not None:
+            contexts[i] = replace(base, cwd=string(settings.get('cwd')) or base.cwd, model=turn_settings(settings)[0])
     tools = tool_reader.project(rows, contexts, handlers, history_mode=header.get('history_mode'))
     grouped, anchors, efforts = defaultdict(list), {}, {}
     input_ids = {string(mapping(row.get('payload')).get('id')) for row in rows
                  if row.get('type') == 'response_item' and mapping(row.get('payload')).get('role') == 'user'}
     for i, (fact, row, ctx) in enumerate(zip(selected, rows, contexts)):
+        if getattr(fact, 'pair_context', None) is not None:
+            continue
         if not row:
             ctx.lost.append('Unreadable Codex row omitted')
             continue

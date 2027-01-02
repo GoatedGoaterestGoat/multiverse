@@ -28,14 +28,19 @@ class CallIndex:
 
     @classmethod
     def build(cls, rows):
+        def items():
+            for position, row in enumerate(rows):
+                if row and row.get('type') == 'response_item':
+                    item = mapping(row.get('payload'))
+                    yield position, string(item.get('type')), string(item.get('call_id'))
+
+        return cls.from_items(items())
+
+    @classmethod
+    def from_items(cls, items):
         index = cls()
         pending = {}
-        for position, row in enumerate(rows):
-            if not row or row.get('type') != 'response_item':
-                continue
-            item = mapping(row.get('payload'))
-            kind = string(item.get('type'))
-            call_id = string(item.get('call_id'))
+        for position, kind, call_id in items:
             if kind in OUTPUT_TYPES:
                 index.outputs[position] = []
                 if call_id is not None:

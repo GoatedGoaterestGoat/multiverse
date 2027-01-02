@@ -312,8 +312,7 @@ but doesn't answer them until it is checked.
 
 ### Codex
 
-Only a launch on the verified bridge, with the Codex CLI and daemon at a checked version, and only the conversation
-the launch is bound to. A `/btw` side conversation's prompts and a review's are listed, to be answered in the
+The verified bridge serves waiting prompts for the conversation the launch is bound to, with matching Codex CLI and daemon versions. A `/btw` side conversation's prompts and a review's are listed, to be answered in the
 terminal, and so is every prompt while the relay can't yet tell the conversation's mode (it joined in the middle of
 a turn), until a turn starts that it saw begin. Another thread's requests, such as a subagent's, aren't listed; while
 the agent waits on one, the read's coverage is unknown.

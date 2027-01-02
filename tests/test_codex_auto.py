@@ -35,7 +35,7 @@ class AutoTerminalTest(TerminalBase):
 import json, os, pathlib, sys, time
 case = json.loads(pathlib.Path({str(self.case)!r}).read_text())
 if sys.argv[1:] == ['--version']:
-    print('codex-cli 0.162.1')  # This stand-in does not draw a supported startup screen.
+    print('codex-cli 0.162.1')
     sys.exit(0)
 with pathlib.Path({str(self.events)!r}).open('a') as out:
     out.write(json.dumps(sys.argv[1:]) + '\\n')
@@ -51,7 +51,7 @@ else:
     pending = directory / 'executed.json.pending'
     pending.write_text(json.dumps(sys.argv[1:]))
     pending.replace(directory / 'executed.json')
-    print('FAKE CODEX READY', flush=True)
+    print('› Ask Codex to do anything\\n\\n  100% context left\\n\\x1b[1;3H', end='', flush=True)
     time.sleep(120)
 ''')
         self.executable.chmod(0o755)

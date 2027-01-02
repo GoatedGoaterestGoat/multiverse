@@ -151,9 +151,7 @@ class LaunchRefusalTest(BaseTest):
             self.assertFalse(self.directory.exists())
 
     def test_screen_observer_runs_only_where_it_can_be_right(self):
-        """The startup-screen observer runs only for the checked Codex release on plain launches and stops once a
-        bridge binding is validated or the relay is lost; fragile because it is pinned to one version, and a Codex change silently
-        disables or misfires refusal detection (995f8d9)."""
+        """Refreshes can misclassify an unrelated pane after a verified bridge binding or a lost relay."""
         for readiness, relay, observe in (('binding', 'ready', False), ('legacy-binding', 'ready', False),
                                            ('binding', 'starting', True), ('process', 'ready', True)):
             with self.subTest(readiness=readiness, relay=relay):
@@ -170,8 +168,7 @@ class LaunchRefusalTest(BaseTest):
                 self.assertEqual(describe.called, observe)
                 self.assertEqual(owned.called, observe)
         adapter = CodexAdapter.configured('codex', {'inbox_bridge': False})
-        for version, relay in (('0.162.1', 'ready'), ('0.165.0', 'ready'), (None, 'ready'),
-                               ([], 'ready'), (CHECKED_CLI, 'lost'), ('0.163.0', 'lost')):
+        for version, relay in (('0.999.0', 'ready'), (None, 'ready'), ('0.999.0', 'lost')):
             with self.subTest(version=version, relay=relay):
                 write(self.directory / 'runtime.json', {'launch_id': self.launch, 'state': 'running',
                       'attachment': {'readiness': 'process'}, 'native_relay': {'state': relay},
@@ -185,8 +182,8 @@ class LaunchRefusalTest(BaseTest):
                     monitor._run()
                 if relay == 'lost':
                     probe.assert_not_called()
-                owned.assert_not_called()
-                monitor.describe.assert_not_called()
+                self.assertEqual(owned.called, relay == 'ready')
+                self.assertEqual(monitor.describe.called, relay == 'ready')
 
     def observe_native_frames(self, first_name, started=None):
         self.fresh()
@@ -196,7 +193,7 @@ class LaunchRefusalTest(BaseTest):
         clock = Clock()
         write(self.directory / 'runtime.json', {'launch_id': self.launch, 'state': 'running',
               'startup_checked': True, 'attachment': {'readiness': 'process'},
-              'native_versions': {'cli': CHECKED_CLI}})
+              'native_versions': {'cli': '0.999.0'}})
         agents.update_runtime(self.directory, self.launch, native_startup_observation={'state': 'pending'})
         adapter = CodexAdapter.configured('codex', {'inbox_bridge': False})
         monitor = runner.RefusalMonitor(self.directory, self.launch, self.root, adapter, 'fixture')

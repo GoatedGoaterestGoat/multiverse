@@ -237,6 +237,63 @@ class IncrementalTest(BaseTest):
         self.assertEqual(result.updates, ())
         self.assertEqual(result.rows[-1].result_links, {0: NormalizedResultLink(call_row=self.native + ':2', answers=True)})
 
+    def test_direct_page_splits_tool_pair_without_losing_its_link(self):
+        """A page boundary cannot orphan a result, leak a different call, or turn progress into an answer."""
+        call = calls.tool_call('list_agent_models', {}, 'reuse')
+        script = cells.exec_call('script', 'notify(1)')
+        later = calls.tool_call('another', {}, 'reuse')
+        self.segment([response(call), response(script), response(calls.tool_output(call, 'first')),
+                      response(dict(calls.tool_output(script, 'progress'), name='exec')),
+                      response(later), response(calls.tool_output(later, 'second'))])
+        turns = (NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(1, 2)),
+                 NormalizedTurnSlice(id='answers', kind='prompt', row_indexes=(3, 4)),
+                 NormalizedTurnSlice(id='reuse', kind='prompt', row_indexes=(5, 6)))
+
+        def read(groups):
+            return self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=groups))
+
+        full = read(turns).turns
+        self.assertFalse(full[0].entries[0].body.unanswered)
+        self.assertTrue(full[0].entries[1].body.unanswered)
+        for group, expected in zip(turns, full, strict=True):
+            with self.subTest(group=group.id):
+                page = read((group,))
+                self.assertEqual(len(page.turns[0].entries), 2)
+                self.assertEqual(page.turns, (expected,))
+                self.assertFalse(any('without a matching call' in note for note in page.lost))
+
+    def test_off_page_calls_keep_their_own_model_after_a_switch(self):
+        """A result can belong to a later page than both the call and the call's model settings."""
+        a = calls.tool_call('first', {}, 'a')
+        b = calls.tool_call('second', {}, 'b')
+        self.segment([response(a), {'type': 'turn_context', 'payload': {'model': 'gpt-6-luna'}},
+                      response(b), {'type': 'turn_context', 'payload': {'model': 'gpt-6.1-terra'}},
+                      response(calls.tool_output(a, 'one')), response(calls.tool_output(b, 'two'))])
+        page = NormalizedTurnSlice(id='answers', kind='prompt', row_indexes=(5, 6))
+        result = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, turns=(page,)))
+        turn, = result.turns
+        self.assertEqual(turn.model, 'gpt-6.1-terra')
+        self.assertEqual([entry.body.detail.native.model for entry in turn.entries], [None, 'gpt-6-luna'])
+
+    def test_page_does_not_pair_an_output_with_a_rolled_back_call(self):
+        """Looking across a page boundary must never cross a rollback boundary."""
+        call = calls.tool_call('list_agent_models', {}, 'left')
+        fixtures.CodexTranscriptReadingTest.write(self, [
+            message('prompt'), event('user_message', message='prompt'), response(call),
+            event('thread_rolled_back', num_turns=1), response(calls.tool_output(call, 'late')),
+        ])
+        view = self.adapter.transcript_view(self.session)
+        self.assertNotIn(3, view.history)
+        self.assertIn(5, view.history)
+        group = NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=(5,))
+        page = self.adapter.to_normalized(NormalizeReadRequest(session=self.session, view=view, turns=(group,)))
+        entry, = page.turns[0].entries
+        self.assertEqual(entry.body.event, 'unpaired_tool_output')
+        self.assertTrue(self.sync().has_more)
+        self.assertTrue(self.sync().has_more)
+        result, = self.sync().rows
+        self.assertEqual(result.entries[0].body, entry.body)
+
     def test_delivery_receipt_can_follow_the_last_native_row(self):
         """A delayed receipt authenticates one echo, and a duplicate revokes that evidence."""
         def turn(key):
@@ -276,6 +333,274 @@ class IncrementalTest(BaseTest):
         db.commit()
         self.assertTrue(self.sync().rewinds[0].cut_before_first)
         self.assertFalse(self.sync().rewinds)
+
+    def test_new_setup_cannot_pass_setup_stored_by_an_older_reader(self):
+        """The older reader could already have opened a task on its first instruction."""
+        self.segment([event('task_started', turn_id='task'),
+                      message('first', role='developer'), message('next', role='developer')])
+        first = self.sync(max_rows=3)
+        self.assertEqual(first.rows[-1].turn_id, 'preamble')
+        state = dict(first.state, turns={'task': [first.rows[-1].native_row]})
+        self.assertEqual(self.sync(state=state).rows[0].turn_id, 'task')
+
+    def test_late_echo_supplies_the_public_opener_but_usage_cannot_replace_it(self):
+        """A split user input is only a prompt once its echo has authenticated it."""
+        self.segment([event('task_started', turn_id='task'), message('ask', id='input'),
+                      event('user_message', message='ask'),
+                      {'type': 'token_usage_record', 'payload': {
+                          'turn_id': 'task', 'turn_token_usage': {'input_tokens': 2}}},
+                      event('task_complete', turn_id='task')])
+        first = self.sync(max_rows=3)
+        self.assertEqual([(m.id, m.public_id, m.caused_by_row) for m in first.turns if m.public_id],
+                         [('preamble', 'preamble', self.native + ':0')])
+        # A later echo updates the entry in place. Its original task slot must survive.
+        self.assertEqual(first.rows[-1].turn_id, 'task')
+        echo = self.sync(max_rows=1)
+        self.assertEqual([(m.id, m.public_id, m.caused_by_row) for m in echo.turns],
+                         [('task', 'input', self.native + ':3')])
+        final = self.sync()
+        self.assertEqual([(m.id, m.public_id) for m in final.turns], [('task', None), ('task', None)])
+
+    def test_empty_preamble_is_owned_by_its_root_header(self):
+        """An unassigned header loses the preamble when the only other rows are copied or discarded."""
+        path, base = self.segment([])
+        at = '2026-12-13T10:00:00Z'
+        path.write_text(json.dumps(dict(json.loads(path.read_bytes()), timestamp=at)) + '\n')
+        base['end_byte_offset'] = path.stat().st_size
+        child, _ = self.segment([], rollout=str(uuid4()), base=base)
+        self.select_rollout(child)
+        first = self.sync()
+        header, = first.rows
+        meta, = first.turns
+        self.assertEqual((header.turn_id, header.entries), ('preamble', ()))
+        self.assertEqual((meta.id, meta.started_at, meta.caused_by_row), ('preamble', at, header.native_row))
+        replacement = self.sync()
+        self.assertIsNone(replacement.rows[0].turn_id)
+        self.assertFalse(replacement.turns)
+
+    def test_initial_sync_retains_the_discarded_suffix_but_cuts_at_the_verified_base(self):
+        """The row before a replacement in storage is usually on the discarded side of the cut."""
+        prefix = [message('first'), event('user_message', message='first')]
+        _, base = self.segment(prefix)
+        self.segment(prefix + [message('discarded', 'assistant')])
+        replacement = str(uuid4())
+        child, _ = self.segment([message('new', 'assistant')], rollout=replacement, base=base)
+        self.select_rollout(child)
+        with patch.object(t, 'bodies', wraps=t.bodies) as fetch:
+            parent = self.sync()
+        self.assertTrue(fetch.call_args_list)
+        self.assertTrue(all(not call.args[1].position_aliases for call in fetch.call_args_list))
+        self.assertEqual([r.native_row for r in parent.rows], [f'{self.native}:{i}' for i in range(4)])
+        self.assertEqual(parent.rows[-1].entries[0].body.parts[0].text, 'discarded')
+        self.assertTrue(parent.has_more)
+        self.assertFalse(parent.rewinds)
+        header = self.sync(max_rows=1)
+        cut, = header.rewinds
+        self.assertEqual((cut.source_native_id, cut.cut_after_row, cut.cut_by_row),
+                         (self.native, self.native + ':2', replacement + ':3'))
+        self.assertEqual(header.rows[0].native_row, cut.cut_by_row)
+        last = self.sync()
+        self.assertEqual([r.native_row for r in last.rows], [replacement + ':4'])
+        self.assertFalse(last.rewinds or last.has_more)
+        self.assertFalse(self.sync().rows)
+
+    def test_old_replacement_watermark_cannot_prove_the_original_suffix_was_stored(self):
+        """A clipped first read and a rewind after storage leave the same old checkpoint."""
+        _, base = self.segment([message('shared')])
+        self.segment([message('shared'), message('discarded', 'assistant')])
+        replacement = str(uuid4())
+        rows = [message('new', 'assistant')]
+        child, _ = self.segment(rows, rollout=replacement, base=base)
+        self.select_rollout(child)
+        last = t.snapshot(self.session, str(self.home), None)[1][-1]
+        old = dict(native_id=self.native, segments=[self.native, replacement], through=replacement + ':3',
+                   digest=last.digest, chain=last.chain, end_offset=last.offset + last.fact.size)
+        for append in (False, True):
+            with self.subTest(append=append):
+                if append:
+                    self.segment([*rows, message('later', 'assistant')], rollout=replacement, base=base)
+                result = self.sync(state=old)
+                self.assertTrue(result.unresolved)
+                self.assertFalse(result.rows or result.state or result.rewinds or result.updates)
+
+    def test_copied_prefix_commits_before_the_replacement_cut(self):
+        """A copied branch must prove its cut target before the store can resolve a replacement header."""
+        _, base = self.segment([message('first')])
+        self.segment([message('first'), message('old', 'assistant')])
+        known = t.view(self.session).row_ids
+        replacement = str(uuid4())
+        child, _ = self.segment([message('new', 'assistant')], rollout=replacement, base=base)
+        self.select_rollout(child)
+        parent = self.sync(known_rows=frozenset(known))
+        self.assertEqual(parent.matched_rows, known)
+        self.assertFalse(parent.rows or parent.rewinds)
+        self.assertTrue(parent.has_more)
+        child = self.sync()
+        cut, = child.rewinds
+        self.assertEqual((cut.cut_after_row, cut.cut_by_row), (known[1], replacement + ':2'))
+        self.assertFalse(child.matched_rows or child.has_more)
+
+    def test_partial_replacement_does_not_inherit_discarded_settings_or_calls(self):
+        """Before the last slice, the new branch must ignore the discarded turn and its unfinished tool."""
+        native = event('task_started', turn_id='active')
+        context = {'type': 'turn_context', 'payload': {'turn_id': 'active', 'cwd': '/kept', 'model': 'one'}}
+        _, base = self.segment([native, context])
+        call = calls.tool_call('list_agent_models', {}, 'old')
+        self.segment([native, context, event('task_started', turn_id='dropped'),
+                      {'type': 'turn_context', 'payload': {'turn_id': 'dropped', 'cwd': '/wrong'}},
+                      response(call)])
+        child, _ = self.segment([response(calls.tool_output(call, 'orphan')), message('later', 'assistant')],
+                                rollout=str(uuid4()), base=base)
+        self.select_rollout(child)
+        self.sync()
+        part = self.sync(max_rows=2)
+        self.assertTrue(part.has_more)
+        self.assertEqual(part.rows[1].turn_id, 'active')
+        orphan, = part.rows[1].entries
+        self.assertEqual((orphan.working_dir, orphan.body.event), ('/kept', 'unpaired_tool_output'))
+        self.assertNotIn('dropped', [turn.id for turn in part.turns])
+
+    def test_replacement_can_cut_past_a_discarded_intermediate_rollout(self):
+        """A second rewind may cut back into the original rather than the last replacement."""
+        _, earlier = self.segment([message('one')])
+        _, later = self.segment([message('one'), message('two')])
+        self.segment([message('one'), message('two'), message('three')])
+        self.sync()
+        child, _ = self.segment([message('branch')], rollout=str(uuid4()), base=later)
+        db = self.select_rollout(child)
+        first = self.sync()
+        self.assertEqual(first.rewinds[0].cut_after_row, self.native + ':2')
+        replacement = str(uuid4())
+        second, _ = self.segment([message('different')], rollout=replacement, base=earlier)
+        second = second.rename(second.with_name(second.name.replace('10-00-00', '10-01-00')))
+        db.execute('UPDATE threads SET rollout_path = ?', (str(second),))
+        db.commit()
+        result = self.sync()
+        cut, = result.rewinds
+        self.assertEqual((cut.cut_after_row, cut.cut_by_row), (self.native + ':1', replacement + ':2'))
+        self.assertEqual(len(result.rows), 2)
+
+    def test_active_branch_before_processed_sibling_can_finish_its_script(self):
+        """A later physical sibling must not hide an active append or steal its tool and settings."""
+        _, base = self.segment([message('shared')])
+        active, sibling = sorted((str(uuid4()), str(uuid4())))
+        start = [event('task_started', turn_id='t'),
+                 {'type': 'turn_context', 'payload': {'turn_id': 't', 'cwd': '/active'}},
+                 response(cells.exec_call('c', 'text("answer")'))]
+        selected, _ = self.segment(start, rollout=active, base=base)
+        self.segment([message('other')], rollout=sibling, base=base)
+        self.select_rollout(selected)
+        self.sync()
+        self.sync()
+        self.assertTrue(self.sync().has_more)
+        switch = self.sync()
+        selection, = switch.rewinds
+        self.assertEqual(selection.on_rows, tuple(f'{active}:{i}' for i in range(2, 6)))
+        self.assertEqual(selection.off_rows, (sibling + ':2', sibling + ':3'))
+        self.assertFalse(switch.rows or switch.has_more)
+        self.segment([*start, response(cells.cell_output('c')), event('task_complete', turn_id='t')],
+                     rollout=active, base=base)
+        answer = self.sync(max_rows=1)
+        self.assertTrue(answer.has_more)
+        self.assertFalse(answer.rewinds)
+        self.assertEqual([r.native_row for r in answer.rows], [active + ':6'])
+        self.assertEqual([(m.id, m.kind) for m in answer.turns], [('t', 'prompt')])
+        self.assertEqual(answer.rows[0].entries[0].working_dir, '/active')
+        self.assertEqual([(u.native_row, u.entry.body.tool) for u in answer.updates], [(active + ':5', 'run_script')])
+        end = self.sync()
+        self.assertEqual([r.native_row for r in end.rows], [active + ':7'])
+        self.assertFalse(end.has_more)
+        self.assertIsNone(self.sync().state)
+
+    def test_late_end_after_reselection_uses_the_retained_opening_entry(self):
+        """Sibling prompts after one task start must not overwrite each other's turn anchors."""
+        _, base = self.segment([event('task_started', turn_id='t')])
+        active, sibling = sorted((str(uuid4()), str(uuid4())))
+        rows = [message('active', id='a'), event('user_message', message='active')]
+        selected, _ = self.segment(rows, rollout=active, base=base)
+        self.segment([message('other', id='b'), event('user_message', message='other')], rollout=sibling, base=base)
+        self.select_rollout(selected)
+        facts = [m for _ in range(4) for m in self.sync().turns if m.id == 't']
+        self.assertEqual([(m.public_id, m.caused_by_row) for m in facts], [('a', active + ':3'), ('b', sibling + ':3')])
+        self.segment([*rows, event('task_complete', turn_id='t')], rollout=active, base=base)
+        end, = self.sync().turns
+        self.assertEqual((end.id, end.caused_by_row), ('t', active + ':5'))
+        self.assertIsNotNone(end.end_state)
+
+    def test_optional_sibling_inserted_before_saved_position_is_consumed_once(self):
+        """Restoring an older discarded file can shift row indexes without moving a verified cut."""
+        _, base = self.segment([message('shared')])
+        sibling, active = sorted((str(uuid4()), str(uuid4())))
+        selected, _ = self.segment([message('active')], rollout=active, base=base)
+        self.select_rollout(selected)
+        self.sync()
+        self.sync()
+        other, _ = self.segment([message('other')], rollout=sibling, base=base)
+        change = self.sync()
+        self.assertEqual([r.native_row for r in change.rows], [sibling + ':2', sibling + ':3'])
+        self.assertEqual(change.rewinds[0].cut_after_row, self.native + ':1')
+        self.assertTrue(change.has_more)
+        other.unlink()
+        switch = self.sync()
+        self.assertFalse(switch.rows or switch.has_more)
+        self.assertEqual(switch.rewinds[0].on_rows, (active + ':2', active + ':3'))
+        self.assertEqual(switch.rewinds[0].off_rows, (sibling + ':2', sibling + ':3'))
+        self.assertIsNone(self.sync().state)
+        self.segment([message('other')], rollout=sibling, base=base)
+        self.assertIsNone(self.sync().state)
+
+    def test_receipt_arriving_after_an_inactive_sibling_can_authenticate_the_selected_prompt(self):
+        """The last file scanned may lack the selected branch's prompt and echo."""
+        _, base = self.segment([message('shared')])
+        active, sibling = sorted((str(uuid4()), str(uuid4())))
+        echo = event('item_completed', thread_id=self.native, turn_id='a', item={
+            'type': 'UserMessage', 'id': 'item', 'client_id': 'client',
+            'content': [{'type': 'text', 'text': 'ask'}]})
+        selected, _ = self.segment([event('task_started', turn_id='a'), message('ask'), echo],
+                                   rollout=active, base=base)
+        self.segment([], rollout=sibling, base=base)
+        self.select_rollout(selected)
+        for _ in range(4):
+            self.sync()
+        update, = self.sync(delivered_ids=frozenset({'client'})).updates
+        self.assertEqual((update.native_row, update.caused_by_row, update.entry.body.source),
+                         (active + ':4', active + ':5', 'mv2'))
+
+    def test_written_reset_can_precede_or_replace_the_generated_file(self):
+        """The written watermark belongs to one physical file, never to a reset sorted before it."""
+        from multiverse import normalized_transcript as n
+        from multiverse.harnesses.types import NormalizeWriteRequest
+        result = self.adapter.from_normalized(NormalizeWriteRequest(
+            transcript=n.NormalizedTranscript(turns=()), native_id=self.native, settings={}, cwd=str(self.work)))
+        self.path.write_bytes(result.files[0].content)
+        child, _ = self.segment([message('fresh', 'assistant')], rollout=str(uuid4()))
+        child = child.rename(child.with_name(child.name.replace('10-00-00', '09-59-00')))
+        self.select_rollout(child)
+        for present in (True, False):
+            with self.subTest(present=present):
+                if not present:
+                    self.path.unlink()
+                change = self.sync(written_through=result.written.through, state=result.written.state)
+                self.assertTrue(change.rewinds[0].cut_before_first)
+                self.assertEqual(change.rows[-1].entries[0].body.parts[0].text, 'fresh')
+                self.assertFalse(change.unresolved or change.has_more)
+
+    def test_rewind_to_later_sibling_retires_the_earlier_selection(self):
+        """A cut at the last stored row alone cannot abandon an earlier sibling Codex had reselected."""
+        _, base = self.segment([])
+        a, b = sorted((str(uuid4()), str(uuid4())))
+        active, _ = self.segment([message('active')], rollout=a, base=base)
+        _, fork = self.segment([message('sibling')], rollout=b, base=base)
+        db = self.select_rollout(active)
+        for _ in range(4):
+            self.sync()
+        child, _ = self.segment([message('new')], rollout=str(uuid4()), base=fork)
+        db.execute('UPDATE threads SET rollout_path = ?', (str(child),))
+        db.commit()
+        cut, switch = self.sync().rewinds
+        self.assertEqual(cut.cut_after_row, b + ':2')
+        self.assertEqual(switch.on_rows, (b + ':1', b + ':2'))
+        self.assertEqual(switch.off_rows, (a + ':1', a + ':2'))
 
     def test_unrecorded_removal_is_never_a_rewind(self):
         """Cleanup without a recorded cut cannot abandon a stored suffix."""
@@ -358,10 +683,13 @@ class IncrementalTest(BaseTest):
         """A cut before the prompt must not attach the resumed task or its end to the preceding turn."""
         self.segment([event('task_started', turn_id='t1'), message('one', id='u1'),
                       event('user_message', message='one'), event('task_complete', turn_id='t1'),
-                      event('task_started', turn_id='t2'), message('two', id='u2'),
-                      event('user_message', message='two'), event('task_complete', turn_id='t2')])
+                      event('task_started', turn_id='t2'),
+                      message('setup', internal_chat_message_metadata_passthrough={
+                          'content_item_metadata': [{'provenance': {'type': 'harness'}}]}),
+                      message('two', id='u2'), event('user_message', message='two'),
+                      event('task_complete', turn_id='t2')])
         result = self.sync(written_through=f'{self.native}:5')
-        self.assertEqual([row.turn_id for row in result.rows if row.entries], ['t2'])
+        self.assertEqual([row.turn_id for row in result.rows if row.entries], [f'{self.native}:2', 't2'])
         self.assertEqual([(turn.id, turn.end_state) for turn in result.turns if turn.end_state], [('t2', 'finished')])
 
     def test_late_answer_to_written_call_uses_source_id(self):
@@ -397,7 +725,7 @@ class IncrementalTest(BaseTest):
         known = t.view(self.session).row_ids
         sync = self.sync(known_rows=set(known))
         self.assertEqual(sync.matched_rows, known)
-        self.assertFalse(sync.turns)
+        self.assertEqual([(m.id, m.public_id) for m in sync.turns], [('preamble', 'preamble')])
         self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
 
         # Instructions after the start still belong to the preamble. A
@@ -406,7 +734,24 @@ class IncrementalTest(BaseTest):
         known = t.view(self.session).row_ids[:3]
         sync = self.sync(state=None, known_rows=set(known))
         self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
-        self.assertFalse(sync.turns)
+        self.assertEqual([(m.id, m.public_id) for m in sync.turns], [('preamble', 'preamble')])
+
+    def test_rewind_retaining_only_a_matched_task_start_does_not_finish_a_turn(self):
+        """A copied prompt on the discarded branch cannot make its task start an opener on the replacement."""
+        start = event('task_started', turn_id='t')
+        _, base = self.segment([start])
+        self.segment([start, message('discarded'), event('user_message', message='discarded')])
+        known = t.view(self.session).row_ids
+        replacement, _ = self.segment([event('task_complete', turn_id='t')], rollout=str(uuid4()), base=base)
+        self.select_rollout(replacement)
+
+        copied = self.sync(known_rows=set(known))
+        self.assertEqual(copied.matched_rows, known)
+        self.assertEqual(copied.matched_row_turns[known[1]], 'preamble')
+        self.assertEqual(copied.matched_row_turns[known[2]], 't')
+        cut = self.sync()
+        self.assertEqual(cut.rewinds[0].cut_after_row, known[1])
+        self.assertFalse(cut.turns)
 
     def test_copied_turn_realtime_input_and_late_end(self):
         """A copied prefix must seed model settings and deduplicate a second saved voice tail."""
@@ -428,7 +773,8 @@ class IncrementalTest(BaseTest):
         self.assertEqual([sync.matched_row_turns[rid] for rid in known], ['preamble'] * 3 + ['a'] * 3)
         self.assertFalse(sync.rows[0].entries)
         self.assertEqual(sync.rows[1].entries[0].working_dir, '/one')
-        self.assertEqual([(m.source, m.end_state) for m in sync.turns], [(None, 'finished')])
+        self.assertEqual([(m.id, m.public_id, m.end_state) for m in sync.turns],
+                         [('preamble', 'preamble', None), ('a', None, 'finished')])
 
     def test_unchanged_tail_does_not_authenticate_a_rewritten_prefix(self):
         """A replacement in the same file is not a native rewind even when its last line stays identical."""

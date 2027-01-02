@@ -15,16 +15,16 @@ from multiverse.harnesses.types import (
 from multiverse.runtime import normalization, normalized_store, transcripts as core
 from multiverse.store import read as read_json, write
 from test_claude_normalize_session import HUMAN, Stored, at, call, session, text
-from test_claude_normalizer import ClaudeNormalizerTest
+from test_claude_normalizer import ClaudeNormalizerTest, counted
 
 
 def plain(turns):
-    """Turns as data, without what only core knows of them."""
+    """Turns as data, without what only core knows of them: every turn, as counted() counts them."""
     def bare(value):
         if isinstance(value, dict):
             return {key: bare(each) for key, each in value.items() if key not in ('cursor', 'in_context', 'size_bytes')}
         return list(map(bare, value)) if isinstance(value, (list, tuple)) else value
-    return {turn.id: bare(nt.to_data(turn)) for turn in turns if turn.entries}
+    return {turn.id: bare(nt.to_data(turn)) for turn in counted(turns)}
 
 
 def wake(source, reply, id):
@@ -259,10 +259,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 if 'cut' in plan:  # read again with nothing new, the cut original still says it shares nothing
                     self.assertEqual((said['A'][-1].unshared, said['A'][-1].rows), (True, ()))
 
-    def test_a_shared_row_stands_in_the_turn_that_its_reader_gives_it(self):
-        """A fork after a compaction that kept nothing shares the original's rows, and the session that stored a shared row first
-        gave it its own turn. Borrowed by the other, without its file the original listed the fork's opening block (u0, u2,
-        preamble, u7), and the fork had its compaction in the original's turn. Turn details are each session's own."""
+    def test_a_fork_after_a_compaction_that_kept_nothing_reads_as_its_own_file(self):
+        """A fork after a compaction that kept nothing has the original's rows. Shared by ID, the session that stored one first
+        gave it its turn, and without its file the original listed the fork's opening block (u0, u2, preamble, u7), and the fork
+        had its compaction in the original's turn. Each stores them as its own, so each reads as its own file."""
         made = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'cgoat-fork.json').read_text())
         def listed(turns):
             return [(each.id, each.kind, len(each.entries)) for each in turns]
@@ -290,10 +290,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
                     self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
 
-    def test_a_fork_that_shares_no_response_has_it_in_the_commands_turn(self):
+    def test_a_fork_with_no_response_has_it_in_the_commands_turn(self):
         """Claude's "No response requested." after a command belongs to the command's turn, which the labels don't give. A fork
-        that shares the row is told its turn by the row's own reader: by the labels' turn the original and the fork would place
-        it otherwise, and a stored read would not be the direct one. Both stored, in both orders, with and without the file."""
+        has the row too, and by the labels' turn the original and the fork would place it otherwise, so a stored read would not
+        be the direct one. Both stored, in both orders, with and without the file."""
         original = Stored()
         original.prompt('One', **HUMAN)
         original.say('m1', text('Done one'))
@@ -334,32 +334,38 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
                     self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
 
-    def test_a_shared_row_that_a_rewind_left_stands_in_its_branchs_turn(self):
-        """A copy shares the rows of a branch that a rewind left before either session was stored. They are read on their own
-        branch, so each is given its turn there, in both sessions. None is said to be in no turn: that is only for a row
-        without entries, and these have them."""
+    def test_a_copy_reads_a_branch_that_a_rewind_left_as_its_own(self):
+        """A copy has the rows of a branch that a rewind left before either session was stored. Each session stores them as its
+        own and reads them on that branch, in both orders, at its end and at a point on the branch; none tells the store it
+        shares one, and a Claude session's sync asks the store for no known rows (ClaudeAdapter.shares_rows): that look-up costs
+        a fork's first sync and changes no read, so only this sees it. It was a shared row's turn that went wrong here."""
         source = Stored()
         source.prompt('One', **HUMAN); said = source.say('m1', text('Said one'))
-        two = source.prompt('Two', **HUMAN); left = source.say('m2', text('Said two'))
+        source.prompt('Two', **HUMAN); left = source.say('m2', text('Said two'))
         source.prompt('Three', parent=said, **HUMAN); source.say('m3', text('Said three'))
         claude, given = type(harnesses.load(self.root, 'claude')), {}
-        real = claude.normalize_incremental
+        real, looked = claude.normalize_incremental, []
+        real_known = normalized_store._all_known_rows
+        def known(*args, **options):
+            looked.append(1)
+            return real_known(*args, **options)
         def spy(adapter, request, **options):
             result = real(adapter, request, **options)
-            given.setdefault(request.session.native_id, {}).update(result.matched_row_turns)
+            given.setdefault(request.session.native_id, []).append((result.unshared, result.matched_rows))
             return result
         for order in (('original', 'copy'), ('copy', 'original')):
-            with self.subTest(first=order[0]), patch.object(claude, 'normalize_incremental', spy):
-                self.renew(); given.clear(); folder, natives = self.path.parent, {name: str(uuid4()) for name in order}
+            with self.subTest(first=order[0]), patch.object(claude, 'normalize_incremental', spy), \
+                    patch.object(normalized_store, '_all_known_rows', known):
+                self.renew(); given.clear(); looked.clear(); folder, natives = self.path.parent, {name: str(uuid4()) for name in order}
                 def use(name):
                     self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
                     copy = Stored(); copy.rows = [{**row, 'sessionId': self.native} for row in source.rows]
                     self.stored(copy); t._transcripts.clear(); return copy
                 for name in order:
                     use(name); self.sync()
-                second = given[natives[order[1]]]
-                self.assertEqual({row: second.get(row) for row in (two, left)}, {two: two, left: two})
-                self.assertNotIn(None, second.values())
+                for name in order:
+                    self.assertEqual(set(given[natives[name]]), {(True, ())})
+                self.assertEqual(looked, [])
                 for name in order:
                     copy = use(name)
                     self.same(copy)
@@ -483,7 +489,9 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
 
     def test_a_wakeup_claude_fired_while_another_turn_replied_is_stored_as_it_reads(self):
         """The /loop command hangs on a fire row Claude stored back inside the turn before it: a run that starts at the
-        command must read that row too, or the stored read lost the firing the whole read has (22cf6a98's shape)."""
+        command must read that row too, or the stored read lost the firing the whole read has (22cf6a98's shape). Stored one
+        row a sync, the store keeps the opening turn it was told while the file ended at the fire row: a known limit, pinned
+        exactly so that its fix turns this red."""
         s = Stored()
         s.prompt('Go', **HUMAN)
         s.say('m1', text('Working'))
@@ -504,8 +512,210 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             self.stored(s)
             self.sync(max_rows=1)
         self.same(s)
-        self.assertEqual(plain(self.without_the_file()), plain(reader.read(s.lines()).turns))
+        direct = plain(reader.read(s.lines()).turns)
         self.assertIn('scheduled_prompt', [entry.kind for turn in reader.read(s.lines()).turns for entry in turn.entries])
+        gone = plain(self.without_the_file())
+        self.assertEqual(list(gone), ['u0', 'preamble', 'u5'])  # the Limits line's extra empty preamble, once the file is gone
+        stray = gone.pop('preamble')
+        self.assertEqual((stray['kind'], stray['entries']), ('preamble', []))
+        self.assertEqual(gone, direct)
+
+    def test_a_turn_end_stored_before_its_parent_gives_the_opening_turn_its_end(self):
+        """The known limit with a turn end: Claude stores it before the reply row it hangs on (2f0f6c0a), and a sync that ends
+        there tells its end as the opening turn's. The turn it ends reads unfinished, with the file too. Without the file a
+        history with no opening turn lists an extra one between two others, empty and finished at the turn end's time."""
+        for opening in (True, False):
+            with self.subTest(opening=opening):
+                s = Stored()
+                if opening:
+                    s.add('system', subtype='informational', content='Hi')
+                s.prompt('Go', **HUMAN)
+                s.say('m1', text('Working'))
+                end = s.add('system', subtype='turn_duration', durationMs=5)
+                s.say('m1', text('Done'), parent=s.rows[-2]['uuid'])
+                s.rows[int(end[1:])]['parentUuid'] = s.rows[-1]['uuid']
+                s.prompt('On', **HUMAN)
+                s.rows[-1]['parentUuid'] = end
+                s.say('m2', text('Yes'))
+                self.renew()
+                self.stored(s, end=int(end[1:]) + 1)
+                self.sync()
+                self.stored(s)
+                self.sync()
+                ends = lambda turns: [(turn.id, len(turn.entries), turn.started_at, turn.ended_at, turn.end_state) for turn in turns]
+                with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+                    direct = ends(self.read().turns)
+                ended, first = s.rows[int(end[1:])]['timestamp'], 'u1' if opening else 'u0'
+                self.assertIn((first, ended, 'finished'), [(turn[0], *turn[3:]) for turn in direct])
+                taken = ('preamble', 0, ended, ended, 'finished')
+                limit = [(*turn[:3], None, None) if turn[0] == first else taken if turn[0] == 'preamble' else turn for turn in direct]
+                self.assertEqual(ends(self.read().turns), limit)
+                if not opening:
+                    limit.insert(1, taken)
+                self.assertEqual(ends(self.without_the_file()), limit)  # every turn, the extra one too
+
+    def test_an_attachment_stored_before_its_parent_stands_in_the_opening_turn(self):
+        """The known limit with an attachment, its likely real form: Claude stores one up to hundreds of rows before the row it
+        hangs on (a707ccb7). A sync that ends between them reads it as the opening turn's: that turn takes its time, with the
+        file too, and without the file its entry stands there, once, and not in its own turn."""
+        for opening in (True, False):
+            with self.subTest(opening=opening):
+                s = Stored()
+                if opening:
+                    s.add('system', subtype='informational', content='Hi')
+                s.prompt('Go', **HUMAN)
+                s.say('m1', text('Working'))
+                late = s.add('attachment', attachment={'type': 'date_change', 'newDate': '2026-12-31'})
+                s.say('m1', text('Done'), parent=s.rows[-2]['uuid'])
+                s.rows[int(late[1:])]['parentUuid'] = s.rows[-1]['uuid']
+                s.prompt('On', **HUMAN)
+                s.rows[-1]['parentUuid'] = late
+                s.say('m2', text('Yes'))
+                self.renew()
+                self.stored(s, end=int(late[1:]) + 1)
+                self.sync()
+                self.stored(s)
+                self.sync()
+                listed = lambda turns: [(turn.id, [entry.kind for entry in turn.entries], turn.started_at) for turn in turns]
+                with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+                    direct = listed(self.read().turns)
+                first, at = 'u1' if opening else 'u0', s.rows[int(late[1:])]['timestamp']
+                mine = [turn for turn in direct if turn[0] == first][0]
+                self.assertIn('session_context', mine[1])
+                moved = [('preamble', kinds, at) if opening and name == 'preamble' else (name, kinds, started)
+                         for name, kinds, started in direct]
+                self.assertEqual(listed(self.read().turns), moved)
+                without = [kind for kind in mine[1] if kind != 'session_context']
+                gone = [(first, without, mine[2]) if turn[0] == first else
+                        ('preamble', ['session_context'], at) if turn[0] == 'preamble' else turn for turn in moved]
+                if not opening:
+                    gone.insert(1, ('preamble', ['session_context'], None))
+                read = listed(self.without_the_file())  # the extra preamble's own time is no part of the limit
+                self.assertEqual([(name, kinds, None if name == 'preamble' and not opening else started) for name, kinds, started in read], gone)
+
+    def late_command(self):
+        """0787ab35's form: a local command's turn, its caveat its one entry, then an attachment Claude stored two rows before the
+        prompt it hangs on. One sync ends at the attachment, then the rest. The turns of the direct read and the stored one."""
+        s = Stored()
+        s.add('system', subtype='informational', content='Hi')
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Yes'))
+        caveat = s.prompt(entries.CAVEAT.render(), isMeta=True)
+        late = s.add('attachment', attachment={'type': 'date_change', 'newDate': '2026-12-31'})
+        s.rows.append({'type': 'last-prompt', 'sessionId': 'old'})
+        s.rows[int(late[1:])]['parentUuid'] = s.prompt('On', **HUMAN)
+        s.rows[-1]['parentUuid'] = caveat
+        s.add('attachment', attachment={'type': 'date_change', 'newDate': '2027-01-01'})
+        s.rows[-1]['parentUuid'] = late  # as Claude chains the attachments of a prompt, the reply under the last
+        s.say('m2', text('Done'))
+        self.renew()
+        self.stored(s, end=int(late[1:]) + 1)
+        self.sync()
+        self.stored(s)
+        self.sync()
+        with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+            direct = self.read().turns
+        return caveat, late, direct, self.read().turns
+
+    def test_a_command_turn_before_a_late_attachment_is_lost_without_the_file(self):
+        """The known limit's worst real form (0787ab35): a sync that ends at the attachment puts the command turn off the history
+        it reads. With the file the stored read lists that turn with no entry; without the file it leaves the turn out."""
+        listed = lambda turns: [(turn.id, turn.kind, [entry.kind for entry in turn.entries]) for turn in turns]
+        caveat, _, *reads = self.late_command()
+        direct, stored, gone = map(listed, (*reads, self.without_the_file()))
+        self.assertIn((caveat, 'command', ['session_context']), direct)
+        self.assertEqual(stored, [(caveat, 'command', []) if turn[0] == caveat else turn for turn in direct])
+        self.assertNotIn(caveat, [turn[0] for turn in gone])
+
+    def test_a_late_attachments_native_differs_with_the_file(self):
+        """The known limit's with-file difference in an entry (0787ab35): the stored entry was read without the row it follows,
+        and its native doesn't name that row. Nothing else of the entry differs."""
+        caveat, late, direct, stored = self.late_command()
+        direct, stored = (next(entry for turn in turns for entry in turn.entries if entry.ref == late) for turns in (direct, stored))
+        self.assertEqual(json.loads(direct.native.data), {**json.loads(stored.native.data), 'after': caveat})
+        self.assertNotIn('after', json.loads(stored.native.data))
+        self.assertEqual(replace(stored, native=None), replace(direct, native=None))
+
+    def test_a_fire_row_stored_before_its_parent_moves_the_opening_turns_time(self):
+        """The known limit's other form: where the file opens with a row of its own, a sync that ends at such a fire row tells the
+        opening turn again, with the fire row's time, and the stored read keeps that time, with the file too."""
+        s = Stored()
+        s.add('system', subtype='informational', content='Hi')
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Working'))
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)', isMeta=False,
+                     taskId='t9', taskKind='loop', cronKind='loop', prompt='Look', timestamp='2026-12-30T17:23:00Z')
+        s.say('m1', text('Still working'), parent='u2')
+        s.rows[int(fire[1:])]['parentUuid'] = s.add('system', subtype='turn_duration', durationMs=5)
+        self.renew()
+        for stop in range(1, len(s.rows) + 1):
+            self.stored(s, end=stop)
+            self.sync(max_rows=1)
+        with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+            direct = self.read().turns
+        stored = self.read().turns
+        self.assertEqual([turn.id for turn in stored], [turn.id for turn in direct])
+        self.assertEqual((direct[0].id, direct[0].started_at), ('preamble', s.rows[0]['timestamp']))
+        self.assertEqual(stored[0].started_at, '2026-12-30T17:23:00Z')
+
+    def test_each_row_says_where_it_stands_from_itself_and_the_rows_before_it(self):
+        """A read at an earlier point without the file has only these fields: one the reader doesn't tell is gone with the file."""
+        s = Stored()
+        s.prompt('One', **HUMAN)
+        s.say('m1', text('Said'))
+        s.say('m1', text('more'))  # the second block of one reply
+        s.prompt('Two', **HUMAN)
+        boundary = f'u{len(s.rows)}'
+        s.add('system', subtype='compact_boundary', parentUuid=None, logicalParentUuid='u3', compactMetadata={
+            'trigger': 'manual', 'preTokens': 9, 'messagesSummarized': 1,
+            'preservedMessages': {'anchorUuid': boundary, 'uuids': ['u0', 'u1', 'u2']}})
+        s.attach('date', 'Today')
+        s.add('user', isCompactSummary=True, message={'role': 'user', 'content': 'This session continues.'})
+        s.prompt('Three', **HUMAN)
+        s.say('m2', text('Done'))
+        s.prompt('/compact')  # typed, then answered by an automatic compaction (u10)
+        s.add('system', subtype='compact_boundary', parentUuid=None, logicalParentUuid='u12',  # a row Claude stores later
+              compactMetadata={'trigger': 'auto', 'preTokens': 9})
+        s.add('user', isCompactSummary=True, message={'role': 'user', 'content': 'This session continues.'})
+        s.prompt('Four', **HUMAN)
+        s.say('m3', call('c1'))
+        s.say('m4', call('c1'), parent='u12')  # the same ID again, on another branch: the walk takes the call above the result
+        s.add('user', parent='u13', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'ok'}]})
+        s.compact()  # Claude's own, keeping the result and not its call (in a plugin's install such a result has no record to link it)
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'uuids': ['u15'], 'anchorUuid': None}
+        s.rows[-1]['logicalParentUuid'] = 'u15'
+        s.hidden(entries.render_compaction(entries.Summary('It went on', True)), isCompactSummary=True)
+        s.say('m5', call('c2'))  # parallel calls: Claude writes each in a row of its own, so the first one's result hangs on
+        s.say('m5', call('c3'))  # the second's row, whose call it doesn't answer
+        s.add('user', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c2', 'content': 'ok'}]})
+        s.add('user', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c3', 'content': 'ok'}]})
+        s.add('user', parent='u23', message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c9', 'content': 'ok'}]})
+        s.say('m6', call('c9'), parent='u21')  # u23: its call, stored after it; a later row says nothing of an earlier one's line
+        told, real = {}, incremental.normalize
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            told.update({record.native_row: record.line for record in result.rows})
+            return result
+        for step, rows in ((1, 2), (100, None)):  # the same however the rows come in
+            with self.subTest(step=step, batch=rows), patch.object(incremental, 'normalize', spy):
+                self.renew()
+                told.clear()
+                whole, source = s.rows, Stored()
+                for stop in range(step, len(whole) + step, step):
+                    source.rows = whole[:stop]
+                    if source.rows[-1].get('subtype') != 'compact_boundary':  # Claude writes what follows it at once
+                        self.stored(source)
+                        self.sync(max_rows=rows)
+                self.assertEqual({line['version'] for line in told.values()}, {incremental.LINE})
+                self.assertEqual((told['u2']['link'], told['u2']['reply'], told['u1']['reply'], told['u0']['reply']), ('u1', 'u1', 'u1', None))
+                self.assertEqual({name: told[boundary][name] for name in ('link', 'kept', 'kept_first', 'from_here', 'typed', 'replaced')},
+                                 {'link': 'u3', 'kept': ['u0', 'u1', 'u2'], 'kept_first': True, 'from_here': True, 'typed': None,
+                                  'replaced': ['u3']})
+                self.assertEqual((told['u6'].get('summary_of'), told['u5'].get('summary_of'), 'kept' in told['u3']), (boundary, None, False))
+                self.assertEqual((told['u10']['typed'], told['u10']['link'], told['u11']['summary_of']), ('u9', 'u12', 'u10'))
+                self.assertEqual((told['u15'].get('call_rows'), 'call_rows' in told['u13']), (['u13'], False))
+                self.assertEqual([told[ref].get('call_rows') for ref in ('u20', 'u21', 'u22')], [['u18'], ['u19'], None])
 
     def test_a_growing_transcript_reads_as_the_whole_one(self):
         """A row is read once, and later ones change what it was: wrong here, it stays wrong in the store for good. Where a
@@ -996,9 +1206,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     times = normalization._launch_times(self.agent)
                     self.assertEqual(plain(found), plain(reader.read(source.lines(), launches=times).turns))
 
-    def test_a_copy_of_a_conversation_shares_what_is_stored(self):
-        """Claude copies the rows since the last compaction under their names when it forks. Normalized again, they would be
-        there twice, and the copy can start inside a turn whose prompt it doesn't have."""
+    def test_a_copy_of_a_conversation_stores_what_it_copied_as_its_own(self):
+        """Claude copies the rows since the last compaction under their names when it forks, and the copy can start inside a
+        turn whose prompt it doesn't have. Each session stores them as its own and reads them as its file gives them, with the
+        same turn IDs and entry refs as its direct read, and the original isn't changed by the copy."""
         source = Stored()
         source.prompt('Start', **HUMAN)
         source.say('m1', text('Working'))
@@ -1020,10 +1231,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.rows = [*rows, {**source.rows[-1], 'uuid': 'on', 'sessionId': 'old'}]
         self.stored(source)
         self.same(source)
-        self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 1)
-        log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
-        self.assertEqual(sum(f'"caused_by_row":"{added}"' in line for line in log), 1)  # the copy doesn't tell it again
-        self.assertFalse([line for line in log if '"unanswered":false' in line])  # a read finds out which calls are answered
+        self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 2)
+        logs = [path.read_text().splitlines() for path in self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')]
+        self.assertEqual([sum(f'"caused_by_row":"{added}"' in line for line in log) for log in logs], [1, 1])  # once each
+        self.assertFalse([line for log in logs for line in log if '"unanswered":false' in line])  # a read finds out which calls are answered
 
     def test_a_fork_stored_in_any_order_reads_as_its_own_file(self):
         """A conversation and its fork are stored in turns, a few rows at a time, and each row is told by the one that comes to
@@ -1183,15 +1394,15 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                    'claude': reader.read(claude.lines()).turns}
 
         def facts(turns):
-            turn, = (turn for turn in turns if turn.entries)  # the one turn, which the reply goes on in
+            turn, = counted(turns)  # the one turn, which the reply goes on in
             return turn.model, turn.effort, turn.usage, turn.source_harness
 
         def opener(turns):
-            turn, = (turn for turn in turns if turn.entries)
+            turn, = counted(turns)
             return turn.kind, turn.source, turn.source_harness, turn.source_format, turn.started_at
 
         def reply_entry(turns):
-            turn, = (turn for turn in turns if turn.entries)
+            turn, = counted(turns)
             return next((entry.model, entry.effort, entry.usage) for entry in turn.entries if entry.kind == 'text')
 
         for harness, turns in sources.items():

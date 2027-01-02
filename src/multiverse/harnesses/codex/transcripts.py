@@ -3,7 +3,7 @@
 Only the exact recorded thread and home are searched. Recovery's stronger
 absence proof in storage.py is independent of this display reader.
 """
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, fields, replace
 import hashlib
@@ -15,7 +15,7 @@ import stat
 import time
 
 from ..types import (RowFact, TranscriptSource, TranscriptView,
-                     TranscriptRowsChanged, TurnEnded, TurnJoined, TurnProjection, TurnStarted, normalize_session_id)
+                     TranscriptPositionTip, TranscriptRowsChanged, TurnEnded, TurnJoined, TurnProjection, TurnStarted, normalize_session_id)
 from . import transcript_index, transcript_state
 from .receipt_events import identifier
 from .turn_events import end_ref
@@ -76,15 +76,14 @@ def rollout_pattern(native_id):
 
 
 def copies(home, native_id, reader=None):
-    """Find all exact-thread copies, including archives; uncertainty never means absence."""
+    """Find exact-thread rollout candidates, including archives."""
     try:
         native_id = normalize_session_id(native_id)
     except (TypeError, ValueError):
         raise Unreadable("No valid Codex session ID recorded") from None
     name = rollout_pattern(native_id)
     roots = [Path(home) / part for part in ('sessions', 'archived_sessions')]
-    pending, found, scanned = list(roots), set(), 0
-    header_pending = False
+    pending, found, scanned = list(roots), {}, 0
     while pending:
         check(reader)
         directory = pending.pop()
@@ -106,18 +105,13 @@ def copies(home, native_id, reader=None):
                     if scanned > MAX_ENTRIES:
                         raise Unreadable('The Codex rollout scan exceeded its entry limit')
                     path = Path(entry.path)
-                    mode = path.lstat().st_mode
+                    status = path.lstat()
+                    mode = status.st_mode
                     if name.fullmatch(entry.name):
-                        path = preferred(path)
-                        if path.suffix == '.zst':
-                            decoder()  # Preserve missing-module advice rather than hiding it as bad metadata.
-                        evidence = _header(path, native_id, budget=lambda: deadline(reader))
-                        if evidence.state != 'ok':
-                            if evidence.value == {'header_pending': True}:
-                                header_pending = True
-                                continue
-                            raise Unreadable('The Codex rollout header cannot verify this thread')
-                        found.add(path)
+                        source = preferred(path)
+                        if source != path:
+                            status = source.lstat()
+                        found[source] = status.st_mtime_ns
                     elif entry.name.startswith('rollout-') and native_id in entry.name:
                         raise Unreadable('An exact-thread Codex rollout has an unsupported name')
                     elif stat.S_ISLNK(mode):
@@ -128,9 +122,23 @@ def copies(home, native_id, reader=None):
             raise
         except OSError:
             raise Unreadable('Codex rollout storage cannot be read') from None
-    if header_pending:
+    return sorted(found, key=lambda path: (found[path], str(path)))
+
+
+def verify_headers(paths, native_id, reader):
+    native_id = normalize_session_id(native_id)
+    # A pending header cannot hide contradictory complete identity metadata.
+    pending = False
+    for path in paths:
+        if path.suffix == '.zst':
+            decoder()  # Preserve missing-module advice rather than hiding it as bad metadata.
+        evidence = _header(path, native_id, budget=lambda: deadline(reader))
+        if evidence.state != 'ok':
+            if evidence.value != {'header_pending': True}:
+                raise Unreadable('The Codex rollout header cannot verify this thread')
+            pending = True
+    if pending:
         raise _UnwrittenHeader('The Codex rollout header cannot verify this thread')
-    return sorted(found, key=lambda path: (path.stat().st_mtime_ns, str(path)))
 
 
 def mapping(value):
@@ -211,7 +219,7 @@ def encode_entry(item):
     return [item.digest, fact, extra]
 
 
-def decode_entry(row, previous):
+def decode_entry(row, previous, suffix=''):
     if not isinstance(row, list) or len(row) != 3:
         raise transcript_index.InvalidIndex('Invalid index row shape')
     digest, fact, extra = row
@@ -239,7 +247,7 @@ def decode_entry(row, previous):
         raise transcript_index.InvalidIndex('Invalid row metadata')
     offset = previous.offset + previous.fact.size if previous else 0
     chain = hashlib.sha256(((previous.chain if previous else '') + ':' + digest).encode()).hexdigest()
-    return Entry(fact=CodexFact(position=f"{offset + fact['size']}:{chain}", native_turn=extra['turn'], **fact),
+    return Entry(fact=CodexFact(position=f"{offset + fact['size']}:{chain}{suffix}", native_turn=extra['turn'], **fact),
                  offset=offset, chain=chain, digest=digest, **extra)
 
 
@@ -401,7 +409,7 @@ def row_value(line):
         return None  # Ambiguous non-identity fields cannot prove native history facts.
 
 
-def entry(line, offset, previous):
+def entry(line, offset, previous, suffix=''):
     digest = hashlib.sha256(line).hexdigest()
     chain = hashlib.sha256((previous + ':' + digest).encode()).hexdigest()
     row = mapping(row_value(line))
@@ -502,7 +510,7 @@ def entry(line, offset, previous):
     user_item = echo and inner == 'item_completed'
     user_item_id, user_item_thread = completed_item.get('id'), payload.get('thread_id')
     terminal = outer == 'event_msg' and inner in ('task_complete', 'turn_complete', 'turn_aborted')
-    fact = CodexFact(position=f'{offset + len(line)}:{chain}', ref=string(payload.get('id'))
+    fact = CodexFact(position=f'{offset + len(line)}:{chain}{suffix}', ref=string(payload.get('id'))
                      if outer in ('response_item', 'inter_agent_communication') else None,
                      kind=kind, label=label, source='peer' if outer == 'inter_agent_communication' else None,
                      call_id=call, at=string(row.get('timestamp')), size=len(line),
@@ -569,7 +577,7 @@ def validate_scan(handle, entries, before, reader=None):
     return after
 
 
-def read_copy(path, reader=None, *, index_dir=None, native_id=None):
+def read_copy(path, reader=None, *, native_id, index_dir=None):
     check(reader)
     old_signature, old = _indexes.get(path, (None, ()))
     with open_regular(path) as handle:
@@ -580,6 +588,21 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
         stamp = signature(status)
         if stamp == old_signature:
             return old, old_signature
+        # Qualify paginated positions as we build the facts. The index omits
+        # positions, and a rewritten first row can change the history mode.
+        physical = ':' + _rollout_id(path, normalize_session_id(native_id))
+        suffix = ''
+
+        def header(item):
+            nonlocal suffix
+            suffix = '' if item.legacy else physical
+            if not suffix:
+                return item
+            return replace(item, fact=replace(item.fact, position=item.fact.position + suffix))
+
+        def decode(row, previous):
+            return decode_entry(row, previous, suffix) if previous else header(decode_entry(row, None))
+
         disk = index_dir is not None
         restored = ()
         remaining = getattr(reader, 'deadline', float('inf')) - time.monotonic()
@@ -590,7 +613,7 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
                 if time.monotonic() >= budget:
                     raise transcript_index.InvalidIndex('Index read budget expired')
 
-            restored = transcript_index.load(index_dir, path, decode_entry, check_index)
+            restored = transcript_index.load(index_dir, path, decode, check_index)
             old = restored
         scan_stamp = stamp
         out, offset, previous = [], 0, ''
@@ -603,9 +626,11 @@ def read_copy(path, reader=None, *, index_dir=None, native_id=None):
             if (number < len(old) and old[number].offset == offset
                     and old[number].digest == hashlib.sha256(line).hexdigest()):
                 item = old[number]
+                if not number:
+                    suffix = '' if item.legacy else physical
             else:
                 old = ()  # Every later position depends on the changed prefix.
-                item = entry(line, offset, previous)
+                item = entry(line, offset, previous, suffix) if number else header(entry(line, 0, ''))
             out.append(item)
             previous, offset = item.chain, offset + len(line)
         stamp = validate_scan(handle, out, stamp, reader)
@@ -633,6 +658,10 @@ class Segment:
     entries: tuple[Entry, ...]
     stamp: tuple
     selection: str | None = None
+    start: int = 0
+    cut: int | None = None
+    replacement: bool = False
+    selected: bool = False
 
 
 def read_segment(path, native_id, reader, index_dir=None):
@@ -649,7 +678,7 @@ def verify_copies(segment, paths, native_id, reader):
     for older in paths:
         if older == segment.path:
             continue
-        prior, _ = read_copy(older, reader)
+        prior, _ = read_copy(older, reader, native_id=native_id)
         verify_thread(prior, native_id)
         if len(prior) > len(entries) or any(a.chain != b.chain for a, b in zip(prior, entries)):
             raise Unreadable('Copies of the Codex rollout disagree')
@@ -713,48 +742,98 @@ def verify_lineage(session, home, segments, reader):
         raise Unreadable('Codex switched rollouts during the read')
 
 
+def _read_branch(paths, native_id, reader, *, selected=None):
+    verify_headers(paths, native_id, reader)
+    segment = read_segment(selected or paths[-1], native_id, reader)
+    verify_copies(segment, paths, native_id, reader)
+    base = parent_position(segment, reader)
+    for ordinal, item in enumerate(segment.entries, base[1] if base else 0):
+        deadline(reader)
+        if item.ordinal != ordinal:
+            raise Unreadable('Discontinuous Codex history ordinals')
+    check(reader)
+    return segment, base
+
+
+def _end_index(parent, base):
+    count = base[1] - parent.entries[0].ordinal
+    if not 0 < count <= len(parent.entries):
+        raise Unreadable('Invalid Codex ancestor ordinal')
+    last = parent.entries[count - 1]
+    if last.offset + last.fact.size != base[2]:
+        raise Unreadable('Invalid Codex ancestor byte offset')
+    return count - 1
+
+
 def lineage(session, home, paths, reader, active, selected):
-    # Only use the database to select among already verified exact-thread files.
-    # Neither a stored path nor a history_base ID grants access to another thread.
-    by_id = defaultdict(list)
-    current = None
-    for path in paths:
-        rollout_id = _rollout_id(path, session.native_id)
-        by_id[rollout_id].append(path)
-        if path == selected:
-            current = rollout_id
-    if current is None:
+    """Verify the selected chain, then retain readable discarded branches."""
+    if selected is None:
         raise Unreadable('Active Codex rollout is missing')
-    segments, cut = [], None
-    while True:
+    # Only exact-thread candidates can serve as ancestors.
+    native_id = session.native_id
+    by_id = defaultdict(list)
+    for path in paths:
+        by_id[_rollout_id(path, native_id)].append(path)
+
+    selected_id = _rollout_id(selected, native_id)
+    branches, required = {}, set()
+    current = selected_id
+    while current is not None:
         check(reader)
-        candidates = by_id.pop(current, None)
-        if not candidates:
+        if current in required or current not in by_id:
             raise Unreadable('Missing or cyclic Codex history reference')
-        segment = read_segment(candidates[-1] if segments else selected, session.native_id, reader)
-        verify_copies(segment, candidates, session.native_id, reader)
-        base = parent_position(segment, reader)
-        start = base[1] if base else 0
-        if cut:
-            count = cut[1] - start
-            if not 0 < count <= len(segment.entries):
-                raise Unreadable('Invalid Codex ancestor ordinal')
-            last = segment.entries[count - 1]
-            if last.offset + last.fact.size != cut[2]:
-                raise Unreadable('Invalid Codex ancestor byte offset')
-            segment = replace(segment, entries=segment.entries[:count])
-        for ordinal, item in enumerate(segment.entries, start):
-            deadline(reader)
-            if item.ordinal != ordinal:
-                raise Unreadable('Discontinuous Codex history ordinals')
+        required.add(current)
+        segment, base = _read_branch(by_id[current], native_id, reader,
+                                     selected=selected if current == selected_id else None)
+        branches[current] = segment, base
+        current = base[0] if base else None
+
+    optional_rows = 0
+    for physical, candidates in sorted(by_id.items(), key=lambda pair: pair[1][-1].name):
+        if physical in required or optional_rows >= MAX_ROWS:
+            continue
+        check(reader)
+        try:
+            segment, base = _read_branch(candidates, native_id, reader)
+        except (OSError, Unreadable):
+            continue
+        optional_rows += len(segment.entries)
+        if optional_rows <= MAX_ROWS:
+            branches[physical] = segment, base
+
+    children = defaultdict(list)
+    for physical, (segment, base) in sorted(branches.items(), key=lambda pair: pair[1][0].path.name):
+        children[base[0] if base else None].append(physical)
+    pending = list(reversed(children[None]))
+    segments, placed, start = [], {}, 0
+    while pending:
+        check(reader)
+        physical = pending.pop()
+        segment, base = branches[physical]
+        cut = None
+        if base:
+            parent = placed[base[0]]
+            try:
+                cut = parent.start + _end_index(parent, base)
+            except Unreadable:
+                if physical in required:
+                    raise
+                continue
+        segment = replace(segment, selection=active, start=start, cut=cut,
+                          replacement=physical != native_id, selected=physical == selected_id)
         segments.append(segment)
-        if not base:
-            break
-        current, cut = base[0], base
-    segments.reverse()
-    segments[-1] = replace(segments[-1], selection=active)
+        placed[physical] = segment
+        start += len(segment.entries)
+        pending.extend(reversed(children[physical]))
+    if not required <= placed.keys():
+        raise Unreadable('Missing or cyclic Codex history reference')
     verify_lineage(session, home, segments, reader)
     return segments
+
+
+def replacement_cuts(segments):
+    """Map each replacement header to its last retained physical row."""
+    return {segment.start: segment.cut for segment in segments if segment.replacement}
 
 
 def row_identities(segments, native_id, reader):
@@ -785,7 +864,8 @@ def snapshot(session, home, reader=None, *, index_dir=None):
     if not paths:
         return (), ()
     single = None
-    if len(paths) == 1 or not any('_' in path.name for path in paths):
+    if len({_rollout_id(path, session.native_id) for path in paths}) == 1:
+        verify_headers(paths, session.native_id, reader)
         single = read_segment(paths[-1], session.native_id, reader, index_dir)
         # The native history mode defaults to legacy. Only paginated
         # threads can have a committed replacement missing from this scan.
@@ -808,7 +888,10 @@ def snapshot(session, home, reader=None, *, index_dir=None):
         if single.entries[0].history_base:
             parent_position(single, reader)  # Classify only the selected child's strict header.
             raise Unreadable('No same-thread Codex history base')
-        return (replace(single, selection=active),), single.entries
+        single = replace(single, selection=active, selected=True,
+                         replacement=_rollout_id(single.path, session.native_id) != session.native_id)
+        segments = (single,)
+        return segments, _positions(segments, reader)
 
     segments = lineage(session, home, paths, reader, active, selected)
     return segments, _positions(segments, reader)
@@ -817,24 +900,32 @@ def snapshot(session, home, reader=None, *, index_dir=None):
 def _positions(segments, reader):
     """Reuse logical positions only after revalidating the physical files and all cuts."""
     global _last_chain
-    # Each ancestor is sliced afresh. Tuple equality compares the retained
-    # entries, including their digests, even when a replacement reuses ordinals.
-    key = tuple((part.path, part.entries) for part in segments)
+    # Require the same verified physical pieces and cuts, even when a
+    # replacement reuses an ordinal or copies the bytes of another segment.
+    key = tuple((part.path, part.entries, part.cut) for part in segments)
     cached = _last_chain
     if cached is not None and cached[0] == key:
         check(reader)
         return cached[1]
 
-    # Chain logical positions across files. Keep each seek offset physical.
-    entries = list(segments[0].entries)
-    offset = entries[-1].offset + entries[-1].fact.size
-    previous = entries[-1].chain
-    for segment in segments[1:]:
+    # The starting hash is the parent's actual cut, independent of which
+    # complete branches happen to precede this file in stored order.
+    entries = []
+    for segment in segments:
+        physical = _rollout_id(segment.path, normalize_session_id(segment.entries[0].native_id))
+        if segment.cut is None:
+            # _read_branch requires a paginated header for every lineage segment;
+            # snapshot returns standalone legacy rollouts before calling _positions.
+            entries.extend(segment.entries)
+            continue
+        parent = entries[segment.cut]
+        offset = int(parent.fact.position.partition(':')[0])
+        previous = parent.chain
         for item in segment.entries:
             deadline(reader)
             previous = hashlib.sha256((previous + ':' + item.digest).encode()).hexdigest()
             offset += item.fact.size
-            fact = replace(item.fact, position=f'{offset}:{previous}')
+            fact = replace(item.fact, position=f'{offset}:{previous}:{physical}')
             entries.append(replace(item, fact=fact, chain=previous))
     result = tuple(entries)
     check(reader)
@@ -864,7 +955,7 @@ def trim_pre_input_context(entries, history, cut, first_input, native_inputs, re
     return cut
 
 
-def analyse(entries, tip=None, reader=None):
+def _row_facts(entries, reader):
     facts = [item.fact for item in entries]
     segments, segment, active = [], [], None
     # Segment by native turn ID, including repeated starts for a recovered turn.
@@ -930,7 +1021,12 @@ def analyse(entries, tip=None, reader=None):
                 # native attribution can finish this segment's current prompt.
                 if item.turn is not None and item.turn == active:
                     facts[number] = replace(facts[number], ends_turn=True)
-    facts = [replace(fact, preview='') if fact.label not in ('prompt', 'command') else fact for fact in facts]
+    facts = [replace(fact, preview='') if fact.preview and fact.label not in ('prompt', 'command') else fact for fact in facts]
+    return facts, native_inputs, uncertain_inputs
+
+
+def analyse(entries, tip=None, reader=None):
+    facts, native_inputs, uncertain_inputs = _row_facts(entries, reader)
     # Replay rollback markers in stored order. A marker removes the newest N
     # non-contextual input boundaries, including steers within a public turn.
     cutoff = len(entries)
@@ -967,6 +1063,73 @@ def analyse(entries, tip=None, reader=None):
     context = max((n for n, i in enumerate(history) if facts[i].kind == 'compacted'), default=0)
     latest = next((facts[i].ref for i in reversed(history) if facts[i].ref), None)
     return tuple(facts), tuple(history), context, latest, None, version
+
+
+def _branch_rows(segments, end):
+    starts = [segment.start for segment in segments]
+    ranges = []
+    while end is not None:
+        segment = segments[bisect_right(starts, end) - 1]
+        ranges.append(range(segment.start, end + 1))
+        end = segment.cut
+    return tuple(index for indices in reversed(ranges) for index in indices)
+
+
+def _project_branch(entries, segments, end, tip, reader, *, size):
+    indexes = _branch_rows(segments, end)
+    if len(indexes) == size:
+        return analyse(entries[:size], tip, reader)
+
+    # Facts for discarded physical rows stay addressable. Rebuild the chosen
+    # branch in isolation so a sibling's echoes and turn ends cannot influence it.
+    facts = [item.fact for item in entries[:size]]
+    for segment in segments:
+        start = segment.start
+        stop = min(start + len(segment.entries), size)
+        if start >= stop:
+            break
+        retained = bisect_left(indexes, stop) - bisect_left(indexes, start)
+        if retained < stop - start:
+            local, *_ = _row_facts(entries[start:stop], reader)
+            facts[start + retained:stop] = local[retained:]
+    chosen, history, context, latest, gap, version = analyse(tuple(entries[i] for i in indexes), tip, reader)
+    for index, fact in zip(indexes, chosen, strict=True):
+        facts[index] = fact
+    return tuple(facts), tuple(indexes[i] for i in history), context, latest, gap, version
+
+
+def analyse_prefix(segments, entries, end, reader=None):
+    """Project a branch through its inclusive final physical row."""
+    return _project_branch(entries, segments, end, None, reader, size=end + 1)
+
+
+def _analyse_snapshot(segments, entries, tip, reader):
+    if isinstance(tip, TranscriptPositionTip):
+        matched = None
+        for i, item in enumerate(entries):
+            deadline(reader)
+            if item.fact.position == tip.position:
+                if matched is not None:
+                    raise TranscriptRowsChanged()
+                matched = i
+        if matched is None:
+            raise TranscriptRowsChanged()
+        return analyse_prefix(segments, entries, matched, reader=reader)
+
+    selected = next((segment for segment in segments if segment.selected), segments[-1])
+    if tip is not None:
+        found = []
+        for segment in segments:
+            deadline(reader)
+            if any(item.fact.ref == tip for item in segment.entries):
+                found.append(segment)
+        if len(found) == 1:
+            # Prefer the selected history for refs it already contains.
+            indices = _branch_rows(segments, selected.start + len(selected.entries) - 1)
+            if not any(entries[index].fact.ref == tip for index in indices):
+                selected = found[0]
+    end = selected.start + len(selected.entries) - 1
+    return _project_branch(entries, segments, end, tip, reader, size=len(entries))
 
 
 def input_links(view, *, reader=None):
@@ -1062,6 +1225,16 @@ def project_turn_event(session, view, transition, *, reader=None):
                           row_position=row if matches == 1 else None)
 
 
+def _logical_aliases(facts, reader):
+    """Old logical positions resolve only when they name one physical row."""
+    aliases = {}
+    for i, fact in enumerate(facts):
+        deadline(reader)
+        logical = fact.position.rsplit(':', 1)[0]
+        aliases[logical] = i if logical not in aliases else None
+    return tuple((position, index) for position, index in aliases.items() if index is not None)
+
+
 def empty(state, reason, *, retry=False, native_absent=False):
     source = TranscriptSource(state=state, reason=reason, retry=retry, native_absent=native_absent)
     return TranscriptView(source=source, rows=(), history=(), context_from=0, tip=None, gap=None, history_version=0)
@@ -1091,20 +1264,27 @@ def view(session, *, tip=None, reader=None):
                      retry=True, native_absent=True)
     check(reader)
     try:
-        facts, history, context, latest, gap, version = analyse(entries, tip, reader)
+        facts, history, context, latest, gap, version = _analyse_snapshot(segments, entries, tip, reader)
         ids, _ = row_identities(segments, session.native_id, reader)
     except TranscriptRowsChanged:
+        if isinstance(tip, TranscriptPositionTip):
+            raise
         return empty('error', 'Codex rollout row identities are ambiguous')
     except Unreadable:
         return empty('error', 'Codex rollback input boundaries cannot be established')
     check(reader)
+    selected = next((segment for segment in segments if segment.selected), segments[-1])
+    stored = (range(len(entries)) if len(segments) == 1 else
+              _branch_rows(segments, selected.start + len(selected.entries) - 1))
     return CodexView(native_id=session.native_id, source=TranscriptSource(state='supported', home=home, format='codex-jsonl',
-                          version=next((item.version for item in reversed(entries) if item.version), None),
-                          size=sum(item.fact.size for item in entries),
-                          updated_at=next((item.fact.at for item in reversed(entries) if item.fact.at), None)),
+                          position_tips=not selected.entries[0].legacy,
+                          version=next((entries[i].version for i in reversed(stored) if entries[i].version), None),
+                          size=sum(entries[i].fact.size for i in stored),
+                          updated_at=next((entries[i].fact.at for i in reversed(stored) if entries[i].fact.at), None)),
                           rows=facts, history=history, context_from=context, tip=latest, gap=gap,
-                          row_ids=ids,
-                          history_version=version, text_hashes=tuple(item.text_hash for item in entries))
+                          position_aliases=_logical_aliases(facts, reader) if not selected.entries[0].legacy else (),
+                          row_ids=ids[:len(facts)],
+                          history_version=version, text_hashes=tuple(item.text_hash for item in entries[:len(facts)]))
 
 
 def same_file_prefix(before, after):

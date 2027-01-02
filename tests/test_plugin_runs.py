@@ -5,12 +5,13 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from multiverse.harnesses import types
+from multiverse.harnesses import PACKAGES, types
 from multiverse.plugins import api, config, loader, run_records
 from multiverse.plugins.testing import ClaudeRows, PluginTestCase
 from multiverse.runtime import runs
@@ -268,6 +269,9 @@ class RunApiTest(PluginTestCase):
         self.enable("coder")
         codex = api.Plugin(loader.load(self.entry("coder"))).universe(self.root).harness("codex")
         fake = self.fake_runs(api.Reply(text="A plan", model="gpt-6-sol", usage={"input": 7}))
+        checked = json.loads((PACKAGES / "codex" / "defaults.json").read_text(encoding="utf-8"))["checked_cli_version"]
+        greeting = subprocess.check_output([str(self.bin / "codex"), "--version"], text=True, timeout=5)
+        self.assertEqual(greeting.strip(), f"codex-cli {checked}")
         self.assertTrue(codex.run_options().supported)
         reply = codex.run_once(prompt="Plan it", system="You plan.", model="gpt-6-sol", timeout=60)
         self.assertEqual((reply.text, fake.requests[0]["model"]), ("A plan", "gpt-6-sol"))

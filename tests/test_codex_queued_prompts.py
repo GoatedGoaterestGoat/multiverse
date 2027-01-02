@@ -97,7 +97,7 @@ class QueueReadTest(unittest.TestCase):
                 self.assertEqual(observed.value['coverage'], 'complete')
                 self.assertEqual([r.method for r in self.requests], ['initialize', 'thread/read', 'thread/queue/list'])
 
-    def test_scope_and_checked_pair_are_required_before_queue_read(self):
+    def test_scope_and_matching_versions_are_required_before_queue_read(self):
         """Recorded and actual native versions and exact thread scope must agree before any queue IDs are trusted."""
         for changes in ({'native_mode': {'mode': 'plain'}}, {'native_mode': None},
                 {'native_relay': None}, {'native_relay': {'state': 'lost'}}, {'state': 'stopped'},
@@ -105,34 +105,30 @@ class QueueReadTest(unittest.TestCase):
                 {'endpoint': NativeEndpoint('unix-lines', 'unused')},
                 {'native_versions': None}, {'native_versions': ['bad']},
                 {'native_versions': {'cli': [], 'daemon': []}},
-                {'native_versions': {'cli': '0.168.0', 'daemon': '0.168.0'}},
+                {'native_versions': {'cli': '', 'daemon': ''}},
+                {'native_versions': {'cli': '0.999.0-beta', 'daemon': '0.999.0-beta'}},
                 {'native_versions': {'cli': '0.166.0', 'daemon': '0.167.1'}},
                 {'native_versions': {'cli': '0.167.1', 'daemon': '0.167.2'}},
                 {'native_versions': {'cli': '0.167.2', 'daemon': '0.167.1'}},
                 {'native_versions': {'cli': '0.169.0', 'daemon': '0.167.2'}},
                 {'native_versions': {'cli': '0.167.2', 'daemon': '0.169.0'}},
-                {'native_versions': {'cli': '0.168.0', 'daemon': '0.168.0'}},
-                {'native_versions': {'cli': '0.169.1', 'daemon': '0.169.1'}},
                 {'native_versions': {'cli': '0.170.0', 'daemon': '0.169.0'}},
                 {'native_versions': {'cli': '0.169.0', 'daemon': '0.170.0'}},
                 {'native_versions': {'cli': '0.171.0', 'daemon': '0.170.0'}},
                 {'native_versions': {'cli': '0.170.0', 'daemon': '0.171.0'}},
                 {'native_versions': {'cli': '0.172.0', 'daemon': '0.171.0'}},
                 {'native_versions': {'cli': '0.171.0', 'daemon': '0.172.0'}},
-                {'native_versions': {'cli': '0.173.1', 'daemon': '0.173.1'}},
                 {'native_versions': {'cli': '0.172.0', 'daemon': '0.173.0'}},
                 {'native_versions': {'cli': '0.173.0', 'daemon': '0.172.0'}},
                 {'native_versions': {'cli': '0.174.0', 'daemon': '0.173.0'}},
                 {'native_versions': {'cli': '0.173.0', 'daemon': '0.174.0'}},
-                {'native_versions': {'cli': '0.172.1', 'daemon': '0.172.1'}},
-                {'native_versions': {'cli': '0.171.1', 'daemon': '0.171.1'}},
-                {'native_versions': {'cli': '0.170.1', 'daemon': '0.170.1'}}):
+                {'native_versions': {'cli': '0.999.0', 'daemon': '0.177.4'}}):
             with self.subTest(changes=changes):
                 self.specs.clear()
                 observed = self.read(session=replace(self.session, **changes))
                 self.assertEqual(observed.state, 'unavailable')
                 self.assertEqual(self.specs, [])
-        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4', '0.180.0'):
+        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4', '0.180.0', '0.999.0'):
             with self.subTest(version=version):
                 observed = self.read(session=replace(self.session, native_versions={'cli': version, 'daemon': version}),
                     overrides={'initialize': {'result': {'userAgent': 'origin/' + version}}})

@@ -434,9 +434,8 @@ requested grants before input. A resume that omits grant overrides
 retains the conversation's saved grants. A refusal keeps the earlier
 comparison point and any saved wake message. A successful attachment
 remains the comparison point after connection loss. A queued wake
-requires the bridge. Plain resume remains available on unchecked releases.
-In-terminal navigation uses its separately checked conversation and grant
-rules.
+requires the bridge. In-terminal navigation requires the owning bridge and
+checks the selected conversation and grants.
 
 Codex plans both launch modes with the selected executable version in
 `LaunchInfo`. Bridge mode plans in the first pass, including environment
@@ -820,7 +819,7 @@ This compares official tags `rust-v0.167.0` (`086ccc833bc9cf01024ad2dd6af7dbd421
 
 The patch retains hosted web search in the top-level tool list during incremental tool declaration and compaction. Its new incremental mode for regular Bedrock Responses defaults off. mv2's private runs select OpenAI, disable web search and use the trimmed model catalog. Both regenerated catalogs have the same model data and shape.
 
-The TUI renderer and rollout reader inputs retain the 0.167.0 contracts. The startup gate uses the same command-center footer matcher for both patch releases. The checked release's refusal fixture comes from its upstream renderer snapshot. The existing pane, plain and compressed rollout, navigation and waiting-prompt tests cover those contracts. Each version gate names 0.167.1 explicitly, and navigation and prompt answering still require a matching CLI and daemon pair.
+The TUI renderer and rollout reader inputs retain the 0.167.0 contracts. Both patch releases use the same command-center footer matcher. The checked release's refusal fixture comes from its upstream renderer snapshot. The existing pane, plain and compressed rollout, navigation and waiting-prompt tests cover those contracts. The 0.167.1 tests used matching CLI and daemon versions for navigation and prompt answering.
 
 ### Codex 0.167.2 compatibility audit
 
@@ -828,7 +827,7 @@ This compares official tags `rust-v0.167.1` (`0a94398fa60c4fac0e7659e4213a0a36e6
 
 The patch enables incremental declarations for regular GCP Responses through a new GCP-only feature flag. mv2's private runs select OpenAI and keep their existing tool-free recipe. Both regenerated catalogs retain identical model data and shape, changing only their version stamps.
 
-Startup-screen checks, private ask and one-shot runs, native side conversations, navigation, waiting prompts and queued-prompt reporting each name this release explicitly. Older qualified versions remain supported; navigation, prompts and queue reports still require matching checked CLI and daemon releases. The refusal fixture retains its pinned upstream-renderer provenance rather than claiming a terminal capture.
+This audit covered startup screens, private ask and one-shot runs, native side conversations, navigation, waiting prompts and queued-prompt reporting. Navigation, prompts and queue reports used matching CLI and daemon versions. The refusal fixture retains its pinned upstream-renderer provenance rather than claiming a terminal capture.
 
 The user-authorized native suite used isolated homes and daemons with scripted localhost providers. Seventeen checks passed in the initial run. A shared-daemon stop check hit a terminal/runner ownership error; the same module passed on clean main and on an unchanged targeted repeat. Ask and tool-free runs, navigation and restored grants, refusals, side conversations, queue continuation, permissions, identity and recovery were covered. The private captured rollout produced identical facts and body reads in plain and compressed form. Prompt and queue version routing also passed their offline fake-peer tests. Linux validation was unavailable because Docker was not running.
 
@@ -840,7 +839,7 @@ The native queue adds optional Responses API metadata while retaining exact clie
 
 The private run recipe keeps OpenAI, its trimmed same-model catalog and explicit tool/discovery settings. The native regular-provider incremental tool feature remains provider-specific; the new code-mode host defaults cannot enable code mode when it is disabled. The rollout compression implementation is byte-identical to 0.167.2: plain siblings take precedence, cold files use zstd streams and active writers materialize plain files under native writer locks. Turn-context model remains required and effort optional; observed readings keep the latest primary context, its timestamp and the review exclusions.
 
-Startup screens, native side conversations, waiting prompts, retained asynchronous questions, queue reports, observed model readings, private ask and one-shot runs explicitly admit this release. Navigation additionally requires the single-local mapping and ordinary-root provenance described below. The initial empty-only guard refused normal resolved environments; its failed repeat is retained and is not counted as qualification. Older qualified versions remain supported. Navigation, prompt publication and queue reports still require matching checked CLI and daemon versions; 0.168.0 and future releases are not inferred from this check. The refusal fixture is the pinned upstream renderer snapshot, not a terminal capture.
+This audit covered startup screens, native side conversations, waiting prompts, retained asynchronous questions, queue reports, observed model readings, private ask and one-shot runs. Navigation additionally requires the single-local mapping and ordinary-root provenance described below. The initial empty-only guard refused normal resolved environments; its failed repeat is retained and is not counted as qualification. Navigation, prompt publication and queue reports used matching CLI and daemon versions. The audit did not test 0.168.0 or later releases. The refusal fixture is the pinned upstream renderer snapshot, not a terminal capture.
 
 Eighteen tests in the user-authorized native audit passed using private homes, copied release packages, daemons and localhost scripted providers. They covered tool-free fresh and replayed ask/run input, startup refusals, side routing, queued input, permissions, identity and recovery. That initial candidate also passed navigation before source review exposed the incomplete environment projection; it does not qualify navigation after the corrective guard. The captured rollout has identical facts and body reads in plain and compressed form. Waiting-prompt answering remains source- and fake-peer-qualified; this does not claim a live approval exercise.
 
@@ -883,7 +882,7 @@ Permission internals add portable legacy-template conversions, but start/resume 
 
 Agent-message moderation display becomes a versioned show/hide/block enum. The question codec does not consume that display field, and native asynchronous question emission still has no moderation. Callback/async IDs, local skip behavior and queue client IDs keep their existing contracts. Stored response items add allocation metadata while their wire IDs remain strings; generated context-window IDs can carry allocation data. Captured private rollout rows and bodies remain equal in plain and compressed form, with no plain file created by reading the compressed copy.
 
-The authorized fixtures used a byte-verified private release package, disposable homes and daemons, and localhost scripted providers. They covered startup/resume, navigation and full local grant envelopes, queue continuation, permissions, side routing, shared identity, recovery, private ask/run and tool-free requests. Exact newer and retained release gates remain explicit; navigation, prompt and queue operations require matched CLI/daemon versions and the verified greeting. Unchecked and mixed pairs stay refused. The refusal fixture is the upstream renderer snapshot, not a tmux capture.
+The authorized fixtures used a byte-verified private release package, disposable homes and daemons, and localhost scripted providers. They covered startup/resume, navigation and full local grant envelopes, queue continuation, permissions, side routing, shared identity, recovery, private ask/run and tool-free requests. Navigation, prompt and queue tests used matching CLI and daemon versions and checked the greeting. The audit also tested refusal of mixed pairs. The refusal fixture is the upstream renderer snapshot, not a tmux capture.
 
 ### Codex 0.171.0 compatibility audit
 
@@ -901,7 +900,7 @@ roots can trigger daemon default selection. The bridge pins the verified local
 selection on an owning terminal's turn start when the explicit cwd and roots
 and any grant settings match. Other unproven reselections invalidate grants
 before forwarding. In-terminal navigation
-still requires the owning verified bridge, matching checked releases, an
+still requires the owning verified bridge, matching CLI and daemon versions, an
 ordinary root and one built-in local environment with the exact cwd and grant
 roots. A settings notification cannot restore invalidated grants. Task mention
 search cancellation can be refused by the stale-conversation fence during or
@@ -948,7 +947,7 @@ Local start and resume still return plain absolute paths, the full grant
 envelope and the native identity expected by the bridge. The stock terminal's
 `/new`, `/clear` and owned `/resume` are tested against a private daemon.
 The queue, approval/async response and exact user-item receipt checks retain
-their separate matched-version gates. The checks cover the local workspace
+their respective checks for matching CLI and daemon versions. The checks cover the local workspace
 and scripted provider; cross-OS workspaces, Bedrock and external services
 remain outside this qualification.
 
@@ -1064,7 +1063,9 @@ The [official release](https://github.com/openai/codex/releases/tag/rust-v0.180.
 
 The isolated bridge checks passed shared startup and resume, idle recovery, steering, queued delivery and FIFO continuation. The connected spawn check confirmed that the relay sends plugin MCP settings with explicit overrides applied. Its argument list carries no duplicate MCP config for matching 0.177.4 or 0.180.0 clients and daemons. Plain fallback retains its complete MCP config.
 
-Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. Navigation and waiting-prompt gates remain at their earlier releases.
+Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. The captured remote TUI picker sent `thread/resume` with a null `cwd`. In the pinned `tui/src/app_server_session.rs`, Navigate, PreserveExistingThread and Reconnect construct the same request fields. The request failed mv2's workspace check. The pinned `core/src/config/mod.rs` defaults eligible OpenAI workspace-write sessions with on-request approvals to `auto_review`. The mapper refuses those settings because it can carry the `user` reviewer only. Explicit `/new` and `/clear` passed with the `user` reviewer and verified grants.
+
+Paired waiting-prompt schemas retain the same wire types. The 0.180.0 native fixture checks command approval and cancellation, typed blocking answers and retained asynchronous answers. A sandbox retry retains the command item ID and requests a distinct approval callback. The relay refuses an answer to the settled callback.
 
 Paired startup captures confirm the existing ownership refusal, folder-access prompt and read-only retry. The 0.180.0 startup reader recognizes the bordered composer. A wrapped footer leaves readiness unconfirmed.
 

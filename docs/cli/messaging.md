@@ -243,7 +243,7 @@ remains in inbox history. A message aimed outside the agent's recorded session
 lineage is reported once as uncheckable, with its saved delivery evidence unchanged. It is never retried automatically.
 
 If a wake has no startup evidence after its launch is replaced, inspect its original conversation. Use `mv2 deliver NAME --dismiss` to close the warning when you are done checking. Dismissal keeps its history entry.
-On a verified checked Codex bridge, mv2 also records delivery as it happens:
+On a verified Codex bridge with matching CLI and daemon versions, mv2 also records delivery as it happens.
 starting or completing a native user-message item confirms its exact saved
 submission ID. The receipt is durable in mv2, so future checks omit it without
 reading native history again. Duplicate events do not create another delivery,

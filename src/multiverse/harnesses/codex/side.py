@@ -265,7 +265,7 @@ class LaunchConnection:
         if self.prompts is not None:
             self.prompts.observe('incoming', value)
         self._grant_update(value)
-        if (self.turn_observations is not None and self.observes_primary(receipt_events.VERSIONS)
+        if (self.turn_observations is not None and self.observes_primary()
                 and getattr(self.root, '_selection', None) is None):
             self.turn_observations.synchronize(self.root.native_id)
             self.turn_observations.incoming(value)
@@ -369,7 +369,7 @@ class LaunchConnection:
         return self.prompts.take_transitions() if self.prompts is not None else None
 
     def relay_turn_transitions(self):
-        if (self.turn_observations is not None and self.observes_primary(receipt_events.VERSIONS)
+        if (self.turn_observations is not None and self.observes_primary()
                 and getattr(self.root, '_selection', None) is None):
             self.turn_observations.synchronize(self.root.native_id)
             return self.turn_observations.take()
@@ -378,7 +378,7 @@ class LaunchConnection:
     async def relay_before_send(self, value):
         if self.prompts is not None:
             await self.prompts.before_send(value)
-        if (self.turn_observations is not None and self.observes_primary(receipt_events.VERSIONS)
+        if (self.turn_observations is not None and self.observes_primary()
                 and getattr(self.root, '_selection', None) is None):
             self.turn_observations.synchronize(self.root.native_id)
             self.turn_observations.outgoing(value)
@@ -406,15 +406,15 @@ class LaunchConnection:
     def usage(self, value):
         return self.root.usage(value) if self.primary_frame else None
 
-    def observes_primary(self, releases):
+    def observes_primary(self):
         cli = self.root.settings.get('navigation_cli')
         return (not self.ended and self.root.bound is True and self.owns_primary() is True
                 and self.root.launch_refusal is None and isinstance(cli, (list, tuple))
-                and all(type(part) is int for part in cli) and tuple(cli) in releases
+                and all(type(part) is int for part in cli)
                 and self.version == tuple(cli))
 
     def delivery_observation(self, value):
-        if not self.observes_primary(receipt_events.VERSIONS):
+        if not self.observes_primary():
             return None
         observed = receipt_events.observation(value, self.root.native_id)
         return {'kind': 'user_message', **observed} if observed is not None else None

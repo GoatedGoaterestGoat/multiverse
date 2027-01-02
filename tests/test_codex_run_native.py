@@ -28,7 +28,7 @@ class CodexPrivateNativeTest(BaseTest):
         """Configuration and copied native history can restore hidden tools even when the public settings look disabled."""
         binary = shutil.which('codex')
         version = codex_version(binary, str(self.work)) if binary else None
-        if version not in run.VERSIONS:
+        if version not in ((0, 177, 4), (0, 180, 0)):
             self.skipTest('Requires a separately checked Codex binary')
         source = native_safety.isolated_home(self.work / 'source-home', config='''
 cli_auth_credentials_store = "file"

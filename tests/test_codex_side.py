@@ -82,7 +82,7 @@ class CodexSideTest(unittest.TestCase):
             **({'environments': [{'environmentId': 'local', 'cwd': '/fixture/workspace',
                 'runtimeWorkspaceRoots': policy['runtimeWorkspaceRoots']}], 'ephemeral': False,
                 'parentThreadId': None, 'attachedToThreadId': None, 'forkedFromId': None, 'threadSource': 'user'}
-               if root.settings['navigation_cli'] in ([0, 169, 0], [0, 170, 0], [0, 171, 0], [0, 172, 0], [0, 173, 0], [0, 174, 0], [0, 177, 4]) else {})}, **policy}})
+               if requires_local_environment(root.settings['navigation_cli']) else {})}, **policy}})
         owner[0] = True  # Core accepted the exact initial binding before calling after_bind.
         view.after_bind('/fixture/native.sock')
         return root, view
@@ -413,14 +413,14 @@ class CodexSideTest(unittest.TestCase):
                 self.assertEqual(root.grant_ceiling, grants)
                 self.assertEqual(root.native_id, self.main)
 
-    def test_unqualified_release_does_not_pin_null_roots(self):
-        """A screen release check alone cannot extend either native navigation grant rule."""
-        version = (0, 173, 1)
-        self.assertFalse(requires_local_environment(version))
+    def test_future_release_does_not_pin_null_roots(self):
+        """An unknown release requires local environment proof without inheriting the old null-roots wire exception."""
+        version = (0, 999, 0)
+        self.assertTrue(requires_local_environment(version))
         for check_local in (False, True):
             with self.subTest(check_local=check_local):
                 root, view = self.navigation_bound(navigation_cli=list(version))
-                self.initialize(view, 'codex/0.173.1')
+                self.initialize(view, 'codex/0.999.0')
                 grants = root.current_grants
                 self.assertIsNotNone(grants)
                 frame = {'id': 20, 'method': 'turn/start', 'params': {
@@ -589,6 +589,9 @@ class CodexSideTest(unittest.TestCase):
         for label, changes in (
                 ('background minimal', {'method': 'thread/resume', 'params': {'threadId': str(uuid4())}}),
                 ('incomplete full resume', {'method': 'thread/resume', 'params': {'threadId': str(uuid4())}}),
+                ('0.180.0 remote resume', {'method': 'thread/resume', 'params': {'threadId': str(uuid4()),
+                    'cwd': None, 'runtimeWorkspaceRoots': None, 'approvalsReviewer': None, 'config': None}}),
+                ('0.180.0 auto_review', {}),
                 ('dynamic namespace', {'id': 'tui-dynamic-2'}),
                 ('ephemeral', {'params': {'ephemeral': True}}),
                 ('feature source', {'params': {'threadSource': 'recap'}}),
@@ -599,7 +602,16 @@ class CodexSideTest(unittest.TestCase):
                 ('unknown history', {'params': {'historyMode': 'legacy'}}),
                 ('bool request', {'id': True}), ('reused request', {'id': 1})):
             with self.subTest(refusal=label):
-                root, view = self.navigation_bound()
+                if label.startswith('0.180.0'):
+                    policy = ({'approvalsReviewer': 'auto_review', 'approvalPolicy': 'on-request',
+                        'sandbox': {'type': 'dangerFullAccess'}, 'activePermissionProfile': None,
+                        'runtimeWorkspaceRoots': []} if label.endswith('auto_review') else None)
+                    root, view = self.navigation_bound(policy, navigation_cli=[0, 180, 0],
+                        **({'resume_permissions': {}} if policy is not None else {}))
+                    self.initialize(view, 'codex/0.180.0')
+                    self.assertEqual(root.current_grants is None, policy is not None)
+                else:
+                    root, view = self.navigation_bound()
                 request = {'id': 20, 'method': 'thread/start', 'params': {**full, 'threadSource': 'user',
                     'ephemeral': False, 'historyMode': 'paginated'}}
                 request.update({key: value for key, value in changes.items() if key != 'params'})
@@ -609,8 +621,12 @@ class CodexSideTest(unittest.TestCase):
                     request['params'].update(changes.get('params', {}))
                 if label == 'incomplete full resume':
                     del request['params']['config']
-                with self.assertRaises(LocalProtocolError):
+                with self.assertRaises(LocalProtocolError) as refused:
                     view.outgoing(request)
+                if label == '0.180.0 remote resume':
+                    self.assertIn('must keep this agent workspace', str(refused.exception))
+                if label == '0.180.0 auto_review':
+                    self.assertIn(root.grants_error, str(refused.exception))
                 self.assertEqual(root.native_id, self.main)
                 self.assertIsNone(root.launch_refusal)
 
@@ -656,17 +672,16 @@ class CodexSideTest(unittest.TestCase):
                     with self.assertRaises(LocalProtocolError):
                         view.outgoing(input)
 
-        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4'):
-            with self.subTest(navigation_version=version):
+        for version, reason in (('0.180.0', 'new'), ('0.180.0', 'clear'), ('0.999.0', 'new')):
+            with self.subTest(navigation_version=version, reason=reason):
                 root, view = self.navigation_bound(navigation_cli=list(map(int, version.split('.'))))
                 self.initialize(view, 'codex/' + version)
                 request = {'id': 20, 'method': 'thread/start', 'params': {**full,
-                    'threadSource': 'user', 'ephemeral': False, 'historyMode': 'paginated'}}
-                try:
-                    forwarded = view.outgoing(request)
-                except LocalProtocolError as error:
-                    self.fail(f'The checked navigation release refused its supported request: {error}')
-                self.assertIsNotNone(forwarded)
+                    'threadSource': 'user', 'ephemeral': False, 'historyMode': 'paginated',
+                    'sessionStartSource': 'clear' if reason == 'clear' else None}}
+                forwarded = view.outgoing(request)
+                self.assertEqual(view.navigation('outgoing', forwarded)['reason'], reason)
+                self.assertEqual(forwarded['params']['approvalsReviewer'], 'user')
                 self.assertEqual(root.native_id, self.main)
 
         for owner, cli, daemon, side in ((False, [0, 166, 0], '0.166.0', False),
@@ -675,15 +690,11 @@ class CodexSideTest(unittest.TestCase):
                 (True, [0, 167, 0], '0.167.1', False), (True, [0, 167, 1], '0.167.0', False),
                 (True, [0, 167, 1], '0.167.2', False), (True, [0, 167, 2], '0.167.1', False),
                 (True, [0, 169, 0], '0.167.2', False), (True, [0, 167, 2], '0.169.0', False),
-                (True, [0, 168, 0], '0.168.0', False), (True, [0, 169, 1], '0.169.1', False),
                 (True, [0, 170, 0], '0.169.0', False), (True, [0, 169, 0], '0.170.0', False),
                 (True, [0, 172, 0], '0.171.0', False), (True, [0, 171, 0], '0.172.0', False),
                 (True, [0, 174, 0], '0.173.0', False), (True, [0, 173, 0], '0.174.0', False),
-                (True, [0, 174, 1], '0.174.1', False),
                 (True, [0, 173, 0], '0.172.0', False), (True, [0, 172, 0], '0.173.0', False),
-                (True, [0, 173, 1], '0.173.1', False), (True, [0, 172, 1], '0.172.1', False),
                 (True, [0, 171, 0], '0.170.0', False), (True, [0, 170, 0], '0.171.0', False),
-                (True, [0, 170, 1], '0.170.1', False), (True, [0, 171, 1], '0.171.1', False),
                 (True, [0, 166, 0], '0.166.0', True)):
             with self.subTest(owner=owner, cli=cli, daemon=daemon, side=side):
                 root, view = self.navigation_bound(navigation_cli=cli)
@@ -1093,7 +1104,8 @@ class CodexSideTest(unittest.TestCase):
 
     def test_turn_events_require_exact_current_input_and_keep_recovered_ends(self):
         """Replay or unrelated native traffic must not turn a join into a task or end a different turn."""
-        self.protocol.settings.update(navigation_cli=(0, 166, 0), turn_task_digest=task_digest('PRIVATE TASK'))
+        self.protocol.settings.update(navigation_cli=(0, 999, 0), turn_task_digest=task_digest('PRIVATE TASK'))
+        self.initialize(self.view, 'codex/0.999.0')
         self.view.relay_context({'notify_turn_transitions': lambda: None, 'task_launch': True})
 
         def turn(method, identity, **fields):

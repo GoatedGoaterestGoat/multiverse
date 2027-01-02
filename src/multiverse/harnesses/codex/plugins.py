@@ -4,6 +4,7 @@ The remote TUI drops MCP overrides, so approved spawn config and the user's
 overlapping overrides also travel in the adapter's thread/start transform.
 Records contain names and hashes, never config values or instruction content.
 """
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from copy import deepcopy
 import hashlib
@@ -20,7 +21,7 @@ from urllib.parse import parse_qsl, urlsplit
 from ...plugins import harness, manifest, trust
 
 
-CHECKED_VERSION = (0, 177, 4)  # native startup layouts
+CHECKED_VERSION = (0, 177, 4)  # Evidence pin for test fixtures only.
 CONFIG_VERSION = (0, 159, 3)  # checked versioned config schema
 MCP_VERSION = (0, 162, 1)     # isolated native spawn verified on this release
 _versions = {}
@@ -61,6 +62,18 @@ def _plugin_fingerprint(directory):
 
 def version_text(version):
     return '.'.join(map(str, version)) if version is not None else None
+
+
+def recorded_version(versions, *, matching=True):
+    """Read a dotted CLI release from launch metadata, and check its daemon pair when needed."""
+    cli = versions.get('cli') if isinstance(versions, Mapping) else None
+    match = re.fullmatch(r'([0-9]+)\.([0-9]+)\.([0-9]+)', cli) if isinstance(cli, str) else None
+    if match is None or matching and versions.get('daemon') != cli:
+        return None
+    try:
+        return tuple(map(int, match.groups()))
+    except ValueError:
+        return None
 
 
 def server_version(user_agent):

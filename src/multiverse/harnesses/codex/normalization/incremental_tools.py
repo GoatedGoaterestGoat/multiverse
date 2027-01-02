@@ -88,7 +88,7 @@ def project(window, previous, bodies, load, contexts, handlers):
         if key:
             keys[rid] = key
         history[i] = _skeleton(window.view.rows[i], key or {})
-    window.state['joins'] = keys
+    window.state['joins'] = previous.get('joins', {}) | keys
     index = CallIndex.build(history)
     groups, versions = defaultdict(list), {}
     for action in cells.project_actions(history, history_mode='paginated', versions=versions):
@@ -171,8 +171,8 @@ def project(window, previous, bodies, load, contexts, handlers):
             prior = rendered
 
     written = set(window.ids[:window.written])
-    pending = window.state['pending'] = {key: binding for key, binding in previous.get('pending', {}).items()
-                                         if binding['row'] in written}
+    window.state['pending'] = previous.get('pending', {})
+    pending = {key: binding for key, binding in window.state['pending'].items() if binding['row'] in written}
     unpaired = CallIndex()
     owners = {i: window.ids[owner] for i, owner in index.owners.items()}
     for i in index.unpaired:

@@ -7,17 +7,6 @@ from .pane import composer_rules
 
 OPEN_ELSEWHERE = 'This conversation is open in another app'
 CLOSE_ELSEWHERE = 'Close it there and press R to continue here.'
-# Retain earlier checked startup screens when adding a release.
-COMMAND_CENTER_VERSIONS = ((0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4), (0, 180, 0))
-SCREEN_VERSIONS = ((0, 163, 0), (0, 164, 0), (0, 166, 0)) + COMMAND_CENTER_VERSIONS
-
-
-def supports_plain_refusal(version):
-    """Whether a current-pane refusal layout is known for this CLI version."""
-    if isinstance(version, str):
-        return version.removeprefix('codex-cli ') in {'.'.join(map(str, known)) for known in SCREEN_VERSIONS}
-    return (isinstance(version, (tuple, list)) and len(version) == 3
-            and all(type(part) is int for part in version) and tuple(version) in SCREEN_VERSIONS)
 
 
 def plain_started(evidence):
@@ -28,7 +17,7 @@ def plain_started(evidence):
     This is UI evidence only, never a binding or native permission check.
     Unknown layouts retain the bounded observer.
     """
-    if not isinstance(evidence, Mapping) or not supports_plain_refusal(evidence.get('cli_version')):
+    if not isinstance(evidence, Mapping):
         return False
     text = evidence.get('text')
     x, y = evidence.get('cursor_x'), evidence.get('cursor_y')
@@ -47,10 +36,7 @@ def plain_started(evidence):
             or any(line.strip() in ('loading', 'Resuming session…', 'Forking session…') for line in lines[:y])):
         return False
     footer_start = y + 1
-    if (evidence.get('cli_version') in ('0.174.0', 'codex-cli 0.174.0', (0, 174, 0), [0, 174, 0],
-                                        '0.177.4', 'codex-cli 0.177.4', (0, 177, 4), [0, 177, 4],
-                                        '0.180.0', 'codex-cli 0.180.0', (0, 180, 0), [0, 180, 0])
-            and width is not None and 0 < y < len(lines) - 1
+    if (width is not None and 0 < y < len(lines) - 1
             and composer_rules(lines[y - 1], lines[y + 1], width=width)):
         footer_start += 1
     footer = [line for line in lines[footer_start:] if line.strip()]
@@ -76,15 +62,13 @@ def plain_started(evidence):
 
 
 def plain_refusal(evidence):
-    """Recognize the checked releases' active read-only widget, never scrollback prose.
+    """Recognize the active read-only widget, never scrollback prose.
 
     Core supplies only the current owned pane and its cursor visibility. The
     native widget hides the cursor and ends the visible content with its exact
     action row. Matching a headline alone would misclassify quoted history.
-    Unknown versions/layouts intentionally provide no refusal evidence.
+    Unknown layouts supply no refusal evidence.
     """
-    if not supports_plain_refusal(evidence.get('cli_version')):
-        return None
     text = evidence.get('text')
     if (evidence.get('cursor_visible') is not False or not isinstance(text, str)
             or len(text) > 32768 or '\x1b' in text):
@@ -97,23 +81,18 @@ def plain_refusal(evidence):
     if not candidates:
         return None
     block = ' '.join(' '.join(lines[candidates[-1]:]).split())
-    version = evidence.get('cli_version')
-    if isinstance(version, str):
-        version = tuple(map(int, version.removeprefix('codex-cli ').split('.')))
-    if tuple(version) in COMMAND_CENTER_VERSIONS:
-        # Pinned rendering.rs uses Esc alone when Left is remapped. Its optional
-        # transcript hint is a configured single key or two-key chord; key_hint.rs
-        # renders platform modifiers and keymap.rs limits function keys to F1-F24.
-        modifiers = r'(?:⌃?⇧?⌥?⌘?|\^?(?:shift\+)?(?:alt\+)?(?:super\+)?)'
-        key = (modifiers + r'(?:[!-~↑↓←→]|f(?:[1-9]|1\d|2[0-4])|enter|tab|backspace'
-               r'|delete|del|fwd\s+del|esc|home|end|pgup|pgdn|space)')
-        transcript = r'(?:\s+' + key + r'(?:\s+' + key + r')? transcript)?'
-        actions = r'r retry\s+f fork\s+(?:←/)?esc command center\s+[⌃^]c/q exit' + transcript
-    else:
-        actions = r'r retry\s+f fork\s+esc/⌃c/q exit\s+⌃t transcript'
+    # Pinned rendering.rs uses Esc alone when Left is remapped. Its optional
+    # transcript hint is a configured single key or two-key chord; key_hint.rs
+    # renders platform modifiers and keymap.rs limits function keys to F1-F24.
+    modifiers = r'(?:⌃?⇧?⌥?⌘?|\^?(?:shift\+)?(?:alt\+)?(?:super\+)?)'
+    key = (modifiers + r'(?:[!-~↑↓←→]|f(?:[1-9]|1\d|2[0-4])|enter|tab|backspace'
+           r'|delete|del|fwd\s+del|esc|home|end|pgup|pgdn|space)')
+    transcript = r'(?:\s+' + key + r'(?:\s+' + key + r')? transcript)?'
+    command_center = r'r retry\s+f fork\s+(?:←/)?esc command center\s+[⌃^]c/q exit' + transcript
+    legacy = r'r retry\s+f fork\s+esc/⌃c/q exit\s+⌃t transcript'
     pattern = (r'🔒\s+' + re.escape(OPEN_ELSEWHERE) + r'(?:\s+r to retry)?\s+'
                + re.escape(CLOSE_ELSEWHERE)
-               + r'\s+' + actions)
+               + r'\s+' + f'(?:{command_center}|{legacy})')
     if re.fullmatch(pattern, block) is None:
         return None
     return {'source': 'native-screen', 'method': 'thread/resume', 'code': None,

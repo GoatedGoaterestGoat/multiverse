@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import multiverse.normalized_transcript as nt
 from multiverse import harnesses
@@ -25,6 +25,11 @@ from test_codex_normalization_history import sample as usage_sample
 import test_codex_transcript_reading as fixtures
 from test_codex_transcript_reading import event, message
 from test_multiverse import BaseTest
+from test_normalized_store import stored_turn_public_ids
+
+
+# Test setup clears MV2_* before a case runs. Only explicitly staged copies are eligible.
+_ROLLOUT_COPIES = os.environ.get('MV2_CODEX_ROLLOUT_COPIES')
 
 
 def _prompt(text: str, *, item_id: str, turn_id: str, at: str) -> dict:
@@ -287,6 +292,81 @@ class CodexIncrementalStoreTest(BaseTest):
         self.assertEqual([(r['native_id'], r['turn_id']) for r in records
                           if r['op'] == 'alias' and r['alias_row'] == prompt], [(native, 'local')])
 
+        self.assertEqual([(r['turn_id'], r['public_id'], r['caused_by_row']) for r in records
+                          if r['op'] == 'turn' and r['native_id'] == native and r.get('public_id')],
+                         [('preamble', 'preamble', original.rows[0].native_row), ('local', 'p', prompt)])
+
+    def _stored_openers(self, agent, native):
+        session = SessionHandle(agent.name, 'codex', str(self.work), native_id=native, home=str(self.home))
+        normalized_store.sync_session(self.root, agent, self.adapter, session)
+        stored = stored_turn_public_ids(self.root, agent, native)
+        direct = []
+        after = None
+        while True:
+            page = transcripts.turns(self.root, agent, after=after, limit=200)
+            direct.extend(turn.id for turn in page.turns)
+            if page.at_end:
+                break
+            after = page.next
+        # A ref-less opener gets an agent- and generation-specific cursor in core.
+        refs = [ref for ref in direct if not ref.startswith('@' + transcripts.CURSOR_PREFIX)]
+        self.assertEqual(list(stored.values()), refs)
+        return list(stored.values())
+
+    def test_public_openers_survive_incremental_recording_pages(self):
+        """A task ID can look valid after a file disappears even though no saved turn uses that ID."""
+        pages = 0
+        for version in ('0.164.0', '0.166.0', '0.167.0'):
+            raw = (Path(__file__).parent / f'fixtures/codex/rollout-{version}.jsonl').read_bytes()
+            owner = json.loads(raw.splitlines()[0])['payload']['id']
+            for step in (1, 7, 200):
+                agent, native = self._agent(native_id=str(uuid4()))
+                path = self.path.with_name(f'rollout-2026-12-13T10-00-00-{native}.jsonl')
+                lines = raw.replace(owner.encode(), native.encode()).splitlines(keepends=True)
+                for start in range(0, len(lines), step):
+                    with path.open('ab') as stream:
+                        stream.writelines(lines[start:start + step])
+                    refs = self._stored_openers(agent, native)
+                    pages += 1
+                after = None
+                for i, ref in enumerate(refs):
+                    page = transcripts.turns(self.root, agent, after=after, limit=1)
+                    self.assertEqual([t.id for t in page.turns], [ref])
+                    after = page.next
+                    prior = transcripts.turns(self.root, agent, before=ref, limit=3)
+                    self.assertEqual([t.id for t in prior.turns], refs[max(0, i - 3):i])
+                    tip = transcripts.turns(self.root, agent, tip=ref, limit=200)
+                    self.assertEqual([t.id for t in tip.turns], refs[:len(tip.turns)])
+                    pages += 3
+                path.unlink()
+                self.assertEqual(list(stored_turn_public_ids(self.root, agent, native).values()), refs)
+        self.assertEqual(pages, 652)
+
+    @unittest.skipUnless(_ROLLOUT_COPIES, 'requires disposable rollout copies')
+    def test_saved_turn_ids_on_copied_rollouts(self):
+        """A recording alone misses ref-less openers and repeated task IDs after native recovery."""
+        import shutil
+
+        copies = Path(_ROLLOUT_COPIES)
+        # Each numbered case contains a thread.json selection and its copied rollout files.
+        cases = sorted(copies.glob('*/thread.json'))
+        self.assertTrue(cases)
+        for case in cases:
+            with self.subTest(case=case.parent.name):
+                info = json.loads(case.read_text())
+                self.native = str(UUID(info['id']))
+                self.home = self.work / f'copy-{case.parent.name}'
+                sessions = self.home / 'sessions'
+                sessions.mkdir(parents=True)
+                for path in case.parent.glob('rollout-*.jsonl'):
+                    shutil.copyfile(path, sessions / path.name)
+                if info.get('active'):
+                    self.select_rollout(sessions / Path(info['active']).name).close()
+                agent, _ = self._agent()
+                refs = self._stored_openers(agent, self.native)
+                shutil.rmtree(self.home)
+                self.assertEqual(list(stored_turn_public_ids(self.root, agent, self.native).values()), refs)
+
     def test_multipart_group_is_the_physical_row_in_direct_and_stored_reads(self):
         """A cursor can change between reads of the same parts without changing their group."""
         agent, nid = self._agent()
@@ -307,6 +387,184 @@ class CodexIncrementalStoreTest(BaseTest):
             direct, = self.adapter.to_normalized(NormalizeReadRequest(session=session, view=view, turns=(group,))).turns
             self.assertEqual([e.group_id for e in direct.entries], [e.group_id for e in stored.entries])
             self.assertEqual([e.cursor for e in direct.entries], [next(iter(cursors), None)] * 2)
+
+    def test_empty_preamble_keeps_source_format_across_a_rewind(self):
+        """A header can be the only evidence for a preamble before the first prompt and after a cut."""
+        agent, _ = self._agent()
+        path, base = self.segment([])
+        db = self.select_rollout(path)
+
+        def check(*ids):
+            page = normalization.read_normalized(self.root, agent).transcript
+            self.assertEqual([(t.id, t.source_format) for t in page.turns],
+                             [(key, 'codex-jsonl') for key in ('preamble', *ids)])
+            self.assertFalse(page.turns[0].entries)
+
+        check()
+        self._append(path, [event('task_started', turn_id='t'),
+                            _prompt('go', item_id='u', turn_id='t', at='2026-12-13T10:00:02Z')])
+        check('u')
+        replacement, _ = self.segment([], rollout=str(uuid4()), base=base)
+        self._switch(db, self.native, replacement)
+        check()
+        reset, _ = self.segment([], rollout=str(uuid4()))
+        self._switch(db, self.native, reset)
+        check()
+
+    def test_setup_after_compaction_stays_in_the_preamble_after_cleanup(self):
+        """Only a read without the rollout exposes a setup instruction stored as a prompt of its own."""
+        agent, _ = self._agent()
+        path, _ = self.segment([
+            {'type': 'response_item', 'payload': {'type': 'compaction', 'id': 'c', 'encrypted_content': 'opaque'}},
+            {'type': 'turn_context', 'payload': {'turn_id': 'auto-compact-1', 'cwd': '/setup'}},
+            message('setup instructions', role='developer', id='setup'),
+            event('task_started', turn_id='t'),
+            _prompt('go', item_id='t', turn_id='t', at='2026-12-13T10:00:01Z'),
+        ])
+        original = normalization.native.adapter_hook
+        with patch.object(normalization.native, 'adapter_hook',
+                          lambda a, name: None if name == 'normalize_incremental' else original(a, name)):
+            direct = normalization.read_normalized(self.root, agent).transcript.turns
+        self.assertEqual([t.kind for t in direct], ['preamble', 'prompt'])
+        self.assertEqual(direct[0].entries[-1].working_dir, '/setup')
+        self.assertEqual(normalization.read_normalized(self.root, agent).transcript.turns, direct)
+        self._assert_after_cleanup(agent, path, direct)
+
+    def test_auto_compact_context_after_task_start_keeps_prompt_effort(self):
+        """Ignoring every auto-compact context silently drops the next prompt's recorded effort."""
+        agent, _ = self._agent()
+        path, _ = self.segment([
+            event('task_started', turn_id='a'),
+            _prompt('first', item_id='a', turn_id='a', at='2026-12-13T10:00:01Z'),
+            event('task_complete', turn_id='a'),
+            event('task_started', turn_id='b'),
+            {'type': 'turn_context', 'payload': {'turn_id': 'auto-compact-2', 'model': 'gpt-6-luna', 'effort': 'high'}},
+            _prompt('next', item_id='b', turn_id='b', at='2026-12-13T10:00:02Z'),
+        ])
+        original = normalization.native.adapter_hook
+        with patch.object(normalization.native, 'adapter_hook',
+                          lambda a, name: None if name == 'normalize_incremental' else original(a, name)):
+            direct = normalization.read_normalized(self.root, agent).transcript.turns
+        warm = normalization.read_normalized(self.root, agent).transcript.turns
+        gone = self._after_cleanup(agent, path)
+        for turns in (direct, warm, gone):
+            self.assertEqual([t.effort for t in turns], [None, None, 'high'])
+
+    def _after_cleanup(self, agent, path):
+        write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
+        write_json(agent / 'launches/launch-1/cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete', 'errors': [],
+            'completed_at': '2026-12-13T10:02:00Z', 'pid': 1})
+        path.unlink()
+        return normalization.read_normalized(self.root, agent).transcript.turns
+
+    def _assert_after_cleanup(self, agent, path, direct):
+        gone = self._after_cleanup(agent, path)
+
+        def without_cursors(turns):
+            return [replace(t, entries=tuple(replace(e, cursor=None) for e in t.entries)) for t in turns]
+
+        self.assertEqual(without_cursors(gone), without_cursors(direct))
+
+    def test_setup_before_each_prompt_keeps_its_public_turn_after_cleanup(self):
+        """A native task can own the settings of setup that belongs to the preceding public turn."""
+        agent, _ = self._agent()
+
+        def setup(task):
+            return [event('task_started', turn_id=task),
+                    {'type': 'turn_context', 'payload': {'turn_id': task, 'model': task, 'cwd': '/' + task}},
+                    message('instructions', role='developer', id='setup-' + task)]
+
+        def finish(task):
+            return [_prompt('go', item_id=task, turn_id=task, at='2026-12-13T10:00:01Z'),
+                    event('task_complete', turn_id=task)]
+
+        def read():
+            return normalization.read_normalized(self.root, agent).transcript.turns
+
+        path, _ = self.segment(setup('a'))
+        self.assertEqual(len(read()), 1)
+        _, cut = self.segment(setup('a') + finish('a'))
+        branch, _ = self.segment(setup('b'), base=cut, rollout=str(uuid4()))
+        self.select_rollout(branch)
+        self.assertEqual(len(read()), 2)
+        self._append(branch, finish('b') + setup('c') + [
+            {'type': 'world_state', 'payload': {}},
+            event('thread_settings_applied', turn_id='c'),
+            message('policy', role='system', id='system'),
+            {'type': 'response_item', 'payload': {'type': 'additional_tools', 'id': 'tools', 'tools': []}},
+            event('turn_aborted', turn_id='c')])
+        original = normalization.native.adapter_hook
+        with patch.object(normalization.native, 'adapter_hook',
+                          lambda a, name: None if name == 'normalize_incremental' else original(a, name)):
+            direct = read()
+        self.assertEqual([[e.ref for e in t.entries] for t in direct],
+                         [['setup-a'], ['a', 'setup-b'], ['b', 'setup-c', 'system', 'tools']])
+        self.assertEqual([t.entries[-1].working_dir for t in direct], ['/a', '/b', '/c'])
+        self.assertEqual(read(), direct)
+        branch.unlink()
+        self._assert_after_cleanup(agent, path, direct)
+
+    def test_promptless_subagent_keeps_setup_order_across_task_starts(self):
+        """Another task start must not pull its instructions ahead of unmarked input or a reply."""
+        agent, _ = self._agent()
+        header = {'type': 'session_meta', 'payload': {
+            'id': self.native, 'history_mode': 'paginated', 'source': {'subagent': 'review'}}}
+        rows = [header, event('task_started', turn_id='review'),
+                message('instructions', role='developer', id='setup'),
+                message('<environment_context>workspace</environment_context>', id='unmarked'),
+                message('review complete', role='assistant', id='reply'),
+                event('task_complete', turn_id='review')]
+        self.path.write_text(''.join(json.dumps(dict(row, ordinal=i)) + '\n' for i, row in enumerate(rows)))
+        normalization.read_normalized(self.root, agent)
+        self._append(self.path, [event('task_started', turn_id='more'),
+                                 message('more instructions', role='developer', id='later'),
+                                 event('task_complete', turn_id='more')])
+        opening, = normalization.read_normalized(self.root, agent).transcript.turns
+        refs = ['setup', 'unmarked', 'reply', 'later']
+        self.assertEqual((opening.kind, [e.ref for e in opening.entries]), ('preamble', refs))
+        gone = self._after_cleanup(agent, self.path)
+        self.assertEqual([e.ref for turn in gone for e in turn.entries], refs)
+        self.assertEqual([e.ref for e in gone[0].entries], ['setup'])
+        # Until a stored entry can move at a later echo, these turns still lack a prompt.
+        self.assertEqual([turn.kind for turn in gone[1:]], ['prompt', 'prompt'])
+        self.assertFalse(any(e.kind == 'prompt' for turn in gone for e in turn.entries))
+
+    def test_setup_cannot_jump_an_unmarked_input_in_a_later_segment(self):
+        """Moving the first and third setup entries together would permute the stored history."""
+        agent, _ = self._agent()
+        path, cut = self.segment([event('task_started', turn_id='a'),
+                                  _prompt('first', item_id='a', turn_id='a', at='2026-12-13T10:00:01Z'),
+                                  event('task_complete', turn_id='a')])
+        branch, _ = self.segment([event('task_started', turn_id='b'),
+                                  message('setup', role='developer', id='first'),
+                                  message('unmarked', id='middle')], base=cut, rollout=str(uuid4()))
+        self.select_rollout(branch)
+        normalization.read_normalized(self.root, agent)
+        self._append(branch, [message('more setup', role='developer', id='last'),
+                              _prompt('next', item_id='b', turn_id='b', at='2026-12-13T10:00:02Z'),
+                              event('task_complete', turn_id='b'),
+                              # The public prompt resets the fence for the next task's leading setup.
+                              event('task_started', turn_id='c'),
+                              message('new setup', role='developer', id='fresh')])
+        current = normalization.read_normalized(self.root, agent).transcript.turns
+        self.assertEqual([[e.ref for e in t.entries] for t in current],
+                         [[], ['a', 'first', 'middle', 'last'], ['b', 'fresh']])
+        branch.unlink()
+        self.assertEqual([[e.ref for e in t.entries] for t in self._after_cleanup(agent, path)],
+                         [[], ['a', 'first'], ['middle', 'last', 'b', 'fresh']])
+
+    def test_quoted_setup_confirmed_by_late_echo_remains_the_prompt(self):
+        """A person can quote setup text before the echo identifies it as the prompt."""
+        agent, _ = self._agent()
+        text = '<environment_context>quoted by a person</environment_context>'
+        path, _ = self.segment([event('task_started', turn_id='a'), message(text, id='a')])
+        first, = normalization.read_normalized(self.root, agent).transcript.turns
+        self.assertEqual([entry.kind for entry in first.entries], ['session_context'])
+        self._append(path, [event('user_message', message=text), event('task_complete', turn_id='a')])
+        turns = normalization.read_normalized(self.root, agent).transcript.turns
+        self.assertEqual([[e.kind for e in t.entries] for t in turns], [[], ['prompt']])
+        self._assert_after_cleanup(agent, path, turns)
 
     def test_instructions_after_start_keep_preamble_provenance(self):
         """A task can start before its instructions without owning the public preamble."""
@@ -547,6 +805,80 @@ class CodexIncrementalStoreTest(BaseTest):
         self.assertFalse(first.entries[1].body.unanswered)
         self.assertFalse(read(before='u2')[-1].entries[1].body.unanswered)
         self.assertTrue(read(tip='a1')[-1].entries[1].body.unanswered)
+
+    def test_rewind_tips_keep_only_their_own_result_after_cold_and_warm_sync(self):
+        """A fork in the rollout files can leave several answers to one retained call, one per tip."""
+        agent, _ = self._agent()
+        call = calls.tool_call('list_agent_models', {}, 'call')
+        prefix = [
+            event('task_started', turn_id='t'),
+            _prompt('question', item_id='u', turn_id='t', at='2026-12-13T10:00:01Z'),
+            {'type': 'response_item', 'payload': call},
+        ]
+
+        def answer(text):
+            return [{'type': 'response_item', 'payload': calls.tool_output(call, text)},
+                    message(text, role='assistant', id=text), event('task_complete', turn_id='t')]
+
+        path, base = self.segment(prefix)
+        self._append(path, answer('old'))
+        branch, _ = self.segment(answer('replacement'), rollout=str(uuid4()), base=base)
+        db = self.select_rollout(branch)
+        original = normalization.native.adapter_hook
+
+        def direct(adapter, name):
+            return None if name == 'normalize_incremental' else original(adapter, name)
+
+        def check(tip, expected):
+            with self.subTest(tip=tip, expected=expected):
+                stored = normalization.read_normalized(self.root, agent, tip=tip).transcript
+                with patch.object(normalization.native, 'adapter_hook', direct):
+                    one_shot = normalization.read_normalized(self.root, agent, tip=tip).transcript
+                turn = stored.turns[-1]
+                self.assertEqual([e.body for e in turn.entries], [e.body for e in one_shot.turns[-1].entries])
+                self.assertEqual([e.kind for e in turn.entries], ['prompt', 'tool_call', 'tool_result', 'text'])
+                self.assertFalse(turn.entries[1].body.unanswered)
+                self.assertEqual(turn.entries[2].body.content[0].text, expected)
+
+        check(None, 'replacement')
+        check('old', 'old')
+        second, _ = self.segment(answer('newest'), rollout=str(uuid4()), base=base)
+        second = second.rename(second.with_name(second.name.replace('10-00-00', '10-01-00')))
+        self._switch(db, self.native, second)
+        check(None, 'newest')
+        check('replacement', 'replacement')
+        check('old', 'old')
+        check(None, 'newest')
+
+    def test_discarded_sibling_does_not_become_the_history_after_cleanup(self):
+        """SQLite can select a branch before the final physical file and change it without adding a row."""
+        agent, _ = self._agent()
+        _, base = self.segment([])
+        a, b = sorted((str(uuid4()), str(uuid4())))
+
+        def branch(name, key):
+            return self.segment([event('task_started', turn_id=name),
+                                 _prompt(name, item_id=name, turn_id=name, at='2026-12-13T10:00:01Z'),
+                                 event('task_complete', turn_id=name)], rollout=key, base=base)[0]
+
+        first, last = branch('selected', a), branch('discarded', b)
+        db = self.select_rollout(first)
+
+        def read():
+            return [t.id for t in normalization.read_normalized(self.root, agent).transcript.turns if t.entries]
+
+        self.assertEqual(read(), ['selected'])
+        self._switch(db, self.native, last)
+        self.assertEqual(read(), ['discarded'])
+        self._switch(db, self.native, first)
+        self.assertEqual(read(), ['selected'])
+        write_json(agent / 'runtime.json', {'launch_id': 'launch-1', 'state': 'stopped', 'status': 'idle'})
+        write_json(agent / 'launches/launch-1/cleanup.json', {
+            'schema': 1, 'launch_id': 'launch-1', 'state': 'complete', 'errors': [],
+            'completed_at': '2026-12-13T10:02:00Z', 'pid': 1})
+        for path in (first, last, self.path):
+            path.unlink()
+        self.assertEqual(read(), ['selected'])
 
     def test_delayed_turns_usage_mid_turn_rewind_and_idempotent_catch_up(self):
         """Delayed prompts, held-back scripts, late cross-turn usage, mid-turn rewinds and idempotent catch-up stay consistent with view-backed turn anchors."""

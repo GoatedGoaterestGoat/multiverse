@@ -28,7 +28,8 @@ FILE = 'item/fileChange/requestApproval'
 PERMISSIONS = 'item/permissions/requestApproval'
 QUESTION = 'item/tool/requestUserInput'
 MCP = 'mcpServer/elicitation/request'
-NATIVE_VERSION = '.'.join(map(str, codec.VERSION))
+FIXTURE_VERSION = (0, 999, 0)
+NATIVE_VERSION = '0.999.0'
 
 
 def params(**values):
@@ -362,8 +363,8 @@ class PromptRelayTest(unittest.TestCase):
         self.directory = Path(self.temporary.name)
         self.launch, self.native = str(uuid4()), str(uuid4())
         root = SimpleNamespace(native_id=self.native, bound=True, launch_refusal=None,
-                               settings={'navigation_cli': codec.VERSION})
-        self.connection = SimpleNamespace(root=root, version=codec.VERSION, owns_primary=lambda: True,
+                               settings={'navigation_cli': FIXTURE_VERSION})
+        self.connection = SimpleNamespace(root=root, version=FIXTURE_VERSION, owns_primary=lambda: True,
                                           ended=False, connection_id=str(uuid4()))
         self.relay = prompts.Relay(self.connection, {'agent_directory': str(self.directory), 'launch_id': self.launch})
         self.relay.observe('outgoing', {'id': 'normal-turn', 'method': 'turn/start', 'params': {'threadId': self.native}})
@@ -800,20 +801,21 @@ class PromptRelayTest(unittest.TestCase):
                                       ('0.167.1', '0.167.0', False), ('0.167.2', '0.167.2', True),
                                       ('0.167.1', '0.167.2', False), ('0.167.2', '0.167.1', False),
                                       ('0.169.0', '0.169.0', True), ('0.169.0', '0.167.2', False),
-                                      ('0.167.2', '0.169.0', False), ('0.168.0', '0.168.0', False),
-                                      ('0.169.1', '0.169.1', False), ('0.170.0', '0.170.0', True),
+                                      ('0.167.2', '0.169.0', False), ('0.168.0', '0.168.0', True),
+                                      ('0.169.1', '0.169.1', True), ('0.170.0', '0.170.0', True),
                                       ('0.170.0', '0.169.0', False), ('0.169.0', '0.170.0', False),
                                       ('0.171.0', '0.171.0', True), ('0.171.0', '0.170.0', False),
-                                      ('0.170.0', '0.171.0', False), ('0.170.1', '0.170.1', False),
+                                      ('0.170.0', '0.171.0', False), ('0.170.1', '0.170.1', True),
                                       ('0.172.0', '0.172.0', True), ('0.172.0', '0.171.0', False),
                                       ('0.171.0', '0.172.0', False), ('0.173.0', '0.173.0', True),
                                       ('0.173.0', '0.172.0', False), ('0.172.0', '0.173.0', False),
                                       ('0.174.0', '0.174.0', True), ('0.174.0', '0.173.0', False),
-                                      ('0.173.0', '0.174.0', False), ('0.174.1', '0.174.1', False),
+                                      ('0.173.0', '0.174.0', False), ('0.174.1', '0.174.1', True),
                                       ('0.177.4', '0.177.4', True), ('0.177.4', '0.174.0', False),
-                                      ('0.177.3', '0.177.3', False),
-                                      ('0.173.1', '0.173.1', False), ('0.172.1', '0.172.1', False),
-                                      ('0.171.1', '0.171.1', False)):
+                                      ('0.180.0', '0.180.0', True), ('0.999.0', '0.999.0', True),
+                                      ('0.180.0', '0.177.4', False), ('0.177.4', '0.180.0', False),
+                                      ('0.173.1', '0.173.1', True), ('0.172.1', '0.172.1', True),
+                                      ('0.171.1', '0.171.1', True)):
             with self.subTest(prompt_versions=(cli, daemon)):
                 self.assertEqual(prompts.available(replace(self.session,
                     native_versions={'cli': cli, 'daemon': daemon})), expected)
@@ -823,11 +825,12 @@ class PromptRelayTest(unittest.TestCase):
                     owns_primary=lambda: True, ended=False, connection_id='versions')
                 relay = prompts.Relay(connection, {'agent_directory': str(self.directory), 'launch_id': self.launch})
                 self.assertEqual(relay.eligible(), expected)
-        for malformed in ([0, 167, 0], {'version': '0.167.0'}):
-            self.assertFalse(prompts.available(replace(self.session,
-                native_versions={'cli': malformed, 'daemon': '0.167.0'})))
+        for malformed in ([0, 167, 0], {'version': '0.167.0'}, '', '0.999.0-beta'):
+            with self.subTest(malformed=malformed):
+                self.assertFalse(prompts.available(replace(self.session,
+                    native_versions={'cli': malformed, 'daemon': malformed})))
         before = self.relay.files.read('index.json')
-        secondary = prompts.Relay(SimpleNamespace(root=self.connection.root, version=codec.VERSION,
+        secondary = prompts.Relay(SimpleNamespace(root=self.connection.root, version=FIXTURE_VERSION,
             owns_primary=lambda: False, ended=False, connection_id='secondary'),
             {'agent_directory': str(self.directory), 'launch_id': self.launch})
         self.assertTrue(secondary.terminal({'id': 'unmanaged', 'result': {}}))
@@ -1249,7 +1252,7 @@ class PromptTransportTest(unittest.IsolatedAsyncioTestCase):
             await self.server.wait_closed()
         self.addAsyncCleanup(close_server)
         protocol = LaunchProtocol({'native_id': self.native, 'workspace': '/workspace', 'bootstrap': '', 'roots': [],
-            'resume_permissions': {'sandbox': 'danger-full-access', 'approvalPolicy': 'never'}, 'navigation_cli': codec.VERSION})
+            'resume_permissions': {'sandbox': 'danger-full-access', 'approvalPolicy': 'never'}, 'navigation_cli': FIXTURE_VERSION})
         self.errors, self.bindings = [], []
         self.proxy = rpc.LaunchProxy({'socket_path': str(self.root / 'relay'), 'upstream_path': str(self.root / 'native')},
             protocol, self.bindings.append, self.errors.append,

@@ -18,7 +18,7 @@ from typing import Any
 
 from .. import harnesses
 from ..harnesses.transcript_groups import turn_anchors
-from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptRowsChanged, TranscriptUnavailable,
+from ..harnesses.types import (SessionHandle, RowFact, TranscriptView, TranscriptPositionTip, TranscriptRowsChanged, TranscriptUnavailable,
                               TurnCursorProjection, StoredTurnRange, StoredTurnRow, TurnProjection,
                               normalize_session_id)
 from ..plugins.access import Denied
@@ -430,7 +430,8 @@ def _validate_view(view):
     if not isinstance(view, TranscriptView):
         raise Unavailable('The harness returned invalid transcript metadata', state='error')
     source = view.source
-    if type(source.refs_reused) is not bool or (source.native_absent is not None and type(source.native_absent) is not bool):
+    if (type(source.refs_reused) is not bool or type(source.position_tips) is not bool
+            or (source.native_absent is not None and type(source.native_absent) is not bool)):
         raise Unavailable('The harness returned invalid transcript metadata', state='error')
     if source.state != 'supported':
         error = _PendingTranscript if source.retry is True else Unavailable
@@ -600,9 +601,13 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
     value = {'u': loaded.snapshot.universe_id, 'a': loaded.session.agent_id, 'g': loaded.generation,
              'p': row.position if row else None, 'r': nearest,
              'h': history, 's': side, 'b': boundary or ('start' if index is None else None)}
-    if (boundary == 'end' and loaded.view.source.refs_reused
-            and index is not None and index not in loaded.analysis.history_set):
-        value['d'] = True
+    if boundary == 'end' and index is not None and index not in loaded.analysis.history_set:
+        if loaded.view.source.position_tips and not history and index == len(loaded.view.rows) - 1:
+            # The raw tail can be an abandoned sibling after the active file.
+            tail = loaded.view.history[-1] if loaded.view.history else None
+            value['hp'] = loaded.view.rows[tail].position if tail is not None else None
+        elif loaded.view.source.refs_reused or loaded.view.source.position_tips:
+            value['d'] = True
     if turn is not None:
         value.update(t=turn, e=edge)
         if (gv := _grouping_version(loaded)) is not None:
@@ -648,7 +653,8 @@ def _overlap_row(loaded, saved):
 
 
 def _rewrite(loaded, nearest):
-    index = None if loaded.view.source.refs_reused else loaded.refs.get(nearest)
+    source = loaded.view.source
+    index = None if source.refs_reused or source.position_tips else loaded.refs.get(nearest)
     return Changed('rewritten', _cursor(loaded, index) if index is not None else None, loaded.generation)
 
 
@@ -817,6 +823,28 @@ def _forward_turn_change(loaded, saved, index, *, turn_survives):
     return None
 
 
+def _discarded_history(loaded, index, nearest):
+    source = loaded.view.source
+    if source.position_tips:
+        position = loaded.view.rows[index].position
+        try:
+            old = _provider(loaded.snapshot, loaded.view_method, loaded.session, tip=TranscriptPositionTip(position=position))
+        except TranscriptRowsChanged:
+            return ()
+        if isinstance(old, TranscriptView) and old.source.state != 'supported':
+            return ()
+        _validate_view(old)
+        if old.source.home != loaded.session.home or not old.history or old.rows[old.history[-1]].position != position:
+            return ()
+        history = old.history
+    else:
+        branch = _old_branch(loaded, index, nearest, allow_prior=True) if nearest is not None else None
+        if branch is None:
+            return ()
+        old, history = branch
+    return (old.rows[i].position for i in history)
+
+
 def _resolve(loaded, value, *, history=False, forward_turn=False):
     """Return a stored-row index, with None denoting the start boundary."""
     if not isinstance(value, str):
@@ -829,13 +857,16 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
     else:
         saved = _unpack(value, CURSOR_PREFIX)
         _validate_overlap(saved)
-        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd', 'l', 'v'}
+        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd', 'l', 'v', 'hp'}
                 or not {'u', 'a', 'g', 'p', 'r', 'h'} <= saved.keys()
                 or not isinstance(saved['g'], str) or type(saved['h']) is not bool
                 or saved.get('s') not in ('before', 'after')
                 or saved.get('b') not in (None, 'start', 'end', 'context')
                 or ('d' in saved and saved['d'] is not True)
                 or ('v' in saved and (type(saved['v']) is not int or saved['v'] < 0 or 't' not in saved))
+                or ('hp' in saved and (saved.get('b') != 'end' or saved['h'] or 'd' in saved
+                                        or (saved['hp'] is not None
+                                            and (not isinstance(saved['hp'], str) or not saved['hp']))))
                 or (saved['p'] is not None and not isinstance(saved['p'], str))
                 or (saved['r'] is not None and not isinstance(saved['r'], str))):
             raise ValueError('Invalid transcript cursor')
@@ -845,32 +876,29 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
             if loaded.explicit:
                 raise ValueError('This cursor belongs to another generation')
             raise Changed('replaced', _cursor(loaded), loaded.generation)
-        if saved['p'] is None:
+        use_history_end = history and 'hp' in saved
+        position = saved['hp'] if use_history_end else saved['p']
+        if position is None:
             return None
-        index = loaded.positions.get(saved['p'])
+        index = loaded.positions.get(position)
         if index is None:
-            if forward_turn and 'l' in saved:
+            if use_history_end or (forward_turn and 'l' in saved):
                 raise Changed('rewritten', None, loaded.generation)
             raise _rewrite(loaded, saved['r'])
-    # An end cursor minted on a history row carries no d flag; if a rewind later discards it under refs_reused,
-    # treat it as diverged, whereas a fresh end cursor minted while the raw tail is already off history has d=True.
-    discarded_end = bool(saved and saved.get('b') == 'end' and not saved.get('d'))
+    # End cursors minted on history can diverge. A cursor already beyond history at creation carries d=True.
+    discarded_end = (saved and saved.get('b') == 'end' and not saved.get('d')
+                     and (loaded.view.source.refs_reused or loaded.view.source.position_tips))
     if (history and index not in loaded.analysis.history_set
-            and (not (saved and saved.get('b')) or (discarded_end and loaded.view.source.refs_reused))):
+            and (not (saved and saved.get('b')) or discarded_end)):
         if forward_turn and saved and 't' in saved:
             raise _forward_turn_change(loaded, saved, index, turn_survives=False)
         if loaded.view.source.refs_reused:
             resume = _reused_diverged_resume(loaded, index)
         else:
-            resume = None
-            nearest = saved['r'] if saved else loaded.view.rows[index].ref
-            branch = _old_branch(loaded, index, nearest, allow_prior=True) if nearest is not None else None
-            if branch is not None:
-                old, old_history = branch
-                old_positions = {old.rows[i].position for i in old_history}
-                shared = next((i for i in reversed(loaded.view.history) if loaded.view.rows[i].position in old_positions), None)
-                if shared is not None:
-                    resume = _cursor(loaded, shared, history=True)
+            nearest = (saved['r'] if saved and 'hp' not in saved else loaded.view.rows[index].ref)
+            old_positions = set(_discarded_history(loaded, index, nearest))
+            shared = next((i for i in reversed(loaded.view.history) if loaded.view.rows[i].position in old_positions), None)
+            resume = _cursor(loaded, shared, history=True) if shared is not None else None
         raise Changed('diverged', resume, loaded.generation)
     return index
 

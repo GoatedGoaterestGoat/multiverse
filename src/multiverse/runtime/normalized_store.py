@@ -66,6 +66,16 @@ _LEGACY_STORE_GONE_MESSAGE = (
     'An earlier version of mv2 stored this conversation, and its harness file is gone. '
     'mv2 no longer reads that store; run mv2 migrate-transcripts --apply to convert it.'
 )
+_LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE = (
+    "mv2 can't read the older transcript store in this universe, so it can't tell whether "
+    "that store kept this conversation, and the harness has no file for it. "
+    "`mv2 doctor` says what's wrong with the store."
+)
+_LEGACY_STORE_WILDCARD_PENDING_MESSAGE = (
+    "The harness has no file for this conversation yet, and mv2 can't read the older "
+    "transcript store in this universe to tell whether that store kept it. "
+    "`mv2 doctor` says what's wrong with the store."
+)
 STORE_SCHEMA = 2
 NORM_CURSOR_PREFIX = 'mv2-norm-v2:'
 _LEGACY_NORM_CURSOR_PREFIX = 'mv2-norm-v1:'
@@ -93,8 +103,9 @@ _STATE_READ_CHUNK = 256 * 1024
 _CLEARABLE_TURN_FIELDS = frozenset({
     'kind', 'source', 'source_harness', 'source_format',
     'started_at', 'ended_at', 'in_context',
-    'end_state', 'end_reason', 'model', 'effort', 'usage', 'native',
+    'end_state', 'end_reason', 'model', 'effort', 'usage', 'native', 'public_id',
 })
+_WRITTEN_OPENER_FIELDS = frozenset({'kind', 'source', 'source_harness', 'source_format', 'started_at'})
 
 
 # ---------------------------------------------------------------------------
@@ -1132,11 +1143,23 @@ def _find_unproved_matched_turns(
     return unproved
 
 
-def _register_session(registry: dict[str, Any], harness: str, native_id: str, conv_id: str) -> None:
+def _register_session(
+    registry: dict[str, Any],
+    harness: str,
+    native_id: str,
+    conv_id: str,
+    *,
+    has_written: bool | None = None,
+) -> None:
     _require_conv_id(conv_id)
     key = _session_key(harness, native_id)
     registry['sessions'][key] = conv_id
+    is_new = conv_id not in registry['conversations']
     info = registry['conversations'].setdefault(conv_id, {'created_at': utc_now(), 'sessions': []})
+    if has_written is False and is_new:
+        info['has_written'] = False
+    elif has_written is True and info.get('has_written') is False:
+        info['has_written'] = True
     if key not in info['sessions']:
         info['sessions'].append(key)
 
@@ -1904,6 +1927,38 @@ def _validate_result_link(link: Any) -> dict[str, Any] | None:
     }
 
 
+def _validate_row_line(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise transcripts.Unavailable('NormalizedRowRecord.line must be a mapping', state='error')
+    ver, link, reply = raw.get('version'), raw.get('link'), raw.get('reply')
+    if (type(ver) is not int or ver <= 0 or (link is not None and not isinstance(link, str))
+            or (reply is not None and not isinstance(reply, str))):
+        raise transcripts.Unavailable('NormalizedRowRecord.line has invalid link fields', state='error')
+    out: dict[str, Any] = {'version': ver}
+    if link is not None:
+        out['link'] = link
+    if reply is not None:
+        out['reply'] = reply
+    if 'summary_of' in raw:
+        if not isinstance(raw['summary_of'], str) or not raw['summary_of']:
+            raise transcripts.Unavailable('NormalizedRowRecord.line has invalid summary_of', state='error')
+        out['summary_of'] = raw['summary_of']
+    if 'call_rows' in raw:
+        cr = raw['call_rows']
+        if not isinstance(cr, (list, tuple)) or any(not isinstance(x, str) or not x for x in cr):
+            raise transcripts.Unavailable('NormalizedRowRecord.line has invalid call_rows', state='error')
+        if cr:
+            out['call_rows'] = list(cr)
+    if 'kept' in raw:
+        kept, replaced, kf, fh, typed = (raw.get('kept'), raw.get('replaced'), raw.get('kept_first'), raw.get('from_here'), raw.get('typed'))
+        if (not isinstance(kept, (list, tuple)) or any(not isinstance(x, str) for x in kept)
+                or not isinstance(replaced, (list, tuple)) or any(not isinstance(x, str) for x in replaced)
+                or type(kf) is not bool or type(fh) is not bool or (typed is not None and not isinstance(typed, str))):
+            raise transcripts.Unavailable('NormalizedRowRecord.line has invalid boundary fields', state='error')
+        out.update(kept=list(kept), kept_first=kf, from_here=fh, replaced=list(replaced), typed=typed)
+    return out
+
+
 def _compact_result_link(link: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(link, Mapping):
         return None
@@ -1915,6 +1970,191 @@ def _compact_result_link(link: Mapping[str, Any] | None) -> dict[str, Any] | Non
     return {'cr': call_row, 'ans': answers, 'ict': in_call_turn}
 
 
+def _expand_result_link(rl: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(rl, Mapping) or not isinstance(rl.get('cr'), str) or not rl['cr']:
+        return None
+    out: dict[str, Any] = {
+        'call_row': rl['cr'],
+        'answers': bool(rl.get('ans')),
+        'in_call_turn': bool(rl.get('ict')),
+    }
+    if isinstance(rl.get('cid'), str) and rl['cid']:
+        out['call_id'] = rl['cid']
+    return out
+
+
+def _collect_media_refs(obj: Any, media_fd: int | None, out: dict[str, bytes]) -> None:
+    if media_fd is None:
+        return
+    if isinstance(obj, Mapping):
+        ref = obj.get('media_ref')
+        if isinstance(ref, str) and ref not in out:
+            digest = _require_sha256(ref)
+            blob = _read_private_bytes_at(media_fd, digest)
+            if blob is not None:
+                out[digest] = blob
+        for val in obj.values():
+            _collect_media_refs(val, media_fd, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_media_refs(item, media_fd, out)
+
+
+def _written_override_candidates(
+    store_fd: int,
+    registry: Mapping[str, Any],
+    harness: str,
+    exclude_conv_id: str | None,
+    *,
+    reader=None,
+) -> list[str]:
+    """Return other conversation IDs in this agent's store that contain a written session for `harness`."""
+    prefix = f'{harness}:'
+    convs = registry.get('conversations') or {}
+    out: list[str] = []
+    for cid, info in convs.items():
+        if cid == exclude_conv_id:
+            continue
+        if isinstance(info, Mapping):
+            if info.get('has_written') is False:
+                continue
+            sessions = info.get('sessions')
+            if isinstance(sessions, list) and not any(isinstance(s, str) and s.startswith(prefix) for s in sessions):
+                continue
+        if reader is not None:
+            reader.check()
+        with _conv_handle(store_fd, cid, create=False) as w_fd:
+            if w_fd is None:
+                continue
+            w_pos = _load_position(w_fd, cid, reader=reader)
+            if w_pos.get('log_offset', 0) <= 0:
+                continue
+            if any(
+                isinstance(s, Mapping) and s.get('harness') == harness and s.get('written_from_session')
+                and isinstance(s.get('native_id'), str) and s.get('native_id')
+                for s in (w_pos.get('sessions') or {}).values()
+            ):
+                out.append(cid)
+    return out
+
+
+def _load_written_overrides(
+    store_fd: int,
+    candidates: Sequence[str],
+    harness: str,
+    probe_row_ids: set[str],
+    *,
+    pending_causes: Mapping[str, Any] | None = None,
+    reader=None,
+) -> dict[str, Any] | None:
+    """Read-only lookup of written-session links & turn details in other conversations for an unshared fork."""
+    if not probe_row_ids or not candidates:
+        return None
+    rows_out: dict[str, dict[str, Any]] = {}
+    turn_meta_out: dict[tuple[str, str], list[tuple[int, str | None, dict[str, Any]]]] = {}
+    media_out: dict[str, bytes] = {}
+    all_written: set[str] = set()
+    for cid in candidates:
+        if reader is not None:
+            reader.check()
+        with ExitStack() as w_stack:
+            w_fd = w_stack.enter_context(_conv_handle(store_fd, cid, create=False))
+            if w_fd is None:
+                continue
+            w_pos = _load_position(w_fd, cid, reader=reader)
+            w_sessions = [
+                s for s in (w_pos.get('sessions') or {}).values()
+                if isinstance(s, Mapping) and s.get('harness') == harness and s.get('written_from_session')
+                and isinstance(s.get('native_id'), str) and s.get('native_id')
+            ]
+            if not w_sessions or w_pos.get('log_offset', 0) <= 0:
+                continue
+            w_idx = normalized_index.open_index(
+                w_fd, w_pos['log_gen'], w_pos['log_offset'], writable=False, reader=reader)
+            w_stack.callback(w_idx.close)
+            log_fd_w = _open_regular_at(w_fd, 'log.jsonl', os.O_RDONLY)
+            w_stack.callback(os.close, log_fd_w)
+            media_fd_w = w_stack.enter_context(_dir_handle('media', dir_fd=w_fd, create=False))
+            for w_sess in w_sessions:
+                w_nid = w_sess['native_id']
+                matched = {
+                    rid: wlinks for rid in probe_row_ids if rid not in rows_out
+                    and (wlinks := [r for r in w_idx.get_all(normalized_index.row_key(w_nid, rid)) if r.get('k') == 'w'])
+                }
+                if not matched:
+                    continue
+                all_written.update(matched)
+                touched_tids: set[str] = set()
+                w_row_state: _SessionRowState | None = None
+                for rid, wlinks in matched.items():
+                    wlinks.sort(key=lambda w: w.get('lo', 0))
+                    w_tid = next((wl.get('t') for wl in wlinks if wl.get('t')), None)
+                    if w_tid:
+                        touched_tids.add(w_tid)
+                    entries_list: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
+                    seen_seqs: set[int] = set()
+                    for wl in wlinks:
+                        src_seq = wl.get('src_seq')
+                        if src_seq is None or src_seq in seen_seqs or wl.get('ki') is not None:
+                            continue
+                        srecs = w_idx.get_all(normalized_index.seq_key(src_seq))
+                        base_srec = next((s for s in srecs if s.get('k') == 's'), None)
+                        if base_srec is None:
+                            continue
+                        seen_seqs.add(src_seq)
+                        base_o = wl['so_o'] if wl.get('so_o') is not None and wl.get('so_l') is not None else base_srec['o']
+                        base_l = wl['so_l'] if wl.get('so_o') is not None and wl.get('so_l') is not None else base_srec['l']
+                        base = dict(normalized_index.read_log_record_at(
+                            log_fd_w, base_o, base_l, committed_offset=w_idx.log_offset, index=w_idx)['entry'])
+                        pu_cut = wl.get('pu_cut')
+                        if pu_cut is not None and base.get('kind') == 'tool_call' and isinstance(base.get('body'), dict):
+                            pu_recs = sorted((u for u in srecs if u.get('k') == 'pu' and u['o'] < pu_cut), key=lambda u: u['o'])
+                            if pu_recs:
+                                if w_row_state is None:
+                                    w_fallbacks = _written_source_fallbacks(
+                                        w_pos, w_sess, w_nid, log_fd=log_fd_w, idx=w_idx, reader=reader)
+                                    w_row_state = _SessionRowState(
+                                        w_idx, w_pos, w_sess, w_nid, [],
+                                        has_rotate=bool(w_idx.get_all(normalized_index.rotate_alias_key(w_nid))),
+                                        written_fallbacks=w_fallbacks,
+                                    )
+                                active_pu = [
+                                    u for u in pu_recs
+                                    if w_row_state.is_cause_active(u.get('cb'), u.get('cbrs'), allow_written_fallback=True)
+                                ]
+                                if active_pu:
+                                    body = dict(base['body'])
+                                    for u in active_pu:
+                                        body['unanswered'] = bool(normalized_index.read_log_record_at(
+                                            log_fd_w, u['o'], u['l'], committed_offset=w_idx.log_offset, index=w_idx)['unanswered'])
+                                    base = {**base, 'body': body}
+                        _collect_media_refs(base, media_fd_w, media_out)
+                        entries_list.append((wl.get('lo', base_srec.get('p', 0)), base, _expand_result_link(wl.get('rl'))))
+                    rows_out[rid] = {'w_nid': w_nid, 'w_tid': w_tid, 'entries': entries_list}
+                if isinstance(pending_causes, Mapping):
+                    for rid in matched:
+                        for item in pending_causes.get(rid) or ():
+                            if len(item) == 3 and item[0] == w_nid:
+                                touched_tids.add(item[1])
+                for w_tid in touched_tids:
+                    if (w_nid, w_tid) in turn_meta_out:
+                        continue
+                    kept_tm: list[tuple[int, str | None, dict[str, Any]]] = []
+                    for tr in sorted(w_idx.get_all(normalized_index.turn_meta_key(w_nid, w_tid)), key=lambda r: r['o']):
+                        cb = tr.get('cb')
+                        if cb is not None and not any(
+                            x.get('k') == 'w' for x in w_idx.get_all(normalized_index.row_key(w_nid, cb))
+                        ):
+                            continue
+                        if cb is not None:
+                            all_written.add(cb)
+                        kept_tm.append((tr['o'], cb, normalized_index.read_log_record_at(
+                            log_fd_w, tr['o'], tr['l'], committed_offset=w_idx.log_offset, index=w_idx)))
+                    if kept_tm:
+                        turn_meta_out[(w_nid, w_tid)] = kept_tm
+    return {'rows': rows_out, 'turn_meta': turn_meta_out, 'media': media_out, 'all_written': all_written} if (rows_out or all_written) else None
+
+
 def _apply_batch(
     conv_fd: int,
     position: dict[str, Any],
@@ -1924,6 +2164,8 @@ def _apply_batch(
     result: NormalizeIncrementalResult,
     *,
     matched_owners: Mapping[str, list[tuple[str, str]]] | None = None,
+    written_overrides: Mapping[str, Any] | None = None,
+    shares_rows: bool = True,
     view=None,
     reader=None,
 ) -> tuple[bool, normalized_index.HashIndex]:
@@ -2607,6 +2849,11 @@ def _apply_batch(
             return concrete_nid, concrete_row
 
         # 3. Processed native rows (including zero-entry rows for exact rewind boundaries & row_seq).
+        written_rows_map = written_overrides['rows'] if written_overrides else {}
+        written_all_set = written_overrides['all_written'] if written_overrides else frozenset()
+        written_media_copied = False
+        matched_written_turns: dict[tuple[str, str, str], dict[str, Any]] = {}
+        matched_written_rows_batch: set[str] = set()
         last_row_id = None
         for row in result.rows:
             if not isinstance(row, NormalizedRowRecord) or not isinstance(row.native_row, str) or not row.native_row:
@@ -2637,37 +2884,56 @@ def _apply_batch(
                     if row_s_ord is None:
                         row_s_ord = _alloc_session_ord()
 
-            if row.parts:
-                if (not isinstance(row.parts, tuple) or len(row.parts) != len(row.entries)
-                        or any(type(p) is not int or p < 0 for p in row.parts)
-                        or len(set(row.parts)) != len(row.parts)):
-                    raise transcripts.Unavailable('The harness returned invalid NormalizedRowRecord.parts', state='error')
-                row_parts = row.parts
+            ov_row = written_rows_map.get(row.native_row) if row_nid == native_id else None
+            if ov_row is not None:
+                matched_written_rows_batch.add(row.native_row)
+                if not written_media_copied and written_overrides and written_overrides['media']:
+                    for raw_blob in written_overrides['media'].values():
+                        _store_media_blob(media_fd, raw_blob)
+                    written_media_copied = True
+                if resolved_turn is None and ov_row['entries']:
+                    resolved_turn = ov_row['w_tid'] or 'preamble'
+                    _ensure_session_turn_ord(lookup, position, sess_pos, native_id, resolved_turn, log_items, known_turns_in_batch)
+                if ov_row['w_tid'] and resolved_turn:
+                    matched_written_turns.setdefault(
+                        (ov_row['w_nid'], ov_row['w_tid'], resolved_turn),
+                        {'first_row': row.native_row, 'first_rseq': row_seq},
+                    )
+                    sess_pos.setdefault('copied_written_turns', {})[resolved_turn] = [ov_row['w_nid'], ov_row['w_tid']]
+                emit_items = ov_row['entries']
             else:
-                row_parts = tuple(range(len(row.entries)))
-            if row.result_links:
-                if not isinstance(row.result_links, Mapping):
-                    raise transcripts.Unavailable('The harness returned invalid NormalizedRowRecord.result_links', state='error')
-                valid_parts = set(row_parts)
-                row_links = {}
-                for lp, lobj in row.result_links.items():
-                    if type(lp) is not int or lp not in valid_parts:
-                        raise transcripts.Unavailable('NormalizedRowRecord.result_links references unknown part_index', state='error')
-                    row_links[lp] = _validate_result_link(lobj)
-            else:
-                row_links = {}
+                if row.parts:
+                    if (not isinstance(row.parts, tuple) or len(row.parts) != len(row.entries)
+                            or any(type(p) is not int or p < 0 for p in row.parts)
+                            or len(set(row.parts)) != len(row.parts)):
+                        raise transcripts.Unavailable('The harness returned invalid NormalizedRowRecord.parts', state='error')
+                    row_parts = row.parts
+                else:
+                    row_parts = tuple(range(len(row.entries)))
+                if row.result_links:
+                    if not isinstance(row.result_links, Mapping):
+                        raise transcripts.Unavailable('The harness returned invalid NormalizedRowRecord.result_links', state='error')
+                    valid_parts = set(row_parts)
+                    row_links = {}
+                    for lp, lobj in row.result_links.items():
+                        if type(lp) is not int or lp not in valid_parts:
+                            raise transcripts.Unavailable('NormalizedRowRecord.result_links references unknown part_index', state='error')
+                        row_links[lp] = _validate_result_link(lobj)
+                else:
+                    row_links = {}
+                emit_items = []
+                for part_idx, entry in zip(row_parts, row.entries, strict=True):
+                    if not isinstance(entry, nt.Entry):
+                        raise transcripts.Unavailable('The harness returned a non-Entry normalized item', state='error')
+                    emit_items.append((part_idx, _externalize_media(nt.entry_to_data(entry), media_fd), row_links.get(part_idx)))
 
             emitted_seqs: list[int] = []
-            for part_idx, entry in zip(row_parts, row.entries, strict=True):
-                if not isinstance(entry, nt.Entry):
-                    raise transcripts.Unavailable('The harness returned a non-Entry normalized item', state='error')
-                encoded = _externalize_media(nt.entry_to_data(entry), media_fd)
+            for part_idx, encoded, rl_dict in emit_items:
                 seq = position['next_seq']
                 position['next_seq'] = seq + 1
                 position['last_seq'] = seq
                 emitted_seqs.append(seq)
                 _record_compaction_summary(sess_pos, row.native_row, seq, row_seq, encoded)
-                rl_dict = row_links.get(part_idx)
                 entry_rec: dict[str, Any] = {
                     'op': 'entry',
                     'seq': seq,
@@ -2711,6 +2977,8 @@ def _apply_batch(
                 row_rec['end_offset'] = row.end_offset
             if row.shareable is False:
                 row_rec['shareable'] = False
+            if row.line is not None:
+                row_rec['line'] = _validate_row_line(row.line)
             log_items.append(row_rec)
             if resolved_turn and not emitted_seqs:
                 lookup.add_pending(normalized_index.turn_rows_key(row_nid, resolved_turn), {
@@ -2767,6 +3035,9 @@ def _apply_batch(
         for upd in result.updates:
             if not isinstance(upd, NormalizedEntryUpdate) or not isinstance(upd.native_row, str) or not upd.native_row:
                 raise transcripts.Unavailable('The harness returned an invalid entry update', state='error')
+            if (written_all_set and upd.native_row in written_all_set
+                    and (upd.caused_by_row is None or upd.caused_by_row in written_all_set)):
+                continue
             upd_nid = upd.native_id or native_id
             part_idx = 0 if upd.part_index is None else upd.part_index
             is_patch = upd.entry is None
@@ -2891,19 +3162,79 @@ def _apply_batch(
                 reader=reader,
             )
 
+        # 4c. Copy written-turn details for an unshared fork, each caused by the fork's own copy of the written row.
+        if written_overrides and (matched_written_turns or sess_pos.get('pending_written_causes')):
+            pending_wc = sess_pos.get('pending_written_causes')
+            if pending_wc and matched_written_rows_batch:
+                for rid in matched_written_rows_batch:
+                    waiters = pending_wc.pop(rid, None)
+                    if not waiters:
+                        continue
+                    for w_nid_w, w_tid_w, dest_tid_w in waiters:
+                        matched_written_turns.setdefault(
+                            (w_nid_w, w_tid_w, dest_tid_w), {'first_row': rid, 'first_rseq': (lookup.row_info(native_id, rid) or {}).get('row_seq', position['last_row_seq'])},
+                        )
+                if not pending_wc:
+                    sess_pos.pop('pending_written_causes', None)
+            tm_map = written_overrides['turn_meta']
+            emitted_by_turn = sess_pos.setdefault('copied_written_offs', {})
+            for (w_nid_w, w_tid_w, dest_tid_w), wt_info in matched_written_turns.items():
+                src_recs = tm_map.get((w_nid_w, w_tid_w))
+                if not src_recs:
+                    continue
+                emitted_offs = set(emitted_by_turn.get(dest_tid_w) or ())
+                first_row_w, first_rseq_w = wt_info['first_row'], wt_info['first_rseq']
+                for w_off, cb, rec in src_recs:
+                    if w_off in emitted_offs:
+                        continue
+                    if cb is None:
+                        out_cb, out_cbrs = first_row_w, first_rseq_w
+                    else:
+                        cb_info = lookup.row_info(native_id, cb)
+                        if cb_info is None:
+                            wait_list = sess_pos.setdefault('pending_written_causes', {}).setdefault(cb, [])
+                            ref_item = [w_nid_w, w_tid_w, dest_tid_w]
+                            if ref_item not in wait_list:
+                                wait_list.append(ref_item)
+                            continue
+                        out_cb, out_cbrs = cb, cb_info['row_seq']
+                    emitted_offs.add(w_off)
+                    out_rec = _clone_turn_meta_record(
+                        rec, native_id=native_id, turn_id=dest_tid_w, row_seq=first_rseq_w,
+                        caused_by_row=out_cb, caused_by_row_seq=out_cbrs,
+                    )
+                    log_items.append(out_rec)
+                    lookup.add_pending(normalized_index.turn_meta_key(native_id, dest_tid_w), {
+                        'k': 'tm', 'rs': first_rseq_w, 'cb': out_cb, 'cbrs': out_cbrs,
+                    })
+                if emitted_offs:
+                    emitted_by_turn[dest_tid_w] = sorted(emitted_offs)
+
         # 5. Turn metadata declarations / patches.
+        copied_written_turns = sess_pos.get('copied_written_turns') or {}
         for tmeta in result.turns:
             if not isinstance(tmeta, NormalizedTurnMeta) or not isinstance(tmeta.id, str) or not tmeta.id:
                 raise transcripts.Unavailable('The harness returned invalid turn metadata', state='error')
+            if tmeta.public_id is not None and (not isinstance(tmeta.public_id, str) or not tmeta.public_id):
+                raise transcripts.Unavailable('Invalid NormalizedTurnMeta.public_id', state='error')
             t_nid = tmeta.native_id or native_id
             _assert_writable_owner(t_nid, require_owned=True)
+            public_id_only = False
             if _written_turn_of_parent(tmeta.id) is not None or tmeta.id in written_turns:
-                # A written session is never read back, nor is a copy of it: only a row of its own says more of the turn.
+                # A written session is never read back, nor is a copy of it: only a row of its own says more of the turn,
+                # except a written or copied opener may still record its own session-local public_id fact.
                 cause = lookup.row_info(native_id, tmeta.caused_by_row) if tmeta.caused_by_row is not None else None
                 if (tmeta.caused_by_row is None
                         or (cause is not None and cause.get('written_ord') is not None)
                         or (tmeta.caused_by_row is not None and lookup.is_retained(native_id, tmeta.caused_by_row))):
+                    if tmeta.public_id is None:
+                        continue
+                    public_id_only = True
+            protect_written_opener = False
+            if tmeta.id in copied_written_turns:
+                if tmeta.caused_by_row is None or tmeta.caused_by_row in written_all_set:
                     continue
+                protect_written_opener = True
             tid = _resolve_tid(tmeta.id) or tmeta.id
             declared_rseq = _ensure_session_turn_ord(
                 lookup, position, sess_pos, native_id, tid, log_items, known_turns_in_batch, allocate_rseq=True)
@@ -2914,20 +3245,29 @@ def _apply_batch(
             meta_rseq = min(mine) if mine else (declared_rseq if declared_rseq is not None else position['last_row_seq'])
             item: dict[str, Any] = {'op': 'turn', 'native_id': native_id, 'turn_id': tid,
                                     'row_seq': meta_rseq}
-            if tmeta.clear:
-                invalid = [f for f in tmeta.clear if f not in _CLEARABLE_TURN_FIELDS]
-                if invalid:
-                    raise transcripts.Unavailable(f'Invalid NormalizedTurnMeta.clear fields: {invalid}', state='error')
-                item['clear'] = list(tmeta.clear)
-            for field_name in ('kind', 'source', 'source_harness', 'source_format', 'started_at', 'ended_at',
-                               'in_context', 'end_state', 'end_reason', 'model', 'effort'):
-                val = getattr(tmeta, field_name)
-                if val is not None:
-                    item[field_name] = val
-            if tmeta.usage is not None:
-                item['usage'] = nt.to_data(tmeta.usage)
-            if tmeta.native is not None:
-                item['native'] = nt.to_data(tmeta.native)
+            if public_id_only:
+                item['public_id'] = tmeta.public_id
+            else:
+                if tmeta.clear:
+                    invalid = [f for f in tmeta.clear if f not in _CLEARABLE_TURN_FIELDS]
+                    if invalid:
+                        raise transcripts.Unavailable(f'Invalid NormalizedTurnMeta.clear fields: {invalid}', state='error')
+                    kept_clear = [f for f in tmeta.clear if not (protect_written_opener and f in _WRITTEN_OPENER_FIELDS)]
+                    if kept_clear:
+                        item['clear'] = kept_clear
+                for field_name in ('kind', 'source', 'source_harness', 'source_format', 'started_at', 'ended_at',
+                                   'in_context', 'end_state', 'end_reason', 'model', 'effort', 'public_id'):
+                    if protect_written_opener and field_name in _WRITTEN_OPENER_FIELDS:
+                        continue
+                    val = getattr(tmeta, field_name)
+                    if val is not None:
+                        item[field_name] = val
+                if tmeta.usage is not None:
+                    item['usage'] = nt.to_data(tmeta.usage)
+                if tmeta.native is not None:
+                    item['native'] = nt.to_data(tmeta.native)
+                if protect_written_opener and 'clear' not in item and not any(k in item for k in _CLEARABLE_TURN_FIELDS):
+                    continue
             if tmeta.caused_by_row is not None:
                 item['caused_by_row'] = tmeta.caused_by_row
                 caused_rseq = _caused_by_rseq(t_nid, tmeta.caused_by_row)
@@ -2956,8 +3296,9 @@ def _apply_batch(
     if last_row_id is not None:
         sess_pos['last_row'] = last_row_id
     sess_pos['unresolved'] = bool(result.unresolved)
-    unshared_flipped = bool(result.unshared) and not bool(sess_pos.get('unshared'))
-    if result.unshared:
+    eff_unshared = bool(result.unshared) or (not shares_rows)
+    unshared_flipped = eff_unshared and not bool(sess_pos.get('unshared'))
+    if eff_unshared:
         sess_pos['unshared'] = True
 
     # 7. Append to log.jsonl (fsynced), attach log pointers for compact rewinds/compactions,
@@ -4296,6 +4637,22 @@ def _load_turn_meta(
     ))
 
 
+def _tip_kept_entry_data(idx, log_fd, native_id, kref, kept_item, is_cause_active, rewinds, branch_filter=None, cause_order=None):
+    recs = idx.get_all(normalized_index.row_key(native_id, kref))
+    if not any(r.get('k') in ('e', 'a') for r in recs) or not (
+        any(r.get('k') in ('u', 'pu') and not is_cause_active(r.get('cb'), r.get('cbrs')) for r in recs)
+        or any(r.get('k') == 'eu' and not is_cause_active(r.get('cb'), r.get('cbrs'))
+               for r in idx.get_all(normalized_index.entry_updates_key(kref)))
+    ):
+        return None
+    loaded, _, _ = _load_entries_for_row(
+        idx, log_fd, native_id, kref, is_cause_active=is_cause_active, rewinds=rewinds,
+        include_abandoned=True, branch_filter=branch_filter, cause_order=cause_order)
+    match = next((le for le in loaded if le.part_index == kept_item.get('part_index', 0)),
+                 loaded[0] if len(loaded) == 1 and loaded[0].data.get('kind') == kept_item.get('kind') else None)
+    return match.data if match is not None else None
+
+
 def _materialize_loaded_turn(
     turn_id: str,
     entries_loaded: list[_LoadedEntry],
@@ -4321,6 +4678,7 @@ def _materialize_loaded_turn(
     view_all_row_ids: set[str] | None = None,
     is_row_active=None,
     is_row_stored_anywhere=None,
+    tip_kept_fn=None,
     reader=None,
 ) -> tuple[Any, int]:
     from .. import normalized_transcript as nt
@@ -4410,6 +4768,9 @@ def _materialize_loaded_turn(
                 if is_ab:
                     continue
                 copied = dict(kept_item)
+                if tip_kept_fn is not None and item.written_ord is None and kref is not None and (fresh := tip_kept_fn(kref, kept_item)) is not None:
+                    copied = {**{k: v for k, v in copied.items() if k not in ('kind', 'body', 'stop', 'native')},
+                              **{k: fresh[k] for k in ('kind', 'body', 'stop', 'native') if k in fresh}}
                 copied['abandoned'] = False
                 new_kept.append(copied)
             body['kept'] = new_kept
@@ -5022,7 +5383,7 @@ def record_written_session(
                     emitted_any = False
 
                     def _keep_field(name: str) -> bool:
-                        if name in _TURN_META_SYSTEM_FIELDS or name in excluded_fields:
+                        if name in _TURN_META_SYSTEM_FIELDS or name in excluded_fields or name == 'public_id':
                             return False
                         return allowed_fields is None or name in allowed_fields
 
@@ -5438,7 +5799,7 @@ def record_written_session(
                 position['sessions'][skey] = target_sess
                 new_offset, spans = _append_log_records(conv_fd, position['log_offset'], log_items)
                 position['log_offset'] = new_offset
-                _register_session(registry, target_harness, target_nid, conv_id)
+                _register_session(registry, target_harness, target_nid, conv_id, has_written=True)
                 _save_position(conv_fd, position)
                 _cleanup_old_state_file(conv_fd, position, old_written_state)
                 _save_registry(store_fd, registry)
@@ -5578,6 +5939,7 @@ def sync_session_slice(
         if reader is not None:
             reader.check()
         registry = _load_registry(store_fd, reader=reader)
+        shares_rows = getattr(adapter, 'shares_rows', True) is not False
         conv_id = _find_conversation_by_native_id(registry, harness, native_id)
         known_rows: Container[str] = frozenset()
         row_owners: dict[str, list[tuple[str, str]]] = {}
@@ -5587,6 +5949,7 @@ def sync_session_slice(
         position = None
         lazy_known: _LazyConvKnownRows | None = None
         locked_idx: normalized_index.HashIndex | None = None
+        written_candidates: list[str] | None = None
 
         with ExitStack() as stack:
             locked_conv_fd: int | None = None
@@ -5618,7 +5981,7 @@ def sync_session_slice(
                     if isinstance(raw_sess, dict):
                         prior_state = _load_session_state(locked_conv_fd, raw_sess, reader=reader)
                         written_through = raw_sess.get('written_through')
-                        needs_known = (not bool(raw_sess.get('unshared'))) and (
+                        needs_known = shares_rows and (not bool(raw_sess.get('unshared'))) and (
                             bool(raw_sess.get('copy_matching'))
                             or (
                                 len(position.get('sessions') or {}) > 1
@@ -5642,7 +6005,7 @@ def sync_session_slice(
                                 unshared_nids=_unshared_nids(position),
                             )
                             known_rows = lazy_known
-                else:
+                elif shares_rows:
                     known_rows, row_owners, targets_by_conv = _all_known_rows(
                         store_fd, registry, harness, reader=reader)
 
@@ -5846,9 +6209,38 @@ def sync_session_slice(
                                 eff_owners = lazy_known.owners_for(list(batch_res.matched_rows))
                             else:
                                 eff_owners = row_owners
+                            batch_written_ov = None
+                            cur_sess_meta = position['sessions'].get(skey)
+                            is_written_self = isinstance(cur_sess_meta, Mapping) and cur_sess_meta.get('written_from_session') is not None
+                            if (not shares_rows or batch_res.unshared) and not is_written_self:
+                                if written_candidates is None:
+                                    written_candidates = _written_override_candidates(
+                                        store_fd, registry, harness, conv_id, reader=reader)
+                                if written_candidates:
+                                    probe_ids = {
+                                        r.native_row for r in batch_res.rows
+                                        if isinstance(r, NormalizedRowRecord) and isinstance(r.native_row, str) and r.native_row
+                                    }
+                                    if isinstance(cur_sess_meta, Mapping) and cur_sess_meta.get('copied_written_turns'):
+                                        for tmeta in batch_res.turns:
+                                            if isinstance(tmeta, NormalizedTurnMeta) and isinstance(tmeta.caused_by_row, str):
+                                                probe_ids.add(tmeta.caused_by_row)
+                                        for upd in batch_res.updates:
+                                            if isinstance(upd, NormalizedEntryUpdate):
+                                                if isinstance(upd.native_row, str):
+                                                    probe_ids.add(upd.native_row)
+                                                if isinstance(upd.caused_by_row, str):
+                                                    probe_ids.add(upd.caused_by_row)
+                                    if probe_ids:
+                                        batch_written_ov = _load_written_overrides(
+                                            store_fd, written_candidates, harness, probe_ids,
+                                            pending_causes=(cur_sess_meta.get('pending_written_causes') if isinstance(cur_sess_meta, Mapping) else None),
+                                            reader=reader,
+                                        )
                             batch_changed, idx = _apply_batch(
                                 locked_conv_fd, position, idx, harness, native_id, batch_res,
-                                matched_owners=eff_owners, view=view, reader=reader,
+                                matched_owners=eff_owners, written_overrides=batch_written_ov,
+                                shares_rows=shares_rows, view=view, reader=reader,
                             )
                             if lazy_known is not None:
                                 lazy_known.rebind(idx)
@@ -5883,7 +6275,10 @@ def sync_session_slice(
                         _save_position(locked_conv_fd, position)
                     if not registered:
                         # Commit registry ONLY after batch 1 succeeded, so an interrupted first copy sync retries cleanly.
-                        _register_session(registry, harness, native_id, conv_id)
+                        _register_session(
+                            registry, harness, native_id, conv_id,
+                            has_written=(False if (not shares_rows or sess_entry.get('unshared')) else None),
+                        )
                         _save_registry(store_fd, registry)
                         registered = True
                     if sess_entry.get('unshared'):
@@ -6028,6 +6423,11 @@ def _find_vanished_turn_specs(
         return [], {}
     vanished: list[tuple[tuple[int, int], str, tuple[str, ...]]] = []
     partial_by_view_row: dict[str, tuple[str, tuple[str, ...], tuple[int, int]]] = {}
+    scoped_pre = (sess_pos.get('turn_aliases') or {}).get('preamble')
+    written_reset_cut = (
+        sess_pos.get('written_from_session') is not None
+        and any(rw.get('mode') == 'cut' and rw.get('cut_written_ord') == 0 for rw in rewinds)
+    )
     for ord_idx in range(sess_pos.get('turn_count', 0)):
         if reader is not None and ord_idx % _CHECK_STRIDE == 0:
             reader.check()
@@ -6035,14 +6435,17 @@ def _find_vanished_turn_specs(
         if not to_recs:
             continue
         tid = to_recs[-1]['t']
+        is_preamble_tid = tid == 'preamble' or (scoped_pre is not None and tid == scoped_pre)
         tr_recs = idx.get_all(normalized_index.turn_rows_key(native_id, tid))
         if not tr_recs:
-            if tid == 'preamble' and not view_has_idless_preamble:
+            if is_preamble_tid and not view_has_idless_preamble:
                 tm_recs = idx.get_all(normalized_index.turn_meta_key(native_id, tid))
                 if tm_recs:
                     drseq = to_recs[-1].get('rs')
                     meta_rseq = tm_recs[0].get('rs', drseq)
-                    if meta_rseq is not None and not _is_row_abandoned('', meta_rseq, None, False, rewinds):
+                    if (meta_rseq is not None
+                            and not _is_row_abandoned('', meta_rseq, None, False, rewinds)
+                            and not (drseq is None and written_reset_cut)):
                         meta_key = (-2, 0) if meta_rseq == 0 else (1, meta_rseq)
                         vanished.append((meta_key, tid, ()))
             continue
@@ -6057,7 +6460,7 @@ def _find_vanished_turn_specs(
         if not missing_rows:
             continue
         own_preamble_meta = (
-            tid == 'preamble' and bool(idx.get_all(normalized_index.turn_meta_key(native_id, tid)))
+            is_preamble_tid and bool(idx.get_all(normalized_index.turn_meta_key(native_id, tid)))
         )
         deduped_rows: list[str] = []
         seen_rows: set[str] = set()
@@ -6509,13 +6912,13 @@ def _build_combined_view_turns(
     return combined, combined_keys
 
 
-def _combined_item_matches_turn_id(item: tuple[Any, ...], target_tid: str) -> bool:
+def _combined_item_matches_turn_id(item: tuple[Any, ...], target_tid: str, *, public_turn_id=None) -> bool:
     if item[0] in ('vanished', 'partial'):
-        return item[1] == target_tid
+        return item[1] == target_tid or (public_turn_id is not None and public_turn_id(item[1]) == target_tid)
     return item[1].id == target_tid
 
 
-def _combined_turn_cursor(loaded, combined, pos, edge):
+def _combined_turn_cursor(loaded, combined, pos, edge, *, public_turn_id=None):
     item = combined[pos]
     if item[0] == 'view':
         return transcripts._turn_cursor(loaded, item[1], item[2], edge)
@@ -6533,7 +6936,8 @@ def _combined_turn_cursor(loaded, combined, pos, edge):
             overlap = transcripts._overlap_position(loaded, loaded.view.history[last])
     return _pack_norm_cursor(
         loaded.snapshot.universe_id, loaded.session.agent_id, loaded.generation,
-        turn_id=item[1], edge=edge, overlap=overlap,
+        turn_id=public_turn_id(item[1]) if public_turn_id is not None else item[1],
+        edge=edge, overlap=overlap,
     )
 
 
@@ -6553,6 +6957,7 @@ def _resolve_combined_boundary(
     has_rotate: bool = True,
     conv_id: str | None = None,
     is_converted: bool = False,
+    public_turn_id=None,
 ) -> int:
     """Resolve `after` / `before` against a combined vanished + partial + view turn list."""
     if cursor is None:
@@ -6562,6 +6967,7 @@ def _resolve_combined_boundary(
             cursor, loaded.snapshot.universe_id, loaded.session.agent_id, loaded.generation,
             explicit_generation=loaded.explicit, replaced_resume=transcripts._cursor(loaded),
         )
+    no_ref_fallback = loaded.view.source.refs_reused or loaded.view.source.position_tips
 
     def _boundary_for_key(cursor_key: tuple[int, int], *, side_after: bool) -> int:
         return max(
@@ -6589,13 +6995,13 @@ def _resolve_combined_boundary(
         for pos, item in enumerate(combined):
             indexes = item[2] if item[0] == 'view' else item[3] if item[0] == 'partial' else ()
             if any(loaded.history_places[i] >= place for i in indexes):
-                return _combined_turn_cursor(loaded, combined, pos, 'before')
+                return _combined_turn_cursor(loaded, combined, pos, 'before', public_turn_id=public_turn_id)
         return None
 
     def _resume_from_stored_opening(turn_id: str) -> str | None:
         # Clean-up can remove the opening from the native file too. In session order,
         # a turn with a row at or beyond the old opening must be read again.
-        if loaded.view.source.refs_reused or not combined:
+        if no_ref_fallback or not combined:
             return None
         reader = loaded.snapshot.reader
         reader._check_deadline()
@@ -6629,8 +7035,8 @@ def _resolve_combined_boundary(
             stored_rows = item[2] if item[0] != 'view' else ()
             if (any(_needs_replay(row) for row in stored_rows)
                     or any(_needs_replay(_view_row_id(loaded.view, i)) for i in indexes)):
-                return _combined_turn_cursor(loaded, combined, pos, 'before')
-        return _combined_turn_cursor(loaded, combined, len(combined) - 1, 'after')
+                return _combined_turn_cursor(loaded, combined, pos, 'before', public_turn_id=public_turn_id)
+        return _combined_turn_cursor(loaded, combined, len(combined) - 1, 'after', public_turn_id=public_turn_id)
 
     def _resume_in_combined(resume: str | None, saved: dict) -> str | None:
         turn_id = saved['t']
@@ -6645,7 +7051,7 @@ def _resolve_combined_boundary(
         if recovered['e'] == 'after':
             for pos, item in enumerate(combined):
                 if item[0] == 'partial' and index in item[3]:
-                    return _combined_turn_cursor(loaded, combined, pos, 'after')
+                    return _combined_turn_cursor(loaded, combined, pos, 'after', public_turn_id=public_turn_id)
             return resume
         return (_resume_from_view_row(index)
                 or (_resume_from_stored_opening(turn_id) if opening_proves_resume else None))
@@ -6660,9 +7066,16 @@ def _resolve_combined_boundary(
         return False
 
     def _stored_overlap_retained(saved: dict) -> bool:
-        if 'l' not in saved or transcripts._overlap_row(loaded, saved) is not None:
+        if 'l' not in saved:
             return False
-        ref = None if loaded.view.source.refs_reused else transcripts._overlap_ref(saved)
+        overlap = (
+            loaded.positions.get(saved['l'][0])
+            if loaded.view.source.position_tips
+            else transcripts._overlap_row(loaded, saved)
+        )
+        if overlap is not None:
+            return False
+        ref = None if no_ref_fallback else transcripts._overlap_ref(saved)
         if ref is not None:
             row, row_seq, seq, _, wo = _fallback_row_lookup(idx, native_id, ref)
             if row is not None and row_seq is not None:
@@ -6690,7 +7103,7 @@ def _resolve_combined_boundary(
                 resume = transcripts._lost_turn_resume(loaded, target_tid, None, last)
                 raise transcripts.Changed('diverged', _resume_in_combined(resume, payload), loaded.generation)
         for pos, item in enumerate(combined):
-            if _combined_item_matches_turn_id(item, target_tid):
+            if _combined_item_matches_turn_id(item, target_tid, public_turn_id=public_turn_id):
                 edge = payload.get('e')
                 if edge in ('before', 'after'):
                     return pos + (1 if edge == 'after' else 0)
@@ -6703,7 +7116,7 @@ def _resolve_combined_boundary(
         raise transcripts.Changed('diverged', resume=resume, generation=loaded.generation)
     if isinstance(cursor, str) and not cursor.startswith(transcripts.CURSOR_PREFIX):
         for pos, item in enumerate(combined):
-            if _combined_item_matches_turn_id(item, cursor):
+            if _combined_item_matches_turn_id(item, cursor, public_turn_id=public_turn_id):
                 return pos if before else pos + 1
         if cursor not in loaded.refs and not loaded.view.source.refs_reused:
             nrow, rseq, seq, _tid, wo = _fallback_row_lookup(idx, native_id, cursor)
@@ -6736,7 +7149,7 @@ def _resolve_combined_boundary(
         row_seq = _parse_norm_pos(saved['p'])
         ref = saved.get('r')
         nrow, seq, wo = None, None, None
-        if ref is not None and not loaded.view.source.refs_reused:
+        if ref is not None and not no_ref_fallback:
             nrow, _stored_rseq, seq, _tid, wo = _fallback_row_lookup(idx, native_id, ref)
         ckey = (_row_order_key(idx, native_id, nrow) if nrow is not None else None) or (1, row_seq)
         if _is_stored_row_rewound(nrow, row_seq, seq, wo):
@@ -6755,7 +7168,7 @@ def _resolve_combined_boundary(
                 raise transcripts.Changed('diverged', None, loaded.generation) from None
         if (exc.reason == 'rewritten' and exc.resume is None
                 and saved is not None and saved.get('r') is not None
-                and not loaded.view.source.refs_reused):
+                and not no_ref_fallback and 'hp' not in saved):
             nrow, rseq, seq, _tid, wo = _fallback_row_lookup(idx, native_id, saved['r'])
             if nrow is not None and rseq is not None:
                 if _is_stored_row_rewound(nrow, rseq, seq, wo):
@@ -6769,7 +7182,7 @@ def _resolve_combined_boundary(
                     raise transcripts.Changed('diverged', resume, loaded.generation) from None
                 if (isinstance(saved.get('t'), str)
                         and saved.get('e') in ('before', 'after')
-                        and any(_combined_item_matches_turn_id(it, saved['t']) for it in combined)):
+                        and any(_combined_item_matches_turn_id(it, saved['t'], public_turn_id=public_turn_id) for it in combined)):
                     resume = _pack_norm_cursor(
                         loaded.snapshot.universe_id, loaded.session.agent_id,
                         loaded.generation, turn_id=saved['t'], edge=saved['e'], overlap=saved.get('l'),
@@ -6814,8 +7227,11 @@ def _resolve_combined_boundary(
 
     if saved is not None and 't' in saved:
         tid, edge = saved['t'], saved['e']
-        combined_pos = next((pos for pos, item in enumerate(combined) if _combined_item_matches_turn_id(item, tid)),
-                            None)
+        combined_pos = next(
+            (pos for pos, item in enumerate(combined)
+             if _combined_item_matches_turn_id(item, tid, public_turn_id=public_turn_id)),
+            None,
+        )
         group_ids = {item.id: n for n, (item, _) in enumerate(groups)}
         if not before and not _stored_overlap_retained(saved):
             change = transcripts._forward_turn_change(
@@ -6991,6 +7407,15 @@ def _read_view_backed(
                         view_has_idless_preamble=False, reader=snapshot.reader,
                     )
                     turn_aliases = sess_pos.get('turn_aliases') or {}
+                    scoped_pre = turn_aliases.get('preamble')
+                    orig_preamble_in_combined = bool(
+                        scoped_pre
+                        and (
+                            any(vtid == 'preamble' for _, vtid, _ in vanished_specs)
+                            or any(ptid == 'preamble' for ptid, _, _ in partial_by_view_row.values())
+                        )
+                    )
+                    orig_preamble_in_view = False
                     if turn_aliases:
                         eff_groups = []
                         for turn_item, row_indexes in groups:
@@ -7003,11 +7428,21 @@ def _read_view_backed(
                                     for r in idx.get_all(normalized_index.row_key(native_id, rid))
                                     if r.get('t') is not None
                                 }
-                                if aliased_tid in stored_tids and turn_item.id not in stored_tids:
+                                if turn_item.id == 'preamble' and 'preamble' in stored_tids:
+                                    orig_preamble_in_view = True
+                                if (aliased_tid in stored_tids and turn_item.id not in stored_tids
+                                        and not (turn_item.id == 'preamble' and not orig_preamble_in_combined)):
                                     turn_item = replace(turn_item, id=aliased_tid)
                             eff_groups.append((turn_item, row_indexes))
                     else:
                         eff_groups = groups
+                    public_scoped_pre = bool(
+                        scoped_pre and not orig_preamble_in_combined and not orig_preamble_in_view
+                    )
+                    _pub_tid = (
+                        (lambda tid, _sp=scoped_pre: 'preamble' if tid == _sp else tid)
+                        if public_scoped_pre else None
+                    )
                     # Suppress a rowless vanished 'preamble' only when the view's opening 'preamble' group
                     # survives _build_combined_view_turns (untouched by partial_by_view_row, or retaining a
                     # named row not owned by a non-preamble stored turn); anonymous-only remainders on a
@@ -7057,6 +7492,7 @@ def _read_view_backed(
                             history_row_ids=history_row_ids, all_view_row_ids=all_view_row_ids,
                             has_rotate=has_rotate,
                             conv_id=conv_id, is_converted=bool(sess_pos.get('converted_from_v1')),
+                            public_turn_id=_pub_tid,
                         )
                         window = (
                             combined[max(0, boundary - limit):boundary] if before is not None
@@ -7083,6 +7519,8 @@ def _read_view_backed(
                             vanished_present=bool(vanished_specs or partial_by_view_row),
                             after=after, before=before, max_bytes=max_bytes,
                             include_media=include_media,
+                            public_scoped_pre=public_scoped_pre,
+                            tip_active=tip is not None,
                         )
         if attempt == 0:
             sync_session(
@@ -7100,17 +7538,26 @@ def _ensure_source_harness(
     position: Mapping[str, Any],
     native_id: str,
     default_harness: str,
+    idx: normalized_index.HashIndex | None = None,
+    log_fd: int = -1,
 ) -> dict[str, Any]:
-    """Always populate source_harness from the entry's owning session so cross-harness moved turns keep their origin."""
+    """Always populate source_harness (and source_format when turn metadata is absent) from the owning session."""
     if meta.get('source_harness') is not None:
         return meta
     owner = entries[0].native_id if entries else native_id
-    owner_harness = next(
-        (each.get('harness') for each in (position.get('sessions') or {}).values()
-         if each.get('native_id') == owner),
-        default_harness,
-    )
-    return {**meta, 'source_harness': owner_harness}
+    owner_sess = next((e for e in (position.get('sessions') or {}).values() if e.get('native_id') == owner), None)
+    out = {**meta, 'source_harness': (owner_sess.get('harness') if owner_sess else None) or default_harness}
+    if not (meta.keys() - {'source'}) and idx is not None and log_fd >= 0 and owner_sess is not None:
+        for o in range(min(owner_sess.get('turn_count', 0), 8)):
+            to = idx.get_all(normalized_index.turn_ord_key(owner, o))
+            tms = idx.get_all(normalized_index.turn_meta_key(owner, to[-1]['t'])) if to else ()
+            fmt = next((normalized_index.read_log_record_at(
+                log_fd, r['o'], r['l'], committed_offset=position['log_offset'], index=idx).get('source_format')
+                for r in tms), None)
+            if fmt is not None:
+                out['source_format'] = fmt
+                break
+    return out
 
 
 def _assemble_view_page(
@@ -7134,6 +7581,8 @@ def _assemble_view_page(
     before: str | None,
     max_bytes: int,
     include_media: bool,
+    public_scoped_pre: bool = False,
+    tip_active: bool = False,
 ):
     from .. import normalized_transcript as nt
     from .normalization import NormalizedTranscriptPage
@@ -7141,6 +7590,10 @@ def _assemble_view_page(
     snapshot = loaded.snapshot
     session = loaded.session
     native_id = session.native_id
+    scoped_pre = (sess_pos.get('turn_aliases') or {}).get('preamble')
+
+    def _pub_tid(tid: str) -> str:
+        return 'preamble' if public_scoped_pre and scoped_pre is not None and tid == scoped_pre else tid
     is_cause_active = row_state.is_cause_active
     _is_row_active = row_state.is_row_active
     _is_row_stored_anywhere = row_state.is_row_stored_anywhere
@@ -7272,6 +7725,7 @@ def _assemble_view_page(
             return _row_meta
 
         with _dir_handle('media', dir_fd=conv_fd, create=False) as media_fd:
+            tip_kept_fn = (lambda kr, ki: _tip_kept_entry_data(idx, log_fd, native_id, kr, ki, is_cause_active, rewinds, None, _view_cause_order)) if tip_active and log_fd >= 0 else None
             for pos in iterate_indices:
                 snapshot.reader.check()
                 item = window[pos]
@@ -7297,10 +7751,14 @@ def _assemble_view_page(
                                 include_abandoned=True, seen_seqs=seen_seqs,
                                 cause_order=_view_cause_order,
                             )
-                            if loaded_rows and stored_tid and meta_tid is None and turn_item.kind != 'preamble':
-                                # A fork can begin a turn at a row that joined an earlier turn where it was stored: its own ID first.
-                                meta_tid = stored_tid if loaded_rows[0].written_ord is not None else turn_item.id
-                                other_tid = turn_item.id if loaded_rows[0].written_ord is not None else stored_tid
+                            if stored_tid and meta_tid is None:
+                                if turn_item.kind == 'preamble':
+                                    if scoped_pre is not None and stored_tid == scoped_pre:
+                                        meta_tid = stored_tid
+                                elif loaded_rows:
+                                    # A fork can begin a turn at a row that joined an earlier turn where it was stored: its own ID first.
+                                    meta_tid = stored_tid if loaded_rows[0].written_ord is not None else turn_item.id
+                                    other_tid = turn_item.id if loaded_rows[0].written_ord is not None else stored_tid
                             for le in loaded_rows:
                                 le.abandoned = False  # row is on loaded.view.history
                                 raw_items.append((le, row_cursor, row_in_ctx))
@@ -7356,7 +7814,7 @@ def _assemble_view_page(
 
                     if turn_item.kind == 'preamble':
                         meta = {'source': 'harness', **meta}
-                    meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness)
+                    meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness, idx, log_fd)
 
                     turn_obj, actual_bytes = _materialize_loaded_turn(
                         turn_item.id,
@@ -7375,12 +7833,15 @@ def _assemble_view_page(
                         view_all_row_ids=all_view_row_ids,
                         is_row_active=_is_row_active,
                         is_row_stored_anywhere=_is_row_stored_anywhere,
+                        tip_kept_fn=tip_kept_fn,
                         reader=snapshot.reader,
                     )
                 elif item[0] == 'partial':
                     # Partially-vanished stored turn: combine vanished stored rows and surviving view
                     # rows in stored entry order so middle/tail cleanup preserves order and context.
                     _, ptid, prows, p_view_indexes = item
+                    is_pre = ptid == 'preamble' or (scoped_pre is not None and ptid == scoped_pre)
+                    pub_ptid = _pub_tid(ptid)
                     combined_entries: list[tuple[_LoadedEntry, str | None, bool | None]] = []
                     turn_row_ids = set(prows)
                     seen_seqs = set()
@@ -7396,7 +7857,7 @@ def _assemble_view_page(
                                 combined_entries.append((
                                     le,
                                     _fallback_entry_cursor(
-                                        snapshot.universe_id, session.agent_id, loaded.generation, le, ptid),
+                                        snapshot.universe_id, session.agent_id, loaded.generation, le, pub_ptid),
                                     _vanished_entry_in_context(le),
                                 ))
                         for i in p_view_indexes:
@@ -7427,7 +7888,7 @@ def _assemble_view_page(
                             rewinds=rewinds,
                             cause_order=_view_cause_order,
                             has_rotate=has_rotate,
-                            row_meta_for=_make_row_meta_for(ptid, pulled_flag),
+                            row_meta_for=_make_row_meta_for(pub_ptid, pulled_flag),
                             res_include_abandoned=_res_in_view_history,
                         )
                         turn_entries = [triple[0] for triple in finalized]
@@ -7443,11 +7904,11 @@ def _assemble_view_page(
                         entry_cursors = []
                         entry_in_ctx = []
                         pmeta = {}
-                    if ptid == 'preamble':
+                    if is_pre:
                         pmeta = {'source': 'harness', **pmeta}
-                    pmeta = _ensure_source_harness(pmeta, turn_entries, position, native_id, session.harness)
+                    pmeta = _ensure_source_harness(pmeta, turn_entries, position, native_id, session.harness, idx, log_fd)
                     turn_obj, actual_bytes = _materialize_loaded_turn(
-                        ptid,
+                        pub_ptid,
                         turn_entries,
                         pmeta,
                         media_fd,
@@ -7455,17 +7916,20 @@ def _assemble_view_page(
                         rewinds=rewinds,
                         entry_cursors=entry_cursors,
                         entry_in_context=entry_in_ctx,
-                        default_kind='preamble' if ptid == 'preamble' else None,
+                        default_kind='preamble' if is_pre else None,
                         default_in_context=any(i in context_set for i in p_view_indexes) if not turn_entries else None,
                         view_history_row_ids=history_row_ids,
                         view_all_row_ids=all_view_row_ids,
                         is_row_active=_is_row_active,
                         is_row_stored_anywhere=_is_row_stored_anywhere,
+                        tip_kept_fn=tip_kept_fn,
                         reader=snapshot.reader,
                     )
                 else:
                     # Vanished non-abandoned stored turn (Rule 2b clean-up).
                     _, vtid, vrows = item
+                    is_pre = vtid == 'preamble' or (scoped_pre is not None and vtid == scoped_pre)
+                    pub_vtid = _pub_tid(vtid)
                     raw_vitems: list[tuple[_LoadedEntry, str | None, bool | None]] = []
                     seen_seqs = set()
                     if log_fd >= 0:
@@ -7480,7 +7944,7 @@ def _assemble_view_page(
                                 raw_vitems.append((
                                     le,
                                     _fallback_entry_cursor(
-                                        snapshot.universe_id, session.agent_id, loaded.generation, le, vtid),
+                                        snapshot.universe_id, session.agent_id, loaded.generation, le, pub_vtid),
                                     _vanished_entry_in_context(le),
                                 ))
                         pulled_flag = [False]
@@ -7495,7 +7959,7 @@ def _assemble_view_page(
                             rewinds=rewinds,
                             cause_order=_view_cause_order,
                             has_rotate=has_rotate,
-                            row_meta_for=_make_row_meta_for(vtid, pulled_flag),
+                            row_meta_for=_make_row_meta_for(pub_vtid, pulled_flag),
                             res_include_abandoned=_res_in_view_history,
                         )
                         ventries = [t[0] for t in finalized]
@@ -7512,7 +7976,7 @@ def _assemble_view_page(
                         ventry_in_ctx = []
                         vmeta = {}
                     active_vanished_written: list[dict[str, Any]] = []
-                    if not ventries and vtid != 'preamble' and vmeta:
+                    if not ventries and not is_pre and vmeta:
                         vrow_set = set(vrows)
                         active_vanished_written = [
                             tr for tr in idx.get_all(normalized_index.turn_rows_key(native_id, vtid))
@@ -7524,7 +7988,7 @@ def _assemble_view_page(
                     keep_written_empty = bool(active_vanished_written)
                     keep_own_empty_preamble = (
                         not ventries
-                        and vtid == 'preamble'
+                        and is_pre
                         and bool(vmeta)
                         and (
                             not vrows
@@ -7540,7 +8004,7 @@ def _assemble_view_page(
                     if not ventries and not keep_written_empty and not keep_own_empty_preamble:
                         chosen_positions.append(pos)
                         continue
-                    vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness)
+                    vmeta = _ensure_source_harness(vmeta, ventries, position, native_id, session.harness, idx, log_fd)
                     if keep_written_empty:
                         vanished_empty_in_context = (
                             not view_ctx_all_out
@@ -7558,7 +8022,7 @@ def _assemble_view_page(
                     else:
                         vanished_empty_in_context = None
                     turn_obj, actual_bytes = _materialize_loaded_turn(
-                        vtid,
+                        pub_vtid,
                         ventries,
                         vmeta,
                         media_fd,
@@ -7573,6 +8037,7 @@ def _assemble_view_page(
                         view_all_row_ids=all_view_row_ids,
                         is_row_active=_is_row_active,
                         is_row_stored_anywhere=_is_row_stored_anywhere,
+                        tip_kept_fn=tip_kept_fn,
                         reader=snapshot.reader,
                     )
 
@@ -7597,14 +8062,15 @@ def _assemble_view_page(
                 loaded, last_item[2][-1], history=True, turn=last_item[1].id, edge='after')
         else:
             start = max(0, boundary - len(window)) if before is not None else boundary
-            next_cursor = _combined_turn_cursor(loaded, combined, start + chosen_positions[-1], 'after')
+            next_cursor = _combined_turn_cursor(
+                loaded, combined, start + chosen_positions[-1], 'after', public_turn_id=_pub_tid)
         if first_item[0] == 'view':
             previous = transcripts._cursor(
                 loaded, first_item[2][0], history=True, turn=first_item[1].id, edge='before')
         else:
             previous = _pack_norm_cursor(
                 snapshot.universe_id, session.agent_id, loaded.generation,
-                turn_id=first_item[1], edge='before')
+                turn_id=_pub_tid(first_item[1]), edge='before')
     else:
         next_cursor = previous = after or before or transcripts._cursor(loaded)
 
@@ -7727,6 +8193,171 @@ def _fallback_row_lookup(
     return None, None, None, None, None
 
 
+_TIP_LINES_CACHE: OrderedDict[tuple[int, int, bytes, int, str], tuple[dict[str, dict[str, Any]], set[int]]] = OrderedDict()
+_TIP_LINES_CACHE_LOCK = threading.Lock()
+_TIP_LINES_CACHE_MAX = 4
+_TIP_LINES_CHUNK_BYTES = 1 << 20
+
+
+def _load_tip_lines_from_log(
+    idx: normalized_index.HashIndex, native_id: str, log_fd: int,
+) -> tuple[dict[str, dict[str, Any]], set[int]] | None:
+    """Scan `log.jsonl` up to `idx.log_offset` for `native_id` row lines, with a bounded immutable-prefix cache."""
+    if log_fd < 0 or idx.log_offset <= 0:
+        return None
+    st = os.fstat(log_fd)
+    cache_key = (st.st_dev, st.st_ino, idx.log_gen, idx.log_offset, native_id)
+    with _TIP_LINES_CACHE_LOCK:
+        if (cached := _TIP_LINES_CACHE.get(cache_key)) is not None:
+            _TIP_LINES_CACHE.move_to_end(cache_key)
+            return cached
+
+    F, versions, all_lines, aliases = {}, set(), {}, {}
+
+    def _put(row_id: str, fln: Any, rec: dict[str, Any], seq_i: int) -> bool:
+        if not isinstance(fln, dict) or type(fln.get('version')) is not int or fln['version'] <= 0:
+            return False
+        versions.add(fln['version'])
+        ord_v = rec['session_ord'] if rec.get('session_ord') is not None else rec.get('row_seq', 0)
+        f: dict[str, Any] = {'order': (ord_v, seq_i), 'link': fln.get('link'), 'reply': fln.get('reply'), 'boundary': 'kept' in fln,
+                             **({'summary_of': fln['summary_of']} if 'summary_of' in fln else {}),
+                             **({'call_rows': tuple(fln['call_rows'])} if fln.get('call_rows') else {})}
+        if f['boundary']:
+            f.update(kept=list(fln.get('kept') or ()), kept_first=bool(fln.get('kept_first')),
+                     from_here=bool(fln.get('from_here')), replaced=list(fln.get('replaced') or ()), typed=fln.get('typed'))
+        F[row_id] = f
+        return True
+
+    pos, limit, rem, seq_i, parsed = 0, idx.log_offset, b'', 0, 0
+    while pos < limit:
+        if idx.reader is not None:
+            idx.reader.check()
+        if not (chunk := os.pread(log_fd, min(_TIP_LINES_CHUNK_BYTES, limit - pos), pos)):
+            break
+        pos += len(chunk)
+        lines = (rem + chunk).split(b'\n')
+        rem = lines.pop()
+        if pos >= limit and rem:
+            lines.append(rem)
+            rem = b''
+        for raw in lines:
+            if not ((b'"op":"row"' in raw and b'"line":' in raw) or b'"op":"alias"' in raw):
+                continue
+            parsed += 1
+            if idx.reader is not None and parsed % 4096 == 0:
+                idx.reader.check()
+            try:
+                rec = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise transcripts.Unavailable('Stored normalized log is damaged', state='error') from None
+            op, nid = rec.get('op'), rec.get('native_id')
+            if op == 'row' and isinstance(ln := rec.get('line'), dict) and nid and (nrow := rec.get('native_row')):
+                all_lines[(nid, nrow)] = ln
+                if nid == native_id:
+                    if not _put(nrow, ln, rec, seq_i):
+                        return None
+                    seq_i += 1
+            elif op == 'alias' and rec.get('kind', 'match') == 'match' and nid and (arow := rec.get('alias_row')):
+                cur = (rec.get('target_native_id'), rec.get('target_row'))
+                if all(cur):
+                    aliases[(nid, arow)] = cur
+                    if nid == native_id:
+                        for _ in range(_MAX_ALIAS_DEPTH):
+                            if (tln := all_lines.get(cur)) is not None:
+                                if not _put(arow, tln, rec, seq_i):
+                                    return None
+                                seq_i += 1
+                                break
+                            if (cur := aliases.get(cur)) is None:
+                                break
+
+    result = (F, versions)
+    with _TIP_LINES_CACHE_LOCK:
+        _TIP_LINES_CACHE[cache_key] = result
+        _TIP_LINES_CACHE.move_to_end(cache_key)
+        while len(_TIP_LINES_CACHE) > _TIP_LINES_CACHE_MAX:
+            _TIP_LINES_CACHE.popitem(last=False)
+    return result
+
+
+def _walk_tip_from_lines(
+    idx: normalized_index.HashIndex, native_id: str, nrow: str, log_fd: int,
+) -> tuple[set[str], int | None, set[str]] | None:
+    """Rebuild the walked history at `nrow` from persisted `line` fields in `log.jsonl`."""
+    if (loaded := _load_tip_lines_from_log(idx, native_id, log_fd)) is None:
+        return None
+    F, versions = loaded
+    if not F or nrow not in F or versions != {1}:
+        return None
+
+    order = {r: f['order'] for r, f in F.items()}
+    summaries: dict[str, str] = {}
+    for r in sorted((r for r in F if 'summary_of' in F[r]), key=order.__getitem__):
+        summaries.setdefault(F[r]['summary_of'], r)
+    keepers: dict[str, list[str]] = {}
+    for b in summaries:
+        for kr in F[b]['kept']:
+            keepers.setdefault(kr, []).append(b)
+    anchors = {(b if F[b]['kept_first'] else s): b for b, s in summaries.items()}
+    held, dropped = {}, set()
+
+    def _hold(b: str, count: int) -> None:
+        held[b] = tuple(kr for kr in F[b]['kept'][:count] if kr not in dropped)
+        dropped.update(F[b]['kept'][count:])
+
+    def _moved(ref: str, until: str | None = None) -> str | None:
+        found = [b for b in keepers.get(ref, ()) if until is None or order[b] < order[until]]
+        if not found:
+            return None
+        k = max(found, key=order.__getitem__)
+        _hold(k, F[k]['kept'].index(ref) + 1)
+        return k if F[k]['kept_first'] else summaries[k]
+
+    current: str | None = _moved(nrow) or nrow
+    walked, seen, boundaries, written_wo = [], set(), [], None
+    while current in F and current not in seen:
+        seen.add(current)
+        f = F[current]
+        if current not in dropped:
+            walked.append(current)
+        if f['boundary']:
+            boundaries.append(current)
+            if current not in held and (summaries.get(current) in seen or current in anchors):
+                _hold(current, len(f['kept']))
+            for earlier in (kr for kr in held.get(current, ()) if kr in summaries):
+                dropped.update(set(F[earlier]['kept']) - set(f['kept']))
+            if f['link'] in anchors:
+                _hold(anchors[f['link']], 0)
+        link = f['link'] or (f['replaced'][-1] if f['boundary'] and f['from_here'] and f['replaced'] else None)
+        if link and link not in F and (link_recs := idx.get_all(normalized_index.row_key(native_id, link))):
+            wos = [x['wo'] for x in link_recs if x.get('k') == 'w' and x.get('wo') is not None]
+            if not wos:
+                return None
+            written_wo = max(wos) if written_wo is None else max(written_wo, max(wos))
+        current = (link and _moved(link, current)) or link
+
+    seen = set(walked) | {kr for b in boundaries for kr in held.get(b, ()) if kr in F}
+    replies = {F[r]['reply'] for r in seen if F[r]['reply'] is not None}
+    seen.update(r for r, f in F.items() if f['reply'] in replies)
+    seen.update(r for r, f in F.items() if any(cr in seen for cr in f.get('call_rows', ())))
+    for rr, f in F.items():
+        if rr not in seen and f['reply'] is None and not f.get('call_rows') and f['link'] in seen:
+            for rec in idx.get_all(normalized_index.row_key(native_id, rr)):
+                cb = rec.get('cb')
+                if (rec.get('k') in ('e', 'u') and cb in seen and F[cb]['reply'] is not None and order[rr] < order[cb]
+                        and any(cr.get('k') == 'cr' and cr.get('row') == rr for cr in idx.get_all(normalized_index.call_results_key(cb)))):
+                    seen.add(rr)
+                    break
+    live = set(seen)
+    for b in boundaries:
+        ends = [kr for kr in F[b]['kept'] if kr in F and 'summary_of' not in F[kr]]
+        left_out = any(ends and ends[-1] in held.get(later, ()) for later in boundaries if order[later] > order[b])
+        if F[b]['kept_first'] and b in live and (summaries.get(b) in live or left_out):
+            seen.update(kr for kr in F[b]['replaced'] if kr in F)
+    seen.update(F[b]['typed'] for b in boundaries if b in seen and not F[b]['from_here'] and F[b]['typed'])
+    return seen, written_wo, set(F)
+
+
 def _fallback_resolve_tip(
     idx: normalized_index.HashIndex,
     sess_pos: Mapping[str, Any],
@@ -7756,6 +8387,22 @@ def _fallback_resolve_tip(
         return None, None, None, None
 
     tip_so = _row_session_ord(idx, native_id, nrow)
+
+    if (walked := _walk_tip_from_lines(idx, native_id, nrow, log_fd)) is not None:
+        walked_set, written_wo, lined_rows = walked
+
+        def _line_branch_filter(
+            row_name: str, row_s: int, entry_seq: int | None, init_ab: bool, written_ord: int | None = None,
+        ) -> bool:
+            if not row_name:
+                return not _is_row_abandoned('', row_s, entry_seq, init_ab, rewinds, written_ord=written_ord)
+            if row_name in walked_set:
+                return True
+            return (written_ord is not None and row_name not in lined_rows and written_wo is not None
+                    and written_ord <= written_wo
+                    and not _is_row_abandoned(row_name, row_s, entry_seq, init_ab, rewinds, written_ord=written_ord))
+
+        return rseq, tip, _line_branch_filter, tip_so
 
     # Check if tip is currently abandoned (on an old branch left by a rewind).
     if _is_row_abandoned(nrow, rseq, seq, False, rewinds, written_ord=tip_wo, session_ord=tip_so):
@@ -7896,10 +8543,17 @@ def _read_store_only(
                 _is_row_active = row_state.is_row_active
                 _is_row_stored_anywhere = row_state.is_row_stored_anywhere
 
+                written_reset_cut = (
+                    sess_pos.get('written_from_session') is not None
+                    and any(rw.get('mode') == 'cut' and rw.get('cut_written_ord') == 0 for rw in rewinds)
+                )
+
                 def _is_turn_active(tid: str, declared_rseq: int | None = None) -> bool:
                     tr_recs = idx.get_all(normalized_index.turn_rows_key(native_id, tid))
                     if not tr_recs:
                         if declared_rseq is None:
+                            if branch_filter is None and written_reset_cut:
+                                return False
                             return True
                         if tip_row_seq is not None and declared_rseq > tip_row_seq:
                             return False
@@ -7953,6 +8607,15 @@ def _read_store_only(
                             return o, drseq
                     return None, None
 
+                scoped_pre = (sess_pos.get('turn_aliases') or {}).get('preamble')
+                orig_pre_ord, orig_pre_drseq = _find_turn_ord('preamble') if scoped_pre else (None, None)
+                public_scoped_pre = bool(
+                    scoped_pre and not (orig_pre_ord is not None and _is_turn_active('preamble', orig_pre_drseq))
+                )
+
+                def _pub_tid(tid: str) -> str:
+                    return 'preamble' if public_scoped_pre and scoped_pre is not None and tid == scoped_pre else tid
+
                 def _resume_cursor_before(ord_idx: int) -> str | None:
                     for prev_o in range(ord_idx - 1, -1, -1):
                         if prev_o % _CHECK_STRIDE == 0:
@@ -7961,7 +8624,7 @@ def _read_store_only(
                         if ptid is not None and _is_turn_active(ptid, pdrseq):
                             return _pack_norm_cursor(
                                 snapshot.universe_id, session.agent_id, selected_generation,
-                                turn_id=ptid, edge='after', conv_id=conv_id, converted=is_converted,
+                                turn_id=_pub_tid(ptid), edge='after', conv_id=conv_id, converted=is_converted,
                             )
                     return start_cursor
 
@@ -8000,6 +8663,12 @@ def _read_store_only(
                             raise transcripts.Changed('replaced', start_cursor, selected_generation)
                         if 'cv' in data or 'c' in data or (isinstance(data.get('p'), str) and data['p'].startswith(_CONVERTED_NORM_POS_PREFIX)):
                             _check_converted_cursor(data, conv_id=conv_id, is_converted=is_converted, generation=selected_generation)
+                        if 'hp' in data:
+                            if (data.get('b') != 'end' or data.get('h') is not False or 'd' in data
+                                    or (data['hp'] is not None
+                                        and (not isinstance(data['hp'], str) or not data['hp']))):
+                                raise ValueError('Invalid transcript cursor')
+                            raise transcripts.Changed('rewritten', None, selected_generation)
                         if data.get('b') == 'start':
                             return None, 'start'
                         target_tid = data.get('t')
@@ -8024,7 +8693,10 @@ def _read_store_only(
                         if not active or _past_tip(row, rs, row_so):
                             raise transcripts.Changed('diverged', None, selected_generation)
 
-                    ord_found, drseq = _find_turn_ord(target_tid) if target_tid is not None else (None, None)
+                    lookup_tid = scoped_pre if (public_scoped_pre and target_tid == 'preamble') else target_tid
+                    ord_found, drseq = _find_turn_ord(lookup_tid) if lookup_tid is not None else (None, None)
+                    if ord_found is not None:
+                        target_tid = lookup_tid
                     if ord_found is None and target_ref is not None:
                         _, _, _, row_tid, _ = _fallback_row_lookup(idx, native_id, target_ref)
                         if row_tid is not None:
@@ -8115,6 +8787,7 @@ def _read_store_only(
                     hydrated_by_ord: dict[int, Any] = {}
                     used_bytes = 0
                     with _dir_handle('media', dir_fd=conv_fd, create=False) as media_fd:
+                        tip_kept_fn = (lambda kr, ki: _tip_kept_entry_data(idx, log_fd, native_id, kr, ki, _is_cause_active, rewinds, branch_filter)) if tip is not None and log_fd >= 0 else None
                         for o in iterate_ords:
                             snapshot.reader.check()
                             tid = _turn_id_at(o)
@@ -8183,6 +8856,8 @@ def _read_store_only(
                                     )
                                 ]
                             keep_written_empty = bool(active_written_trs)
+                            is_preamble_tid = tid == 'preamble' or (scoped_pre is not None and tid == scoped_pre)
+                            pub_tid = _pub_tid(tid)
                             active_own_preamble_trs = [
                                 tr for tr in tr_recs
                                 if tr.get('wo') is None
@@ -8200,16 +8875,16 @@ def _read_store_only(
                                         )
                                     )
                                 )
-                            ] if (not turn_entries and tid == 'preamble' and meta and tr_recs) else []
+                            ] if (not turn_entries and is_preamble_tid and meta and tr_recs) else []
                             keep_own_empty_preamble = (
-                                not turn_entries and tid == 'preamble' and bool(meta)
+                                not turn_entries and is_preamble_tid and bool(meta)
                                 and (not tr_recs or bool(active_own_preamble_trs))
                             )
                             if not turn_entries and tr_recs and not keep_written_empty and not keep_own_empty_preamble:
                                 chosen_ords.append(o)
-                                chosen_tid_by_ord[o] = tid
+                                chosen_tid_by_ord[o] = pub_tid
                                 continue
-                            meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness)
+                            meta = _ensure_source_harness(meta, turn_entries, position, native_id, session.harness, idx, log_fd)
                             if keep_written_empty:
                                 empty_in_context = any(
                                     tr['wo'] >= (context_written_ord or 0) for tr in active_written_trs
@@ -8232,11 +8907,11 @@ def _read_store_only(
                             else:
                                 empty_in_context = None
                             turn_obj, actual_bytes = _materialize_loaded_turn(
-                                tid, turn_entries, meta, media_fd,
+                                pub_tid, turn_entries, meta, media_fd,
                                 include_media=include_media, rewinds=rewinds,
                                 default_kind=(
                                     'preamble' if keep_own_empty_preamble
-                                    else (('preamble' if tid == 'preamble' else 'prompt') if keep_written_empty else None)
+                                    else (('preamble' if is_preamble_tid else 'prompt') if keep_written_empty else None)
                                 ),
                                 default_in_context=empty_in_context,
                                 context_boundary_row_seq=context_boundary_row_seq,
@@ -8248,12 +8923,13 @@ def _read_store_only(
                                 cursor_converted=is_converted,
                                 is_row_active=_is_row_active,
                                 is_row_stored_anywhere=_is_row_stored_anywhere,
+                                tip_kept_fn=tip_kept_fn,
                                 reader=snapshot.reader,
                             )
                             if hydrated_by_ord and used_bytes + actual_bytes > max_bytes:
                                 break
                             chosen_ords.append(o)
-                            chosen_tid_by_ord[o] = tid
+                            chosen_tid_by_ord[o] = pub_tid
                             hydrated_by_ord[o] = turn_obj
                             used_bytes += actual_bytes
 
@@ -8489,43 +9165,44 @@ def _legacy_store_gone_error_if_any(
     *,
     pending: bool = False,
 ) -> transcripts.Unavailable | None:
-    """Return a legacy-store error when `normalized/` holds `native_id` or `unconvertible.json` records active damage."""
-    if _legacy_store_has_session(agent_dir, harness, native_id):
+    """Return a legacy-store error when `normalized/` holds `native_id` or cannot be read."""
+    state = _legacy_store_has_session(agent_dir, harness, native_id)
+    if state == 'found':
         return _legacy_store_gone_error(agent_dir, harness, native_id)
-    try:
-        st = os.lstat(agent_dir / STORE_DIR / 'unconvertible.json')
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    if pending and _is_pending_fresh_launch(agent_dir):
-        return None
-    try:
-        from . import store_migration
-    except ImportError:
-        return None
-    if store_migration.legacy_store_unconvertible_reason(agent_dir, harness, native_id) is not None:
-        return store_migration.legacy_store_gone_error(agent_dir, harness, native_id, pending=pending)
+    if state == 'damaged':
+        if pending and _is_pending_fresh_launch(agent_dir):
+            return None
+        if pending:
+            return transcripts.Retry(_LEGACY_STORE_WILDCARD_PENDING_MESSAGE, native_absent=True)
+        return transcripts.Unavailable(
+            _LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE, state='unavailable', retry=False, native_absent=True,
+        )
     return None
 
 
-def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> bool:
-    """Bounded, fail-silent, O_NOFOLLOW lookup of `(harness, native_id)` in legacy `normalized/conversations.json`."""
+def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> str:
+    """Bounded, fail-silent, O_NOFOLLOW probe of legacy `normalized/conversations.json`: `'found'`, `'damaged'`, or `'absent'`."""
     if not isinstance(native_id, str) or not native_id:
-        return False
+        return 'absent'
     dir_fd = -1
     file_fd = -1
     try:
         dir_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
-        dir_fd = os.open(os.fspath(agent_dir / _LEGACY_STORE_DIR), dir_flags)
-        file_fd = os.open(
-            'conversations.json',
-            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
-            dir_fd=dir_fd,
-        )
+        try:
+            dir_fd = os.open(os.fspath(agent_dir / _LEGACY_STORE_DIR), dir_flags)
+        except FileNotFoundError:
+            return 'absent'
+        try:
+            file_fd = os.open(
+                'conversations.json',
+                os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            return 'absent'
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_LEGACY_REGISTRY_BYTES:
-            return False
+            return 'damaged'
         chunks: list[bytes] = []
         total = 0
         while total <= _MAX_LEGACY_REGISTRY_BYTES:
@@ -8535,22 +9212,24 @@ def _legacy_store_has_session(agent_dir: Path, harness: str, native_id: str) -> 
             chunks.append(chunk)
             total += len(chunk)
         if total > _MAX_LEGACY_REGISTRY_BYTES:
-            return False
+            return 'damaged'
         data = json.loads(b''.join(chunks).decode('utf-8'))
-        if not isinstance(data, Mapping):
-            return False
+        if not isinstance(data, Mapping) or data.get('schema') != 1:
+            return 'damaged'
         sessions = data.get('sessions')
-        if not isinstance(sessions, Mapping):
-            return False
+        if not isinstance(sessions, Mapping) or any(
+            not isinstance(key, str) or ':' not in key or not isinstance(val, str) or not val
+            for key, val in sessions.items()
+        ):
+            return 'damaged'
         direct = sessions.get(_session_key(harness, native_id))
         if isinstance(direct, str) and direct:
-            return True
-        return any(
-            isinstance(key, str) and key.partition(':')[2] == native_id and isinstance(val, str) and val
-            for key, val in sessions.items()
-        )
+            return 'found'
+        if any(key.partition(':')[2] == native_id for key in sessions):
+            return 'found'
+        return 'absent'
     except Exception:
-        return False
+        return 'damaged'
     finally:
         if file_fd >= 0:
             with suppress(OSError):

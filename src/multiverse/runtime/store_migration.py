@@ -2095,16 +2095,8 @@ def try_retire_converted_session(
             _remove_dir_tree_at(store_fd, new_conv_id)
 
 
-_LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE = (
-    "mv2 can't read the older transcript store in this universe, so it can't tell whether "
-    "that store kept this conversation, and the harness has no file for it. "
-    "`mv2 doctor` says what's wrong with the store."
-)
-_LEGACY_STORE_WILDCARD_PENDING_MESSAGE = (
-    "The harness has no file for this conversation yet, and mv2 can't read the older "
-    "transcript store in this universe to tell whether that store kept it. "
-    "`mv2 doctor` says what's wrong with the store."
-)
+_LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE = normalized_store._LEGACY_STORE_WILDCARD_UNAVAILABLE_MESSAGE
+_LEGACY_STORE_WILDCARD_PENDING_MESSAGE = normalized_store._LEGACY_STORE_WILDCARD_PENDING_MESSAGE
 
 
 def legacy_store_unconvertible_match(agent_dir: Path, harness: str, native_id: str) -> tuple[str, str] | None:

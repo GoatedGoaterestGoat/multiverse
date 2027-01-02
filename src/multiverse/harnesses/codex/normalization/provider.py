@@ -8,6 +8,7 @@ from ...types import (NormalizationOptions, NormalizeReadResult, NormalizeWriteR
                       TranscriptRowsChanged)
 from .. import transcripts
 from . import codecs, conversation, media, read, target, writer
+from .calls import CallIndex
 
 
 def options():
@@ -54,6 +55,7 @@ class _Selected:
     stop: str | None
     abandoned: bool
     in_context: bool
+    pair_context: dict | None
 
 
 def _page(request, view):
@@ -109,6 +111,35 @@ def _prefix(view, first):
     return prefix[::-1], inherited
 
 
+def _counterparts(view, selected):
+    """Find the other half on this history, even when a call ID was reused."""
+    keys = {view.rows[i].call_id for i in selected if view.rows[i].call_id}
+    if not keys or len(selected) == len(view.history):
+        return {}
+
+    # Results are decoded in the calling model's context. The answer
+    # page can start after a model switch, even for a single call ID.
+    settings = {}
+
+    def items():
+        latest = None
+        for i in view.history:
+            fact = view.rows[i]
+            if fact.kind == 'turn_context':
+                latest = i
+            elif fact.call_id in keys and fact.kind.startswith('response_item/'):
+                settings[i] = latest
+                yield i, fact.kind.removeprefix('response_item/'), fact.call_id
+
+    paired = {}
+    for result, call in CallIndex.from_items(items()).owners.items():
+        if call in selected and result not in selected:
+            paired[result] = None
+        elif result in selected and call not in selected:
+            paired[call] = settings[call]
+    return paired
+
+
 def _without_media(value):
     """Keep typed metadata and file references, including in checkpoints and script actions."""
     if isinstance(value, (n.ImagePart, n.AudioPart, n.FilePart, n.ResourcePart)):
@@ -162,7 +193,10 @@ def to_normalized(request, *, reader=None):
             selected[i] = (turn.id, cursors[offset] if cursors else None)
     first = min((positions[i] for i in selected if i in positions), default=0)
     prefix, inherited = _prefix(view, first)
-    needed = {0, *prefix, *selected}
+    paired = _counterparts(view, selected)
+    root = view.history[0] if view.history else 0
+    needed = {root, *prefix, *selected, *paired}
+    needed.update(i for i in paired.values() if i is not None)
     if inherited is not None:
         needed.add(inherited)
     # An attempt must be unique across the pinned history, independent of
@@ -173,19 +207,22 @@ def to_normalized(request, *, reader=None):
     values = transcripts.bodies(session, view, indexes, max_bytes=transcripts.BODY_LIMIT, reader=reader,
                                 echo_only=echo_only)
     bodies = dict(zip(indexes, values))
-    header = transcripts.mapping((bodies[0] or {}).get('payload'))
+    header = transcripts.mapping((bodies[root] or {}).get('payload'))
     delivered = set()
     if request.delivered_ids:
         edges = transcripts.delivery_candidates(view, bodies, reader=reader)
         delivered = {i for i, edge in edges.items() if edge.attempt in request.delivered_ids}
     rows = []
     delivery_rows = set()
-    for i in (*prefix, *selected):
+    for i in sorted((*prefix, *selected, *paired)):
         fact = view.rows[i]
         turn, cursor = selected.get(i, ('preamble', None))
         if i in delivered:
             delivery_rows.add(len(rows))
-        rows.append(_Selected(turn=turn, native_row=view.row_ids[i] if view.row_ids else None,
+        settings = None
+        if i in paired:
+            settings = transcripts.mapping((bodies.get(paired[i]) or {}).get('payload'))
+        rows.append(_Selected(turn=turn, pair_context=settings, native_row=view.row_ids[i] if view.row_ids else None,
                               cursor=cursor, data=media.mark_external_images(bodies[i]), ref=fact.ref, at=fact.at,
                               label=fact.label, source=fact.source, stop=fact.stop, abandoned=i not in positions,
                               in_context=positions.get(i, -1) >= view.context_from))

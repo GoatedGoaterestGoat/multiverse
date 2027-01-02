@@ -19,6 +19,8 @@ def grant_policy(observed):
     if any(key not in observed for key in GRANT_FIELDS):
         raise ValueError('Native effective permissions are incomplete; reattach before conversation navigation')
     policy = deepcopy({key: observed[key] for key in GRANT_FIELDS})
+    # In 0.180.0 eligible OpenAI workspace-write threads default to auto_review
+    # (core/src/config/mod.rs). The mapper only preserves the user reviewer.
     if (policy['approvalPolicy'] not in ('never', 'on-request') or policy['approvalsReviewer'] != 'user'
             or policy['activePermissionProfile'] is not None):
         raise ValueError('Native approval or permission profile cannot be mapped exactly for conversation navigation')
@@ -46,8 +48,8 @@ def grant_policy(observed):
 
 
 def requires_local_environment(version):
-    return (isinstance(version, (list, tuple)) and all(type(part) is int for part in version)
-            and tuple(version) in ((0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4)))
+    return (isinstance(version, (list, tuple)) and len(version) == 3
+            and all(type(part) is int for part in version) and tuple(version) >= (0, 169, 0))
 
 
 def navigation_workspace(value, expected):

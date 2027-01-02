@@ -766,6 +766,9 @@ class TranscriptSource:
     # discarded rows never return to history, so core can derive a diverged resume from stored order.
     refs_reused: bool = False
     native_absent: bool | None = None  # True: native file confirmed absent; False: present but refused (forbids store fallback)
+    # The view hook accepts an internal exact position. Plain refs cannot
+    # recover a rewritten cursor because another branch may reuse them.
+    position_tips: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -841,8 +844,14 @@ class TranscriptReader(Protocol):
     def check(self) -> None: ...
 
 
+@dataclass(frozen=True, kw_only=True)
+class TranscriptPositionTip:
+    """Internal tip at a stored row, including rows without a native ref."""
+    position: str
+
+
 class TranscriptProvider(Protocol):
-    def transcript_view(self, session: SessionHandle, *, tip: str | None = None,
+    def transcript_view(self, session: SessionHandle, *, tip: str | TranscriptPositionTip | None = None,
                         reader: TranscriptReader | None = None) -> TranscriptView: ...
     def transcript_bodies(self, session: SessionHandle, view: TranscriptView,
                           indexes: Sequence[int], *, max_bytes: int,
@@ -1042,6 +1051,7 @@ class NormalizedRowRecord:
     digest: str | None = None             # optional verification digest (e.g. Codex)
     end_offset: int | None = None         # optional segment-local byte offset (e.g. Codex)
     shareable: bool = True                # set False when this row must never be offered to other sessions
+    line: Mapping[str, Any] | None = None  # Claude: where the row stands, from it and the rows before it (the tip fields: link, reply, ...)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1092,6 +1102,7 @@ class NormalizedTurnMeta:
     effort: str | None = None
     usage: Any = None                     # TokenUsage | None
     native: Any = None                    # OpaquePayload | None
+    public_id: str | None = None          # optional public turn ID for this session's opener
     clear: tuple[str, ...] = ()           # optional field names to unset back to None
     caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
 
@@ -1156,6 +1167,7 @@ class NormalizerProvider(Protocol):
 
 class IncrementalNormalizerProvider(Protocol):
     """Optional: row-by-row incremental normalization and rewind reporting for the stored transcript (observe)."""
+    shares_rows: bool = True  # False when this harness's sessions never share stored rows with other sessions
     def normalize_incremental(self, request: NormalizeIncrementalRequest, *,
                               reader: TranscriptReader | None = None) -> NormalizeIncrementalResult: ...
 

@@ -18,7 +18,6 @@ from .plugins import codex_version, server_version
 from .storage import session_home
 
 FORMAT = 'codex-jsonl'
-VERSIONS = {(0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), (0, 177, 4), (0, 180, 0)}
 SAFE_ENV = frozenset(('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR'))
 # Source audit: spec_plan.rs, app-server/extensions.rs and native model metadata.
 # stable_environment_tools was removed; it deliberately is not the tools switch.
@@ -65,10 +64,8 @@ def checked_version(binary):
     if binary is None:
         raise RunFailure('unavailable', 'Codex is not installed on the selected PATH')
     version = codex_version(binary, str(Path(binary).parent))
-    if version not in VERSIONS:
-        raise RunFailure('unavailable', 'Codex one-shot runs need a checked zero-tools release; '
-                         f'{".".join(map(str, version)) if version else "this version"} has not been checked',
-                         code='unchecked')
+    if version is None:
+        raise RunFailure('unavailable', 'The private Codex executable version could not be read', code='unchecked')
     return version
 
 
@@ -248,8 +245,8 @@ def answer(channel, request, *, version, cwd, rollout=None, effort=None, lost=()
     dialogue = Dialogue(channel)
     initialized = dialogue.request('initialize', {'clientInfo': {'name': 'multiverse-run', 'version': '1'},
                                                  'capabilities': {'experimentalApi': True}}, unavailable=True)
-    if version not in VERSIONS or server_version(initialized.get('userAgent')) != version:
-        raise RunFailure('unavailable', 'The private Codex version has not passed the zero-tools check', code='unchecked')
+    if version is None or server_version(initialized.get('userAgent')) != version:
+        raise RunFailure('unavailable', 'The private Codex greeting did not match the planned executable', code='unchecked')
     dialogue.notify('initialized')
     account = dialogue.request('account/read', {'refreshToken': False}, unavailable=True)
     if not isinstance(account.get('account'), dict) or account['account'].get('type') != 'chatgpt':
