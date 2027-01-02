@@ -17,9 +17,11 @@ from .storage import HEADER_BYTES, MAX_ENTRIES
 
 CACHE_LIMIT = 64
 TAIL_BYTES = 4096
+PROOF_BYTES_PER_MINUTE = 64 << 20
 ACTIVE_TURN_BLOCK_BYTES = 1 << 20
 _states = OrderedDict()
 _copies = OrderedDict()
+_proof_budgets = OrderedDict()
 _lock = RLock()
 
 
@@ -27,11 +29,32 @@ class Unstable(ValueError):
     """A changed scan must not become a reusable negative observation."""
 
 
-def remember(cache, key, value):
+def remember(cache, key, value, *, limit=CACHE_LIMIT):
     cache[key] = value
     cache.move_to_end(key)
-    while len(cache) > CACHE_LIMIT:
+    while len(cache) > limit:
         cache.popitem(last=False)
+
+
+@dataclass
+class ProofBudget:
+    since: float
+    charged_bytes: int = 0
+
+
+def reserve_proof(key, size):
+    now = time.monotonic()
+    budget = _proof_budgets.get(key)
+    if budget is None:
+        budget = ProofBudget(now)
+    # A sweep can visit more large threads than the observation value cache holds.
+    remember(_proof_budgets, key, budget, limit=MAX_ENTRIES)
+    if (now - budget.since) * PROOF_BYTES_PER_MINUTE < 60 * max(size, budget.charged_bytes):
+        return None
+    # The initial scan waits too. Charge at admission so a writer overtaking
+    # the scan, or an unreadable candidate, does not buy an immediate retry.
+    budget.since, budget.charged_bytes = now, size
+    return budget
 
 
 def paths(home, native_id):
@@ -143,7 +166,7 @@ def prefix_intact(handle, old):
     return digest.digest() == old.digest.digest()
 
 
-def scan(path, expected, native_id):
+def scan(path, expected, native_id, *, budget=None):
     old = _states.get(path)
     if old is not None and old.native_id == native_id and old.stamp == expected:
         _states.move_to_end(path)
@@ -156,8 +179,12 @@ def scan(path, expected, native_id):
                   and old.stamp[:2] == expected[:2] and expected[2] > old.stamp[2] and old.offset > 0)
         if append:
             handle.seek(old.offset - old.tail_size)
-            append = (hashlib.sha256(handle.read(old.tail_size)).digest() == old.tail_digest
-                      and prefix_intact(handle, old))
+            append = hashlib.sha256(handle.read(old.tail_size)).digest() == old.tail_digest
+            if append:
+                append = prefix_intact(handle, old)
+                if not append and budget is not None:
+                    # A failed prefix proof is followed by a full read.
+                    budget.charged_bytes += old.offset
         if append:
             state = replace(old, stamp=expected, digest=old.digest.copy())
         else:
@@ -173,6 +200,8 @@ def scan(path, expected, native_id):
             state.digest.update(line)
             state.offset += len(line)
             tail = (tail + line[-TAIL_BYTES:])[-TAIL_BYTES:]
+        if budget is not None and not compressed:
+            budget.charged_bytes += max(0, handle.tell() - expected[2])
         if state.offset:
             # Read at most the old-end window, not an indexed prefix or row body.
             # For compressed files retain the rolling last complete bytes instead
@@ -228,8 +257,17 @@ def read(home, native_id):
         if cached is not None and cached[0] == stamps:
             _copies.move_to_end(key)
             return dict(cached[1])
+        # Budget the candidate scans and a pass over the newest file for each
+        # older copy it may have to prove. Plain prefix verification followed
+        # by a tail read normally costs one pass.
+        size = sum(stamp[2] for _, stamp in found) + found[-1][1][2] * (len(found) - 1)
+        budget = None
+        if size > PROOF_BYTES_PER_MINUTE:
+            budget = reserve_proof(key, size)
+            if budget is None:
+                return {}  # No current observation is available until the check runs.
         try:
-            states = [scan(path, stamp, native_id) for path, stamp in found]
+            states = [scan(path, stamp, native_id, budget=budget) for path, stamp in found]
             newest = states[-1]
             if (any(not state.valid or not state.rows for state in states)
                     or any(not agree(found[-1][0], newest, state) for state in states[:-1])):

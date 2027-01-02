@@ -307,3 +307,30 @@ TEXTS = {
         '}\n'
     ),
 }
+
+# Frozen pre-base plugin-settings texts shipped by bundled templates before refresh saved plugin-settings bases.
+PLUGIN_SETTINGS_TEXTS = {
+    'sha256:5eee727bac61b8f108f786444923db6e7d14936fcfa3460c036c8cd5b9a16b0c': (
+        '{\n  "schema": 2,\n  "harnesses": {\n    "claude": {\n'
+        '      "default": {\n        "budget": 150000\n      }\n    }\n  }\n}\n'
+    ),
+    'sha256:45236674f9c9ab556370ea51333a5bf9abf10e21da324b1d41c2f1ed9c40c672': (
+        '{\n  "schema": 2,\n  "harnesses": {\n    "claude": {\n'
+        '      "builder": {\n        "fallback_model": "claude-sonnet-4-6"\n      },\n'
+        '      "default": {\n        "budget": 150000\n      }\n    }\n  }\n}\n'
+    ),
+    'sha256:cf11be7d165ea188e6c3309516ca5558093ca0565f924e57c459210f7bb09c1a': (
+        '{\n  "schema": 2,\n  "harnesses": {\n    "claude": {\n'
+        '      "builder": {\n        "fallback_model": "claude-sonnet-4-6"\n      }\n    }\n  }\n}\n'
+    ),
+    'sha256:98c3dcd7c7b93301fe8db3741f33541280d4d5284cb0a17874d7e7a4e19df5a7': (
+        '{\n  "schema": 2,\n  "default": {\n    "scheduler": "last_k_raw",\n    "k": 2,\n'
+        '    "budget": 0,\n    "image_mode": "budget_fit"\n  },\n  "harnesses": {\n    "claude": {\n'
+        '      "builder": {\n        "model": "sonnet",\n        "fallback_model": "claude-sonnet-4-6",\n'
+        '        "effort": "medium",\n        "claude_max_retries": 3,\n        "background": true,\n'
+        '        "concurrency": 1,\n        "turn_retries": 3,\n        "rate_limit": {\n'
+        '          "retries": 10,\n          "wait_seconds": {\n            "first": 20,\n'
+        '            "multiplier": 2,\n            "max": 300\n          }\n        }\n'
+        '      }\n    }\n  }\n}\n'
+    ),
+}

@@ -45,6 +45,9 @@ class WordingTest(unittest.TestCase):
         self.assertEqual(wording.render(path='/x'), 'Saved /x.')
         self.assertEqual(first({'other': Wording('Gone.'), 'saved': wording}, 'Wrote /x.'),
                          ('saved', {'path': '/x', 'edition': 'b'}))
+        # A free field can take in the words of another form, as `b` does here; the reader can then refuse that form.
+        self.assertEqual(wording.parse('Wrote /x (3 bytes).', lambda fields: fields['path'] == '/x (3 bytes)')['edition'], 'b')
+        self.assertIsNone(first({'saved': wording}, 'Wrote /x.', lambda fields: fields['path'] == '/y'))
 
     def test_a_writer_cannot_leave_a_place_open_or_fill_one_that_is_not_there(self):
         """A misspelt field would otherwise write a half-built sentence into a session."""

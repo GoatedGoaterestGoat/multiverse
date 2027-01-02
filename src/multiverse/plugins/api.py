@@ -913,6 +913,33 @@ class Plugin:
         self._loaded.registrations.services.append((start, stop))
         return start
 
+    def updated(self, function):
+        """function(universe, deadline) runs once per universe (its folder, a pathlib.Path) each time mv2 update runs,
+        with the code it just installed (1.28): last in `mv2 plugins migrate --apply`, after the settings migrations, in
+        the updated universe and each subverse where the plugin is on and trusted, with that universe as the API's.
+        `deadline` is a time.monotonic() value; mv2 stops waiting there, so do one small piece at a time, never wait on
+        a lock other work may hold long, and leave what's left for the plugin's next use. Whether there is anything to
+        do is the plugin's to decide. What it prints goes to stderr, since updaters read stdout as JSON: a program it
+        starts must not write to stdout either. A step that raises or doesn't finish is named by mv2 doctor there until
+        it succeeds; mv2 plugins migrate --apply runs it again. Needs "updated" in plugin.json's extends. Usable as a
+        decorator."""
+        if "updated" not in self._loaded.manifest.extends:
+            raise Error(f'{self.name} registers an update step but its plugin.json does not list "updated" in '
+                        '"extends"')
+        if not callable(function):
+            raise Error("updated(function) needs a function")
+        self._loaded.registrations.updated = _declared(self._loaded, "observe", "update step", function)
+        return function
+
+    def update_done(self, universe=None):
+        """Say that what this plugin's update step left in `universe` (default: the API's) is done (1.28), as when
+        the plugin finished it at its next use: mv2 doctor stops naming the step there. Raises Error when that
+        can't be recorded."""
+        from .. import plugins as core_plugins
+        problem = core_plugins.update_step_done(_root(universe), self.name)
+        if problem is not None:
+            raise Error(f"mv2 could not record that {self.name}'s update step is done: {problem}")
+
     @property
     def process(self):
         """cli, dashboard, host or helper."""
@@ -1358,8 +1385,9 @@ class Model:
 
 @dataclass(frozen=True, kw_only=True)
 class ModelCatalog:
-    """A harness's models (1.13). Treat a source, provider, input or effort you don't know as an opaque name:
-    later minors may add them."""
+    """A harness's models (1.13).
+    The catalog preserves mv2's table order even with `settings.models`, oldest first within each Claude Code family.
+    Treat a source, provider, input or effort you don't know as an opaque name: later minors may add them."""
     models: tuple                    # Model; only those offered on `provider`
     free_form: bool                  # the harness also takes model IDs it doesn't list
     source: str                      # "table" (kept by mv2) or "native" (asked of the harness)
@@ -2182,8 +2210,9 @@ class Agent:
         unavailable or error), `reason`, and, when `state` is ok, `value` with the token counts and `context`.
         `value` also has `model`, `effort` and `observed_at` (1.19): the model and effort of the main
         conversation's latest recorded turn in this launch, as the harness recorded them, and when that turn was
-        recorded. All three are None while this launch has no observation yet. In an observation the harness
-        admits, `model` or `effort` alone may be None when it wasn't recorded (no default or launch value fills it
+        recorded. All three are None while this launch has no observation yet or Codex is still verifying a
+        large rollout. In an observation the harness admits, `model` or `effort` alone may be None when it
+        wasn't recorded (no default or launch value fills it
         in); a turn missing a field its harness requires (Codex's turn context names its model) gives no
         observation at all. After /model they change with the next recorded turn. A stopped agent's current
         launch may still give its last turn."""

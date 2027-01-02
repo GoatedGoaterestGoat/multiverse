@@ -3,7 +3,9 @@ harnesses/types.py).
 
 Core keeps each entry with the row it came from, and asks the transcript view which rows are on the history. So every row
 is read once, on a history that has it, also when a rewind has left it since. What it changes in an earlier entry or turn
-names it as the cause, and a read of another branch leaves that change out.
+names it as the cause, and a read of another branch leaves that change out. A result names its call's row, and a read works
+out from that which calls are answered. Nothing is told of a row that another session of the conversation has stored, so
+what a row says may depend only on it and the rows it hangs on.
 
 One call reads one run: rows that follow each other in the file and share a history. The rows from before it that it goes
 on from are read again, and nothing is told of them: the turn at hand, the turns of calls it answers, what a compaction
@@ -11,8 +13,8 @@ keeps, and the calls that started schedules and background tasks. So little has 
 the place in the file, the names of a few rows, and the turns and schedules that were open at the latest compactions.
 Claude's clean-up drops the rows from before one, and they can go on after it.
 
-The part that mv2's writer produced is read silently. Its entries are stored as they were first read, so a later row can
-only say of one that its call was answered after all.
+The part that mv2's writer produced is read silently. Its entries are stored as they were first read, and no later row
+changes them.
 """
 from bisect import bisect_left, bisect_right, insort
 from dataclasses import replace
@@ -22,16 +24,17 @@ from weakref import WeakKeyDictionary
 
 from .... import normalized_transcript as nt
 from ...transcript_groups import turn_anchors
-from ...types import (NormalizedEntryUpdate, NormalizedRewind, NormalizedRowRecord, NormalizedTurnMeta,
+from ...types import (NormalizedEntryUpdate, NormalizedResultLink, NormalizedRewind, NormalizedRowRecord, NormalizedTurnMeta,
                       NormalizeIncrementalResult)
 from .. import transcripts
-from .reader import FORMAT, OPENING, STOPPED, Reader, _row, labelled
+from .reader import FORMAT, OPENING, STOPPED, Reader, _row, labelled, unanswered
 
 LATEST = 32  # how many rows the state names, to find the place again in a file that Claude rewrote
 OPEN = 4  # at how many compactions it says which turns were open: a rewind can go back to before the latest
 TITLES = {'custom-title': 'customTitle', 'ai-title': 'aiTitle'}  # the first one found counts
 SNAPSHOT, FIRED = 'prompt_snapshot', 'system/scheduled_task_fire'
-ENDS = ('ended_at', 'end_state', 'end_reason')  # what a later row can say of a turn that mv2 wrote
+ENDS = ('ended_at', 'end_state', 'end_reason')  # what a written row can say of a turn that mv2 wrote
+LATER = (*ENDS, 'model', 'effort', 'usage')  # and a row after the written part, a reply that goes on in it
 
 _known = WeakKeyDictionary()  # the _Rows of a transcript's index
 
@@ -44,20 +47,28 @@ def normalize(request, index, line, check=None):
     state = dict(request.state or {})
     current, items = rows.grow(index, check, state.get('open', {})), rows.items
     first, gone, unresolved = _place(rows, state)
+    # Claude writes a fork after one of its own compactions from the boundary on, and reads that boundary and the summary it
+    # moved otherwise than the original does; a clean-up can leave an original opening with such a boundary too. Such a file
+    # shares nothing: its rows are stored as the session's own, and the store offers them to no other session. It is said on
+    # every result, also one with nothing new, so a clean-up that brings no new entry still says it.
+    opening = next((x for x in items if x.ref and not x.sidechain), None)
+    unshared = opening is not None and opening.kind == 'system/compact_boundary' and bool(opening.preserved)
 
     # The rows that left the history since the store last heard of it, and those that came back.
     told, left = set(state.get('off', ())), [items[i].ref for i in rows.left[:bisect_left(rows.left, first)]]
     went = [*gone, *(ref for ref in left if ref not in told)]
     back = [ref for ref in state.get('off', ()) if rows.refs.get(ref) in current.on]
     if first == len(items) == state.get('count', 0) and not went and not back:
-        return NormalizeIncrementalResult()
+        return NormalizeIncrementalResult(unshared=unshared)
 
     run, history = _run(rows, current, first, request.max_rows, check)
     named = [i for i in run if items[i].ref]
-    made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=request.known_rows,
+    known = frozenset() if unshared else request.known_rows
+    made = _Run(rows, history, run, written=rows.refs.get(request.written_through, -1), copied=known,
                 delivered=request.delivered_ids, launches=request.launch_times)
     made.read(state, line, transcripts.ticker(check) or (lambda: None))
     stop = run[-1] + 1 if run else first
+    shared = {ref: None for i in named if (ref := items[i].ref) in known}  # in the order of the file
     more = stop < len(items) or any(i >= first for i in rows.left[:bisect_left(rows.left, stop)])
     rewinds = (NormalizedRewind(off_rows=tuple(went), on_rows=tuple(back), cut_by_row=items[named[0]].ref if named else None,
                                 at=items[named[0]].at if named else None),) if went or back else ()
@@ -66,12 +77,20 @@ def normalize(request, index, line, check=None):
               'tracked': [*state.get('tracked', ()), *made.tracked], 'cwd': state.get('cwd') or made.cwd,
               'open': rows.opened({**state.get('open', {}), **made.open})}
     said = {} if more else _envelope(rows, current, state, line)
+    # Which turn a shared row stands in is each session's own: the turn of its place on this run's history, which for a branch
+    # that a rewind left is that branch. An ID written again off that history has no place there and is left out, so the store
+    # keeps that row as this session's own. On a history every row is in a turn or the opening block: none is in no turn.
+    local = {}
+    for i in named:
+        if items[i].ref in shared and i in made.history.on:
+            local.setdefault(items[i].ref, made._turn_id(i))
     return NormalizeIncrementalResult(
         rewinds=rewinds, rows=made.records(named), updates=tuple(made.updates), turns=tuple(made.turns),
-        matched_rows=tuple(items[i].ref for i in named if items[i].ref in request.known_rows),
+        matched_rows=tuple(shared), matched_row_turns=local,
+        row_order=tuple(items[i].ref for i in named if i > made.written or items[i].ref in shared),
         schema_version=nt.SCHEMA_VERSION, catalog_version=nt.CATALOG_VERSION, gap=current.gap, summary=current.summary,
         lost=made.lost, state=state, has_more=more, unresolved=unresolved,
-        written_matched=request.written_through in rows.refs, **said)
+        written_matched=request.written_through in rows.refs, unshared=unshared, **said)
 
 
 # The rows of a transcript, and which of them belong together.
@@ -124,7 +143,6 @@ class _Rows:
         self.epoch, self.items, self.labels, self._state = epoch, [], [], transcripts.LabelState()
         self.refs, self.calls = {}, {}  # a row by its name, and the rows that make a call by its ID
         self.named = {name: [] for name in (*TITLES, SNAPSHOT, FIRED, STOPPED)}  # the rows of these kinds
-        self._starts = []  # the rows that begin a turn, on any branch
         self.left = []  # the rows that aren't on the current history
         self._keeps = False  # whether one of Claude's own compactions kept rows
         self.cut = None  # the compaction that the file was cleaned up to: its name, its row, what was open there
@@ -148,8 +166,6 @@ class _Rows:
                 self.refs[item.ref] = i
             for call in item.calls:
                 self.calls.setdefault(call, []).append(i)
-            if self.labels[i].label in ('prompt', 'command'):
-                self._starts.append(i)
             if (name := item.attachment or item.kind) in self.named:
                 self.named[name].append(i)
             self._keeps = self._keeps or bool(item.preserved)
@@ -184,10 +200,6 @@ class _Rows:
         """What was open at the compactions that the file can begin with: where it does now, and the latest."""
         latest = sorted((ref for ref in known if ref in self.refs), key=self.refs.get)[-OPEN:]
         return {ref: each for ref, each in known.items() if ref in latest or self.cut and ref == self.cut[0]}
-
-    def apart(self, first, last):
-        """Whether a turn began between two rows."""
-        return bisect_right(self._starts, first) < bisect_left(self._starts, last)
 
     def leads(self, i):
         """Whether row `i` is on the histories of later rows alone. A compaction is also on those of the rows it kept."""
@@ -295,6 +307,15 @@ def _needed(rows, history, run, tracked):
         # A result without its call would be taken for that of a later call with the same ID, and a late output of a command
         # without the command for the beginning of another turn.
         needed.update(each for each in (*calls_of(i), history.began(i)) if each is not None)
+    fired = set(rows.named[FIRED])
+    for i in tuple(needed):  # a fired wake-up's prompt is one only after the row that says it fired, right before its turn
+        at = bisect_left(history.rows, i) - 1
+        while at >= 0 and not items[history.rows[at]].ref:
+            at -= 1
+        if at >= 0 and history.rows[at] in fired:
+            needed.add(history.rows[at])
+    # and the one a row hangs on, wherever Claude stored it: it can come while another turn still replies
+    needed.update(p for i in (*needed, *run) if (p := rows.refs.get(items[i].parent, first)) < first and p in fired)
     return sorted(needed)
 
 
@@ -307,6 +328,7 @@ class _Run:
         self.updates, self.turns, self.tracked, self.lost, self.cwd = [], [], [], (), None
         self._entries = {}  # a row of the run: its entries
         self._facts = {}  # a turn: what the store knows of it
+        self._later = set()  # the written turns that a row after the written part has told of
         self._compactions = {}  # a compaction: the first row of the run that it kept
         self.open = {}  # a compaction of the run: what was open there
 
@@ -314,7 +336,7 @@ class _Run:
         if not self.run:
             return
         self._opening()
-        rows, reader = self.rows, Reader(apart=self.rows.apart, delivered=self.delivered, launches=self.launches)
+        rows, reader = self.rows, Reader(delivered=self.delivered, launches=self.launches)
         reader.cwd = state.get('cwd')
         if self.history.cut is not None:  # any later row can look into this table, also in a turn that began after the cut
             reader.ctx.schedules.take_up(rows.cut[2].get('schedules', ()))  # a state from before they were kept has none
@@ -326,7 +348,11 @@ class _Run:
                     reader.go_on(anchor, nt.turn_from_data(turn))
             elif i >= self.run[0] and rows.items[i].kind == 'system/compact_boundary':
                 self.open[rows.items[i].ref] = self._open_at(reader, i)
-            return reader.feed(rows.items[i], _row(line(rows.items[i])), placed=(rows.labels[i], self.history.anchor(i), i))
+            item, row = rows.items[i], _row(line(rows.items[i]))
+            anchor = self.history.anchor(i)
+            if unanswered(item, row) and (parent := rows.refs.get(item.parent)) is not None and parent in self.history.on:
+                anchor = self.history.anchor(parent)  # the turn its row hangs in, as the direct read has it
+            return reader.feed(item, row, placed=(rows.labels[i], anchor, i))
 
         for i in _needed(rows, self.history, self.run, state.get('tracked', ())):
             feed(i)
@@ -345,7 +371,7 @@ class _Run:
                     self._facts[place[0]] = reader.facts(place[0])
                 elif place[1] is None:  # also of a copy: where it starts inside a turn, its turns are others
                     self._turn(reader, place[0], i)
-                elif ref not in self.copied or reader.slot(place).home[0] not in self.copied:  # a copy's own call has no answer yet
+                elif ref not in self.copied:
                     self._entry(reader, place, i)
             if rows.leads(i):
                 for turn in again:
@@ -381,28 +407,23 @@ class _Run:
     def _entry(self, reader, place, i):
         """What row `i` made or changed at a place."""
         slot, before = reader.slot(place), reader.before(place)
-        (row, part), own = slot.home, slot.entry.ref
+        own = slot.entry.ref
         if slot.kept is not None:  # told once, with all it kept
             self._compactions.setdefault(place, i)
-            if own == self.rows.items[i].ref:
-                self._entries.setdefault(own, []).append(slot.entry)
-        elif before is None and own == self.rows.items[i].ref and (own == row or self.rows.refs[row] <= self.written):
-            self._entries.setdefault(own, []).append(slot.entry)
-        elif before is not None and _answered(before, slot.entry):
-            self.updates.append(NormalizedEntryUpdate(
-                native_row=row, part_index=part, unanswered=False, caused_by_row=self.rows.items[i].ref))
-        else:
+        if own == self.rows.items[i].ref:
+            self._entries.setdefault(own, {})[slot.part] = _told(slot.entry), _link(slot)
+        elif slot.kept is None and (before is None or _told(before) != _told(slot.entry)):
             self._changed(slot, i)
 
     def _changed(self, slot, i):
         """An earlier entry as row `i` left it, or a new one that is stored with an earlier row."""
-        row, part = slot.home
-        if slot.kept is not None and row in self._entries:
-            self._entries[row][part] = slot.built()
-        elif self.rows.refs[row] > self.written:  # the others are stored as what mv2 wrote them from
+        own = slot.entry.ref
+        if slot.kept is not None and own in self._entries:
+            self._entries[own] = {slot.part: (slot.built(), None)}
+        elif self.rows.refs[own] > self.written:  # the others are stored as what mv2 wrote them from
             self.updates.append(NormalizedEntryUpdate(
-                native_row=row, part_index=part, entry=slot.built(), turn_id=self._turn_id(self.rows.refs[row]),
-                caused_by_row=self.rows.items[i].ref, pending=_open(slot.entry)))
+                native_row=own, part_index=slot.part, entry=_told(slot.built()), result_link=_link(slot),
+                turn_id=self._turn_id(self.rows.refs[own]), caused_by_row=self.rows.items[i].ref, pending=_open(slot.entry)))
 
     def _turn(self, reader, turn, i):
         """What row `i` says of a turn."""
@@ -412,8 +433,12 @@ class _Run:
                    if key != 'id' and value is not None and value != (before or {}).get(key)}
         clear = [key for key, value in (before or {}).items() if value is not None and now.get(key) is None]
         if self.rows.refs.get(name, self.written + 1) <= self.written:
-            changed = {key: value for key, value in changed.items() if key in ENDS}
-            clear = [key for key in clear if key in ENDS]
+            told = LATER if i > self.written else ENDS  # what opened the turn stays as written
+            if i > self.written and turn not in self._later:  # what the written rows said of these was never told
+                self._later.add(turn)
+                changed |= {key: now[key] for key in LATER[len(ENDS):] if now.get(key) is not None}
+            changed = {key: value for key, value in changed.items() if key in told}
+            clear = [key for key in clear if key in told]
         elif before is None:
             changed |= {'source_harness': 'claude', 'source_format': FORMAT}
         if name and (changed or clear):
@@ -446,10 +471,12 @@ class _Run:
         for i in named:
             ref = self.rows.items[i].ref
             if i > self.written and ref not in self.copied:
-                entries = tuple(self._entries.get(ref, ()))
+                entries = self._entries.get(ref, {})
                 made.append(NormalizedRowRecord(
-                    native_row=ref, turn_id=self._turn_id(i) if i in self.history.on else None, entries=entries,
-                    pending=tuple(part for part, entry in enumerate(entries) if _open(entry))))
+                    native_row=ref, turn_id=self._turn_id(i) if i in self.history.on else None,
+                    entries=tuple(entry for entry, _ in entries.values()), parts=tuple(entries),
+                    pending=tuple(part for part, (entry, _) in entries.items() if _open(entry)),
+                    result_links={part: link for part, (_, link) in entries.items() if link is not None}))
         return tuple(made)
 
 
@@ -457,9 +484,15 @@ def _open(entry):
     return isinstance(entry.body, nt.ToolCall) and entry.body.unanswered
 
 
-def _answered(before, now):
-    """Whether all that changed of an entry is that its call has a result."""
-    return _open(before) and not _open(now) and replace(before, body=replace(before.body, unanswered=False)) == now
+def _link(slot):
+    """Of a result: the row with its call, which it answers and in whose turn it is read."""
+    return slot.call and NormalizedResultLink(call_row=slot.call.entry.ref, answers=True, in_call_turn=True)
+
+
+def _told(entry):
+    """An entry as it is stored. A call is always an open one there: a read knows which results it has."""
+    is_call = isinstance(entry.body, nt.ToolCall)
+    return replace(entry, body=replace(entry.body, unanswered=True)) if is_call and not entry.body.unanswered else entry
 
 
 def _table(ctx):

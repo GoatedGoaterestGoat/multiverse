@@ -20,7 +20,7 @@ from . import transcripts
 
 INDEX_NAME = 'index.dat'
 _MAGIC = b'MV2NIDX1'
-_VERSION = 8
+_VERSION = 9
 _HEADER_FMT = '<8sI16sQQQII8x'
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)  # 64 bytes
 _BUCKET_FMT = '<Q'
@@ -166,6 +166,14 @@ def rotate_alias_key(native_id: str) -> str:
     return f'ra\x00{native_id}'
 
 
+def call_results_key(call_row: str) -> str:
+    return f'cr\x00{call_row}'
+
+
+def entry_updates_key(native_row: str) -> str:
+    return f'eu\x00{native_row}'
+
+
 def is_native_read_record(rec: dict[str, Any]) -> bool:
     """Return True when a committed log record proves this session's own native file was read."""
     op = rec.get('op')
@@ -184,20 +192,28 @@ def index_entries_for_log_record(
         nid = rec.get('native_id') or ''
         nrow = rec.get('native_row') or ''
         if nid and nrow:
-            out.append((row_key(nid, nrow), {
+            rval: dict[str, Any] = {
                 'k': 'row',
                 'rs': rec.get('row_seq', 0),
                 't': rec.get('turn_id'),
                 'bs': rec.get('boundary_seq', 0),
                 'seqs': rec.get('seqs') or [],
-            }))
+            }
+            if rec.get('session_ord') is not None:
+                rval['so'] = rec['session_ord']
+            if rec.get('shareable') is False:
+                rval['sh'] = False
+            out.append((row_key(nid, nrow), rval))
             tid = rec.get('turn_id')
             if tid:
-                out.append((turn_rows_key(nid, tid), {
+                tr_val: dict[str, Any] = {
                     'k': 'tr',
                     'row': nrow,
                     'rs': rec.get('row_seq', 0),
-                }))
+                }
+                if rec.get('session_ord') is not None:
+                    tr_val['so'] = rec['session_ord']
+                out.append((turn_rows_key(nid, tid), tr_val))
     elif op == 'entry':
         nid = rec.get('native_id') or ''
         nrow = rec.get('native_row') or ''
@@ -221,6 +237,44 @@ def index_entries_for_log_record(
             val['cb'] = rec['caused_by_row']
         if rec.get('caused_by_row_seq') is not None:
             val['cbrs'] = rec['caused_by_row_seq']
+        rl = rec.get('result_link')
+        if isinstance(rl, dict) and isinstance(rl.get('call_row'), str) and rl['call_row']:
+            val['rl'] = {
+                'cr': rl['call_row'],
+                'ans': bool(rl.get('answers')),
+                'ict': bool(rl.get('in_call_turn')),
+            }
+            if nrow:
+                ebody = entry_data.get('body') if isinstance(entry_data.get('body'), dict) else {}
+                out.append((call_results_key(rl['call_row']), {
+                    'k': 'cr',
+                    'row': nrow,
+                    'p': part,
+                    'ans': bool(rl.get('answers')),
+                    'ict': bool(rl.get('in_call_turn')),
+                    'cid': ebody.get('call_id'),
+                }))
+        if rec.get('caused_by_row') and nrow:
+            eu_e: dict[str, Any] = {
+                'k': 'eu',
+                'is_entry': True,
+                'nid': nid,
+                'tnid': rec.get('target_nid') or nid,
+                'by': rec.get('by_nid') or nid,
+                'seq': seq,
+                'p': part,
+                'rs': rseq,
+                't': tid,
+                'o': offset,
+                'l': length,
+                'cb': rec['caused_by_row'],
+                'same': bool(rec.get('caused_by_row') == nrow),
+            }
+            if rec.get('caused_by_row_seq') is not None:
+                eu_e['cbrs'] = rec['caused_by_row_seq']
+            if 'rl' in val:
+                eu_e['rl'] = val['rl']
+            out.append((entry_updates_key(nrow), eu_e))
         if nid and nrow:
             out.append((row_key(nid, nrow), val))
             out.append((turn_rows_key(nid, tid), {'k': 'tr', 'row': nrow, 'rs': rseq}))
@@ -228,7 +282,7 @@ def index_entries_for_log_record(
             if isinstance(ref, str) and ref and ref != nrow:
                 out.append((ref_key(nid, ref), {'k': 'ref', 'row': nrow, 'rs': rseq}))
         if seq is not None:
-            out.append((seq_key(seq), {
+            sval: dict[str, Any] = {
                 'k': 's',
                 'nid': nid,
                 'row': nrow,
@@ -237,7 +291,10 @@ def index_entries_for_log_record(
                 't': tid,
                 'o': offset,
                 'l': length,
-            }))
+            }
+            if 'rl' in val:
+                sval['rl'] = val['rl']
+            out.append((seq_key(seq), sval))
     elif op in ('update', 'patch_unanswered'):
         nid = rec.get('native_id') or ''
         nrow = rec.get('native_row') or ''
@@ -250,14 +307,46 @@ def index_entries_for_log_record(
             'o': offset,
             'l': length,
         }
+        tnid = rec.get('target_nid') or nid
+        if tnid:
+            uval['tnid'] = tnid
         if rec.get('caused_by_row') is not None:
             uval['cb'] = rec['caused_by_row']
         if rec.get('caused_by_row_seq') is not None:
             uval['cbrs'] = rec['caused_by_row_seq']
+        if rec.get('by_nid') is not None:
+            uval['by'] = rec['by_nid']
+        rl = rec.get('result_link')
+        if isinstance(rl, dict) and isinstance(rl.get('call_row'), str) and rl['call_row']:
+            uval['rl'] = {
+                'cr': rl['call_row'],
+                'ans': bool(rl.get('answers')),
+                'ict': bool(rl.get('in_call_turn')),
+            }
         if nid and nrow:
             out.append((row_key(nid, nrow), uval))
         if seq is not None:
             out.append((seq_key(seq), uval))
+        if op == 'update' and nrow:
+            eu_val = {
+                **uval,
+                'k': 'eu',
+                'nid': nid,
+                'tnid': rec.get('target_nid') or nid,
+                'same': bool(rec.get('caused_by_row') == nrow),
+            }
+            out.append((entry_updates_key(nrow), eu_val))
+            if 'rl' in uval:
+                entry_data = rec.get('entry') if isinstance(rec.get('entry'), dict) else {}
+                ebody = entry_data.get('body') if isinstance(entry_data.get('body'), dict) else {}
+                out.append((call_results_key(rl['call_row']), {
+                    'k': 'cr',
+                    'row': nrow,
+                    'p': part,
+                    'ans': bool(rl.get('answers')),
+                    'ict': bool(rl.get('in_call_turn')),
+                    'cid': ebody.get('call_id'),
+                }))
     elif op == 'turn':
         nid = rec.get('native_id') or ''
         tid = rec.get('turn_id') or ''
@@ -285,7 +374,7 @@ def index_entries_for_log_record(
         target_nid = rec.get('target_native_id') or ''
         target_row = rec.get('target_row') or ''
         if nid and alias_row and target_nid and target_row:
-            out.append((row_key(nid, alias_row), {
+            aval: dict[str, Any] = {
                 'k': 'a',
                 'to_nid': target_nid,
                 'to_row': target_row,
@@ -293,19 +382,44 @@ def index_entries_for_log_record(
                 'rs': rec.get('row_seq', 0),
                 't': rec.get('turn_id'),
                 'o': offset,
-            }))
+            }
+            if rec.get('from_nid') is not None:
+                aval['from_nid'] = rec['from_nid']
+            if rec.get('session_ord') is not None:
+                aval['so'] = rec['session_ord']
+            if rec.get('native_read') is True:
+                aval['nr'] = True
+            if rec.get('kind') == 'retained':
+                if rec.get('src_o') is not None and rec.get('src_l') is not None:
+                    aval['so_o'] = rec['src_o']
+                    aval['so_l'] = rec['src_l']
+                if rec.get('src_seq') is not None:
+                    aval['src_seq'] = rec['src_seq']
+                if rec.get('src_p') is not None:
+                    aval['src_p'] = rec['src_p']
+                aval['pu_cut'] = rec['pu_cut'] if rec.get('pu_cut') is not None else offset
+                rl = rec.get('result_link')
+                if isinstance(rl, dict) and isinstance(rl.get('call_row'), str) and rl['call_row']:
+                    aval['rl'] = {
+                        'cr': rl['call_row'],
+                        'ans': bool(rl.get('answers')),
+                        'ict': bool(rl.get('in_call_turn')),
+                    }
+            out.append((row_key(nid, alias_row), aval))
             if rec.get('kind') == 'rotate' and alias_row != target_row:
                 out.append((alias_target_key(nid, target_row), {'k': 'at', 'row': alias_row}))
             tid = rec.get('turn_id')
             if tid:
-                out.append((turn_rows_key(nid, tid), {
+                tr_val = {
                     'k': 'tr',
                     'row': alias_row,
                     'rs': rec.get('row_seq', 0),
                     'to_nid': target_nid,
                     'o': offset,
                     **({'wo': rec['written_ord']} if rec.get('written_ord') is not None else {}),
-                }))
+                    **({'so': rec['session_ord']} if rec.get('session_ord') is not None else {}),
+                }
+                out.append((turn_rows_key(nid, tid), tr_val))
     elif op == 'written_link':
         nid = rec.get('native_id') or ''
         nrow = rec.get('native_row') or ''
@@ -320,14 +434,36 @@ def index_entries_for_log_record(
                 't': rec.get('turn_id'),
                 'ki': rec.get('kept_index'),
                 'lo': rec.get('link_order', 0),
+                'pu_cut': rec['pu_cut'] if rec.get('pu_cut') is not None else offset,
             }
             if rec.get('written_ord') is not None:
                 wval['wo'] = rec['written_ord']
             if rec.get('cum_row_seq') is not None:
                 wval['crs'] = rec['cum_row_seq']
+            if rec.get('src_o') is not None and rec.get('src_l') is not None:
+                wval['so_o'] = rec['src_o']
+                wval['so_l'] = rec['src_l']
             alt_src_rows = [r for r in (rec.get('alt_src_rows') or ()) if isinstance(r, str) and r]
             if alt_src_rows:
                 wval['alt_src_rows'] = alt_src_rows
+            rl = rec.get('result_link')
+            if isinstance(rl, dict) and isinstance(rl.get('call_row'), str) and rl['call_row']:
+                wval['rl'] = {
+                    'cr': rl['call_row'],
+                    'ans': bool(rl.get('answers')),
+                    'ict': bool(rl.get('in_call_turn')),
+                }
+                if rec.get('kept_index') is None:
+                    out.append((call_results_key(rl['call_row']), {
+                        'k': 'cr',
+                        'row': nrow,
+                        'p': rec.get('link_order', 0),
+                        'w_nid': nid,
+                        'ans': bool(rl.get('answers')),
+                        'ict': bool(rl.get('in_call_turn')),
+                        'cid': rl.get('call_id'),
+                        'wo': rec.get('written_ord'),
+                    }))
             out.append((row_key(nid, nrow), wval))
             tid = rec.get('turn_id')
             if tid:
@@ -749,25 +885,38 @@ def list_all_native_row_targets(
 
     Concrete records (`row`, `entry`, `written_link`) map `nid -> nid`; committed native-read aliases
     (`op='alias'` with `native_read=True`) map `nid -> concrete_owner_nid` of their target.
+    Rows marked `shareable=False` (and any aliases targeting them) are excluded.
     """
-    targets: dict[str, dict[str, str]] = {}
+    targets: dict[str, dict[str, tuple[str, str]]] = {}
+    unshareable: set[tuple[str, str]] = set()
     for rec, _, _ in _stream_log_slice(conv_fd, 0, committed_offset, reader=reader):
         op = rec.get('op')
         if op in ('row', 'entry', 'written_link'):
             nid = rec.get('native_id')
             nrow = rec.get('native_row')
             if isinstance(nid, str) and nid and isinstance(nrow, str) and nrow:
-                targets.setdefault(nrow, {})[nid] = nid
+                if op == 'row' and rec.get('shareable') is False:
+                    unshareable.add((nid, nrow))
+                targets.setdefault(nrow, {})[nid] = (nid, nrow)
         elif op == 'alias' and rec.get('native_read') is True:
             nid = rec.get('native_id')
             nrow = rec.get('alias_row')
             to_nid = rec.get('target_native_id')
             to_row = rec.get('target_row') or nrow
             if (isinstance(nid, str) and nid and isinstance(nrow, str) and nrow
-                    and isinstance(to_nid, str) and to_nid):
-                concrete = targets.get(to_row, {}).get(to_nid, to_nid)
+                    and isinstance(to_nid, str) and to_nid and isinstance(to_row, str) and to_row):
+                concrete = targets.get(to_row, {}).get(to_nid, (to_nid, to_row))
                 targets.setdefault(nrow, {}).setdefault(nid, concrete)
-    return targets
+    out: dict[str, dict[str, str]] = {}
+    for nrow, sess_map in targets.items():
+        filtered = {
+            owner_nid: c_nid
+            for owner_nid, (c_nid, c_row) in sess_map.items()
+            if (c_nid, c_row) not in unshareable
+        }
+        if filtered:
+            out[nrow] = filtered
+    return out
 
 
 def list_all_native_rows(conv_fd: int, committed_offset: int, *, reader=None) -> dict[str, list[str]]:

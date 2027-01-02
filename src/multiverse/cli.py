@@ -20,7 +20,7 @@ from .tools._common import add_universe, output
 COMMANDS = ("init", "subverse", "list", "catalog", "command", "spawn", "resume",
             "stop", "kill", "rename", "retire", "unretire", "set-model", "move", "remove", "trash", "attach", "inspect", "send", "inbox", "held", "listen", "focus", "unfocus", "report",
             "session-bind", "capabilities", "deliver", "native-status", "ask", "slash", "answer", "get-usage", "tui", "doctor",
-            "refresh", "update", "plugins")
+            "refresh", "update", "migrate-transcripts", "plugins")
 
 
 # Former names that keep working for agents launched with older prompts.

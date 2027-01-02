@@ -494,11 +494,23 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
         self.assertLessEqual(scans_after, 12, f'run_loop busy-spun with due vanished agent: {scans_after} scans in 0.25 s')
         self.assertTrue(any('ValueError' in m for m in spin_logs))
 
+        # An agent that has only the legacy v1 normalized/ folder still gets the cold first-slice budget.
+        a_old_only = _make_agent(self.root, 'old-only', str(uuid4()), self.work / 's3-old')
+        (a_old_only / 'normalized').mkdir(parents=True, exist_ok=True)
+        write_json(a_old_only / 'normalized' / 'conversations.json', {'schema': 1, 'sessions': {}, 'conversations': {}})
+        self.assertEqual(
+            normalized_sync._default_slice_seconds(a_old_only),
+            max(normalized_sync.SLICE_SECONDS, normalized_sync.COLD_SLICE_SECONDS),
+        )
+
         # Warm timeout escalates slice_seconds on the next attempt AND keeps the working escalated
         # budget on subsequent turn ends (never dropping back to 2 s and failing every turn).
         a_esc = _make_agent(self.root, 'esc', str(uuid4()), self.work / 's3')
-        (a_esc / 'normalized').mkdir(parents=True, exist_ok=True)
-        write_json(a_esc / 'normalized' / 'conversations.json', {'schema': 1, 'sessions': {}, 'conversations': {}})
+        (a_esc / normalized_store.STORE_DIR).mkdir(parents=True, exist_ok=True)
+        write_json(
+            a_esc / normalized_store.STORE_DIR / 'conversations.json',
+            {'schema': normalized_store.STORE_SCHEMA, 'sessions': {}, 'conversations': {}},
+        )
         esc_budgets: list[float | None] = []
         esc_logs: list[str] = []
         esc_done = threading.Event()
@@ -667,9 +679,9 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             code1 = normalized_sync._sync_agent_once(self.root, agent_dir)
             self.assertEqual(code1, 'm')
 
-            reg = json.loads((agent_dir / 'normalized' / 'conversations.json').read_text())
+            reg = json.loads((agent_dir / normalized_store.STORE_DIR / 'conversations.json').read_text())
             conv_id = reg['sessions'][f'claude:{nid}']
-            with open(agent_dir / 'normalized' / conv_id / 'log.jsonl', 'ab') as fh:
+            with open(agent_dir / normalized_store.STORE_DIR / conv_id / 'log.jsonl', 'ab') as fh:
                 fh.write(b'{"op":"entry","truncated_by_kill":')
 
             # Slice 2 finishes current session AND runs the best-effort slice on the previous session nid_prev.
@@ -786,7 +798,7 @@ class NormalizedSyncHostLaneTests(unittest.TestCase):
             self.assertEqual([s.native_id for s in l1_sessions], [nid1, nid2, nid3, nid4])
             normalized_sync.catch_up_launch_if_no_host(self.root, agent_dir, l1_sessions, timeout=5.0)
             self.assertEqual(adapter.synced_nids[:4], [nid1, nid2, nid3, nid4])
-            reg = read_json(agent_dir / 'normalized' / 'conversations.json')
+            reg = read_json(agent_dir / normalized_store.STORE_DIR / 'conversations.json')
             for nid in (nid1, nid2, nid3, nid4):
                 self.assertIn(f'claude:{nid}', reg['sessions'])
             page = normalization.read_normalized(self.root, agent_dir)

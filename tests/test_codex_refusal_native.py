@@ -10,7 +10,6 @@ from websockets.sync.client import unix_connect
 
 from native_safety import isolated_home
 from native_processes import PrivateProcessGroup
-from multiverse.harnesses.codex.plugins import CHECKED_VERSION, version_text
 from multiverse import harnesses
 from multiverse.runtime import lifecycle, native
 from multiverse.store import write
@@ -28,10 +27,16 @@ class NativeRefusalTest(TerminalBase):
         delivery and wait_ready, attachment-only kill spares the other writer, and only a fresh resume clears them;
         fragile because it depends on Codex's exact refusal strings and screen, and a miss leaves mv2 saying ready while
         messages go nowhere."""
-        if subprocess.check_output(['codex', '--version'], text=True).strip() != 'codex-cli ' + version_text(CHECKED_VERSION):
-            self.skipTest(f'native ownership widget evidence pinned to {version_text(CHECKED_VERSION)}')
+        version = subprocess.check_output(['codex', '--version'], text=True).strip()
+        if version not in ('codex-cli 0.177.4', 'codex-cli 0.180.0'):
+            self.skipTest('Native ownership widget evidence requires Codex 0.177.4 or 0.180.0')
+        # On 0.180.0 the explicit full-access path avoids an unrelated saved-root
+        # refusal before the TUI can reach the ownership screen.
+        full_access = version == 'codex-cli 0.180.0'
+        settings = {'args': ['--dangerously-bypass-approvals-and-sandbox']} if full_access else {}
+        grants = {'sandbox': 'danger-full-access', 'approvalPolicy': 'never'} if full_access else {}
         home = isolated_home(self.work / 'native-home', config=
-            'model="fixture"\nmodel_provider="fixture"\n'
+            'model="gpt-6.1-terra"\nmodel_provider="fixture"\n'
             '[model_providers.fixture]\nname="Private fixture"\n'
             'base_url="http://127.0.0.1:9/v1"\nwire_api="responses"\nrequires_openai_auth=false\n'
             f'[projects.{json.dumps(str(self.work))}]\ntrust_level="trusted"\n')
@@ -86,7 +91,7 @@ class NativeRefusalTest(TerminalBase):
         request('initialize', {'clientInfo': {'name': 'mv2-refusal-fixture', 'version': '1'},
                               'capabilities': {'experimentalApi': True}})
         client.send(json.dumps({'method': 'initialized', 'params': {}}))
-        thread = request('thread/start', {'cwd': str(self.work), 'ephemeral': False})['thread']['id']
+        thread = request('thread/start', {'cwd': str(self.work), 'ephemeral': False, **grants})['thread']['id']
         request('thread/name/set', {'threadId': thread, 'name': 'private refusal fixture'})
         until(lambda: any(home.glob('sessions/**/rollout-*' + thread + '.jsonl')))
         directory, properties, _, _ = lifecycle._record(self.root, 'refused', '', 'codex', None, None)
@@ -101,7 +106,7 @@ class NativeRefusalTest(TerminalBase):
         with patch.dict(os.environ, environment, clear=True):
             for bridge in (True, False):
                 write(configuration, {'schema': 2, 'adapter': 'codex', 'settings': {
-                    'inbox_bridge': bridge, 'resume_args': [] if bridge else ['--no-daemon']}})
+                    **settings, 'inbox_bridge': bridge, 'resume_args': [] if bridge else ['--no-daemon']}})
                 launched = lifecycle.start(self.root, resume=properties['id'], socket_path=self.socket,
                                            wait=not bridge, wait_timeout=20)
                 if not bridge:
@@ -154,7 +159,7 @@ class NativeRefusalTest(TerminalBase):
             with patch.object(native, 'stop', side_effect=AssertionError('must not cancel native work')):
                 lifecycle.kill(self.root, properties['id'], attachment_only=True)
             # A fresh mv2 bridge resume now validates and clears the old error.
-            write(configuration, {'schema': 2, 'adapter': 'codex', 'settings': {'inbox_bridge': True}})
+            write(configuration, {'schema': 2, 'adapter': 'codex', 'settings': {**settings, 'inbox_bridge': True}})
             result = lifecycle.start(self.root, resume=properties['id'], socket_path=self.socket,
                                      wait=True, wait_timeout=20)
             self.assertTrue(result['ready'], result)

@@ -14,9 +14,9 @@ from ...normalized_transcript import core as nt, tools as nt_tools
 from ...session_ids import normalize_session_id
 from ..transcript_groups import turn_anchors
 from ..types import (
-    NormalizationOptions, NormalizedEntryUpdate, NormalizedFile, NormalizedRewind, NormalizedRowRecord,
-    NormalizedTurnMeta, NormalizedTurnSlice, NormalizeIncrementalRequest, NormalizeIncrementalResult,
-    NormalizeReadRequest, NormalizeReadResult,
+    NormalizationOptions, NormalizedEntryUpdate, NormalizedFile, NormalizedResultLink, NormalizedRewind,
+    NormalizedRowRecord, NormalizedTurnMeta, NormalizedTurnSlice, NormalizeIncrementalRequest,
+    NormalizeIncrementalResult, NormalizeReadRequest, NormalizeReadResult,
     NormalizeWriteRequest, NormalizeWriteResult, RowFact, SessionHandle, TranscriptReader, TranscriptRowsChanged,
     TranscriptSource, TranscriptUnavailable, TranscriptView,
 )
@@ -877,6 +877,7 @@ class _Batch:
         self.current: norm_read._Turn | None = None
         self.open_turns: dict[str, norm_read._Turn] = {}
         self.calls: dict[tuple[int, int | None], _OpenCall] = {}
+        self.allocated_call_ids: set[str] = set()
         self.background: dict[int, _Background] = {}
         self.tasks: dict[str, tuple[str, nt.TaskKind]] = {}
         self.schedules: dict[str, int] = {}
@@ -885,6 +886,8 @@ class _Batch:
         self.updates: list[NormalizedEntryUpdate] = []
         self.turns: list[NormalizedTurnMeta] = []
         self.matched: list[str] = []
+        self.matched_turns: dict[str, str | None] = {}
+        self.row_order: list[str] = []
         self.lost: list[str] = []
         self.title: str | None = None
         self.written_origin, _, written_ref = (request.written_through or '').rpartition(':')
@@ -899,6 +902,7 @@ class _Batch:
         for id, fields in state.get('turns', {}).items():
             self.open_turns[id] = norm_read._Turn(id=id, **fields)
         self.current = self.open_turns.get(state.get('current'))
+        self.allocated_call_ids.update(state.get('allocated_call_ids', ()))
         for saved in state.get('calls', ()):
             call = _OpenCall.from_state(saved)
             self.calls[(call.step_idx, call.ordinal)] = call
@@ -922,6 +926,7 @@ class _Batch:
             'turns': {id: _turn_fields(turn) | {'has_assistant': turn.has_assistant, 'compacted': turn.compacted}
                       for id, turn in self.open_turns.items()},
             'calls': [call.state() for call in self.calls.values()],
+            'allocated_call_ids': sorted(self.allocated_call_ids),
             'background': [[idx, item.revision, item.call.state()] for idx, item in self.background.items()],
             'tasks': {id: list(task) for id, task in self.tasks.items()}, 'schedules': self.schedules,
             'servers': sorted(self.servers), 'title': self.title, 'cwd': self.cwd,
@@ -987,9 +992,13 @@ class _Batch:
                     entry = _omit_native_media(entry)
                 entry = engine.media._load_entry(entry)
                 row_id = self._stored_row(idx)
+                link = (
+                    NormalizedResultLink(call_row=self._stored_row(item.call.step_idx), answers=True, in_call_turn=True)
+                    if item.call.step_idx != idx and isinstance(entry.body, nt.ToolResult) else None
+                )
                 self.updates.append(NormalizedEntryUpdate(native_row=row_id, entry=entry,
                                                            part_index=entry.part_index, caused_by_row=row_id,
-                                                           pending=step.background))
+                                                           pending=step.background, result_link=link))
                 if patch := _turn_patch(turn, before, row_id):
                     self.turns.append(replace(patch, id=self._turn_id(turn)))
             if step.background:
@@ -1057,7 +1066,8 @@ class _Batch:
                                   _models(self.snapshot, steps, self.identity),
                                   prior=self._restore_pairs(previous), checkpoint_indices=self._checkpoint_indices,
                                   cleared_log=cleared_log, competing_result=competing_result if steps else None,
-                                  following_tools=following_tools)
+                                  following_tools=following_tools,
+                                  allocated_ids=self.allocated_call_ids)
         engine.tasks.update(self.tasks)
         engine.schedules = self.schedules | engine.schedules
         engine.current = self.current
@@ -1074,35 +1084,44 @@ class _Batch:
         self._prune_turns()
         self.lost.extend(media.lost)
 
-    def _answer_call(self, engine: norm_read._Reader, pair: norm_read._Pair, cause: str) -> NormalizedEntryUpdate:
-        idx = pair.call_step.row.idx
-        row = self._stored_row(idx)
-        # A result can specialize a command to pause/current_time. When the
-        # call was stored in an earlier batch, revise its arguments as well.
-        if idx not in engine.calls and not self._in_written_prefix(idx):
-            unanswered, _ = norm_read._tool_entries(
-                replace(pair, result_step=None, result=None), engine.media, engine.schedules, engine.servers)
-            if unanswered.tool != pair.result.tool:
-                call, _ = norm_read._tool_entries(pair, engine.media, engine.schedules, engine.servers,
-                                                  logged=engine._cleared_log(pair.result_step))
-                step = pair.call_step
-                model, effort, _, usage = norm_read._reply_metadata(
-                    step, _models(self.snapshot, [step], self.identity).get(idx))
-                reply = norm_read._get(step.payload, 'planner_response')
-                stop = norm_read._get(reply, 'stop_reason')
-                entry = nt.Entry(body=replace(call, unanswered=False), role='assistant', ref=step.ref,
-                                 part_index=pair.part, group_id=step.ref, cursor=step.ref, at=step.at,
-                                 working_dir=self.cwd, model=model, effort=effort,
-                                 stop=norm_read._STOPS.get(stop, str(stop)) if stop else None,
-                                 usage=usage if pair.part == 0 else None,
-                                 native=step.native if pair.part == 0 and not norm_read._get(reply, 'media') else None)
-                return NormalizedEntryUpdate(native_row=row, part_index=pair.part, entry=entry, caused_by_row=cause)
-        return NormalizedEntryUpdate(native_row=row, part_index=pair.part, unanswered=False, caused_by_row=cause)
+    def _base_call(self, engine: norm_read._Reader, pair: norm_read._Pair) -> nt.ToolCall:
+        if pair.base_call is None:
+            call = pair.resolved_call if pair.result_step is None else None
+            if call is None:
+                call, _ = norm_read._tool_entries(
+                    replace(pair, result_step=None, result=None), engine.media, engine.schedules, engine.servers)
+            pair.base_call = replace(call, unanswered=True)
+        return pair.base_call
+
+    def _answer_call(self, engine: norm_read._Reader, pair: norm_read._Pair, cause: str) -> NormalizedEntryUpdate | None:
+        step = pair.call_step
+        idx = step.row.idx
+        if pair.resolved_call is None or self._in_written_prefix(idx):
+            return None
+        call = replace(pair.resolved_call, unanswered=True)
+        if call == self._base_call(engine, pair):
+            return None
+        # Core answers the call from the result link. This update carries the
+        # call fields learned from that result and is active only with it.
+        model, effort, _, usage = norm_read._reply_metadata(
+            step, _models(self.snapshot, [step], self.identity).get(idx))
+        reply = norm_read._get(step.payload, 'planner_response')
+        stop = norm_read._get(reply, 'stop_reason')
+        entry = nt.Entry(body=call, role='assistant', ref=step.ref,
+                         part_index=pair.part, group_id=step.ref, cursor=step.ref, at=step.at,
+                         working_dir=self.cwd, model=model, effort=effort,
+                         stop=norm_read._STOPS.get(stop, str(stop)) if stop else None,
+                         usage=usage if pair.part == 0 else None,
+                         native=step.native if pair.part == 0 and not norm_read._get(reply, 'media') else None)
+        return NormalizedEntryUpdate(native_row=self._stored_row(idx), part_index=pair.part,
+                                     entry=entry, caused_by_row=cause)
 
     def _process_step(self, engine: norm_read._Reader, step: norm_read._Step, *, emit: bool) -> None:
         idx = step.row.idx
         row_id = self.origins.row(idx) if emit else self._stored_row(idx)
-        matched = emit and self.origins(idx) != self.origins.trajectory and row_id in self.request.known_rows
+        cleared = step.status == _STATUS.CLEARED
+        matched = (emit and not cleared and self.origins(idx) != self.origins.trajectory
+                   and row_id in self.request.known_rows)
         result = engine.results.get(idx)
         owners = {turn.id: turn for turn in (engine.current, result.turn if result else None) if turn is not None}
         before = {id: _turn_fields(turn) for id, turn in owners.items()}
@@ -1123,7 +1142,7 @@ class _Batch:
                 self.calls[(idx, pair.ordinal)] = _OpenCall.capture(pair, pair.turn)
             call_parts[pair.part] = pair
 
-        entries, pending = [], []
+        entries, pending, result_links = [], [], {}
         if emit and not matched and owner is not None:
             carries_media = any(_has_media(entry) for _, entry in owner.entries)
             for _, entry in owner.entries:
@@ -1132,32 +1151,41 @@ class _Batch:
                     continue
                 if carries_media:
                     entry = _omit_native_media(entry)
-                if entry.part_index in call_parts and isinstance(entry.body, nt.ToolCall):
-                    entry = replace(entry, body=replace(entry.body, unanswered=True))
-                    pending.append(len(entries))
-                if step.background and isinstance(entry.body, nt.ToolResult) and not entry.abandoned:
-                    pending.append(len(entries))
+                part_idx = len(entries)
+                if isinstance(entry.body, nt.ToolCall) and (pair := call_parts.get(entry.part_index)) is not None:
+                    entry = replace(entry, body=self._base_call(engine, pair))
+                    pending.append(part_idx)
+                if isinstance(entry.body, nt.ToolResult):
+                    if step.background and not entry.abandoned:
+                        pending.append(part_idx)
+                    if result is not None and (result.call_step is not step or step.kind != _STEPS.GENERIC):
+                        call_row = row_id if result.call_step is step else self._stored_row(result.call_step.row.idx)
+                        result_links[part_idx] = NormalizedResultLink(call_row=call_row, answers=True,
+                                                                      in_call_turn=True)
                 entries.append(engine.media._load_entry(entry))
         if owner is not None:
             owner.entries.clear()
 
         if result is not None and result.call_step is not step:
             self.calls.pop((result.call_step.row.idx, result.ordinal), None)
-            call_row = self._stored_row(result.call_step.row.idx)
-            if (emit and (not matched or call_row not in self.request.known_rows) and result.part is not None
-                    and not result.abandoned and result.result is not None):
-                self.updates.append(self._answer_call(engine, result, row_id))
+            if emit and not matched and result.part is not None and not result.abandoned and result.result is not None:
+                if (update := self._answer_call(engine, result, row_id)) is not None:
+                    self.updates.append(update)
         if (step.kind == proto.CortexStepType.GENERIC and step.background
                 and result is not None and owner is not None and not result.abandoned):
             self.background[idx] = _Background(_revision(step), _OpenCall.capture(result, owner))
 
         if emit:
             _extend_ranges(self.ranges, self.origins(idx), idx)
+            self.row_order.append(row_id)
+            row_turn = engine.current or owner
             if matched:
                 self.matched.append(row_id)
+                self.matched_turns[row_id] = self._turn_id(row_turn)
             else:
-                self.rows.append(NormalizedRowRecord(native_row=row_id, turn_id=self._turn_id(owner),
-                                                     entries=tuple(entries), pending=tuple(pending)))
+                self.rows.append(NormalizedRowRecord(native_row=row_id, turn_id=self._turn_id(row_turn),
+                                                     entries=tuple(entries), pending=tuple(pending),
+                                                     result_links=result_links, shareable=not cleared))
             for id, turn in owners.items():  # also of a copy: the turn it ends can be the fork's own
                 if patch := _turn_patch(turn, before.get(id, {}), row_id):
                     self.turns.append(replace(patch, id=self._turn_id(turn)))
@@ -1201,7 +1229,9 @@ def _incremental_snapshot(snapshot: db.Database, request: NormalizeIncrementalRe
         last, saved, ranges = written_idx, writer, [[writer, written_idx]]
 
     rewinds = ()
-    replay = last >= 0 and 'turns' not in state
+    # Older resume states need one replay to reconstruct the allocated IDs.
+    upgrade_call_ids = last >= 0 and saved == trajectory and 'turns' in state and 'allocated_call_ids' not in state
+    replay = last >= 0 and ('turns' not in state or upgrade_call_ids)
     if saved is not None and saved != trajectory:
         previous = tuple(_Parent(*item) for item in state.get('parents', ()))
         cut = _rewind_cut(saved, parents, previous, ranges, identity)
@@ -1239,6 +1269,12 @@ def _incremental_snapshot(snapshot: db.Database, request: NormalizeIncrementalRe
                     if physical != logical:
                         aliases.append((physical, logical))
             batch.process(steps, emit=False)
+        if upgrade_call_ids:
+            # Keep IDs of pending calls already written by the older adapter.
+            allocated_ids = batch.allocated_call_ids
+            batch = _Batch(snapshot, request, identity, home, origins, ranges, reader)
+            batch.restore(state)
+            batch.allocated_call_ids.update(allocated_ids)
     else:
         batch.restore(state)
 
@@ -1265,8 +1301,9 @@ def _incremental_snapshot(snapshot: db.Database, request: NormalizeIncrementalRe
     }) if updated or saved != trajectory else None
     return NormalizeIncrementalResult(
         rewinds=rewinds, rows=tuple(batch.rows), updates=tuple(batch.updates), turns=tuple(batch.turns),
-        matched_rows=tuple(batch.matched), row_aliases=tuple(aliases), state=state_out, has_more=has_more,
-        written_matched=written_matched,
+        matched_rows=tuple(batch.matched), matched_row_turns=batch.matched_turns,
+        row_order=tuple(batch.row_order), row_aliases=tuple(aliases),
+        state=state_out, has_more=has_more, written_matched=written_matched,
         cwd=batch.cwd if changed_cwd else None, title=batch.title if changed_title else None,
         lost=tuple(dict.fromkeys(batch.lost)),
     )

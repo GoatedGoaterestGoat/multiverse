@@ -48,6 +48,7 @@ from . import transcripts as agy_transcripts
 
 MIN_BRIDGE_VERSION = (1, 5, 17)  # hook injectSteps (PreInvocation/PostInvocation userMessage) proven here
 MIN_RELATIVE_SANDBOX_DENY_VERSION = (1, 5, 22)  # workspace-relative permissions.deny enforced in OS sandbox here
+MIN_NO_SERVER_VERSION = (1, 6, 0)  # --no-server flag keeps launches isolated from sharedServer settings
 BRIDGE = agy_bridge.BRIDGE
 MODES = {'steer': 'steer', 'follow-up': 'follow-up'}
 LAUNCH_ONLY = 'This agent is launch-only'
@@ -196,6 +197,17 @@ def account_model_problem(model: str | None, effort: str | None, ids: Sequence[s
     )
     return (f'Antigravity on this account has no model {model}, so it would silently run its default model '
             f'instead. This account lists: {shown}.')
+
+
+def _shared_server_mode(settings_obj: Mapping[str, object] | None) -> str | None:
+    """Return `'attach'` or `'auto-start'` when `settings_obj` enables Antigravity's shared CLI server."""
+    if not isinstance(settings_obj, Mapping):
+        return None
+    raw = settings_obj.get('sharedServer')
+    if not isinstance(raw, str):
+        return None
+    mode = raw.strip().lower()
+    return mode if mode in ('attach', 'auto-start') else None
 
 
 def bridge_problem(executable: str, *, path: str | None = None) -> str | None:
@@ -1708,6 +1720,13 @@ class AgyAdapter(ConfiguredAdapter):
         if 'statusLine' in merged.settings:
             sl_source = merged.sources.get('statusLine', f'{definition}: settings.native_settings')
             agy_launch.validate_statusline(merged.settings['statusLine'], source=sl_source)
+        explicit_shared_server = _shared_server_mode(merged.settings)
+        if explicit_shared_server is not None:
+            ss_source = merged.sources.get('sharedServer', f'{definition}: settings.native_settings')
+            raise LaunchRefused(
+                f'{ss_source}: remove sharedServer={explicit_shared_server!r}; a shared CLI server breaks '
+                'per-launch isolation in mv2.'
+            )
 
         policy = self.bridge_policy
         exe = self.launch_arguments(check.mode).recipe[0]
@@ -1741,7 +1760,14 @@ class AgyAdapter(ConfiguredAdapter):
             (isinstance(personal_permissions, Mapping) and personal_permissions.get('deny'))
             or (isinstance(merged.settings.get('permissions'), Mapping) and merged.settings['permissions'].get('deny'))
         )
-        cli_version = agy_version(exe, path=exe_path) if (parsed.sandbox_on and has_deny) else None
+        personal_shared_server = _shared_server_mode(personal_settings)
+        cli_version = agy_version(exe, path=exe_path)
+        if personal_shared_server is not None and not parsed.no_server and cli_version is None:
+            raise LaunchRefused(
+                f'{personal_source}: sharedServer={personal_shared_server!r} is enabled in personal Antigravity '
+                'settings, and mv2 could not determine the Antigravity CLI version to pass --no-server automatically. '
+                'Pass --no-server in settings.args or set sharedServer to "off".'
+            )
         relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
         if bridge or 'permissions' in merged.settings:
             _merge_permissions(
@@ -1924,6 +1950,13 @@ class AgyAdapter(ConfiguredAdapter):
         if has_explicit_statusline:
             sl_source = merged.sources.get('statusLine', f'{definition}: settings.native_settings')
             explicit_statusline = agy_launch.validate_statusline(merged.settings['statusLine'], source=sl_source)
+        explicit_shared_server = _shared_server_mode(merged.settings)
+        if explicit_shared_server is not None:
+            ss_source = merged.sources.get('sharedServer', f'{definition}: settings.native_settings')
+            raise LaunchRefused(
+                f'{ss_source}: remove sharedServer={explicit_shared_server!r}; a shared CLI server breaks '
+                'per-launch isolation in mv2.'
+            )
 
         problem = None if policy == 'plain' else bridge_problem(argv[0], path=exe_path)
         if problem is not None and policy == 'required':
@@ -2008,7 +2041,17 @@ class AgyAdapter(ConfiguredAdapter):
             (isinstance(personal_permissions, Mapping) and personal_permissions.get('deny'))
             or (isinstance(merged.settings.get('permissions'), Mapping) and merged.settings['permissions'].get('deny'))
         )
-        cli_version = agy_version(argv[0], path=exe_path) if (parsed.sandbox_on and has_deny) else None
+        personal_shared_server = (
+            _shared_server_mode(personal_settings) if isinstance(personal_settings, Mapping) else None
+        )
+        cli_version = agy_version(argv[0], path=exe_path)
+        if personal_shared_server is not None and not parsed.no_server and cli_version is None:
+            raise LaunchRefused(
+                f'{personal_settings_source}: sharedServer={personal_shared_server!r} is enabled in personal '
+                'Antigravity settings, and mv2 could not determine the Antigravity CLI version to pass --no-server '
+                'automatically. Pass --no-server in settings.args or set sharedServer to "off".'
+            )
+        auto_no_server = cli_version is not None and cli_version >= MIN_NO_SERVER_VERSION and not parsed.no_server
         relative_deny_ok = cli_version is not None and cli_version >= MIN_RELATIVE_SANDBOX_DENY_VERSION
         if not bridge:
             if not merged.settings:
@@ -2063,6 +2106,8 @@ class AgyAdapter(ConfiguredAdapter):
                     launch_files['settings.json'] = json.dumps(plain_payload, indent=2, ensure_ascii=False) + '\n'
                     if launch_dir:
                         argv.extend(['--settings', str(Path(launch_dir) / 'settings.json')])
+            if auto_no_server:
+                argv.append('--no-server')
             if prompt_arg is not None:
                 argv.append(prompt_arg)
             return replace(
@@ -2114,6 +2159,8 @@ class AgyAdapter(ConfiguredAdapter):
         launch_files['.agents/hooks.json'] = _hooks_config(hook_launch_id, agy_executable=argv[0])
         if launch_dir:
             argv.extend(['--settings', str(Path(launch_dir) / 'settings.json')])
+        if auto_no_server:
+            argv.append('--no-server')
         if prompt_arg is not None:
             argv.append(prompt_arg)
         socket = context.values['control_socket']

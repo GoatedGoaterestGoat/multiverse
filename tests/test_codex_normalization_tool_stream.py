@@ -342,6 +342,39 @@ class ToolStreamTest(unittest.TestCase):
             plan = tool_writer.project([n.Entry(body=indexed[0][0])], replace(ctx, provider=provider), ())
             self.assertEqual('sealed' in json.dumps(plan), allowed)
 
+    def test_subagent_without_an_approver_did_not_run_the_app_action(self):
+        """A policy refusal before dispatch must not imply an app action had effects."""
+        message = (
+            'This action requires human approval, which is unavailable in this subagent. '
+            'The action was not executed. Report the proposed action and target account to the '
+            'user-facing root agent so it can request approval and perform the action if permitted. '
+            'Do not retry this action yourself.'
+        )
+        call = calls.tool_call('send', {}, 'a', namespace='mcp__codex_apps__mail')
+        item = display.mcp('a', 'codex_apps', 'send', {}, error=message, duration_ms=0)
+        event = {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': item}}
+        header = {'type': 'input_text', 'text': 'Wall time: 0.0000 seconds\nOutput:'}
+
+        def answer(text):
+            return response(calls.tool_output(call, [header, {'type': 'input_text', 'text': text}]))
+
+        for middle in ([], [event]):
+            rows = [response(call), *middle, answer(message)]
+            entries = tool_reader.project(rows, [self.ctx]*len(rows), [mcp], history_mode='paginated')
+            result, = entries[len(rows)-1]
+            self.assertEqual(result.interruption, n.Interruption(kind='blocked', by='rule', started=False))
+            self.assertEqual(result.content, ())
+
+        for rows in ([response(call), answer(message + ' More details.')],
+                     [response(dict(call, namespace='mcp__other')), answer(message)]):
+            self.assertIsNone(tool_reader.project(rows, [self.ctx]*2, [mcp])[1][0].interruption)
+        rows = [response(cells.exec_call('cell', 'text(1)')), event, response(cells.cell_output('cell'))]
+        entries = tool_reader.project(rows, [self.ctx]*3, [mcp], history_mode='paginated')
+        action, = entries[2][0].detail.actions
+        self.assertEqual(action.result.interruption, result.interruption)
+        native, = mcp.write(action.call, action.result, ctx=self.ctx)
+        self.assertEqual(native.item['error']['message'], message)
+
     def test_mcp_non_prefixed_servers(self):
         """The MCP JS content helper is required even for servers with no mcp__ prefix."""
         for setting, name in ((True, 'docs'), (False, 'mcp__docs'),

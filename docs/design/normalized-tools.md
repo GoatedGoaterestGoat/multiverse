@@ -2,7 +2,7 @@
 
 The tool catalog of the [normalized transcript](transcript-normalization.md): one entry per normalized tool, with its arguments, its result and how each harness writes it. This is catalog version 1.
 
-The catalog was designed against Claude Code 2.1.337 to 2.1.347, Codex 0.174.0 and Antigravity CLI 1.5.25 to 1.5.29. A harness version check compares each harness's tool list with this page ([version checks](transcript-normalization.md#version-checks)).
+The catalog was designed against Claude Code 2.1.337 to 2.1.358, Codex 0.174.0 to 0.180.0 and Antigravity CLI 1.5.25 to 1.6.7. A harness version check compares each harness's tool list with this page ([version checks](transcript-normalization.md#version-checks)).
 
 ## Conventions
 
@@ -101,6 +101,8 @@ Cover Claude `EnterWorktree` and `ExitWorktree`.
 
 - **`enter_worktree`:** arguments `name`, `path`; result `outcome` (entered), `created`, `worktree_path`, `branch`.
 - **`exit_worktree`:** arguments `action` (keep, remove), `discard_changes`; result `outcome` (exited, refused), `original_dir`, `worktree_path`, `branch`, `discarded_files`, `discarded_commits`.
+- After a removal that succeeded, `branch` names only a branch that was deleted with the worktree.
+  Claude's record says so from 2.1.358 on. Before that, such a removal has no `branch`.
 - **`refused`** also covers a removal the harness tried and could not do. `discarded_files` and `discarded_commits` count only what was really discarded. A refused exit still names its `worktree_path` and `branch`, so another harness can write the failing command.
 - **Into Codex and Antigravity:** creating a worktree is a shell `git worktree add <worktree_path> -b <branch>`. Removing one is `git worktree remove <worktree_path>` (with `--force` when changes were discarded) and `git branch -D <branch>`. A refused removal is the same command failing.
 - Entering an existing worktree, and leaving with `keep`, change nothing on disk. They are foreign pairs.
@@ -312,7 +314,7 @@ Covers Claude `CronDelete` and a `ScheduleWakeup` with `stop`, and an Antigravit
 
 A writer walks the transcript once and keeps a table of schedules: each one's ID, how it was written, and whether it is still pending. The table decides the native form of a cancel. When it cannot tell, the Claude writer writes `CronDelete`.
 
-A schedule still pending at the end of the transcript is written as pending, so it keeps running in a harness that restarts schedules from its history, as Claude does for cron jobs.
+A schedule still pending at the end of the transcript is written as pending, so it keeps running in a harness that restarts schedules from its history, as Claude does for cron jobs. A job that a row of Claude's own says has ended, as when the person stopped it on leaving Claude, is written as ended, so it doesn't start again. After a compaction of Claude's own, mv2 writes such a job as ended only, where Claude also lists it as a task; both stop it.
 
 A Claude cron job is cleared from the table when Claude's own record lists it as ended, when it is deleted, when a one-shot fires, or after 30 days. A restart does not clear it. A wake-up is also cleared at any sign of a restart.
 

@@ -13,10 +13,12 @@ import os
 import shlex
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from ..store import exists_replaced, is_file_replaced, retry_missing
-from . import access as levels, config, loader, manifest as manifests, settings as settings_files
+from . import access as levels, config, loader, manifest as manifests, settings as settings_files, trust
 from .loader import PluginError, entries, entry
 
 CATALOG_KINDS = ("skills", "commands", "workflows")
@@ -165,6 +167,16 @@ def problems(root, reserved=(), wait=None):
             found_problems.append(f"{name}: {failure['file']} could not be converted ({failure.get('reason')}); "
                                   f"it is unchanged: fix it and run mv2 plugins migrate --apply")
     found_problems.extend(_required_problems(root))
+    if root is not None and (steps := _update_steps(root)):
+        on_here = {found.name for found in entries(root) if found.on}
+        again = f"mv2 -u {shlex.quote(str(root))} plugins migrate --apply"
+        for name, step in sorted(steps.items()):
+            if name not in on_here:
+                continue
+            found_problems.append(f"{name}'s update step didn't finish here in mv2 update's time; run {again} to "
+                                  "finish it" if step.get("state") == "unfinished" else
+                                  f"{name}'s update step failed here ({step.get('problem')}); once that is fixed, "
+                                  f"run {again} to run it again")
     from . import host
     for found in entries(root):
         if found.manifest is not None and found.manifest.events:
@@ -726,6 +738,150 @@ class MigrationError(PluginError):
     def __init__(self, message, unchanged=True):
         super().__init__(message)
         self.unchanged = unchanged
+
+
+UPDATE_SECONDS = 60  # mv.updated's share, for every plugin and universe, of the 300 s updaters give migrate --apply
+UPDATE_STEPS = "update-steps.json"  # {plugin: {"state": "failed"|"unfinished", "problem", "at"}} in state/plugins
+
+
+class _StepOutput:
+    """sys.stdout while update steps may run: what any thread but the main one writes goes to stderr, so a step's
+    prints, even after mv2 stopped waiting for it, never reach the JSON on stdout that updaters read."""
+
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+    def write(self, text):
+        main = threading.current_thread() is threading.main_thread()
+        return (self.stdout if main else sys.stderr).write(text)
+
+    def flush(self):
+        self.stdout.flush()
+        sys.stderr.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stdout, name)
+
+
+class _Said(list):
+    """after_update's lines, with how its steps went: `done`, `failed` and `unfinished` (cut off or not reached)."""
+    done = failed = unfinished = 0
+
+
+def after_update(scopes, *, seconds=None):
+    """Run each plugin's mv.updated step once in each universe of `scopes`, where it is on, trusted and loads, and
+    return what to say about it. Never raises: a failure goes to the plugin's errors.log, and at the deadline mv2
+    stops waiting and calls nothing more, leaving the rest to each plugin's next use."""
+    deadline = time.monotonic() + (UPDATE_SECONDS if seconds is None else seconds)
+    previous = sys.stdout
+    sys.stdout = _StepOutput(previous)
+    outcomes = {}
+    try:
+        said, finished = _after_update(scopes, deadline, outcomes)
+    except BaseException:
+        sys.stdout = previous
+        raise
+    if finished:  # a step still running keeps writing to stderr until the process ends
+        sys.stdout = previous
+    for scope, here in outcomes.items():
+        if (problem := _record_steps(scope, here)) is not None:
+            said.append(f"mv2 could not record how the update steps went in {scope}: {problem}")
+    said = _Said(said)
+    for here in outcomes.values():
+        for outcome in here.values():
+            state = "done" if outcome is None else "failed" if outcome["state"] == "failed" else "unfinished"
+            setattr(said, state, getattr(said, state) + 1)
+    return said
+
+
+def update_step_done(root, name):
+    """Plugin `name` has done in `root` what its update step left (api: mv.update_done): doctor stops naming it.
+    Returns why that couldn't be recorded, or None."""
+    return _record_steps(root, {name: None})
+
+
+def _record_steps(root, outcomes):
+    """Keep each step that failed or didn't finish in `root` until it succeeds there, for mv2 doctor: the updater
+    that runs it shows its stderr only when the update itself fails. Returns why it couldn't be kept, or None."""
+    from ..store import lock, now, write
+    path = Path(root) / "state" / "plugins" / UPDATE_STEPS
+    try:
+        with lock(path.with_suffix(".lock")):
+            kept = _update_steps(root)
+            for name, outcome in outcomes.items():
+                if outcome is None:
+                    kept.pop(name, None)
+                else:
+                    kept[name] = {**outcome, "at": now()}
+            if kept or path.exists():
+                write(path, kept)
+    except Exception as error:  # never the steps' own outcome: said as a record that couldn't be written
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
+def _update_steps(root):
+    try:
+        value = json.loads(retry_missing((Path(root) / "state" / "plugins" / UPDATE_STEPS).read_text, observed=True))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {name: record for name, record in value.items() if isinstance(record, dict)}
+
+
+def _after_update(scopes, deadline, outcomes):
+    budget = "reached its time budget in {scope}; the rest happens when it is next used"
+    said, steps = [], []
+    for scope in scopes:
+        try:
+            steps += [(scope, found) for found in loader.entries(scope) if found.on and found.state in ("on", "loaded")
+                      and found.manifest is not None and "updated" in found.manifest.extends]
+        except (OSError, ValueError) as error:
+            said.append(f"Plugin update steps did not run in {scope}: {error}")
+
+    def unfinished(index):  # this step and every one after it: they didn't run, or didn't end, in this update
+        for scope, found in steps[index:]:
+            outcomes.setdefault(scope, {})[found.name] = {"state": "unfinished",
+                                                          "problem": "mv2 update ran out of time"}
+
+    for index, (scope, found) in enumerate(steps):
+        here = outcomes.setdefault(scope, {})
+        if (left := deadline - time.monotonic()) <= 0:
+            unfinished(index)
+            return [*said, f"{found.name}'s update step " + budget.format(scope=scope)], True
+        try:
+            loaded = loader.load(found, wait=left)
+        except PluginError as error:
+            here[found.name] = {"state": "failed", "problem": str(error)}
+            said.append(f"{found.name}'s update step did not run in {scope}: {error}")
+            continue
+        if (function := loaded.registrations.updated) is None:
+            here[found.name] = None
+            continue
+        failed = []
+
+        def step():
+            try:
+                with _in_universe(scope):
+                    function(Path(scope), deadline)
+            except Exception as error:
+                failed.append(error)
+
+        thread = threading.Thread(target=step, name=f"{found.name}-updated", daemon=True)
+        thread.start()
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            unfinished(index)
+            return [*said, f"{found.name}'s update step " + budget.format(scope=scope)], False
+        if failed:
+            loader.record(loaded, "updated", failed[0], scope)
+            here[found.name] = {"state": "failed", "problem": f"{type(failed[0]).__name__}: {failed[0]}"}
+            said.append(f"{found.name}'s update step failed in {scope}: {type(failed[0]).__name__}: "
+                        f"{failed[0]} (see its errors.log)")
+        else:
+            here[found.name] = None
+    return said, True
 
 
 @contextmanager

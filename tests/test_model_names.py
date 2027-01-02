@@ -37,14 +37,14 @@ class ModelNamesTest(PluginTestCase):
         self.assertEqual(names.call_count, 3, rows)
         self.assertEqual({name: row.get('model_name') for name, row in rows.items()}, {
             'alias': 'Local Opus', 'id': 'Sonnet 5.5', 'custom': 'Private Builder', 'unknown': None,
-            'unset': None, 'codex': 'GPT 6.1 Sol', 'far': 'Other Opus', 'trimmed': 'Opus 5.5', 'exact': 'Exact Spelling'})
+            'unset': None, 'codex': 'GPT 6.1 Sol', 'far': 'Other Opus', 'trimmed': 'Opus 5.6', 'exact': 'Exact Spelling'})
         self.assertTrue(all('damaged' not in row for row in rows.values()))
         self.assertEqual(rows['alias']['model'], 'opus')
         self.assertEqual(read(self.root / 'state' / 'agents' / rows['alias']['id'] / 'properties.json')['model'], 'opus')
         self.assertEqual(read(self.root / 'state' / 'agents' / rows['trimmed']['id'] / 'properties.json')['model'], ' opus ')
         configure(self.root, 'claude', {})
         projected = list_agents.cli_run(self.root, json=True, columns='name,model_name')
-        self.assertEqual(next(row['model_name'] for row in projected if row['name'] == 'alias'), 'Opus 5.5')
+        self.assertEqual(next(row['model_name'] for row in projected if row['name'] == 'alias'), 'Opus 5.6')
         self.assertEqual(next(row['model_name'] for row in projected if row['name'] == 'custom'), None)
 
         # Bad display settings are diagnosed by the settings reader, but do not erase the agent's row.

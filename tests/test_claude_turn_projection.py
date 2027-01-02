@@ -371,8 +371,9 @@ class ClaudeTurnProjectionTest(BaseTest):
         wrong = TurnEnded(turn=first, ref=second, kind='prompt', state='finished')
         self.assertIsNone(self.adapter.turn_cursor_projection(self.session, (wrong,)))
 
-    def test_stored_call_start_derives_every_queued_prompt_before_the_last(self):
-        """One stored range may contain multiple prompt turns but only its last prompt runs."""
+    def test_stored_call_start_reads_prompts_queued_together_as_one_turn(self):
+        """Prompts stored together before any answer went to Claude in one request: one turn, the later ones joined.
+        Read as turns of their own, all but the last would end with no reply."""
         fixture = ClaudeRows()
         first, second, third = [fixture.prompt(text)['uuid'] for text in ('First', 'Second', 'Third')]
         self.append(*fixture.rows)
@@ -395,9 +396,8 @@ class ClaudeTurnProjectionTest(BaseTest):
             prompt_events.publish(self.agent, resolve_turns=True)
 
         self.assertEqual([(kind, data['turn'], data['resolved'], data.get('state')) for kind, data in published],
-                         [('turn.started', first, True, None), ('turn.ended', first, True, 'finished'),
-                          ('turn.started', second, True, None), ('turn.ended', second, True, 'finished'),
-                          ('turn.started', third, True, None), ('turn.ended', third, True, 'finished')])
+                         [('turn.started', first, True, None), ('turn.joined', first, True, None),
+                          ('turn.joined', first, True, None), ('turn.ended', first, True, 'finished')])
 
     def test_stored_batch_events_match_reader_turns_and_receipts(self):
         """A batch can mix typed and delivered prompts without merging their public turns or message IDs."""
@@ -486,6 +486,140 @@ class ClaudeTurnProjectionTest(BaseTest):
                          (steer_id, next(row.cursor for row in page.rows if row.ref == steer['uuid'])))
         self.assert_reader_turn_events(published, {following['uuid']: followup_id})
 
+    def test_prompts_claude_answers_in_one_turn_start_it_once_and_join_it(self):
+        """Claude answers prompts queued together in one turn (2.1.358), as it does a batch of task notices: one start,
+        a join with its own message for each later prompt, one end. Only a shared turnPosition and the link tell them
+        from prompts Claude answers one by one, and read wrong the first turn holds a prompt with no reply."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Say ALPHA')
+        reminder = fixture.add('attachment', attachment={'type': 'total_tokens_reminder'})
+        first['turnPosition'] = {'promptIndex': 4, 'turnIndex': 5}
+        self.append(first, reminder)
+        wire, message = self.stored_attempt('follow-up')
+        published, journal = self.capture()
+
+        with patch.object(events, 'subscribers', return_value=['fixture']), \
+                patch.object(prompt_events, '_journal_event', side_effect=journal):
+            self.report(self.native, TurnsStored(through=reminder['uuid'], starting=True))
+            # The second report proves its row as an append, from the label state saved past the reminder.
+            second = fixture.prompt('Then BETA', source='plugin')
+            second['turnPosition'] = {'promptIndex': 4, 'turnIndex': 5}
+            self.append(second)
+            self.report(self.native, TurnsStored(through=second['uuid'], since=reminder['uuid'],
+                                                 attempts={second['uuid']: wire}))
+            reply, end = fixture.response('ALPHA BETA'), fixture.turn_end()
+            self.append(reply, end)
+            self.report(self.native, TurnsStored(through=end['uuid'], since=second['uuid'], ending='finished'))
+
+        self.assertEqual([(kind, data['turn']) for kind, data in published],
+                         [('turn.started', first['uuid']), ('turn.joined', first['uuid']), ('turn.ended', first['uuid'])])
+        page = transcripts.rows(self.root, self.agent, bodies=False)
+        joined = published[1][1]
+        self.assertEqual((joined['message'], joined['source'], joined['ref']),
+                         (message, 'mv2', next(row.cursor for row in page.rows if row.ref == second['uuid'])))
+        self.assert_reader_turn_events(published)
+
+    def test_a_firing_a_boundary_keeps_starts_no_turn(self):
+        """The rows a boundary keeps, written after it (Claude's fork, mv2's writer), are copies: read as a firing, a kept
+        firing's prompt starts a turn with nothing in it. The kept list comes from the state saved past the fire row."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Set a schedule')
+        reply, end = fixture.response('Done'), fixture.turn_end()
+        boundary = fixture.add('system', subtype='compact_boundary', parentUuid=None, logicalParentUuid=end['uuid'])
+        command = fixture.add('user', message={'role': 'user', 'content': '<command-message>loop</command-message>'})
+        fired = fixture.add('system', subtype='scheduled_task_fire', content='Running scheduled task')
+        kept = fixture.add('user', isMeta=True, message={'role': 'user', 'content': 'Look at the build'})
+        boundary['compactMetadata'] = {'preservedMessages': {'uuids': [command['uuid'], kept['uuid']]}}
+        self.append(first, reply, end)
+        published, journal = self.capture()
+        with patch.object(events, 'subscribers', return_value=['fixture']), \
+                patch.object(prompt_events, '_journal_event', side_effect=journal), patch.object(claude, 'ROW_SAVE_INTERVAL', 0):
+            self.report(self.native, TurnsStored(through=first['uuid'], starting=True))
+            self.report(self.native, TurnsStored(through=end['uuid'], since=first['uuid'], ending='finished'))
+            self.append(boundary, command, fired)
+            self.report(self.native, TurnsStored(through=fired['uuid'], since=end['uuid']))
+            transcripts.rows(self.root, self.agent, bodies=False)  # a read here saves the index, ending at the fire row
+            self.append(kept)
+            self.report(self.native, TurnsStored(through=kept['uuid'], since=fired['uuid']))
+        self.assertEqual([(kind, data['turn']) for kind, data in published if kind == 'turn.started'],
+                         [('turn.started', first['uuid'])])
+        self.assertNotIn(kept['uuid'], [turn.id for turn in transcripts.turns(self.root, self.agent).turns])
+
+    def test_a_scheduled_firing_starts_a_turn_of_its_own(self):
+        """A scheduled task's prompt is a hidden row under the fire row: read as anything else, the firing stays inside
+        the turn before, and a plugin following turns never gets a turn.started for it. The fire row and its prompt
+        come in two reports, so the second labels on from the state saved past the first."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Set a schedule')
+        reply, end = fixture.response('Done'), fixture.turn_end()
+        self.append(first, reply, end)
+        published, journal = self.capture()
+
+        # Every read saves the row index, so the prompt is proved as an append past the fire row alone.
+        with patch.object(events, 'subscribers', return_value=['fixture']), \
+                patch.object(prompt_events, '_journal_event', side_effect=journal), patch.object(claude, 'ROW_SAVE_INTERVAL', 0):
+            self.report(self.native, TurnsStored(through=first['uuid'], starting=True))
+            self.report(self.native, TurnsStored(through=end['uuid'], since=first['uuid'], ending='finished'))
+            fired = fixture.add('system', subtype='scheduled_task_fire', content='Running scheduled task')
+            self.append(fired)
+            self.report(self.native, TurnsStored(through=fired['uuid'], since=end['uuid']))
+            transcripts.rows(self.root, self.agent, bodies=False)  # a read here saves the index, ending at the fire row
+            scheduled = fixture.add('user', isMeta=True, turnPosition={'promptIndex': 2, 'turnIndex': 3},
+                                    message={'role': 'user', 'content': 'Look at the build'})
+            self.append(scheduled)
+            self.report(self.native, TurnsStored(through=scheduled['uuid'], since=fired['uuid'], starting=True))
+            answer, done = fixture.response('Built'), fixture.turn_end()
+            self.append(answer, done)
+            self.report(self.native, TurnsStored(through=done['uuid'], since=scheduled['uuid'], ending='finished'))
+
+        self.assertEqual([(kind, data['turn']) for kind, data in published if kind.startswith('turn.')],
+                         [('turn.started', first['uuid']), ('turn.ended', first['uuid']),
+                          ('turn.started', scheduled['uuid']), ('turn.ended', scheduled['uuid'])])
+        started = [data for kind, data in published if kind == 'turn.started']
+        self.assertEqual([data['source'] for data in started], ['person', 'harness'])
+        turns = [turn for turn in transcripts.turns(self.root, self.agent).turns if turn.kind != 'preamble']
+        self.assertEqual([(turn.id, turn.source) for turn in turns], [(first['uuid'], 'human'), (scheduled['uuid'], 'schedule')])
+
+    def test_a_turn_follower_ends_with_the_merged_turn_after_the_reader_change(self):
+        """A plugin that followed turns before ROW_DERIVATION 14 kept such a pair as two turns, the first with no reply.
+        By the guide's steps (diverged, read back to the resume, drop the turns kept after it, read on) it ends with
+        what a fresh read gives. If the resume lay after the first turn, it would keep that turn without the joined
+        prompt and nothing would tell it."""
+        fixture = ClaudeRows()
+        first = fixture.prompt('Say ALPHA')
+        fixture.add('attachment', attachment={'type': 'total_tokens_reminder'})
+        second = fixture.prompt('Then BETA')
+        for row in (first, second):
+            row['turnPosition'] = {'promptIndex': 4, 'turnIndex': 5}
+        fixture.response('ALPHA BETA')
+        fixture.turn_end()
+        self.append(*fixture.rows)
+        prompts = lambda page: [turn.id for turn in page.turns if turn.kind != 'preamble']
+        real = claude.label_row
+
+        def separate(item, state):  # the reader before ROW_DERIVATION 14 read each prompt as a turn of its own
+            label, source = real(item, state)
+            return ('prompt', source) if label == 'mid_turn' and item.kind == 'user' else (label, source)
+        with patch.object(claude, 'ROW_DERIVATION', 13), patch.object(claude, 'label_row', separate):
+            old = transcripts.turns(self.root, self.agent)  # as the reader before this change grouped them
+        kept = prompts(old)
+        self.assertEqual(kept, [first['uuid'], second['uuid']])
+        claude._transcripts.clear()
+        with self.assertRaises(transcripts.Changed) as changed:
+            transcripts.turns(self.root, self.agent, after=old.next)
+        self.assertEqual(changed.exception.reason, 'diverged')
+        back = prompts(transcripts.turns(self.root, self.agent, before=changed.exception.resume))
+        kept = kept[:kept.index(back[-1]) + 1] if back else []
+        kept += prompts(transcripts.turns(self.root, self.agent, after=changed.exception.resume))
+        fresh = transcripts.turns(self.root, self.agent)
+        self.assertEqual(kept, prompts(fresh))
+        self.assertEqual([(turn.id, turn.finished) for turn in fresh.turns if turn.kind != 'preamble'], [(first['uuid'], True)])
+        # The merged turn keeps the first prompt's ID and holds the second; the second's old turn ID names no turn.
+        self.assertEqual([row.label for row in transcripts.turn(self.root, self.agent, first['uuid']).rows],
+                         ['prompt', 'injected', 'mid_turn', 'response', 'meta'])
+        with self.assertRaisesRegex(ValueError, 'Unknown transcript turn'):
+            transcripts.turn(self.root, self.agent, second['uuid'])
+
     def test_stored_report_fallback_keeps_order_and_consumes_the_report(self):
         """A fallback must not replay its opener or prevent later rows from resolving its turn."""
         for mode, hook in (('none', False), ('one', False), ('two', False),
@@ -495,6 +629,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 (self.agent / 'prompts/journal/events.json').unlink(missing_ok=True)
                 fixture = ClaudeRows()
                 opening = fixture.prompt('Not stored yet')
+                turn = opening['uuid']  # a prompt taken in with it joins this turn
                 tip = fixture.add('system', subtype='hook_context') if hook else opening
                 attempts, message = {}, None
                 if mode in ('one', 'two'):
@@ -547,7 +682,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 cursors = {row.ref: row.cursor for row in page.rows}
                 for (_, data), row in zip(published[2:4], (join, end), strict=True):
                     self.assertEqual((data['turn'], data['ref'], data['generation'], data['resolved']),
-                                     (opening['uuid'], cursors[row['uuid']], page.generation, True))
+                                     (turn, cursors[row['uuid']], page.generation, True))
                 self.assertEqual(published[3][1]['state'], 'finished')
 
     def test_stored_midcall_fallback_preserves_exact_join_messages(self):
@@ -586,7 +721,9 @@ class ClaudeTurnProjectionTest(BaseTest):
     def test_pending_explicit_start_sets_the_stored_checkpoint_after_upgrade(self):
         """An old outbox edge still publishes normally and its input is never replayed by TurnsStored."""
         fixture = ClaudeRows()
-        earlier, opening = fixture.prompt('Earlier history'), fixture.prompt('Already staged')
+        earlier = fixture.prompt('Earlier history')
+        fixture.response('Earlier reply')
+        opening = fixture.prompt('Already staged')
         self.append(*fixture.rows)
         published = []
 
@@ -613,7 +750,9 @@ class ClaudeTurnProjectionTest(BaseTest):
         """A reloaded adapter can name its first new row without knowing the preceding row."""
         fixture = ClaudeRows()
         old = fixture.prompt('Before the load')
+        fixture.response('Reply')
         first = fixture.prompt('First noted after reload')
+        fixture.response('Reply')
         last = fixture.prompt('After the checkpoint')
         self.append(*fixture.rows)
         published, journal = self.capture()
@@ -777,8 +916,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                                       for kind, row in published],
                                      [('turn.ended', opening['uuid'], None, True),
                                       ('turn.started', first['uuid'], first_message if witnessed else None, True),
-                                      ('turn.ended', first['uuid'], None, True),
-                                      ('turn.started', second['uuid'], second_message, True)])
+                                      ('turn.joined', first['uuid'], second_message, True)])
                     self.assertEqual(published[0][1]['ref'], end_ref)
                     self.assertEqual(published[1][1]['source'], 'mv2' if witnessed else 'harness')
 
@@ -820,6 +958,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 if layout == 'command':
                     tip = opening
                 elif layout == 'other prompt':
+                    fixture.response('Reply')
                     tip = fixture.prompt('Outside the empty range')
                 else:
                     tip = fixture.turn_end()
@@ -864,6 +1003,7 @@ class ClaudeTurnProjectionTest(BaseTest):
         first = fixture.prompt('Before the gap')
         end = fixture.turn_end()
         skipped = fixture.prompt('No subscriber')
+        fixture.response('Reply')
         next_input = fixture.prompt('First noted after reload')
         self.append(*fixture.rows)
         published, journal = self.capture()
@@ -892,6 +1032,8 @@ class ClaudeTurnProjectionTest(BaseTest):
         end = fixture.turn_end()
         unknown = fixture.prompt('No boundary supplied for this report')
         next_input = fixture.prompt('After the new checkpoint')
+        for row, index in ((unknown, 1), (next_input, 2)):  # answered apart, as Claude's numbering says
+            row['turnPosition'] = {'promptIndex': index, 'turnIndex': index}
         self.append(*fixture.rows)
         path = self.agent / 'prompts/journal/events.json'
         published, journal = self.capture()
@@ -917,8 +1059,11 @@ class ClaudeTurnProjectionTest(BaseTest):
         """A reloaded report can skip rows lived through without an observing plugin."""
         fixture = ClaudeRows()
         first = fixture.prompt('Typed before the gap')
+        fixture.response('Reply')
         gap = fixture.prompt('Input before reload')
+        fixture.response('Reply')
         third = fixture.prompt('First stored input after reload', source='plugin')
+        fixture.response('Reply')
         final = fixture.prompt('Typed after reload')
         self.append(*fixture.rows)
         published = []
@@ -949,7 +1094,8 @@ class ClaudeTurnProjectionTest(BaseTest):
         return caveat, output
 
     def test_detected_switch_derives_the_old_turn_before_the_session_event(self):
-        """S1: a clear between a steer and two queued inputs preserves all three receipts."""
+        """S1: a clear between a steer and two queued inputs preserves all three receipts. The two, delivered
+        together after the clear, are one turn: the second joins it with its own receipt."""
         fixture = ClaudeRows()
         opening = fixture.prompt('Start')
         self.append(opening)
@@ -989,9 +1135,9 @@ class ClaudeTurnProjectionTest(BaseTest):
                          [('turn.started', opening['uuid']), ('turn.joined', opening['uuid']),
                           ('turn.ended', opening['uuid']), ('agent.session', None),
                           ('turn.started', caveat['uuid']), ('turn.ended', caveat['uuid']),
-                          ('turn.started', first), ('turn.ended', first),
-                          ('turn.started', second), ('turn.ended', second)])
+                          ('turn.started', first), ('turn.joined', first), ('turn.ended', first)])
         self.assertEqual(published[1][1]['message'], steer_id)
+        self.assertEqual(published[7][1]['message'], carries[attempts[second]])
         self.assertTrue(all(data['resolved'] for kind, data in published if kind.startswith('turn.')))
         self.assert_reader_turn_events(published[4:], {ref: carries[wire] for ref, wire in attempts.items()})
 
@@ -1040,11 +1186,14 @@ class ClaudeTurnProjectionTest(BaseTest):
             for _ in range(4):
                 prompt_events.publish(self.agent, resolve_turns=True)
 
-        before = published[:2 * len(starts)]
-        self.assertEqual([(kind, data['turn']) for kind, data in before],
-                         [(kind, ref) for ref in starts for kind in ('turn.started', 'turn.ended')])
-        self.assertEqual({data['turn']: data['message'] for kind, data in before
-                          if kind == 'turn.started' and data['message']}, receipts)
+        # Follow-ups queued together are one turn: the first starts it, the others join it with their own receipts.
+        expected = [('turn.started', opening['uuid']), ('turn.ended', opening['uuid'])]
+        if queued:
+            expected += [('turn.started', starts[1]), *[('turn.joined', starts[1])] * (queued - 1), ('turn.ended', starts[1])]
+        before = published[:len(expected)]
+        self.assertEqual([(kind, data['turn']) for kind, data in before], expected)
+        self.assertEqual([data['message'] for kind, data in before if kind in ('turn.started', 'turn.joined') and data['message']],
+                         list(receipts.values()))
         after = published[len(before):]
         self.assertEqual([kind for kind, _ in after], ['agent.session', 'turn.started', 'turn.ended'])
         self.assert_reader_turn_events(after[1:])
@@ -1237,6 +1386,7 @@ class ClaudeTurnProjectionTest(BaseTest):
                 (self.agent / 'prompts' / 'journal' / 'events.json').unlink(missing_ok=True)
                 fixture = ClaudeRows()
                 opening = fixture.prompt('Startup', source='composer')
+                fixture.response('Reply')
                 later = fixture.prompt('Later input', source='composer')
                 self.append(*fixture.rows)
                 if task_launch:

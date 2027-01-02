@@ -25,6 +25,11 @@ def routing(item):
             if type(item[key]) is not bool:
                 raise ValueError(f'Invalid Codex {key}')
             fields[key] = item[key]
+    tools = item.get('experimental_supported_tools', [])
+    if not isinstance(tools, list) or not all(isinstance(name, str) for name in tools):
+        raise ValueError('Invalid Codex experimental_supported_tools')
+    if 'deferred_mcp_resource_tools' in tools:
+        fields['deferred_mcp_resource_tools'] = True
     return fields
 
 

@@ -1,5 +1,6 @@
 """The bundled template installs cleanly and keeps prompt bodies out of the bootstrap."""
 from dataclasses import replace
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -101,35 +102,54 @@ class BaseTemplateTest(unittest.TestCase):
                 self.assertTrue(overrides)
                 self.assertEqual([key for key in overrides if key not in names], [])
                 self.assertEqual([key for key in overrides if overrides[key] == names[key]], [])
-                if harness == "codex":
+                if harness == "claude":  # the user's choice: Opus and Sonnet are 5.6, and 5.5 keeps the table's names
+                    for model, expected in (("claude-opus-5-6", "Opus"), ("claude-sonnet-5-6", "Sonnet"),
+                                            ("opus", "Opus"), ("sonnet", "Sonnet"),
+                                            ("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5")):
+                        self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
+                elif harness == "codex":
                     for model, expected in (("gpt-6.2-sol", "Sol"), ("gpt-6.3-astra", "Astra"),
                                             ("gpt-6.1-sol", "GPT 6.1 Sol"), ("gpt-6-astra", "GPT 6 Astra")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
                 elif harness == "agy":
                     for model, expected in (("gemini-4-neon", "Neon"), ("gemini-4-carbon", "Carbon"), ("gemini-4-argon", "Argon"),
                                             ("gemini-4-hydrogen", "Hydrogen"), ("gemini-3.8-flash", "Flash"),
-                                            ("gemini-4-neon-xhigh", "Gemini 4 Neon (xhigh)")):
+                                            ("gemini-4-neon-xhigh", "Gemini Neon (xhigh)")):
                         self.assertEqual(model_choices.model_name(root, {"harness": harness}, model, {}), expected)
+
+    def test_claude_readmes_name_the_checked_claude_code(self):
+        """mv2 refresh copies these READMEs into every universe and nothing reads them, so a version check that misses
+        one of their two stamps goes unnoticed (it happened once)."""
+        root = Path(__file__).resolve().parents[1]
+        checked = json.loads((root / "src/multiverse/harnesses/claude/defaults.json").read_text())["checked_cli_version"]
+        for template in ("base", "Silicon23"):
+            with self.subTest(template):
+                page = (root / "src/multiverse/templates" / template / "harnesses/claude/README.md").read_text()
+                self.assertIn(f"checked against Claude Code {checked}", page)
+                self.assertIn(f"(Claude Code {checked};", page)
 
     def test_bundled_default_models_are_ones_their_subsets_allow(self):
         """A bundled template's default model outside its subset would get every launch from that template refused."""
         import os
         from multiverse import harnesses
         environment = dict(os.environ)
-        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6",
-                                "claude-haiku-5-5"},
+        allowed = {"claude": ({"claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5",
+                                "claude-sonnet-5-6", "claude-sonnet-4-6", "claude-haiku-5-5"},
                               ("fable", "opus", "sonnet", "haiku"), "claude-opus-4-7"),
                    "codex": ({"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}, (), "gpt-6-sol"),
                    "agy": ({"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"}, (), "gpt-oss-120b")}
         for template in ("base", "Silicon23"):
             root = templates.create(self.work / template, template, template, self.work)
-            for harness, default in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon")):
+            claude = "claude-opus-5-6" if template == "Silicon23" else "opus"  # base: always the latest Opus (the user, 2027-01-01)
+            for harness, default in (("claude", claude), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon")):
                 with self.subTest(f"{template} {harness}"):
                     adapter = harnesses.load(root, harness)
                     self.assertEqual(adapter.default_model, default)
                     model_choices.validate_settings(root, adapter, environment=environment)
-                    self.assertTrue(model_choices.check(root, adapter, default, environment=environment).ok)
-                    self.assertEqual(model_choices.for_launch(root, harness)["default_model"], default)
+                    checked = model_choices.check(root, adapter, default, environment=environment)
+                    self.assertTrue(checked.ok)
+                    # an alias, as base's `opus`, is offered as the model it resolves to here
+                    self.assertEqual(model_choices.for_launch(root, harness)["default_model"], checked.model)
                     if harness == "codex":
                         astra = "gpt-6.3-astra"
                         for operator in (False, True):
@@ -214,7 +234,9 @@ class Silicon23CompactionTest(unittest.TestCase):
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")
     def test_claude_gets_the_templates_budget_and_everything_else_the_plugins_defaults(self):
         """The plugin ignores a key it doesn't know, so a misspelled key takes effect as nothing, with only a settings
-        note to say why. Sonnet 4.6, the fallback both templates named, is the plugin's own default since 2026-12-06."""
+        note to say why. Sonnet 4.6, the fallback both templates named, is the plugin's own default since 2026-12-06.
+        Silicon23 builds on Sonnet 5.6 by its ID, the model its `Sonnet` names (the user, 2026-12-31), and shares the
+        budget by recency (recency_boosted, ratio 7.5, half-life 6 turns; the user, 2027-01-02)."""
         support = plugin_module(COMPACTION, "support")
         used = {}
         for template, source in (("base", "base"), ("Silicon23", "Silicon23")):
@@ -229,7 +251,10 @@ class Silicon23CompactionTest(unittest.TestCase):
         (defaults, others), (claude, same) = used["base"], used["Silicon23"]
         self.assertFalse((templates.TEMPLATES / "base" / SETTINGS).exists())  # base: the plugin's own defaults
         self.assertEqual((defaults.default.budget, defaults.builder.fallback_model), (0, "claude-sonnet-4-6"))
-        self.assertEqual(claude, replace(defaults, default=replace(defaults.default, budget=150000)))
+        schedule = replace(defaults.default, budget=150000, scheduler="recency_boosted", recency_ratio=7.5,
+                           recency_half_life=6.0)
+        self.assertEqual(claude, replace(defaults, default=schedule,
+                                         builder=replace(defaults.builder, model="claude-sonnet-5-6")))
         self.assertEqual(same, others)
 
     @unittest.skipUnless((COMPACTION / "plugin.json").is_file(), "the compaction submodule is not initialized")

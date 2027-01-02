@@ -108,10 +108,29 @@ def _expand(messages, model, cwd, drop_private, lost):
     return converted
 
 
+def _image_pointers(row):
+    images = row.get('images')
+    if not isinstance(images, list):
+        return ()
+    return tuple(pointer for image in images if isinstance(pointer := mapping(image).get('pointer'), str))
+
+
+def _has_external_image(pointers, prefix):
+    return any(pointer.startswith(prefix) and pointer.endswith(('/image_url', '/result')) for pointer in pointers)
+
+
+def _replay_metadata(metadata, pointers, prefix):
+    # A missing optional original must not override the still-inline prepared image.
+    if any(pointer.startswith(prefix + 'image_replay_sources/') for pointer in pointers):
+        return {key: value for key, value in metadata.items() if key != 'image_replay_sources'}
+    return metadata
+
+
 def session(messages, *, model, session_id, cwd, at, system, own_conversation=False, drop_reasoning=False):
     rows, lost, accounts, reasoning_accounts = [], set(), set(), set()
     writing_model, writing_account = None, None
     built_prefix = False
+    external_image = False
     if any(not isinstance(message, (RunMessage, RunRow)) for message in messages):
         messages = _expand(messages, model, cwd, drop_reasoning, lost)
 
@@ -202,12 +221,15 @@ def session(messages, *, model, session_id, cwd, at, system, own_conversation=Fa
             accounts.clear()
             reasoning_accounts.clear()
             kept, annotations = [], []
+            external_image = False
+            pointers = _image_pointers(row)
             for index, entry in enumerate(replacement):
                 annotation = mapping(metadata[index]) if metadata is not None else {}
                 value = item(entry, annotation, converted=converted)
                 if value is not None:
+                    external_image |= _has_external_image(pointers, f'/payload/replacement_history/{index}/')
                     kept.append(value)
-                    annotations.append(annotation)
+                    annotations.append(_replay_metadata(annotation, pointers, f'/payload/replacement_history_metadata/{index}/'))
             # A checkpoint resets earlier selected history, as native replay does.
             # Reviewer state can contain a second history; it is not this model's
             # conversation and cannot restore tools in the private session.
@@ -218,6 +240,9 @@ def session(messages, *, model, session_id, cwd, at, system, own_conversation=Fa
             annotation = mapping(row.get('metadata'))
             value = item(payload, annotation, converted=converted)
             if value is not None:
+                pointers = _image_pointers(row)
+                external_image |= _has_external_image(pointers, '/payload/')
+                annotation = _replay_metadata(annotation, pointers, '/metadata/')
                 rows.append({'type': 'response_item', 'payload': value, 'metadata': deepcopy(annotation)})
             continue
         if outer == 'inter_agent_communication':
@@ -229,6 +254,8 @@ def session(messages, *, model, session_id, cwd, at, system, own_conversation=Fa
             raise RunFailure('unavailable', 'A copied Codex row has unknown history membership')
         # UI echoes, rollback markers, world state and dynamic-tool configuration
         # are not model messages. The supplied row order has already selected history.
+    if external_image:
+        raise RunFailure('unavailable', 'The copied Codex history contains images stored outside its rollout')
     if not rows:
         return Replay(b'', tuple(sorted(lost)), frozenset())
     from .run import catalogue

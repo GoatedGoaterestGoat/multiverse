@@ -10,6 +10,13 @@ import re
 from multiverse import normalized_transcript as n
 
 
+MCP_SUBAGENT_APPROVAL = (
+    'This action requires human approval, which is unavailable in this subagent. '
+    'The action was not executed. Report the proposed action and target account to the '
+    'user-facing root agent so it can request approval and perform the action if permitted. '
+    'Do not retry this action yourself.'
+)
+
 _FIXED = {
     'before_dispatch': 'aborted before dispatch',
     'user_declined': 'rejected by user',
@@ -25,6 +32,7 @@ _FIXED = {
     'mcp_before_approval': 'MCP tool call cancelled before approval',
     'mcp_noninteractive': 'MCP tool call cancelled: interactive approval is unavailable in exec mode',
     'mcp_disabled': 'MCP tool call blocked by app configuration',
+    'mcp_subagent_approval': MCP_SUBAGENT_APPROVAL,
     'outside_project': 'writing outside of the project; rejected by user approval settings',
     'read_only': 'writing is blocked by read-only sandbox; rejected by user approval settings',
     'never': 'approval required by policy, but AskForApproval is set to Never',

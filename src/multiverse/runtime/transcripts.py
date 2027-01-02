@@ -585,6 +585,11 @@ def _analyze(view):
     return analysis
 
 
+def _grouping_version(loaded):
+    gv = getattr(loaded.snapshot.adapter, 'grouping_version', None)
+    return gv if type(gv) is int and gv >= 0 else None
+
+
 def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='after', boundary=None):
     row = loaded.view.rows[index] if index is not None else None
     nearest = loaded.nearest[index] if row else None
@@ -600,6 +605,8 @@ def _cursor(loaded, index=None, *, history=False, turn=None, edge=None, side='af
         value['d'] = True
     if turn is not None:
         value.update(t=turn, e=edge)
+        if (gv := _grouping_version(loaded)) is not None:
+            value['v'] = gv
         if edge == 'after' and (last := _grouped(loaded)[2].get(index)) is not None:
             value['l'] = _overlap_position(loaded, last)
     return _pack(CURSOR_PREFIX, value)
@@ -797,6 +804,16 @@ def _forward_turn_change(loaded, saved, index, *, turn_survives):
         return Changed('rewritten', None, loaded.generation)
     if not turn_survives or (last is not None and last not in loaded.analysis.history_set):
         return Changed('diverged', _lost_turn_resume(loaded, saved['t'], index, last), loaded.generation)
+    gv = _grouping_version(loaded)
+    if gv is not None and saved.get('e') == 'after' and saved.get('v') != gv:
+        cur_place = loaded.history_places.get(index)
+        if cur_place is not None:
+            groups = _groups(loaded)
+            for n, (item, indexes) in enumerate(groups):
+                if item.id == saved['t']:
+                    if any(loaded.history_places[i] > cur_place for i in indexes):
+                        return Changed('diverged', _before_turn(loaded, groups, n), loaded.generation)
+                    break
     return None
 
 
@@ -812,12 +829,13 @@ def _resolve(loaded, value, *, history=False, forward_turn=False):
     else:
         saved = _unpack(value, CURSOR_PREFIX)
         _validate_overlap(saved)
-        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd', 'l'}
+        if (set(saved) - {'u', 'a', 'g', 'p', 'r', 'h', 't', 'e', 's', 'b', 'd', 'l', 'v'}
                 or not {'u', 'a', 'g', 'p', 'r', 'h'} <= saved.keys()
                 or not isinstance(saved['g'], str) or type(saved['h']) is not bool
                 or saved.get('s') not in ('before', 'after')
                 or saved.get('b') not in (None, 'start', 'end', 'context')
                 or ('d' in saved and saved['d'] is not True)
+                or ('v' in saved and (type(saved['v']) is not int or saved['v'] < 0 or 't' not in saved))
                 or (saved['p'] is not None and not isinstance(saved['p'], str))
                 or (saved['r'] is not None and not isinstance(saved['r'], str))):
             raise ValueError('Invalid transcript cursor')

@@ -1,16 +1,28 @@
 """Offline row-by-row Codex normalization against actual rollout storage."""
+import base64
 from dataclasses import replace
 import json
 from unittest.mock import patch
 from uuid import uuid4
 
+from multiverse import normalized_transcript as n
 from multiverse.harnesses.codex import transcripts as t
-from multiverse.harnesses.codex.normalization import calls, cells
-from multiverse.harnesses.types import NormalizeIncrementalRequest
+from multiverse.harnesses.codex.normalization import calls, cells, messages
+from multiverse.harnesses.types import (
+    NormalizeIncrementalRequest, NormalizedResultLink, NormalizeReadRequest, NormalizedTurnSlice, NormalizeWriteRequest,
+)
 from test_codex_normalization_tool_stream import command, response
 import test_codex_transcript_reading as fixtures
 from test_codex_transcript_reading import message, event
 from test_multiverse import BaseTest
+
+
+# rollout/src/image_envelope.rs, UNAVAILABLE_DATA_URL
+FALLBACK_URL = (
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAAYAQAAAAAZ6wQlAAAAiElEQVR42r2QKw7CQBiEv/2rScDV'
+    'sSeAHoEbcBdM7QbB4zYcoQ5biaxAYBqWYEjIMojyPACMmsk3YjJOfMn4d749nJrYfHL37K/3K18Ox9s0SwGD0eVYMw1RPU0wIM'
+    'czXxYZHWdHJIXNlazCgD4xOrxBlw+DwmtRt+dTBZJU6iUDyN/73I//uQNz3zV8D3vRdAAAAABJRU5ErkJggg=='
+)
 
 
 class IncrementalTest(BaseTest):
@@ -36,6 +48,134 @@ class IncrementalTest(BaseTest):
             self.request = replace(self.request, state=json.loads(json.dumps(result.state, allow_nan=False)))
         return result
 
+    def test_rollout_image_references_never_present_the_fallback_as_real_content(self):
+        """The blob envelope in Codex 0.180.0 hides missing images behind a decodable 120 by 24 PNG."""
+        url = FALLBACK_URL
+        image = {'type': 'input_image', 'image_url': url}
+        encoded = url.partition(',')[2]
+
+        def external(row, pointer, digit):
+            return dict(row, images=[dict(pointer='/payload/' + pointer, digest=digit * 64, dimensions=[32, 48],
+                                          prefix='' if pointer.endswith('result') else 'data:image/png;base64,')])
+
+        prompt = response(messages.message('user', [{'type': 'input_text', 'text': 'ask'}, image, image],
+                                           item_id='p', turn_id='t'))
+        call = calls.tool_call('view_image', {'path': '/example.png'}, 'v')
+        custom = calls.tool_call('example', 'input', 'c', freeform=True)
+        generated = {'type': 'image_generation_call', 'id': 'g', 'status': 'completed', 'result': encoded}
+        extension = dict(type='Extension', kind='image_gen.generation', status='completed', id='e', result=encoded)
+        checkpoint = dict(type='compacted', payload=dict(message='', replacement_history=[
+            message('prior', content=[image])['payload']]))
+        self.segment([
+            event('task_started', turn_id='t'), external(prompt, 'content/1/image_url', 'a'),
+            event('item_completed', thread_id=self.native, turn_id='t', item={
+                'type': 'UserMessage', 'id': 'echo', 'content': [{'type': 'text', 'text': 'ask'}]}),
+            response(call), external(response(calls.tool_output(call, [image])), 'output/0/image_url', 'b'),
+            response(custom), external(response(calls.tool_output(custom, [image])), 'output/0/image_url', 'c'),
+            external(response(generated), 'result', 'd'),
+            external(event('item_completed', item=extension), 'item/result', 'e'),
+            external(checkpoint, 'replacement_history/0/content/0/image_url', 'f'),
+        ])
+        view = t.view(self.session)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(
+            session=self.session, view=view, turns=(NormalizedTurnSlice(id='p', kind='prompt', row_indexes=view.history),)))
+        stored = self.sync()
+        for result, groups in ((direct, direct.turns), (stored, stored.rows)):
+            with self.subTest(path=type(result).__name__):
+                entries = [e.body for group in groups for e in group.entries]
+                text, missing, inline = entries[0].parts
+                self.assertEqual(text.text, 'ask')
+                self.assertEqual(inline.data, base64.b64decode(encoded))
+                self.assertFalse(inline.missing)
+                images = [missing, *(body.content[0] for body in entries if body.entry_kind == 'tool_result'),
+                          entries[-1].kept[0].body.parts[0]]
+                self.assertEqual(len(images), 6)
+                for part, digit in zip(images, 'abcdef', strict=True):
+                    self.assertTrue(part.missing)
+                    self.assertIsNone(part.data)
+                    self.assertIsNone(part.detail)
+                    self.assertIsNone(part.file_id)
+                    self.assertEqual(sum(f'digest {digit * 12}..., 32x48' in line for line in result.lost), 1)
+
+    def test_stale_image_pointer_cannot_hide_real_inline_media(self):
+        """Codex binds a pointer only to its own fallback value and a matching representation."""
+        prefix = 'data:image/png;base64,'
+        real = {'type': 'input_image', 'image_url': 'data:image/gif;base64,R0lGODlhAQABAA=='}
+        fallback = {'type': 'input_image', 'image_url': FALLBACK_URL}
+        row = response(messages.message('user', [real, fallback, fallback, fallback, fallback], item_id='p'))
+        row['images'] = [dict(pointer=f'/payload/content/{i}/image_url', digest='a' * 64,
+                              prefix=value, dimensions=[0, 1])
+                         for i, value in enumerate((prefix, '', 'data:text/plain;base64,', prefix))]
+        row['images'].append(dict(pointer='/payload/content/4/image_url', digest='g' * 64, prefix=prefix))
+        self.segment([row])
+        result = self.sync()
+        actual, empty, wrong, missing, bad_digest = result.rows[1].entries[0].body.parts
+        self.assertEqual(actual.data, base64.b64decode('R0lGODlhAQABAA=='))
+        self.assertEqual(empty.data, base64.b64decode(FALLBACK_URL.partition(',')[2]))
+        self.assertEqual(wrong, empty)
+        self.assertTrue(missing.missing)
+        self.assertEqual(bad_digest, empty)
+        self.assertEqual(len(result.lost), 1)
+        self.assertIn(f"(digest {'a' * 12}...)", result.lost[0])
+
+    def test_missing_images_in_opaque_context_replay_as_text(self):
+        """An inherited or unconfirmed input can bypass media decoding and replay an invalid image URL."""
+        def context(inherited):
+            row = message('', content=[{'type': 'input_image', 'image_url': FALLBACK_URL}])
+            row['metadata'] = {'inherited_user_message': inherited}
+            row['images'] = [dict(pointer='/payload/content/0/image_url', digest='b' * 64,
+                                  prefix='data:image/jpeg;base64,')]
+            return row
+
+        self.segment([context(False), context(True)])
+        result = self.sync()
+        for row in result.rows[1:]:
+            body = row.entries[0].body
+            self.assertEqual(body.opaque.to_json()['content'], [{'type': 'input_text', 'text': '[image unavailable]'}])
+        self.assertEqual(sum('b' * 12 in line for line in result.lost), 2)
+
+    def test_missing_replay_original_cannot_reenter_a_written_context(self):
+        """Codex can externalize the original separately from the prepared image on a context row."""
+        row = message('', content=[{'type': 'input_image', 'image_url': FALLBACK_URL}])
+        replay = {'prepared_url_digest': [0] * 20, 'original_data_url': FALLBACK_URL}
+        original = dict(replay, original_data_url='data:application/octet-stream;base64,YWJj')
+        row['metadata'] = {'inherited_user_message': True, 'image_replay_sources': [replay, original]}
+        row['images'] = [
+            dict(pointer='/payload/content/0/image_url', digest='a' * 64, prefix='data:image/png;base64,'),
+            dict(pointer='/metadata/image_replay_sources/0/original_data_url', digest='b' * 64,
+                 prefix='data:application/octet-stream;base64,')]
+        checkpoint = dict(type='compacted', payload=dict(
+            message='', replacement_history=[row['payload']], replacement_history_metadata=[row['metadata']]),
+            images=[dict(row['images'][0], pointer='/payload/replacement_history/0/content/0/image_url'),
+                    dict(row['images'][1], pointer='/payload/replacement_history_metadata/0/image_replay_sources/0/original_data_url')])
+        self.segment([row, checkpoint])
+        view = t.view(self.session)
+        direct = self.adapter.to_normalized(NormalizeReadRequest(
+            session=self.session, view=view,
+            turns=(NormalizedTurnSlice(id='preamble', kind='preamble', row_indexes=view.history),)))
+        written = self.adapter.from_normalized(NormalizeWriteRequest(
+            transcript=n.NormalizedTranscript(turns=direct.turns), cwd=str(self.work), model='gpt-6-luna', settings={}))
+        content = written.files[0].content
+        self.assertNotIn(FALLBACK_URL.partition(',')[2].encode(), content)
+        self.assertIn(b'[image unavailable]', content)
+        rows = [json.loads(line) for line in content.splitlines()]
+        context, = (r for r in rows if r['type'] == 'response_item')
+        checkpoint, = (r for r in rows if r['type'] == 'compacted')
+        self.assertEqual(context['metadata']['image_replay_sources'], [original])
+        kept = checkpoint['payload']['replacement_history_metadata']
+        self.assertEqual(kept[0]['image_replay_sources'], [original])
+
+    def test_image_prefix_cannot_bind_a_replay_original(self):
+        """Only an octet-stream pointer may remove an original from replay metadata."""
+        row = message('context')
+        source = {'prepared_url_digest': [0] * 20, 'original_data_url': FALLBACK_URL}
+        row['metadata'] = {'inherited_user_message': True, 'image_replay_sources': [source]}
+        row['images'] = [dict(pointer='/metadata/image_replay_sources/0/original_data_url',
+                              digest='b' * 64, prefix='data:image/png;base64,')]
+        self.segment([row])
+        context = self.sync().rows[1].entries[0].body
+        self.assertEqual(context.opaque.to_json()['metadata']['image_replay_sources'], [source])
+
     def test_paged_script_waits_for_output_and_accepts_action_after_yield(self):
         """A partial script cannot turn into an unanswered call or leak a standalone nested action."""
         call = cells.exec_call('c', 'notify("secret"); text("result")')
@@ -52,12 +192,14 @@ class IncrementalTest(BaseTest):
         output = self.sync(max_rows=1)
         self.assertEqual([u.native_row for u in output.updates], [self.native + ':2', self.native + ':3'])
         self.assertEqual(output.updates[0].entry.body.tool, 'run_script')
+        self.assertEqual(output.updates[1].result_link, NormalizedResultLink(call_row=self.native + ':2'))
+        yielded = NormalizedResultLink(call_row=self.native + ':2', answers=True)
+        self.assertEqual(output.rows[0].result_links, {0: yielded})
         self.assertEqual([a.ref for a in output.rows[0].entries[0].body.detail.actions], ['nested'])
         after = self.sync()
-        update, answered = after.updates
-        self.assertEqual(answered.native_row, self.native + ':6')
-        self.assertEqual(answered.caused_by_row, self.native + ':8')
-        self.assertFalse(answered.entry.body.unanswered)
+        update, = after.updates
+        self.assertEqual(update.result_link, yielded)
+        self.assertEqual(after.rows[-1].result_links, {0: NormalizedResultLink(call_row=self.native + ':6', answers=True)})
         self.assertEqual(update.native_row, self.native + ':5')
         self.assertEqual(update.caused_by_row, self.native + ':7')
         self.assertEqual([a.ref for a in update.entry.body.detail.actions], ['nested', 'second'])
@@ -79,11 +221,21 @@ class IncrementalTest(BaseTest):
         self.assertTrue(first.rows[-1].entries[0].body.unanswered)
         self.assertNotIn('raw', json.dumps(first.state))
         second = self.sync()
-        answer, = second.updates
-        self.assertEqual((answer.turn_id, answer.entry.working_dir, answer.entry.body.unanswered), ('a', '/a', False))
-        self.assertEqual(answer.caused_by_row, self.native + ':11')
+        self.assertEqual(second.updates, ())
+        answer = second.rows[-2]
+        self.assertEqual((answer.turn_id, answer.entries[0].working_dir), ('b', '/b'))
+        self.assertEqual(answer.result_links, {0: NormalizedResultLink(call_row=self.native + ':5', answers=True)})
         self.assertEqual([(m.id, m.usage.input_tokens) for m in second.turns if m.usage], [('a', 23)])
         self.assertEqual([m.id for m in second.turns if m.end_state], ['a'])
+
+    def test_reused_call_id_links_to_each_physical_call(self):
+        """Reusing a call ID must not let a later answer complete an unrelated earlier call."""
+        call = calls.tool_call('exec_command', {'cmd': 'sleep 10'}, 'same')
+        yielded = 'Wall time: 0.1 seconds\nProcess running with session ID 8\nOutput:\n'
+        self.segment([response(call), response(call), response(calls.tool_output(call, yielded))])
+        result = self.sync()
+        self.assertEqual(result.updates, ())
+        self.assertEqual(result.rows[-1].result_links, {0: NormalizedResultLink(call_row=self.native + ':2', answers=True)})
 
     def test_delivery_receipt_can_follow_the_last_native_row(self):
         """A delayed receipt authenticates one echo, and a duplicate revokes that evidence."""
@@ -146,6 +298,9 @@ class IncrementalTest(BaseTest):
         self.assertEqual(after.rewinds[0].cut_after_row, before.rows[2].native_row)
         self.assertEqual(after.rewinds[0].cut_by_row, after.rows[0].native_row)
         self.assertFalse(self.sync().rewinds)
+        known = t.view(self.session).row_ids
+        copy = self.sync(state=None, known_rows=set(known))
+        self.assertEqual([copy.matched_row_turns[rid] for rid in known], ['preamble', 'preamble', 't', None, 't'])
 
     def test_active_row_ids_and_revisions_are_the_same_across_page_sizes(self):
         """One append can contain several reversible revisions of a yielded cell, command and usage."""
@@ -171,6 +326,23 @@ class IncrementalTest(BaseTest):
         pages = [self.sync(max_rows=1) for _ in view.rows]
         self.assertEqual(tuple(u for page in pages for u in page.updates), complete.updates)
 
+    def test_late_displays_and_notifications_do_not_revise_unchanged_entries(self):
+        """A slice boundary before a display or progress row must not manufacture a call or result revision."""
+        direct = calls.tool_call('exec_command', {'cmd': 'printf inner'}, 'direct')
+        script = cells.exec_call('script', 'notify("progress")')
+        self.segment([
+            event('task_started', turn_id='t'), response(direct),
+            response(calls.tool_output(direct, 'Wall time: 1 seconds\nProcess exited with code 0\nOutput:\ninner')),
+            event('item_completed', item=command('direct')),
+            response(script), response(cells.cell_output('script', outcome='running', cell_id='1')),
+            response(dict(calls.tool_output(script, 'progress'), name='exec')),
+        ])
+        whole = self.sync()
+        self.request = replace(self.request, state=None)
+        pages = [self.sync(max_rows=1) for _ in whole.rows]
+        self.assertEqual(tuple(u for page in pages for u in page.updates), whole.updates)
+        self.assertEqual(pages[-1].rows[0].result_links, {0: NormalizedResultLink(call_row=self.native + ':5')})
+
     def test_turn_abort_releases_incomplete_script(self):
         """A permanently interrupted cell must keep its unanswered call and completed inner actions."""
         self.segment([event('task_started', turn_id='t'), response(cells.exec_call('c', 'text(1)')),
@@ -179,6 +351,7 @@ class IncrementalTest(BaseTest):
         closed = self.sync()
         self.assertEqual([u.entry.body.tool for u in closed.updates], ['run_script', 'shell', 'shell'])
         self.assertTrue(closed.updates[0].entry.body.unanswered)
+        self.assertEqual(closed.updates[2].result_link, NormalizedResultLink(call_row=self.native + ':3', answers=True))
         self.assertTrue(all(u.caused_by_row == closed.rows[0].native_row for u in closed.updates))
 
     def test_first_prompt_after_written_task_start_keeps_its_own_end(self):
@@ -192,7 +365,7 @@ class IncrementalTest(BaseTest):
         self.assertEqual([(turn.id, turn.end_state) for turn in result.turns if turn.end_state], [('t2', 'finished')])
 
     def test_late_answer_to_written_call_uses_source_id(self):
-        """Closing an open foreign call may patch unanswered but must never translate its arguments back."""
+        """A late answer must identify the written call without translating its arguments back."""
         from multiverse import normalized_transcript as n
         from multiverse.harnesses.types import NormalizeWriteRequest
         call = n.ToolCall(call_id='original', arguments=n.ShellArgs(command='printf private'), unanswered=True)
@@ -214,9 +387,26 @@ class IncrementalTest(BaseTest):
         self.assertNotIn('printf private', json.dumps(sync.state))
         answer, = sync.rows[0].entries
         self.assertEqual((answer.body.tool, answer.body.call_id), ('shell', 'original'))
-        patch_call, = sync.updates
-        self.assertEqual((patch_call.native_row, patch_call.entry, patch_call.unanswered),
-                         (result.written.through, None, False))
+        self.assertEqual(sync.updates, ())
+        self.assertEqual(sync.rows[0].result_links, {0: NormalizedResultLink(call_row=result.written.through, answers=True)})
+
+    def test_matched_task_start_does_not_open_a_prompt(self):
+        """Matching a task start before its prompt must not invent an empty turn."""
+        rows = [event('task_started', turn_id='first')]
+        self.segment(rows)
+        known = t.view(self.session).row_ids
+        sync = self.sync(known_rows=set(known))
+        self.assertEqual(sync.matched_rows, known)
+        self.assertFalse(sync.turns)
+        self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
+
+        # Instructions after the start still belong to the preamble. A
+        # subsequent end event alone cannot turn them into a prompt.
+        self.segment([*rows, message('instructions', role='developer'), event('task_complete', turn_id='first')])
+        known = t.view(self.session).row_ids[:3]
+        sync = self.sync(state=None, known_rows=set(known))
+        self.assertEqual(sync.matched_row_turns, dict.fromkeys(known, 'preamble'))
+        self.assertFalse(sync.turns)
 
     def test_copied_turn_realtime_input_and_late_end(self):
         """A copied prefix must seed model settings and deduplicate a second saved voice tail."""
@@ -227,8 +417,15 @@ class IncrementalTest(BaseTest):
                       message('first'), event('user_message', message='first'), voice, voice,
                       message('answer', role='assistant'), event('task_complete', turn_id='a')])
         known = t.view(self.session).row_ids[:6]
-        sync = self.sync(known_rows=frozenset(known))
+
+        class KnownRows:
+            def __contains__(self, key):
+                return key in known
+
+        sync = self.sync(known_rows=KnownRows())
         self.assertEqual(sync.matched_rows, known)
+        self.assertFalse(sync.row_order)
+        self.assertEqual([sync.matched_row_turns[rid] for rid in known], ['preamble'] * 3 + ['a'] * 3)
         self.assertFalse(sync.rows[0].entries)
         self.assertEqual(sync.rows[1].entries[0].working_dir, '/one')
         self.assertEqual([(m.source, m.end_state) for m in sync.turns], [(None, 'finished')])
@@ -252,6 +449,8 @@ class IncrementalTest(BaseTest):
         call, event_row = sync.rows[1:]
         self.assertFalse(event_row.entries)
         result = next(u for u in sync.updates if u.part_index == 1)
+        self.assertEqual(call.result_links, {1: NormalizedResultLink(call_row=call.native_row, answers=True)})
+        self.assertEqual(result.result_link, call.result_links[1])
         self.assertEqual((result.native_row, result.caused_by_row), (call.native_row, event_row.native_row))
         self.assertEqual(result.entry.body.detail.saved_paths, ('/work/cat.gif',))
 

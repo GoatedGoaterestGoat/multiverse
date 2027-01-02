@@ -1,0 +1,42 @@
+[
+ {
+  "name": "new session",
+  "note": "idle after its first reply. A real capture from claude-check's 2.1.358 check; its folder is renamed and the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.358",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.358\n▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n  ✉ You've got mail · a letter from the Claude Code team · /letter to open\n  1 more notice hidden (ctrl+o to expand)\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Sautéed for 1s · done 5:05 PM\n\n\n\n\n  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 39k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.358\n▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n  ✉ You've got mail · a letter from the Claude Code team · /letter to open\n  1 more notice hidden (ctrl+o to expand)\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Sautéed for 1s · done 5:05 PM"
+ },
+ {
+  "name": "draft",
+  "note": "a typed draft in the box, after its first reply. A real capture from claude-check's 2.1.358 check; its folder is renamed and the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.358",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.358\n▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n  ✉ You've got mail · a letter from the Claude Code team · /letter to open\n  1 more notice hidden (ctrl+o to expand)\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Sautéed for 1s · done 5:05 PM\n\n\n\n\n  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ a draft I am typing\n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 39k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.358\n▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n  ✉ You've got mail · a letter from the Claude Code team · /letter to open\n  1 more notice hidden (ctrl+o to expand)\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Sautéed for 1s · done 5:05 PM"
+ },
+ {
+  "name": "shell mode",
+  "note": "the box in shell mode, after its first reply. A real capture from claude-check's 2.1.358 check; its folder is renamed and the account's weekly figure zeroed, and the banner of the run's own debug log left out",
+  "cli_version": "2.1.358",
+  "width": 80,
+  "text": "\n ▐▛███▛█   Claude Code v2.1.358\n▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n  ✉ You've got mail · a letter from the Claude Code team · /letter to open\n  1 more notice hidden (ctrl+o to expand)\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Sautéed for 1s · done 5:05 PM\n\n\n\n\n                                                  ctrl+y to paste deleted text\n──────────────────────────────────────────────────────────────────────────── q ─\n! \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 39k · 5% used | weekly 00% left\n  ! for shell mode",
+  "shown": "\n ▐▛███▛█   Claude Code v2.1.358\n▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra\n ▝▝   ▝▝   /private/tmp/mv2-scratch/u\n\n  ✉ You've got mail · a letter from the Claude Code team · /letter to open\n  1 more notice hidden (ctrl+o to expand)\n\n❯ Reply with the single word ALPHA.\n\n⏺ ALPHA\n\n✻ Sautéed for 1s · done 5:05 PM"
+ },
+ {
+  "name": "after a question",
+  "note": "idle after a permission allowed through mv2 and a follow-up. A real capture from claude-check's 2.1.358 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.358",
+  "width": 80,
+  "text": "› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n  Ran 1 shell command\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ DONE\n\n✻ Cooked for 2s · done 5:05 PM\n\n› Prompt from the multiverse plugin\n❯ Reply with the single word CHARLIE.\n\n⏺ CHARLIE\n\n✻ Baked for 0s · done 5:05 PM\n\n──────────────────────────────────────────────────────────────────────────── q ─\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⚠ multiverse: starting\n  Haiku 5.5 medium | u | 42k · 5% used | weekly 00% left\n  ⏸ manual mode on",
+  "shown": "› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n  Ran 1 shell command\n  ⎿  Allowed by PermissionRequest hook\n\n⏺ DONE\n\n✻ Cooked for 2s · done 5:05 PM\n\n› Prompt from the multiverse plugin\n❯ Reply with the single word CHARLIE.\n\n⏺ CHARLIE\n\n✻ Baked for 0s · done 5:05 PM"
+ },
+ {
+  "name": "permission dialog",
+  "note": "a permission dialog, which stays whole. A real capture from claude-check's 2.1.358 check; its folder is renamed and the account's weekly figure zeroed",
+  "cli_version": "2.1.358",
+  "width": 80,
+  "text": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n  Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n──────────────────────────────────────────────────────────────────────────── q ─",
+  "shown": "\n› Prompt from the multiverse plugin\n❯ Use the Bash tool to run exactly: mkdir one. Then reply with the single word\n  DONE.\n\n  Creating directory named one\n  ⎿  $ mkdir one\n\n────────────────────────────────────────────────────────────────────────────────\n Bash command\n Create directory named one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n mkdir one\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /private/tmp/mv2-scratch/u from this\n      project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n──────────────────────────────────────────────────────────────────────────── q ─"
+ }
+]

@@ -319,7 +319,7 @@ class ClaudeLaunchTest(PluginTestCase):
             (['--effort', 'high'], 'opus', None, None, ('opus', 'high')),
             (['--effort', 'high'], None, None, None, (None, None)),  # no model to check it against: Claude's own flag
             (['--effort', 'high'], 'opus', None, 'default', 'default effort'), (['--effort', 'high'], None, None, 'default', 'default effort'),
-            (['--model', 'sonnet', '--model', 'claude-sonnet-5-5'], None, None, None, ('sonnet', None)),
+            (['--model', 'sonnet', '--model', 'claude-sonnet-5-6'], None, None, None, ('sonnet', None)),
             (['--model', 'sonnet', '--model', 'opus'], None, None, None, 'Keep one'),
             (['--model', 'haiku'], None, 'haiku', None, ('haiku', None)),
             (['--model', 'haiku'], None, 'claude-haiku-5-5', None, ('claude-haiku-5-5', None)),  # one model, two names
@@ -345,14 +345,14 @@ class ClaudeLaunchTest(PluginTestCase):
                     if value:
                         self.assertEqual(self.value(command, flag), value)
         with self.subTest("two names are compared on the provider Claude's settings choose"):
-            # On Bedrock, sonnet is another model than the Anthropic API's, so the two no longer agree.
+            # On Bedrock, haiku is another model than the Anthropic API's, so the two no longer agree.
             bedrock = {'env': {'CLAUDE_CODE_USE_BEDROCK': '1'}}
             for native, agrees in (({}, True), (bedrock, False)):
-                adapter = self.configure(args=['--model', 'sonnet'], native_settings=native)
-                check = replace(self.context().check, model='claude-sonnet-5-5', values=self.values(model='claude-sonnet-5-5'))
-                select = lambda: lifecycle.select_launch_options(adapter, check, explicit_model='claude-sonnet-5-5', explicit_effort=None)
+                adapter = self.configure(args=['--model', 'haiku'], native_settings=native)
+                check = replace(self.context().check, model='claude-haiku-5-5', values=self.values(model='claude-haiku-5-5'))
+                select = lambda: lifecycle.select_launch_options(adapter, check, explicit_model='claude-haiku-5-5', explicit_effort=None)
                 if agrees:
-                    self.assertEqual(select().model, 'claude-sonnet-5-5')
+                    self.assertEqual(select().model, 'claude-haiku-5-5')
                 else:
                     with self.assertRaisesRegex(LaunchRefused, 'set-model'):
                         select()

@@ -2,12 +2,16 @@
 import base64
 from dataclasses import replace
 import json
+import os
 import re
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from multiverse import normalized_transcript as nt
 from multiverse.harnesses.claude import transcripts
-from multiverse.harnesses.claude.normalize import entries, reader, rows, writer
+from multiverse.harnesses.types import NormalizeWriteRequest
+from multiverse.harnesses.claude.normalize import entries, provider, reader, rows, writer
 from multiverse.harnesses.claude.normalize.context import Context, keep
 from multiverse.harnesses.claude.normalize.tools import schedule
 
@@ -100,6 +104,7 @@ def session():
     s.hidden('[Request interrupted by user]')
     s.prompt('<bash-input>ls</bash-input>')
     s.hidden('<bash-stdout>a &lt; b</bash-stdout><bash-stderr></bash-stderr>')
+    s.add('system', subtype='turn_duration', durationMs=5)  # Claude ends a ! command's turn, as for a reply
     s.prompt(entries.render_notice(entries.TaskNotice('t1', 'completed', 'shell', 'make', exit_code=0)),
              origin={'kind': 'task-notification'})
     s.say('m4', text('It broke'), isApiErrorMessage=True)
@@ -179,6 +184,79 @@ class ClaudeSessionTest(unittest.TestCase):
         models = {row['message']['model'] for row in built if row['type'] == 'assistant'}
         self.assertEqual(models, {'claude-haiku-5-5', '<synthetic>'})  # its own, and Claude's for an error
 
+    def test_a_turn_that_got_no_reply_ends_as_claude_ends_it(self):
+        """Written back, a prompt that got no reply was followed at once by the next turn's prompt, and prompts that hang on
+        each other with nothing between are one request to Claude, so the two turns read back as one. Claude 2.1.358 writes
+        an API error under such a prompt, or "No response requested." once the session goes on after it (recorded live);
+        another harness's failed turn was written as a note, which ends nothing. The last turn gets no such reply."""
+        def synthetic(source, words, **marks):
+            source.add('assistant', message={'id': 'mz', 'role': 'assistant', 'model': '<synthetic>', 'usage': {},
+                                             'content': [{'type': 'text', 'text': words}], 'stop_reason': 'stop_sequence'}, **marks)
+        ends = {'an API error': lambda source: synthetic(source, 'API Error: 500', isApiErrorMessage=True),
+                'no reply, and the session went on': lambda source: synthetic(source, entries.NO_RESPONSE)}
+        for name, end in ends.items():
+            source = Stored()
+            source.prompt('A', **HUMAN)
+            end(source)
+            source.prompt('B', **HUMAN)
+            source.say('m2', text('Ok'))
+            read = reader.read(source.lines())
+            other = replace(read, turns=tuple(replace(turn, source_harness='codex', entries=tuple(
+                replace(entry, native=None) for entry in turn.entries)) for turn in read.turns))
+            for harness, transcript in (('claude', read), ('codex', other)):
+                with self.subTest(name, harness=harness):
+                    built = writer.write(transcript, cwd='/new')[0]
+                    replies = [row for row in built if row['type'] == 'assistant']
+                    self.assertEqual([(row['message']['model'], bool(row.get('isApiErrorMessage')),
+                                       row['message']['content'][0]['text']) for row in replies[:1]],
+                                     [('<synthetic>', name == 'an API error', transcript.turns[0].end_reason or entries.NO_RESPONSE)])
+                    again = reader.read(rows.encode(built).splitlines(keepends=True))
+                    self.assertEqual([[entry.kind for entry in turn.entries] for turn in again.turns], [['prompt'], ['prompt', 'text']])
+                    # the model is sent what Claude's own file sends: an API error reply never, "No response requested." once
+                    # (from another harness, one assistant message more than before, when its turn had no end of its own)
+                    words = lambda made: [[{**each, 'effort': None} if isinstance(each, dict) else each for each in said]
+                                          for said, _ in sent(made)]  # another harness's turn has no effort to give
+                    self.assertEqual(words(built), words(source.rows))
+        source = Stored()
+        source.prompt('A', **HUMAN)
+        read = reader.read(source.lines())
+        other = replace(read, turns=tuple(replace(turn, source_harness='codex') for turn in read.turns))
+        self.assertEqual([row['type'] for row in writer.write(other, cwd='/new')[0]], ['user'])
+        # another harness's turn whose reply was only a call is answered: no "No response requested." after its call
+        source = Stored()
+        source.prompt('A', **HUMAN)
+        asked = source.say('m1', call('c1', 'Bash', command='ls'))
+        source.result('c1', 'a', asked, {'stdout': 'a', 'stderr': '', 'interrupted': False})
+        source.prompt('B', **HUMAN)
+        source.say('m2', text('Ok'))
+        read = reader.read(source.lines())
+        other = replace(read, turns=tuple(replace(turn, source_harness='codex', entries=tuple(
+            replace(entry, native=None) for entry in turn.entries)) for turn in read.turns))
+        built = writer.write(other, cwd='/new')[0]
+        self.assertNotIn(entries.NO_RESPONSE, json.dumps(sent(built)))  # what the model is sent
+        self.assertEqual([row['message']['model'] for row in built if row['type'] == 'assistant' and
+                          row['message'].get('model') == '<synthetic>'], [])
+
+    def test_no_response_after_a_command_goes_back_where_claude_wrote_it(self):
+        """Claude writes "No response requested." under a command's output when the session goes on, and sends it. Taken for
+        the turn before the command, it was written back before the command, so the model got it in another place."""
+        s = Stored()
+        s.prompt('One', **HUMAN)
+        s.say('m1', text('Done one'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        s.hidden(entries.CAVEAT.render(), isMeta=True)
+        s.hidden(entries.render_command(entries.Command('model')))
+        s.hidden(entries.render_command_output(entries.CommandOutput('Set model')))
+        s.say('mx', text(entries.NO_RESPONSE))
+        s.rows[-1]['message']['model'] = '<synthetic>'
+        s.prompt('Two', **HUMAN)
+        s.say('m2', text('Done two'))
+        built = writer.write(reader.read(s.lines()), cwd='/new')[0]
+        self.assertEqual(sent(built), sent(s.rows))  # what the model is sent, and where
+        order = lambda made: ['no response' if row['message'].get('model') == '<synthetic>' else row['type']
+                              for row in made if row['type'] in ('user', 'assistant')]
+        self.assertEqual(order(built), order(s.rows))
+
     def test_claudes_own_words_are_told_from_what_was_said(self):
         """Read as a prompt or a note, they go into every other harness: as something the person said, or as an order
         not to answer messages that aren't there."""
@@ -245,6 +323,133 @@ class ClaudeSessionTest(unittest.TestCase):
         again = reader.read(rows.encode(writer.write(read, cwd='/new')[0]).splitlines(keepends=True))
         self.assertEqual((kinds(read), len(read.turns)), (kinds(again), 3))
 
+    def test_a_written_session_numbers_its_turns_as_claude_does(self):
+        """Claude reads two prompts as one turn only where they share a turnPosition, and goes on counting after a resume
+        only from a file whose turns have one: a written session without them splits such a turn, in the direct read and
+        in the stored one, and stops Claude numbering what comes after."""
+        s, queued = Stored(), {**HUMAN, 'promptSource': 'queued'}
+        notice = {'origin': {'kind': 'task-notification'}, 'promptSource': 'system', 'turnOrigin': 'task_notification'}
+        at = lambda person, turn: {'turnPosition': {'promptIndex': person, 'turnIndex': turn}}
+        s.prompt('Say ALPHA.', **at(1, 1), **queued)
+        s.attach('total_tokens_reminder')
+        s.prompt('Then say BETA.', **at(1, 1), **queued)  # typed during /compact: Claude answers both in one turn
+        s.say('m1', text('ALPHA BETA'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        for task in ('t1', 't2', 't3'):  # background tasks' notices, delivered together
+            s.prompt(entries.render_notice(entries.TaskNotice(task, 'completed', 'shell', 'make', exit_code=0)),
+                     **at(1, 2), **notice)
+        s.say('m2', text('All done'))
+        s.prompt('<bash-input>ls</bash-input>', turnOrigin='human')
+        s.hidden('<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>', **at(2, 3))
+        s.compact()
+        s.hidden('Earlier work', isCompactSummary=True, **at(2, 3))
+        s.hidden(entries.CAVEAT.render(), isMeta=True)
+        s.hidden(entries.render_command(entries.Command('compact')))
+        gamma = s.prompt('And GAMMA?', **at(3, 4), **HUMAN)
+        said = s.say('m3', text('GAMMA'))
+        s.compact()  # it keeps the last prompt and its reply, written again after it: no turns of their own
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'anchorUuid': gamma, 'uuids': [gamma, said],
+                                                             'allUuids': [gamma, said]}
+        s.hidden('Up to GAMMA', isCompactSummary=True, **at(3, 4))
+        s.prompt('And DELTA?', **at(4, 5), **HUMAN)
+        s.say('m4', text('DELTA'))
+        read = reader.read(s.lines())
+        turns = lambda transcript: [[getattr(entry.body, 'started_turn', 'shell') for entry in turn.entries
+                                     if entry.body.entry_kind in ('prompt', 'task_notice', 'user_shell')]
+                                    for turn in transcript.turns]
+        self.assertEqual(turns(read)[:3], [[True, False], [True, False, False], ['shell']])
+        numbered = lambda made: [(str(row['message']['content'])[:12], row['turnPosition']) for row in made
+                                 if 'turnPosition' in row]
+        for version in ('2.1.285', '2.1.358'):
+            made = writer.write(read, cwd='/new', version=version)[0]
+            self.assertEqual(numbered(made), numbered(s.rows))  # the values Claude gave, counted in the new file
+            again = reader.read(rows.encode(made).splitlines(keepends=True))
+            self.assertEqual((turns(again), kinds(again)), (turns(read), kinds(read)))
+            stored = {each['turn_ref'] for each in provider._turns(rows.encode(made)).values()}
+            self.assertEqual(len(stored), len(read.turns))  # the stored read names the written rows' turns by them
+        # From another harness, a message that joined the turn is written as a prompt row of its own: it joins by its number.
+        other = lambda number, body, role: nt.Entry(body=body, role=role, ref=f'x:{number}', at=f'2026-12-30T10:00:0{number}.000Z')
+        notice = lambda number, task, started: other(number, nt.TaskNotice(
+            task_id=task, status='completed', task_kind='shell', summary='make', started_turn=started), 'harness')
+        for harness in ('codex', 'agy'):
+            with self.subTest(harness=harness):
+                pair = nt.Turn(id='x:1', kind='prompt', source='person', source_harness=harness, entries=(
+                    other(1, nt.Prompt(parts=(nt.TextPart(text='Say ALPHA.'),), source='person', started_turn=True), 'user'),
+                    other(2, nt.Prompt(parts=(nt.TextPart(text='Then BETA.'),), source='person', started_turn=False), 'user'),
+                    other(3, nt.Text(parts=(nt.TextPart(text='ALPHA BETA'),)), 'assistant')))
+                batch = nt.Turn(id='x:4', kind='prompt', source='harness', source_harness=harness, entries=(
+                    notice(4, 't1', True), notice(5, 't2', False), notice(6, 't3', False),
+                    other(7, nt.Text(parts=(nt.TextPart(text='All three'),)), 'assistant')))
+                again = reader.read(rows.encode(writer.write(nt.NormalizedTranscript(turns=(pair, batch)), cwd='/new',
+                                                             version='2.1.358')[0]).splitlines(keepends=True))
+                self.assertEqual(turns(again), [[True, False], [True, False, False]])
+        for version in (None, '2.1.284'):  # a Claude that stores none, or one not named: written as before
+            made = writer.write(read, cwd='/new', version=version)[0]
+            self.assertFalse(any('turnPosition' in row for row in made))
+
+    def test_a_session_is_written_for_the_installed_claude_unless_one_is_named(self):
+        """With no version named, the written session follows the Claude the agent runs: its turn numbers, and the version
+        on its rows, which our reader takes for a restart where a later Claude goes on."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Gone'))
+        request = NormalizeWriteRequest(transcript=reader.read(s.lines()), cwd='/new', native_id='0b0c5e5e-1d4e-4f5a-8a1b-2c3d4e5f6a7b')
+
+        def written(installed, **settings):
+            with patch('multiverse.harnesses.claude.claude_version', return_value=installed) as asked:
+                made = provider.write(replace(request, settings=settings or None), executable='/bin/claude')
+            rows_ = [json.loads(line) for line in made.files[0].content.splitlines()]
+            return ({row.get('version') for row in rows_ if row.get('type') == 'user'},
+                    any('turnPosition' in row for row in rows_), asked.call_args)
+        self.assertEqual(written((2, 1, 358))[:2], ({'2.1.358'}, True))
+        self.assertEqual(written((2, 1, 358))[2].kwargs, {'timeout': provider.VERSION_WAIT})
+        self.assertEqual(written((2, 1, 284))[:2], ({'2.1.284'}, False))
+        self.assertEqual(written(None)[:2], ({None}, False))  # unread or too slow: as before
+        self.assertEqual(written((2, 1, 358), version='2.1.300')[:2], ({'2.1.300'}, True))  # a named one wins
+        self.assertEqual(written((2, 1, 358), version='2.1.250')[:2], ({'2.1.250'}, False))
+        with patch('multiverse.harnesses.claude.claude_version') as asked:  # no Claude on the agent's PATH: none is asked
+            made = provider.write(request, executable=None)
+        asked.assert_not_called()
+        self.assertFalse(any('turnPosition' in row or row.get('version') for row in map(json.loads, made.files[0].content.splitlines())))
+
+    def test_a_version_too_slow_to_read_is_none_and_asked_again(self):
+        """A write waits at most a moment for the installed Claude's version. If a slow answer were kept as none, every
+        later launch would lose its version check for that binary until the process ends."""
+        from multiverse.harnesses import claude as adapter
+        with tempfile.TemporaryDirectory() as folder:
+            binary = os.path.join(folder, 'claude')
+            with open(binary, 'w') as file:
+                file.write('#!/bin/sh\nsleep "${SLOW:-0}"\necho "2.1.358 (Claude Code)"\n')
+            os.chmod(binary, 0o755)
+            adapter._versions.pop(os.path.realpath(binary), None)
+            with patch.dict(os.environ, {'SLOW': '2'}):
+                self.assertIsNone(adapter.claude_version(binary, timeout=0.1))
+            self.assertEqual(adapter.claude_version(binary), (2, 1, 358))
+            adapter._versions.pop(os.path.realpath(binary), None)
+
+    def test_a_written_session_resumed_by_a_later_claude_is_restarted(self):
+        """The rows of a written session name the Claude it is written for, so a later Claude going on from it is a restart,
+        as in a file of Claude's own, which ends the pending wake-up; the same Claude keeps it."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', call('w', 'ScheduleWakeup', delaySeconds=60, prompt='Look', reason='to see'))
+        said = schedule.RESULTS['ScheduleWakeup'][1]({}, schedule.Wakeup('01:03:00', 60, 1797037380000))
+        s.result('w', said.content, 'u1', said.structured)
+        read = reader.read(s.lines())
+        for named, resumed, replaces in (('2.1.358', '2.1.358', 'w'), ('2.1.358', '2.1.360', None), (None, '2.1.360', 'w')):
+            with self.subTest(named=named, resumed=resumed):
+                more = Stored()
+                more.rows = list(writer.write(read, cwd='/new', version=named)[0])
+                last = more.rows[-1]['uuid']
+                more.prompt('On', **HUMAN)
+                more.rows[-1]['parentUuid'] = last
+                more.say('m2', call('w2', 'ScheduleWakeup', delaySeconds=60, prompt='Look', reason='again'))
+                for row in more.rows[-2:]:
+                    row['version'] = resumed
+                calls = [entry.body for turn in reader.read(more.lines()).turns for entry in turn.entries
+                         if entry.kind == 'tool_call']
+                self.assertEqual(calls[-1].arguments.replaces, replaces)
+
     def test_a_timer_that_a_restart_ended_does_not_start_again(self):
         """Claude starts a transcript's jobs again when it resumes. So a timer that Antigravity lost in a restart would fire in the
         written session, long after, with nobody expecting it."""
@@ -297,6 +502,136 @@ class ClaudeSessionTest(unittest.TestCase):
         carried = [row['attachment'] for row in built if row.get('attachment', {}).get('type') == 'session_cron_carry']
         self.assertEqual([task['id'] for task in carried[-1]['tasks']], jobs[1:])
 
+    def test_a_wakeup_whose_prompt_is_the_loop_command_is_written_as_claude_stores_it(self):
+        """Claude stores such a wake-up as the row that says it fired, the /loop command, and the command's hidden prompt.
+        Written with the command first, the firing and its prompt read as part of the turn before, and the turn is lost."""
+        s = Stored()
+        s.prompt('<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                 '<command-args>Look</command-args>', origin={'kind': 'human'}, promptSource='typed')
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True)
+        s.say('m1', text('Waiting'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                     isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        s.prompts += 1
+        s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+              turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                               '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        s.say('m2', text('Looked'))
+        read = reader.read(s.lines())
+        built = writer.write(read, cwd='/new')[0]
+        again = reader.read(rows.encode(built).splitlines(keepends=True))
+        self.assertEqual(kinds(again), kinds(read))
+        self.assertEqual(len(again.turns), 2)
+        self.assertEqual(sent(built), sent(s.rows))
+        order = lambda made: [row.get('subtype') or ('hidden' if row.get('isMeta') else 'command') for row in made
+                              if row['type'] in ('system', 'user')][-3:]
+        self.assertEqual(order(built), order(s.rows[:-1]))  # the firing, the command, its prompt
+        command, prompt = [row for row in built if row['type'] == 'user'][-2:]
+        self.assertEqual(prompt['promptId'], command['promptId'])  # one prompt, as Claude has it
+        for harness in ('codex', 'agy'):  # such a wake-up in another harness's turn: the same rows, from the entries alone
+            other = replace(read, turns=tuple(replace(turn, source_harness=harness, entries=tuple(
+                replace(entry, native=None) for entry in turn.entries)) for turn in read.turns))
+            with self.subTest(harness):
+                built = writer.write(other, cwd='/new')[0]
+                again = reader.read(rows.encode(built).splitlines(keepends=True))
+                self.assertEqual([[entry.kind for entry in turn.entries][:2] for turn in again.turns],
+                                 [['user_command', 'text'], ['user_command', 'scheduled_prompt']])
+                self.assertEqual(order(built), ['scheduled_task_fire', 'command', 'hidden'])
+                command, prompt = [row for row in built if row['type'] == 'user'][-2:]
+                self.assertEqual((prompt['promptId'], command['turnOrigin']), (command['promptId'], 'scheduled'))
+
+    def test_a_written_compaction_names_the_rows_it_kept_as_written(self):
+        """A compaction of Claude's own names the rows it kept (preservedMessages, preservedSegment). The writer writes
+        them under new IDs, and copied as they were the names were the source's: none was in the written file, so the
+        boundary kept nothing for labels, mv2's walk or Claude's resume. Claude's own recordings of the four compactions
+        that keep rows, and their forks, on 2.1.347 and on 2.1.358 (whose rows have no text, so a stand-in is given)."""
+        fixtures = __file__.rpartition('/')[0] + '/fixtures/claude'
+        def filled(row):
+            row = {'sessionId': 's', 'timestamp': '2026-12-14T00:00:00Z', **row}
+            if row['type'] == 'user' and 'message' not in row:
+                row['message'] = {'role': 'user', 'content': 'Earlier' if row.get('isCompactSummary') else 'x'}
+            if row['type'] == 'assistant' and 'message' not in row:
+                row['message'] = {'id': f'm{row["uuid"]}', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'y'}]}
+            return row
+        sessions = [(f'2.1.347 {case}', side, recording[side])
+                    for case, recording in json.loads(open(f'{fixtures}/forks-2.1.347.json').read())['forks'].items()
+                    for side in ('original', 'fork')]
+        sessions += [(f'2.1.358 {case} {how}', side, made[side])
+                     for case, ways in json.loads(open(f'{fixtures}/forks-2.1.358.json').read())['forks'].items()
+                     for how, made in ways.items() for side in ('original', 'fork')]
+        segment = anchored = 0
+        for case, side, recorded in sessions:
+            source = [filled(row) for row in recorded]
+            boundary = [row for row in source if row.get('subtype') == 'compact_boundary'][-1]
+            kept = boundary['compactMetadata']['preservedMessages']['uuids']
+            if side == 'original' and 'preservedSegment' not in boundary['compactMetadata']:  # as Claude 2.1.316 on writes it
+                boundary['compactMetadata']['preservedSegment'] = {
+                    'headUuid': kept[0], 'anchorUuid': boundary['compactMetadata']['preservedMessages']['anchorUuid'],
+                    'tailUuid': kept[-1]}
+            read = reader.read([json.dumps(row).encode() + b'\n' for row in source])
+            built = writer.write(read, cwd='/new', version='2.1.358')[0]
+            names = {row['uuid'] for row in built}
+            with self.subTest(case=case, side=side):
+                for written in (row for row in built if row.get('subtype') == 'compact_boundary'):
+                    metadata = written['compactMetadata']
+                    messages, kept_segment = metadata.get('preservedMessages', {}), metadata.get('preservedSegment', {})
+                    named = [*messages.get('uuids', ()), *messages.get('allUuids', ()), messages.get('anchorUuid'),
+                             *kept_segment.values()]
+                    self.assertLessEqual({name for name in named if name}, names)
+                    segment += bool(kept_segment)
+                # "Summarize from here" anchors its kept rows on its own boundary: written, on the written boundary
+                if side == 'original' and boundary['compactMetadata']['preservedMessages']['anchorUuid'] == boundary['uuid']:
+                    written = [row for row in built if row.get('subtype') == 'compact_boundary'][-1]
+                    self.assertEqual(written['compactMetadata']['preservedMessages']['anchorUuid'], written['uuid'])
+                    anchored += 1
+                # The session context a 2.1.358 "from here" or automatic compaction kept reads back placed otherwise, as it
+                # did before names were mapped: an older fault of its own.
+                if side == 'original' and not (case.startswith('2.1.358') and ('from here' in case or 'automatic' in case)):
+                    again = reader.read(rows.encode(built).splitlines(keepends=True))
+                    keeps = lambda transcript: [[each.kind for each in entry.body.kept] for turn in transcript.turns
+                                                for entry in turn.entries if entry.kind == 'compaction']
+                    self.assertEqual(keeps(again), keeps(read))
+                    self.assertTrue(any(keeps(again)))
+        self.assertTrue(segment)
+        self.assertEqual(anchored, 3)  # 2.1.347's, and 2.1.358's by --fork-session and by /branch
+
+    def test_a_wakeup_a_compaction_kept_stays_in_the_order_it_was_kept(self):
+        """What a compaction kept is written as it reads there: inside the kept rows the command form's firing is not moved
+        in front of its command. Moved, those rows would no longer be the ones the compaction names."""
+        s = Stored()
+        s.prompt('<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                 '<command-args>Look</command-args>', origin={'kind': 'human'}, promptSource='typed')
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True)
+        s.say('m1', text('Waiting'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                     isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        s.prompts += 1
+        command = s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+                        turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                                         '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        hidden = s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        said = s.say('m2', text('Looked'))
+        s.compact()  # it keeps the wake-up's command, its prompt and the reply
+        s.rows[-1]['compactMetadata']['preservedMessages'] = {'anchorUuid': command, 'uuids': [command, hidden, said],
+                                                             'allUuids': [command, hidden, said]}
+        s.hidden('Earlier work', isCompactSummary=True)
+        s.prompt('On', origin={'kind': 'human'}, promptSource='typed')
+        s.say('m3', text('Ok'))
+        read = reader.read(s.lines())
+        built = writer.write(read, cwd='/new')[0]
+        again = reader.read(rows.encode(built).splitlines(keepends=True))
+        self.assertEqual((len(again.turns), kinds(again)), (len(read.turns), kinds(read)))
+        kept = lambda transcript: [[entry.kind for entry in each.body.kept] for turn in transcript.turns
+                                   for each in turn.entries if each.kind == 'compaction']
+        self.assertEqual(kept(again), kept(read))
+        boundary = next(index for index, row in enumerate(built) if row.get('subtype') == 'compact_boundary')
+        written = [row.get('subtype') or ('hidden' if row.get('isMeta') else 'command') for row in built[boundary + 1:]
+                   if row['type'] in ('system', 'user') and not row.get('isCompactSummary')][:3]
+        self.assertEqual(written, ['command', 'scheduled_task_fire', 'hidden'])
+
     def test_only_its_own_firing_ends_a_wakeup(self):
         """Claude's rows name no wake-up, so its firing is taken for that of the one pending. A job's firing without a name, and one
         that a compaction stored again, ended it as well, and the next wake-up then replaced nothing."""
@@ -331,6 +666,66 @@ class ClaudeSessionTest(unittest.TestCase):
                 wake(s, 'third')
                 calls = [entry.body for turn in reader.read(s.lines()).turns for entry in turn.entries if entry.kind == 'tool_call']
                 self.assertEqual([each.arguments.replaces for each in calls], [None, None, replaced])
+
+    def test_a_firing_is_a_turn_of_the_schedule(self):
+        """A scheduled task's prompt hangs on the row that says it fired: hidden for a cron job, or the /loop command
+        itself for a wake-up. The person started neither turn, though a typed /loop is read as a person's row."""
+        s = Stored()
+        s.prompt('<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                 '<command-args>Look</command-args>', origin={'kind': 'human'}, promptSource='typed')
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True)
+        s.say('m1', text('Waiting'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                     isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        s.prompts += 1
+        s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+              turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                               '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        s.say('m2', text('Looked'))
+        s.add('system', subtype='turn_duration', durationMs=5)
+        cron = s.add('system', subtype='scheduled_task_fire', content='Running scheduled task (Dec 30 5:25pm)',
+                     isMeta=False, taskId='c1', prompt='Check the build')
+        s.prompts += 1
+        s.add('user', cron, promptId=f'p{s.prompts}', isMeta=True, scheduledTaskId='c1',
+              message={'role': 'user', 'content': 'Check the build'})
+        s.say('m3', text('Built'))
+        read = reader.read(s.lines())
+        self.assertEqual([(turn.kind, turn.source) for turn in read.turns],
+                         [('prompt', 'person'), ('prompt', 'schedule'), ('prompt', 'schedule')])
+
+    def test_a_firing_takes_the_fire_row_it_hangs_on_wherever_claude_wrote_it(self):
+        """Claude can store a firing's fire row while another turn still replies, under that turn's end written after it.
+        Without it a wake-up read as a cron job's firing at its prompt's time, and written back it joined that turn (22cf6a98)."""
+        loop = {'taskKind': 'loop', 'cronKind': 'loop'}
+        command = '<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>Look</command-args>'
+        for form, marks, prompt, kind in (('a hidden wake-up', loop, 'Look', 'timer'), ('a /loop wake-up', loop, command, 'timer'),
+                                          ('a cron job', {}, 'Look', 'cron')):
+            with self.subTest(form=form):
+                s = Stored()
+                s.prompt('Go', **HUMAN)
+                s.say('m1', text('Working'))
+                fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                             isMeta=False, taskId='t9', prompt='Look', timestamp='2026-12-30T17:23:00Z', **marks)
+                s.say('m1', text('Still working'), parent='u1')
+                end = s.add('system', subtype='turn_duration', durationMs=5)
+                s.rows[int(fire[1:])]['parentUuid'] = end
+                s.prompts += 1
+                s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', timestamp='2026-12-30T17:24:00Z',
+                      message={'role': 'user', 'content': prompt},
+                      **({'isMeta': True} if prompt == 'Look' else {'wakeupSource': 'loop_wakeup', 'turnOrigin': 'scheduled'}))
+                if prompt != 'Look':  # the command form: the /loop command hangs on the fire row, its hidden prompt on it
+                    s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+                s.say('m2', text('Looked'))
+                read = reader.read(s.lines())
+                self.assertEqual([(turn.kind, turn.source) for turn in read.turns], [('prompt', 'person'), ('prompt', 'schedule')])
+                firing = next(entry.body for entry in read.turns[1].entries if entry.kind == 'scheduled_prompt')
+                self.assertEqual((firing.kind, firing.fired_at), (kind, '2026-12-30T17:23:00Z'))
+                built = writer.write(read, cwd='/new')[0]
+                again = reader.read(rows.encode(built).splitlines(keepends=True))
+                self.assertEqual(([(turn.kind, turn.source) for turn in again.turns], kinds(again)),
+                                 ([(turn.kind, turn.source) for turn in read.turns], kinds(read)))
 
     def test_a_reply_goes_back_with_what_only_claude_reads(self):
         """Claude sends a redacted block back as it is, and takes a null `perTurnEffort` as no effort at all. An entry
@@ -491,6 +886,63 @@ class ClaudeSessionTest(unittest.TestCase):
         built, _ = writer.write(read.transcript(), cwd='/new')
         carried = [row['attachment'] for row in built if row['type'] == 'attachment']
         self.assertEqual([[task['id'] for task in row['tasks']] for row in carried], [['keep']] * 2)
+
+    def test_a_job_claude_stopped_at_exit_stays_stopped_when_written(self):
+        """Claude writes a job the person stopped on leaving into its carry's `ended`, and doesn't start it again on resume.
+        A written session that dropped that would have Claude start it again from its call, live in 2.1.358."""
+        made = {'cron': '*/1 * * * *', 'prompt': 'Check', 'recurring': True}
+
+        def create(s, id, reply):
+            parent = s.say(reply, call(f'c{id}', 'CronCreate', **made))
+            said = schedule.RESULTS['CronCreate'][1](made, schedule.Job(id, 'Every minute', True, expires_after_ms=7 * 86_400_000))
+            s.result(f'c{id}', said.content, parent, said.structured)
+
+        def session(after_compaction, again=None):
+            s = Stored()
+            s.prompt('Go', **HUMAN)
+            create(s, 'j1', 'm1')
+            s.say('m2', text('Done'))
+            task = {'id': 'j1', 'cron': made['cron'], 'prompt': 'Check', 'createdAt': 1, 'recurring': True}
+            if after_compaction == 'plugin':  # a plugin's install keeps no named rows; Claude's carry comes after it
+                s.add('system', subtype='compact_boundary', compactMetadata={'trigger': 'manual', 'preTokens': 9},
+                      logicalParentUuid=f'u{len(s.rows) - 1}', parentUuid=None)
+                s.prompt('A summary of what came before.')
+                s.say('m3', text('Understood.'), copied=True)
+            elif after_compaction:
+                s.compact()
+            if after_compaction:  # Claude got the job back from a carry: it names it in both
+                s.attach('session_cron_carry', tasks=[task])
+                s.attach('session_cron_carry', tasks=[task], ended=['j1'])
+            else:
+                s.attach('session_cron_carry', tasks=[], ended=['j1'])
+            if again is not None:  # made again after it was stopped: the later call wins
+                s.prompt('Again', **HUMAN)
+                create(s, again, 'm4')
+            return s
+
+        def pending(lines):
+            ctx = Context()
+            read, place = reader.Reader(ctx=ctx), 0
+            for line in lines:
+                item = transcripts.entry(place, line)
+                place += item.size
+                read.feed(item, json.loads(line))
+            return read, [job.schedule_id for job in ctx.schedules.pending(ctx.at)]
+
+        for after_compaction in (False, True, 'plugin'):
+            with self.subTest(after_compaction=after_compaction):
+                read, jobs = pending(session(after_compaction).lines())
+                self.assertEqual(jobs, [])
+                built, _ = writer.write(read.transcript(), cwd='/new', version='2.1.358')
+                carried = [row['attachment'] for row in built if row.get('attachment', {}).get('type') == 'session_cron_carry']
+                self.assertEqual({key: value for key, value in carried[-1].items() if key != 'type'}, {'tasks': [], 'ended': ['j1']})
+                self.assertEqual(pending(json.dumps(row).encode() + b'\n' for row in built)[1], [])
+            for again in ('j2',):  # Claude's job IDs are random, so one made again has a new one
+                with self.subTest(after_compaction=after_compaction, again=again):
+                    read, jobs = pending(session(after_compaction, again).lines())
+                    self.assertEqual(jobs, [again])
+                    built, _ = writer.write(read.transcript(), cwd='/new', version='2.1.358')
+                    self.assertEqual(pending(json.dumps(row).encode() + b'\n' for row in built)[1], [again])
 
     def test_a_message_names_its_sender_also_without_a_relation(self):
         """Antigravity doesn't say how the sender of an agent's message is related. Claude names a sender only in an envelope, so

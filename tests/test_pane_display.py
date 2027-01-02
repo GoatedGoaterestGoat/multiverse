@@ -25,6 +25,7 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("claude", FIXTURES / "claude/screens-2.1.337.json"),
            ("claude", FIXTURES / "claude/screens-2.1.346.json"),
            ("claude", FIXTURES / "claude/screens-2.1.347.json"),
+           ("claude", FIXTURES / "claude/screens-2.1.358.json"),
            ("codex", FIXTURES / "codex/screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.164.0.json"),
            ("codex", FIXTURES / "codex/upstream-screens-0.166.0.json"),
@@ -47,7 +48,9 @@ SCREENS = (("claude", FIXTURES / "claude/screens-2.1.314.json"), ("claude", FIXT
            ("agy", FIXTURES / "agy/screens-1.5.23.json"),
            ("agy", FIXTURES / "agy/screens-1.5.24.json"),
            ("agy", FIXTURES / "agy/screens-1.5.25.json"),
-           ("agy", FIXTURES / "agy/screens-1.5.30.json"))
+           ("agy", FIXTURES / "agy/screens-1.5.30.json"),
+           ("agy", FIXTURES / "agy/screens-1.6.6.json"),
+           ("agy", FIXTURES / "agy/screens-1.6.7.json"))
 # Screens that stay exactly as they are: dialogs, which the person answers in the pane, and screens whose end the
 # harness can't be sure is its input.
 UNCHANGED = {"model dialog", "trust dialog", "permission dialog", "question dialog", "command approval",

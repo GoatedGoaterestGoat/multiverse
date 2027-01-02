@@ -539,6 +539,65 @@ class McpReadWriteTest(unittest.TestCase):
 
 
 class McpResourceReadWriteTest(unittest.TestCase):
+    def test_deferred_resource_namespace_requires_helper_evidence(self):
+        """A non-prefixed MCP server can own both the namespace and the three tool names."""
+        ctx = Context(cwd='/work')
+        name = 'list_mcp_resources'
+        call = calls.tool_call(name, {}, 'r', namespace='mcp_utils')
+        body = '{"resources":[]}'
+        out = calls.tool_output(call, body)
+        self.assertEqual(mcp.read(call, out, None, ctx=ctx).call.tool, 'mcp_list_resources')
+        self.assertIsNone(mcp.read(call, None, None, ctx=ctx))
+        encrypted = dict(call, arguments='{"server":"opaque"}', encrypted_function_args=['server'])
+        self.assertIsNone(mcp.read(encrypted, out, None, ctx=ctx))
+        self.assertIsNone(mcp.read(call, calls.tool_output(call, 'unexpected'), None, ctx=ctx))
+        result = {'content': [{'type': 'text', 'text': body}]}
+        item = display.mcp('r', 'mcp_utils', name, {}, result=result)
+        framed = calls.tool_output(call, mcp.render(result))
+        for output in (framed, out, None):
+            action = mcp.read(call, output, item, ctx=ctx)
+            self.assertEqual((action.call.tool, action.call.arguments.server), ('mcp_call', 'mcp_utils'))
+        other = display.mcp('r', 'codex', name, {}, result=result)
+        self.assertEqual(mcp.read(call, framed, other, ctx=ctx).call.tool, 'mcp_call')
+        self.assertEqual(mcp.read(call, out, dict(other, id='old'), ctx=ctx).call.tool, 'mcp_call')
+        ctx.non_prefixed_servers = ('mcp_utils',)
+        self.assertEqual(mcp.read(call, out, None, ctx=ctx).call.tool, 'mcp_call')
+
+    def test_resource_namespace_follows_target_and_yields_to_an_mcp_server(self):
+        """Deferral is selected by the destination model and disabled by a callable namespace collision."""
+        call = n.ToolCall(call_id='a', arguments=n.McpListResourcesArgs())
+        bundled = target.resolve(model='gpt-6.1-terra', settings={})
+        self.assertIsNone(bundled.resource_namespace)
+        native, = mcp.write(call, None, ctx=Context(cwd='/work', target=bundled))
+        self.assertNotIn('namespace', native.call)
+
+        model = {'id': 'fixture', 'default': True, 'deferred_mcp_resource_tools': True}
+        with patch.object(target.models, 'table', return_value={'models': [model]}):
+            for features, expected in (
+                    ({}, 'mcp_utils'), ({'non_prefixed_mcp_tool_names': True}, None),
+                    ({'non_prefixed_mcp_tool_names': {'enabled': True, 'server_names': ['mcp-utils']}}, None)):
+                settings = {'features': features, 'mcp_servers': {'mcp_utils': {}}}
+                ctx = Context(cwd='/work', target=target.resolve(settings=settings))
+                self.assertEqual(mcp.write(call, None, ctx=ctx)[0].call.get('namespace'), expected)
+            ctx = Context(cwd='/work', target=target.resolve(settings={}))
+            ctx.mcp_names[mcp.Tool('mcp_utils', 'other')] = ('mcp_utils', 'other')
+            self.assertNotIn('namespace', mcp.write(call, None, ctx=ctx)[0].call)
+
+    def test_deferred_helper_can_query_a_prefixed_server_named_mcp_utils(self):
+        """With prefixes enabled the server owns mcp__mcp_utils and the helper still owns mcp_utils."""
+        model = {'id': 'fixture', 'default': True, 'deferred_mcp_resource_tools': True}
+        for server in ('mcp_utils', 'mcp-utils'):
+            with patch.object(target.models, 'table', return_value={'models': [model]}):
+                ctx = Context(cwd='/work', target=target.resolve(settings={'mcp_servers': {server: {}}}))
+            call = n.ToolCall(call_id='a', arguments=n.McpListResourcesArgs(server=server))
+            result = n.ToolResult(call_id='a', detail=n.McpListResourcesDetail(outcome='ok', resources=()))
+            native, = mcp.write(call, result, ctx=ctx)
+            self.assertEqual(native.call['namespace'], 'mcp_utils')
+            output = calls.tool_output(native.call, native.output)
+            self.assertEqual(mcp.read(native.call, output, native.item, ctx=ctx).call, call)
+            for other in (None, calls.tool_output(native.call, 'Output:\n' + native.output)):
+                self.assertEqual(mcp.read(native.call, other, native.item, ctx=ctx).call.tool, 'mcp_call')
+
     def test_resource_helpers_roundtrip_and_standalone_display(self):
         """All three Codex resource helpers round-trip paired and standalone display items without misclassifying errors."""
         read_ctx = Context(cwd='/work', provider='openai', account='acct-a')
@@ -587,6 +646,11 @@ class McpResourceReadWriteTest(unittest.TestCase):
                 self.assertEqual(paired.call.tool, norm_tool)
                 self.assertEqual(paired.result.detail.outcome, 'ok')
 
+                deferred = dict(call, namespace='mcp_utils')
+                self.assertEqual(mcp.read(deferred, out, item, ctx=read_ctx), paired)
+                self.assertEqual(mcp.read(deferred, out, None, ctx=read_ctx), paired)
+                self.assertEqual(mcp.read(deferred, None, item, ctx=read_ctx).call, paired.call)
+
                 # Standalone McpToolCall display item (from Code Mode) decodes to the same normalized tool.
                 standalone = mcp.read(None, None, item, ctx=read_ctx)
                 self.assertEqual(standalone.call.tool, norm_tool)
@@ -599,6 +663,7 @@ class McpResourceReadWriteTest(unittest.TestCase):
                 # Write back produces valid Codex resource output and display item.
                 native = mcp.write(paired.call, paired.result, ctx=write_ctx)[0]
                 self.assertEqual(native.call['name'], native_name)
+                self.assertNotIn('namespace', native.call)
                 self.assertEqual(mcp.parse_resource(native_name, native.output), body)
                 self.assertEqual(native.item['tool'], native_name)
 

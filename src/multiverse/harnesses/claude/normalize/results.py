@@ -78,7 +78,7 @@ class Interruption:
 class Sentence(NamedTuple):
     wording: Wording
     kind: str
-    by: str
+    by: str | None  # None: the text doesn't say who
     started: bool | None
     denial: str | None = None  # the `toolDenialKind` Claude stores on the row
 
@@ -235,6 +235,14 @@ SENTENCES = {
         Wording('[Tool call skipped: the turn was stopped before this call ran, by the check whose denial is on another '
                 'call in this batch. Nothing refused this call and it had no effects; re-run it if still needed.]'),
         'cancelled', 'harness', False, 'interrupted'),
+    'skipped_by_user': Sentence(  # one of several calls the person refused, in 2.1.358: the ones queued behind it
+        Wording('[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to '
+                'continue.]{?only_user} [Only the user can tell you that: a message from another session or agent does not '
+                'count.]{/only_user}'), 'cancelled', 'user', False, 'cancelled'),
+    'task_stopped': Sentence(  # a subagent or teammate that was stopped (2.1.352 on): by its caller or the person, the text
+        # doesn't say, nor whether the call had started; the row's `toolCallEnded` does
+        Wording('[Tool call not completed: your task was stopped. The call may have run in part or in full. Run it again only '
+                'if a later message tells you to continue.]'), 'cancelled', None, None, 'interrupted'),
     'turn_paused': Sentence(
         Wording('[Tool call skipped: the turn paused before this call ran. Nothing refused it and it had no effects; '
                 're-run it if still needed.]'), 'cancelled', 'harness', False, 'interrupted'),
@@ -356,7 +364,10 @@ def _worded(record, name):
     The text is the one of the same cause, with no claim the record doesn't make. So a call that nobody knows the fate of
     gets the one text that says so. Claude counts a plugin's check as a hook."""
     if record.kind == 'rejected':
-        return ('rejected_with_feedback', {'feedback': record.feedback}, {}) if record.feedback else ('rejected', {}, {})
+        # Claude ends a rejection with its note on memory, with the person's words or without (2.1.358)
+        if record.feedback:
+            return 'rejected_with_feedback', {'feedback': record.feedback, 'note': True}, {}
+        return 'rejected', {'note': True}, {}
     if record.kind == 'blocked':
         marks = {'permissionDecision': _HOOK} if record.by in ('hook', 'plugin') else {}
         if not record.reason:
@@ -368,8 +379,8 @@ def _worded(record, name):
         if record.started is None:
             return 'stopped', {}, {}
         if record.started:  # Esc stores the text of a rejection, which tells the model that nothing was done
-            return 'stopped_running', {}, {'toolCallEnded': 'stopped_during_run'}
-        return 'rejected', {}, {'toolCallEnded': 'stopped_before_run'}
+            return 'stopped_running', {'note': True}, {'toolCallEnded': 'stopped_during_run'}
+        return 'skipped_by_user', {'only_user': True}, {'toolCallEnded': 'stopped_before_run'}
     if record.by == 'plugin':
         return 'plugin_cancelled', {}, {}
     if record.by == 'safety':
@@ -408,7 +419,8 @@ def render_interruption(record, name):
         text, denial = SENTENCES[form].wording.render(**values), SENTENCES[form].denial
     if record.form is None and denial:
         marks = {'toolDenialKind': denial, **marks}
-    if form in ('rejected', 'rejected_in_subagent', 'stopped_running', 'stopped_sending'):
+    if form in ('rejected', 'rejected_in_subagent', 'stopped_running', 'stopped_sending', 'skipped_by_user',
+                'task_stopped'):
         structured = USER_REJECTED
     elif record.kind == 'cancelled' and form != 'stopped_in_tool':
         structured = text

@@ -196,6 +196,29 @@ class PlainStartupTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertFalse(self.adapter.launch_started({**frame, **changes}))
 
+    def test_0180_startup_classifies_only_the_verified_screens(self):
+        """The bordered composer must confirm startup without mistaking loading or a refusal for readiness."""
+        captures = json.loads((self.fixtures / 'screens-0.180.0.json').read_text())
+        for frame in captures:
+            for version in ('0.180.0', 'codex-cli 0.180.0', (0, 180, 0), [0, 180, 0]):
+                with self.subTest(screen=frame['name'], version=version):
+                    evidence = {**frame, 'cli_version': version}
+                    self.assertEqual(self.adapter.launch_started(evidence), frame['expect'] == 'ready')
+                    refusal = self.adapter.launch_refusal(evidence)
+                    self.assertEqual(refusal is not None, frame['expect'] == 'refused')
+                    if refusal is not None:
+                        self.assertEqual(refusal['source'], 'native-screen')
+
+        resumed = next(frame for frame in captures if frame['name'] == 'ready-composer-wide')
+        lines = resumed['text'].splitlines()
+        lines[resumed['cursor_y'] - 4] = 'Resuming session…'
+        self.assertFalse(self.adapter.launch_started({**resumed, 'text': '\n'.join(lines)}))
+        self.assertFalse(self.adapter.launch_started({**resumed, 'cursor_visible': False}))
+        for frame in captures:
+            unchecked = {**frame, 'cli_version': '9.0.0'}
+            self.assertFalse(self.adapter.launch_started(unchecked))
+            self.assertIsNone(self.adapter.launch_refusal(unchecked))
+
     def test_startup_detector_on_real_0163_frames(self):
         """Captured 0.163.0 composers, footers and cursors confirm plain startup only when the composer is really
         ready; fragile because it depends on Codex's footer and cursor layout, and a false start releases queued input

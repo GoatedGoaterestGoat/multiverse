@@ -90,7 +90,7 @@ class NameColumn(Column):
             label.append(guide, style=f"not bold {accent}")
         label.append(("▾ " if row["expanded"] else "▸ ") if group else "  ")
         marks = []
-        if not group and row.get("status") == "waiting":
+        if not group and (row.get("status") == "waiting" or row.get("on_user")):  # one mark: it needs the person
             marks.append((" ●", f"bold {theme.PEACH}"))
         if not group and row.get("damaged"):
             marks.append((" ⚠", f"bold {theme.RED}"))
@@ -199,6 +199,8 @@ class PhaseColumn(Column):
         value = clean(phase_label(row) or "—")
         if width is not None and cell_len(value) > width:
             value = clean(row.get("phase") or "—")
+        if row.get("on_user"):  # blocked on the person: as prominent as waiting, in blocked's own colour
+            return Text(value, style=f"bold reverse {theme.YELLOW}")
         return Text(value, style=STATE_COLORS.get(value.partition(" ")[0], theme.SUBTEXT0))
 
 
@@ -232,7 +234,8 @@ class SummaryColumn(Column):
 
     def group_value(self, row):
         return ((f'{row["waiting"]} waiting · ' if row["waiting"] else "")
-                + (f'{row["blocked"]} blocked · ' if row["blocked"] else "") + clean(row["description"]))
+                + (f'{row["blocked"]} blocked' + (f' ({row["on_user"]} on user)' if row.get("on_user") else "") + " · "
+                   if row["blocked"] else "") + clean(row["description"]))
 
 
 class TaskColumn(Column):

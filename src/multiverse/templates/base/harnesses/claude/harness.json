@@ -3,6 +3,6 @@
   "adapter": "claude",
   "description": "Claude Code; prompt-led coordination and an assigned native session UUID.",
   "settings": {
-    "model": "claude-opus-5-5"
+    "model": "opus"
   }
 }

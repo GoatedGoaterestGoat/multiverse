@@ -11,7 +11,8 @@ from multiverse.harnesses.agy import (
 from multiverse.harnesses.claude import ClaudeAdapter
 from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.types import (
-    NormalizedTurnSlice, NormalizeIncrementalRequest, NormalizeReadRequest, NormalizeWriteRequest, SessionHandle,
+    NormalizedResultLink, NormalizedTurnSlice, NormalizeIncrementalRequest, NormalizeReadRequest, NormalizeWriteRequest,
+    SessionHandle,
     TargetProvenance, TranscriptUnavailable,
 )
 from multiverse.plugins import api, loader
@@ -409,9 +410,11 @@ class AgyProviderTests(PluginTestCase):
             third = self.adapter.normalize_incremental(replace(request, state=second.state))
         self.assertEqual(seen, [(0, 3), (2, 3), (3, 3)])
         self.assertEqual([item.native_row for item in third.rows], [f'{ID}:step-3', f'{ID}:step-4'])
-        self.assertEqual((third.updates[0].native_row, third.updates[0].part_index,
-                          third.updates[0].unanswered, third.updates[0].caused_by_row),
-                         (f'{ID}:step-2', 2, False, f'{ID}:step-3'))
+        self.assertEqual(third.row_order, (f'{ID}:step-3', f'{ID}:step-4'))
+        self.assertEqual(third.updates, ())
+        self.assertEqual(third.rows[0].result_links, {
+            0: NormalizedResultLink(call_row=f'{ID}:step-2', answers=True, in_call_turn=True),
+        })
         self.assertEqual(third.state['ranges'], [[ID, 4]])
         self.assertEqual(json.loads(json.dumps(third.state)), third.state)
 
@@ -2185,3 +2188,438 @@ class AgyProviderTests(PluginTestCase):
         with self.assertRaises(transcripts.Retry) as ctx:
             normalization.read_normalized(self.root, worker)
         self.assertTrue(ctx.exception.native_absent)
+
+    def test_entry_place_background_refresh_and_cross_turn_result_links(self):
+        """A background task stored while running then finished keeps its link and final result, and a cross-turn result lands in its call's turn."""
+        bg = call('run_command', {'CommandLine': 'long_job', 'WaitMsBeforeAsync': 500}, id='bg-1')
+        rows = [
+            prompt(0, 'start job'),
+            planner(1, bg),
+            result(2, bg, fmt.build_background(fmt.Background(f'{ID}/task-bg', output='running')),
+                   status=STATUS.RUNNING, task_details=proto.TaskDetails.build(id=f'{ID}/task-bg')),
+            planner(3, response='started'),
+        ]
+        self._replace_history(rows)
+        self.assertEqual(normalized_sync._sync_agent_once(self.root, self.worker), 'd')
+        mid = normalization.read_normalized(self.root, self.worker).transcript
+        self.assertFalse(_parts(mid, 'tool_call')[0].unanswered)
+        self.assertEqual(_parts(mid, 'tool_result')[0].detail.state, 'running')
+
+        # Finish the background step in place (Rule 4) and add a later prompt plus a cross-turn result.
+        later_call = call('run_command', {'CommandLine': 'echo late'}, id='late-1')
+        rows[2] = result(2, bg, fmt.build_shell(fmt.Shell('completed', 'all done', 0)), status=STATUS.DONE)
+        rows.extend([
+            prompt(4, 'turn two'),
+            planner(5, later_call),
+            prompt(6, 'turn three'),
+            result(7, later_call, fmt.build_shell(fmt.Shell('completed', 'late output', 0))),
+            planner(8, response='wrapped up'),
+        ])
+        self._replace_history(rows)
+        self.assertEqual(normalized_sync._sync_agent_once(self.root, self.worker), 'd')
+
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session()))
+        stored = normalization.read_normalized(self.root, self.worker).transcript
+        self.conversation.unlink()
+        with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+            gone = normalization.read_normalized(self.root, self.worker).transcript
+        for doc in (direct, stored, gone):
+            self.assertEqual([t.id for t in doc.turns], ['step-0', 'step-4', 'step-6'])
+            bg_call, bg_res = [e.body for e in doc.turns[0].entries if e.kind.startswith('tool_')]
+            self.assertFalse(bg_call.unanswered)
+            self.assertEqual((bg_res.detail.state, bg_res.detail.exit_code, bg_res.content[0].text),
+                             ('completed', 0, 'all done'))
+            late_entries = [(e.ref, e.kind, getattr(e.body, 'unanswered', None))
+                            for e in doc.turns[1].entries if e.kind.startswith('tool_')]
+            self.assertEqual(late_entries, [('step-5', 'tool_call', False), ('step-7', 'tool_result', None)])
+            self.assertEqual([e.kind for e in doc.turns[2].entries if e.kind == 'tool_result'], [])
+
+    def test_entry_place_alternating_fork_specializes_matched_shell_call(self):
+        """A fork storing a shell call first must still receive a pause specialization when the original syncs both rows in one batch."""
+        orig_id, fork_id = str(uuid4()), str(uuid4())
+        orig = self.agent('orig-spec', harness='agy', native_id=orig_id,
+                          native_session_home=str(self.home), native_session_provider='agy')
+        fork = self.agent('fork-spec', harness='agy', native_id=fork_id,
+                          native_session_home=str(self.home), native_session_provider='agy')
+        sleeper = call('run_command', {'CommandLine': 'sleep 2'}, id='s-1')
+        rows = [
+            prompt(0, 'wait'),
+            planner(1, sleeper),
+            result(2, sleeper, fmt.build_shell(fmt.Shell('completed', '', 0))),
+            planner(3, response='done'),
+        ]
+        self._replace_history(rows, trajectory=orig_id, identity=orig_id)
+        self._replace_history(rows, trajectory=fork_id, identity=fork_id, parents=((orig_id, 3, FORK),))
+        orig_session = self._session(identity=orig_id, directory=orig)
+        fork_session = self._session(identity=fork_id, directory=fork)
+
+        # Fork stores step-0 and step-1 first (shell, unanswered=True), before step-2 is seen.
+        normalized_store.sync_session_slice(self.root, fork, self.adapter, fork_session, max_rows=2, max_batches=1)
+        # Original syncs all 4 rows in one batch: matches step-1 and emits step-2 (which specializes step-1 to pause).
+        self.assertEqual(normalized_sync._sync_agent_once(self.root, orig), 'd')
+        # Fork finishes syncing step-2 and step-3.
+        self.assertEqual(normalized_sync._sync_agent_once(self.root, fork), 'd')
+
+        for agent_dir in (orig, fork):
+            doc = normalization.read_normalized(self.root, agent_dir).transcript
+            self.assertEqual([(c.tool, c.unanswered) for c in _parts(doc, 'tool_call')], [('pause', False)])
+            self.assertEqual([(r.tool, r.detail.outcome) for r in _parts(doc, 'tool_result')], [('pause', 'completed')])
+
+    def test_entry_place_same_batch_and_split_specialization_revert_when_pinned(self):
+        """A sleep call stores result-independent shell at its row so pinning before the result matches direct reads."""
+        native = call('run_command', {'CommandLine': 'sleep 2'}, id='sleep')
+        rows = [
+            prompt(0, 'wait'), planner(1, native),
+            result(2, native, fmt.build_shell(fmt.Shell('completed', '', 0))), planner(3, response='done'),
+        ]
+        for label, split in (('same_batch', False), ('split_batch', True)):
+            with self.subTest(label):
+                identity = str(uuid4())
+                worker = self.agent(f'pin-{label}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                self._replace_history(rows, trajectory=identity, identity=identity)
+                session = self._session(identity=identity, directory=worker)
+                if split:
+                    normalized_store.sync_session_slice(self.root, worker, self.adapter, session,
+                                                        max_rows=2, max_batches=1)
+                self.assertEqual(normalized_sync._sync_agent_once(self.root, worker), 'd')
+                unpinned, = _parts(normalization.read_normalized(self.root, worker).transcript, 'tool_call')
+                self.assertEqual((unpinned.tool, unpinned.unanswered), ('pause', False))
+                direct, = _parts(self.adapter.to_normalized(NormalizeReadRequest(session=session, tip='step-1')),
+                                 'tool_call')
+                pinned, = _parts(normalization.read_normalized(self.root, worker, tip='step-1').transcript, 'tool_call')
+                self.assertEqual((direct.tool, direct.unanswered), ('shell', True))
+                self.assertEqual((pinned.tool, pinned.unanswered), ('shell', True))
+
+    def test_entry_place_cross_turn_link_to_matched_call_survives_reused_native_id(self):
+        """Batch-independent call_id deduplication keeps a fork's result link matching its parent's stored call ID."""
+        parent_id, child_id = str(uuid4()), str(uuid4())
+        parent = self.agent('entry-parent', harness='agy', native_id=parent_id,
+                            native_session_home=str(self.home), native_session_provider='agy')
+        child = self.agent('entry-child', harness='agy', native_id=child_id,
+                           native_session_home=str(self.home), native_session_provider='agy')
+        first = call('run_command', {'CommandLine': 'echo first'}, id='shared')
+        second = call('run_command', {'CommandLine': 'echo second'}, id='shared')
+        rows = [
+            prompt(0, 'work'), planner(1, first),
+            result(2, first, fmt.build_shell(fmt.Shell('completed', 'first', 0))),
+            planner(3, second), prompt(4, 'continue'),
+            result(5, second, fmt.build_shell(fmt.Shell('completed', 'second', 0))),
+            planner(6, response='done'),
+        ]
+        self._replace_history(rows[:4], trajectory=parent_id, identity=parent_id)
+        self._replace_history(rows, trajectory=child_id, identity=child_id, parents=((parent_id, 3, FORK),))
+        parent_session = self._session(identity=parent_id, directory=parent)
+        normalized_store.sync_session_slice(self.root, parent, self.adapter, parent_session, max_rows=3, max_batches=1)
+        normalized_store.sync_session_slice(self.root, parent, self.adapter, parent_session, max_rows=1, max_batches=1)
+        self.assertEqual(normalized_sync._sync_agent_once(self.root, child), 'd')
+        direct = self.adapter.to_normalized(NormalizeReadRequest(session=self._session(identity=child_id, directory=child)))
+        stored = normalization.read_normalized(self.root, child).transcript
+        for doc in (direct, stored):
+            self.assertEqual([item.content[0].text for item in _parts(doc, 'tool_result')], ['first', 'second'])
+            self.assertEqual([item.unanswered for item in _parts(doc, 'tool_call')], [False, False])
+        self.assertEqual([item.call_id for item in _parts(stored, 'tool_call')],
+                         [item.call_id for item in _parts(direct, 'tool_call')])
+
+    def test_entry_place_file_artifact_arguments_follow_result(self):
+        """Artifact arguments learned from a FileEdit result follow that row in either batching mode."""
+        path = '/project/a'
+        native = call('write_file', {'Path': path, 'Content': 'x'})
+        payload = proto.pack_file_edit(proto.FileEdit.build(
+            kind=1, path=path, artifact_metadata={'summary': 'Document'},
+        ))
+        rows = [prompt(0, 'write'), planner(1, native),
+                result(2, native, fmt.build_write(True), payload=payload), planner(3, response='done')]
+        for split in (False, True):
+            with self.subTest(split=split):
+                identity = str(uuid4())
+                worker = self.agent(f'artifact-{split}', harness='agy', native_id=identity,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                session = self._session(identity, worker)
+                self._replace_history(rows, trajectory=identity, identity=identity)
+                if split:
+                    normalized_store.sync_session_slice(self.root, worker, self.adapter, session,
+                                                        max_rows=2, max_batches=1)
+                self.assertEqual(normalized_sync._sync_agent_once(self.root, worker), 'd')
+                direct, = _parts(self.adapter.to_normalized(NormalizeReadRequest(session=session)), 'tool_call')
+                stored, = _parts(normalization.read_normalized(self.root, worker).transcript, 'tool_call')
+                self.assertEqual(stored.arguments, direct.arguments)
+                self.assertEqual(stored.arguments.artifact_metadata.summary, 'Document')
+                self.assertFalse(stored.unanswered)
+                pinned, = _parts(normalization.read_normalized(self.root, worker, tip='step-1').transcript,
+                                 'tool_call')
+                self.assertIsNone(pinned.arguments.artifact_metadata)
+                self.assertTrue(pinned.unanswered)
+
+    def test_entry_place_reserves_only_allocated_call_ids(self):
+        """A result alias reserves nothing and a consumed payload-only call keeps its allocated ID."""
+        cases = (
+            ('first', 'reused', False, 'reused'),
+            ('shared', 'shared', True, 'step-3-call-0-1'),
+        )
+        for first_id, next_id, payload_only, expected in cases:
+            with self.subTest(payload_only=payload_only):
+                earlier = call('run_command', {'CommandLine': 'echo first'}, id=first_id)
+                later = call('run_command', {'CommandLine': 'echo second'}, id=next_id)
+                text = fmt.build_shell(fmt.Shell('completed', 'first', 0))
+                if payload_only:
+                    earlier_result = result(2, None, text, tool_result_step={
+                        'call_id': first_id, 'function_result': {'name': 'run_command'},
+                    })
+                else:
+                    modified = call('run_command', {'CommandLine': 'echo first'}, id='reused')
+                    earlier_result = result(2, earlier, text, modified=modified)
+                self._replace_history([prompt(0, 'work'), planner(1, earlier), earlier_result, planner(3, later),
+                                       result(4, later, fmt.build_shell(fmt.Shell('completed', 'second', 0)))])
+                request = NormalizeIncrementalRequest(session=self._session())
+                whole = self.adapter.normalize_incremental(request)
+                prefix = self.adapter.normalize_incremental(replace(request, max_rows=3))
+                self.assertFalse(prefix.state['calls'])
+                self.assertEqual(prefix.state['allocated_call_ids'], [first_id])
+                state = json.loads(json.dumps(prefix.state))
+                old_state = {key: value for key, value in state.items() if key != 'allocated_call_ids'}
+                restored = self.adapter.normalize_incremental(replace(request, state=state))
+                upgraded = self.adapter.normalize_incremental(replace(request, state=old_state))
+                for batch in (whole, restored, upgraded):
+                    second, = [entry.body.call_id for row in batch.rows for entry in row.entries
+                               if entry.ref == 'step-3' and entry.kind == 'tool_call']
+                    self.assertEqual(second, expected)
+                if payload_only:
+                    old_open = self.adapter.normalize_incremental(replace(request, max_rows=4))
+                    state = json.loads(json.dumps(old_open.state))
+                    del state['allocated_call_ids']
+                    state['calls'][0][3] = first_id
+                    final = self.adapter.normalize_incremental(replace(request, state=state))
+                    tool_result, = [entry.body for row in final.rows for entry in row.entries
+                                    if entry.kind == 'tool_result']
+                    self.assertEqual(tool_result.call_id, first_id)
+
+    def test_entry_place_row_order_preserves_interleaved_matched_and_own_rows(self):
+        """Interleaved matched and own rows in one batch must emit file-order row_order."""
+        parent_id, child_id = str(uuid4()), str(uuid4())
+        child = self.agent('order-child', harness='agy', native_id=child_id,
+                           native_session_home=str(self.home), native_session_provider='agy')
+        rows = [prompt(0, 'one'), planner(1, response='r1'), prompt(2, 'two'), planner(3, response='r2')]
+        self._replace_history(rows, trajectory=child_id, identity=child_id, parents=((parent_id, 3, FORK),))
+        child_session = self._session(identity=child_id, directory=child)
+        # Known rows hold step-0 and step-2, leaving step-1 and step-3 as own rows interleaved between them.
+        batch = self.adapter.normalize_incremental(NormalizeIncrementalRequest(
+            session=child_session, known_rows=frozenset({f'{parent_id}:step-0', f'{parent_id}:step-2'}),
+        ))
+        self.assertEqual(batch.matched_rows, (f'{parent_id}:step-0', f'{parent_id}:step-2'))
+        self.assertEqual(batch.matched_row_turns, {
+            f'{parent_id}:step-0': 'step-0',
+            f'{parent_id}:step-2': 'step-2',
+        })
+        self.assertEqual([r.native_row for r in batch.rows], [f'{parent_id}:step-1', f'{parent_id}:step-3'])
+        self.assertEqual(batch.row_order, tuple(f'{parent_id}:step-{i}' for i in range(4)))
+
+    def test_cleared_planner_cut_in_fork_is_not_shared_in_either_sync_order(self):
+        """A cleared planner whose tool calls depend on following steps must not be shared across a fork cut before them."""
+        def cleared_step(idx, kind, *, tool_id=None, tool_name=None):
+            meta = {'created_at': {'seconds': 100 + idx}}
+            if tool_id is not None or tool_name is not None:
+                meta['tool_call'] = proto.ChatToolCall.build(id=tool_id or '', name=tool_name or '')
+            return db.StepRow.from_step(idx, proto.CortexStep.build(type=kind, status=STATUS.CLEARED, metadata=meta))
+
+        log_entry = json.dumps({
+            'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+            'created_at': '1970-01-01T00:01:41Z', 'content': 'checking',
+            'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'echo hi'}}],
+        }) + '\n'
+
+        for first in ('full', 'cut'):
+            with self.subTest(first=first):
+                root_id, full_id, cut_id = str(uuid4()), str(uuid4()), str(uuid4())
+                full_rows = [
+                    prompt(0, 'go'),
+                    cleared_step(1, STEP.PLANNER_RESPONSE),
+                    result(2, call('run_command', {'CommandLine': 'echo hi'}, id='c-rec'), 'hi'),
+                ]
+                cut_rows = full_rows[:2]
+                self._replace_history(full_rows, trajectory=full_id, identity=full_id,
+                                      parents=((root_id, 2, FORK),), parent_conversation=root_id)
+                self._replace_history(cut_rows, trajectory=cut_id, identity=cut_id,
+                                      parents=((root_id, 1, FORK),), parent_conversation=root_id)
+                for cid in (full_id, cut_id):
+                    log_path = self.home / 'brain' / cid / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_path.write_text(log_entry)
+
+                first_id, second_id = (full_id, cut_id) if first == 'full' else (cut_id, full_id)
+                worker = self.agent(f'cleared-planner-{first}', harness='agy', native_id=first_id,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                launch_id = json.loads((worker / 'runtime.json').read_text())['launch_id']
+                direct_full = self.adapter.to_normalized(NormalizeReadRequest(
+                    session=self._session(identity=full_id, directory=worker),
+                ))
+                direct_cut = self.adapter.to_normalized(NormalizeReadRequest(
+                    session=self._session(identity=cut_id, directory=worker),
+                ))
+                self.assertEqual([e.kind for e in direct_full.turns[0].entries],
+                                 ['prompt', 'text', 'tool_call', 'tool_result'])
+                self.assertEqual([e.kind for e in direct_cut.turns[0].entries], ['prompt', 'text'])
+
+                first_gen = normalization.read_normalized(self.root, worker).generation
+                agents.rebind_session(self.root, worker.name, first_id, second_id,
+                                      'fork', launch_id, home=str(self.home))
+                second_gen = normalization.read_normalized(self.root, worker).generation
+                full_gen, cut_gen = (first_gen, second_gen) if first == 'full' else (second_gen, first_gen)
+
+                for remove_files in (False, True):
+                    if remove_files:
+                        agents.rebind_session(self.root, worker.name, second_id, str(uuid4()),
+                                              'clear', launch_id, home=str(self.home))
+                        for cid in (full_id, cut_id):
+                            self.conversation.with_name(f'{cid}.db').unlink(missing_ok=True)
+                    got_full = normalization.read_normalized(self.root, worker, generation=full_gen).transcript
+                    got_cut = normalization.read_normalized(self.root, worker, generation=cut_gen).transcript
+                    self.assertEqual([e.kind for e in got_full.turns[0].entries],
+                                     [e.kind for e in direct_full.turns[0].entries])
+                    self.assertEqual([e.kind for e in got_cut.turns[0].entries],
+                                     [e.kind for e in direct_cut.turns[0].entries])
+
+    def test_cleared_generic_result_with_competing_sibling_is_not_shared_in_either_sync_order(self):
+        """A cleared GENERIC result whose pairing depends on later competing headers must not be shared across a fork."""
+        native = call('run_command', {'CommandLine': 'echo hi'}, id='c-dup')
+        cleared_res = result(2, native, None, status=STATUS.CLEARED)
+        live_res = result(3, native, 'final', status=STATUS.DONE)
+
+        for first in ('full', 'cut'):
+            with self.subTest(first=first):
+                root_id, full_id, cut_id = str(uuid4()), str(uuid4()), str(uuid4())
+                full_rows = [prompt(0, 'go'), planner(1, native), cleared_res, live_res]
+                cut_rows = full_rows[:3]
+                self._replace_history(full_rows, trajectory=full_id, identity=full_id,
+                                      parents=((root_id, 3, FORK),), parent_conversation=root_id)
+                self._replace_history(cut_rows, trajectory=cut_id, identity=cut_id,
+                                      parents=((root_id, 2, FORK),), parent_conversation=root_id)
+
+                first_id, second_id = (full_id, cut_id) if first == 'full' else (cut_id, full_id)
+                worker = self.agent(f'cleared-result-{first}', harness='agy', native_id=first_id,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                launch_id = json.loads((worker / 'runtime.json').read_text())['launch_id']
+                direct_full = self.adapter.to_normalized(NormalizeReadRequest(
+                    session=self._session(identity=full_id, directory=worker),
+                ))
+                direct_cut = self.adapter.to_normalized(NormalizeReadRequest(
+                    session=self._session(identity=cut_id, directory=worker),
+                ))
+
+                def shape(doc):
+                    calls = [(e.body.call_id, e.body.unanswered) for t in doc.turns for e in t.entries
+                             if e.kind == 'tool_call']
+                    results = [e.body.call_id for t in doc.turns for e in t.entries if e.kind == 'tool_result']
+                    return calls, results
+
+                self.assertNotEqual(shape(direct_full), shape(direct_cut))
+
+                first_gen = normalization.read_normalized(self.root, worker).generation
+                agents.rebind_session(self.root, worker.name, first_id, second_id,
+                                      'fork', launch_id, home=str(self.home))
+                second_gen = normalization.read_normalized(self.root, worker).generation
+                full_gen, cut_gen = (first_gen, second_gen) if first == 'full' else (second_gen, first_gen)
+
+                for remove_files in (False, True):
+                    if remove_files:
+                        agents.rebind_session(self.root, worker.name, second_id, str(uuid4()),
+                                              'clear', launch_id, home=str(self.home))
+                        for cid in (full_id, cut_id):
+                            self.conversation.with_name(f'{cid}.db').unlink(missing_ok=True)
+                    got_full = normalization.read_normalized(self.root, worker, generation=full_gen).transcript
+                    got_cut = normalization.read_normalized(self.root, worker, generation=cut_gen).transcript
+                    self.assertEqual(shape(got_full), shape(direct_full))
+                    self.assertEqual(shape(got_cut), shape(direct_cut))
+
+    def test_mixed_status_cleared_and_live_fork_steps_stay_isolated_while_ordinary_steps_share(self):
+        """A CLEARED row stored first must never be shared into a live DONE sibling fork, while ordinary matched steps stay shared."""
+        def cleared_step(idx, kind):
+            return db.StepRow.from_step(idx, proto.CortexStep.build(
+                type=kind, status=STATUS.CLEARED, metadata={'created_at': {'seconds': 100 + idx}},
+            ))
+
+        img = png(1, 1)
+        log_text = ''.join(json.dumps(item) + '\n' for item in (
+            {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'created_at': '1970-01-01T00:01:41Z', 'content': 'second prompt'},
+            {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': '1970-01-01T00:01:42Z', 'content': 'full answer'},
+        ))
+
+        for first in ('cleared', 'live'):
+            with self.subTest(first=first):
+                root_id, cleared_id, live_id = str(uuid4()), str(uuid4()), str(uuid4())
+                shared_prompt = prompt(0, 'shared start')
+                live_rows = [
+                    shared_prompt,
+                    prompt(1, 'second prompt', media=[{'mime_type': 'image/png', 'inline_data': img}]),
+                    planner(2, thinking='private reasoning', response='full answer'),
+                ]
+                cleared_rows = [
+                    shared_prompt,
+                    cleared_step(1, STEP.USER_INPUT),
+                    cleared_step(2, STEP.PLANNER_RESPONSE),
+                ]
+                self._replace_history(live_rows, trajectory=live_id, identity=live_id,
+                                      parents=((root_id, 2, FORK),), parent_conversation=root_id)
+                self._replace_history(cleared_rows, trajectory=cleared_id, identity=cleared_id,
+                                      parents=((root_id, 2, FORK),), parent_conversation=root_id)
+                for cid in (cleared_id, live_id):
+                    log_path = self.home / 'brain' / cid / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_path.write_text(log_text)
+
+                first_id, second_id = (cleared_id, live_id) if first == 'cleared' else (live_id, cleared_id)
+                worker = self.agent(f'mixed-cleared-{first}', harness='agy', native_id=first_id,
+                                    native_session_home=str(self.home), native_session_provider='agy')
+                launch_id = json.loads((worker / 'runtime.json').read_text())['launch_id']
+                direct_live = self.adapter.to_normalized(NormalizeReadRequest(
+                    session=self._session(identity=live_id, directory=worker),
+                ))
+                direct_cleared = self.adapter.to_normalized(NormalizeReadRequest(
+                    session=self._session(identity=cleared_id, directory=worker),
+                ))
+
+                def sig(doc):
+                    return [(t.id, [e.kind for e in t.entries],
+                             [len(e.body.parts) for e in t.entries if e.kind == 'prompt'])
+                            for t in doc.turns]
+
+                # Live keeps image part + reasoning entry; cleared has neither.
+                self.assertNotEqual(sig(direct_live), sig(direct_cleared))
+                self.assertIn('thinking', [e.kind for t in direct_live.turns for e in t.entries])
+                self.assertNotIn('thinking', [e.kind for t in direct_cleared.turns for e in t.entries])
+
+                first_gen = normalization.read_normalized(self.root, worker).generation
+                agents.rebind_session(self.root, worker.name, first_id, second_id,
+                                      'fork', launch_id, home=str(self.home))
+                second_gen = normalization.read_normalized(self.root, worker).generation
+                cleared_gen, live_gen = (first_gen, second_gen) if first == 'cleared' else (second_gen, first_gen)
+
+                # Ordinary non-cleared step-0 must stay SHARED (stored as match alias in second session, not duplicated).
+                store_dir = worker / normalized_store.STORE_DIR
+                reg = json.loads((store_dir / 'conversations.json').read_text())
+                conv_id = reg['sessions'][f'agy:{second_id}']
+                log_records = [json.loads(line) for line in (store_dir / conv_id / 'log.jsonl').read_text().splitlines()
+                               if line.strip()]
+                step0_row = f'{root_id}:step-0'
+                self.assertTrue(any(
+                    r.get('op') == 'alias' and r.get('kind') == 'match'
+                    and r.get('native_id') == second_id and r.get('alias_row') == step0_row
+                    for r in log_records
+                ))
+                self.assertFalse(any(
+                    r.get('op') == 'row' and r.get('native_id') == second_id and r.get('native_row') == step0_row
+                    for r in log_records
+                ))
+
+                for remove_files in (False, True):
+                    if remove_files:
+                        agents.rebind_session(self.root, worker.name, second_id, str(uuid4()),
+                                              'clear', launch_id, home=str(self.home))
+                        for cid in (cleared_id, live_id):
+                            self.conversation.with_name(f'{cid}.db').unlink(missing_ok=True)
+                    got_live = normalization.read_normalized(self.root, worker, generation=live_gen).transcript
+                    got_cleared = normalization.read_normalized(self.root, worker, generation=cleared_gen).transcript
+                    self.assertEqual(sig(got_live), sig(direct_live))
+                    self.assertEqual(sig(got_cleared), sig(direct_cleared))

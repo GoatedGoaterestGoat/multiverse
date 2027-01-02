@@ -1,4 +1,5 @@
 """Focused Plugin API tests for normalized transcript reads, writes and run_once turns."""
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -50,7 +51,7 @@ class PluginNormalizationTests(PluginTestCase):
         props["native_session_home"] = str(store)
         write_json(props_path, props)
 
-        self.assertEqual(api.VERSION, (1, 27))
+        self.assertGreaterEqual(api.VERSION, (1, 27))
         self.assertFalse(hasattr(api, "NORMALIZATION_API_VERSION"))
         self.assertEqual(self.mv_obs.access(self.root), "observe")
         adapter = FakeNormalizerAdapter(store)
@@ -242,6 +243,27 @@ class PluginNormalizationTests(PluginTestCase):
             page3 = self.agent_.normalized_transcript(after=page2.next, tip=tip, limit=1)
             self.assertEqual([t.id for t in page3.turns], ["r4"])
             self.assertTrue(page3.at_end)
+
+    def test_a_session_written_through_the_api_is_for_the_installed_claude(self):
+        """A fork or a conversion is written through this path and names no Claude version: the session must carry the
+        turn numbers of the Claude the agent runs, or Claude resumes it numbering nothing and splits joined prompts."""
+        page = self.agent_.normalized_transcript(limit=10)
+        nt = api.normalized
+        later = nt.Turn(id="t-later", kind="prompt", source="person", source_harness="claude", entries=(
+            nt.Entry(body=nt.Compaction(trigger="plugin", summary="Earlier work"), role="harness"),
+            nt.Entry(body=nt.Prompt(parts=(nt.TextPart(text="Next"),), source="person", started_turn=True), role="user"),
+            nt.Entry(body=nt.Text(parts=(nt.TextPart(text="Done"),)), role="assistant")))
+        transcript = nt.NormalizedTranscript(turns=(*page.transcript.turns, later))
+        from multiverse.harnesses.claude import ClaudeAdapter
+        for installed, numbered in (((2, 1, 358), True), (None, False)):
+            with self.subTest(installed=installed), mock.patch(
+                    "multiverse.harnesses.claude.claude_version", return_value=installed) as asked, mock.patch.object(
+                    ClaudeAdapter, "_run_executable", return_value="/agent/bin/claude") as found:
+                built = self.claude.from_normalized(transcript, cwd=str(self.work), native_id="0b0c5e5e-1d4e-4f5a-8a1b-2c3d4e5f6a7b")
+                rows = [json.loads(line) for line in built.files[0].content.splitlines()]
+                self.assertEqual(any("turnPosition" in row for row in rows), numbered)
+                self.assertIn("PATH", found.call_args.args[0])  # the agent's launch environment, which names its Claude
+                self.assertEqual(asked.call_args.args[0], "/agent/bin/claude")
 
     def test_importing_api_and_runs_does_not_load_normalized_transcript(self):
         """Plain CLI commands, plugins and non-normalized runs must not pay the normalized_transcript import cost."""

@@ -1,7 +1,9 @@
 """What Claude's screen shows as a launch starts: its input box, or a prompt the person answers before the session.
 
-Claude asks some questions before it starts a session at all: whether to trust the folder, whether to add a
-directory `--add-dir` named, whether to accept bypass-permissions mode. Its plugin can't report them, because Claude
+Claude asks some questions before it starts a session at all: whether to trust the folder ("Trust this folder?" from
+2.1.358), whether to add a
+directory `--add-dir` named, whether to accept bypass-permissions mode, and from 2.1.358 whether to use Chrome's Claude
+extension ("Claude in Chrome extension detected", asked until it is answered once). Its plugin can't report them, because Claude
 runs a plugin's calls only once the session has started, so they are read from the pane. Each is a selection list
 (one row marked `❯`) with an "enter to confirm" footer (capitalized before Claude 2.1.341) and no input box; its first
 line under the top rule names it.

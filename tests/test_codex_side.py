@@ -1044,20 +1044,16 @@ class CodexSideTest(unittest.TestCase):
         self.assertEqual(root.grant_ceiling['sandbox'], {'type': 'dangerFullAccess'})
 
     def test_only_the_exact_fork_from_the_current_owner_is_allowed(self):
-        """Only the exact checked thread/fork shape from the current owner is allowed, and any other request stays
-        local; fragile because it pins Codex's fork parameters, and a looser check rebinds the primary."""
+        """A version upgrade must preserve the owned ephemeral fork without allowing a different binding."""
         before = self.primary_state()
-        for version in (None, 'unparseable', 'codex/0.162.1', 'codex/0.165.0'):
+        for version in ('codex/0.177.4', 'codex/0.180.0', 'codex/9.0.0', 'unparseable', None):
             with self.subTest(version=version):
-                view = self.connection('unknown-' + str(version), lambda: True)
+                view = self.connection('fork-' + str(version), lambda: True)
                 self.initialize(view, version)
-                with self.assertRaises(LocalProtocolError):
-                    view.outgoing(self.fork())
-        for version in ('0.163.0', '0.164.0', '0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4'):
-            with self.subTest(supported=version):
-                view = self.connection('checked-' + version, lambda: True)
-                self.initialize(view, 'codex/' + version)
                 self.assertEqual(view.outgoing(self.fork()), self.fork())
+                view.incoming(self.forked())
+                self.assertEqual(view.side_id, self.side)
+        self.initialize(self.view, 'codex/9.0.0')
         for change in ({'ephemeral': None}, {'ephemeral': 1}, {'threadId': self.side},
                        {'path': '/other/rollout'}, {'lastTurnId': 'turn'}, {'beforeTurnId': 'turn'},
                        {'excludeTurns': False}, {'experimentalPredictionMode': True}, {'cwd': '/other/workspace'}):

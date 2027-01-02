@@ -179,14 +179,14 @@ class CodexLaunchTest(unittest.TestCase):
                                 self.assertEqual(observed[0].rsplit('=', 1)[1].strip(), expected)
                         self.assertEqual(settings[source], flags)
 
-        with self.subTest('unchecked CLI cannot silently disable pinned native features'):
+        with self.subTest('unchecked CLI reports disabled startup screen checks'):
             # 0.163.0's screens are checked too, so it gets no notice: its checks stay on.
             for version, relation in (((0, 154, 0), 'older'), ((0, 162, 1), 'older'), ((0, 163, 0), None),
                                       ((0, 164, 0), None), ((0, 165, 0), 'older'), ((0, 166, 0), None),
                                       ((0, 167, 0), None), ((0, 167, 1), None), ((0, 167, 2), None), ((0, 169, 0), None), ((0, 170, 0), None),
                                       ((0, 171, 0), None), ((0, 172, 0), None), ((0, 173, 0), None), ((0, 174, 0), None),
                                       ((0, 169, 1), 'older'), ((0, 170, 1), 'older'),
-                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'older'), ((0, 177, 3), 'older'), ((0, 177, 4), None), ((0, 177, 5), 'newer'), (None, None)):
+                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'older'), ((0, 177, 3), 'older'), ((0, 177, 4), None), ((0, 177, 5), 'newer'), ((0, 180, 0), None), ((0, 180, 1), 'newer'), (None, None)):
                 with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
                     for mode in ('spawn', 'resume'):
                         adapter = CodexAdapter.configured('codex', {})
@@ -197,6 +197,7 @@ class CodexLaunchTest(unittest.TestCase):
                                 self.assertEqual(len(notices), int(relation is not None))
                                 if relation is not None:
                                     self.assertIn(relation + ' than the checked release', notices[0])
+                                    self.assertNotIn('/btw', notices[0])
 
     def test_resume_permission_flags_become_grants(self):
         """Explicit spawn/resume permission flags become native grants without blocking in-terminal navigation

@@ -15,7 +15,6 @@ from uuid import uuid4
 
 from native_processes import PrivateProcessGroup
 
-from multiverse.harnesses.codex.plugins import CHECKED_VERSION, version_text
 from multiverse.harnesses.codex import CodexAdapter
 from multiverse.harnesses.codex import plugins as codex
 from multiverse.harnesses.codex.launch import LaunchProtocol, launch_settings
@@ -402,42 +401,43 @@ class CodexPluginsTest(PluginTestCase):
 
     def test_checked_bridge_spawn_omits_mcp_operands_carried_by_the_relay(self):
         """MCP argv depends on the final bridge plan, so moving it earlier can lose config or leak it across modes."""
-        version = (0, 177, 4)
-        self.add_plugin(entries=[{'min_version': '0.177.4',
-            'mcp_servers': {'tools': {'command': 'python3', 'args': ['plugin']}}}])
-        flags = ['-c', 'mcp_servers.mv2_demo_tools.args=["explicit"]', '-c', 'mcp_servers.another.command="tool"']
-        settings = {'inbox_bridge': None, 'args': flags}
-        with patch.object(codex, 'codex_version', return_value=version):
-            bridge = self.command(settings, daemon=version)
-            self.assertNotIn('mcp_servers', self.config(bridge))
-            self.assertEqual(bridge.argv[-2:], ('--', '--literal prompt'))
-            wire = LaunchProtocol(bridge.rpc_proxy.settings).outgoing({'id': 1, 'method': 'thread/start',
-                'params': {'cwd': self.values['workspace'],
-                           'config': {'mcp_servers.mv2_demo_tools.args': ['native']}}})
-            servers = wire['params']['config']['mcp_servers']
-            self.assertEqual(servers['mv2_demo_tools']['command'], 'python3')
-            self.assertEqual(servers['mv2_demo_tools']['args'], ['explicit'])
-            self.assertEqual(servers['another'], {'command': 'tool'})
-            self.assertEqual(self.config(bridge.fallback)['mcp_servers'], servers)
+        for version in ((0, 177, 4), (0, 180, 0)):
+            with self.subTest(version=version):
+                self.add_plugin(entries=[{'min_version': '0.177.4',
+                    'mcp_servers': {'tools': {'command': 'python3', 'args': ['plugin']}}}])
+                flags = ['-c', 'mcp_servers.mv2_demo_tools.args=["explicit"]', '-c', 'mcp_servers.another.command="tool"']
+                settings = {'inbox_bridge': None, 'args': flags}
+                with patch.object(codex, 'codex_version', return_value=version):
+                    bridge = self.command(settings, daemon=version)
+                    self.assertNotIn('mcp_servers', self.config(bridge))
+                    self.assertEqual(bridge.argv[-2:], ('--', '--literal prompt'))
+                    wire = LaunchProtocol(bridge.rpc_proxy.settings).outgoing({'id': 1, 'method': 'thread/start',
+                        'params': {'cwd': self.values['workspace'],
+                                   'config': {'mcp_servers.mv2_demo_tools.args': ['native']}}})
+                    servers = wire['params']['config']['mcp_servers']
+                    self.assertEqual(servers['mv2_demo_tools']['command'], 'python3')
+                    self.assertEqual(servers['mv2_demo_tools']['args'], ['explicit'])
+                    self.assertEqual(servers['another'], {'command': 'tool'})
+                    self.assertEqual(self.config(bridge.fallback)['mcp_servers'], servers)
 
-            early = self.command(settings, final=False)
-            self.assertEqual(self.config(early)['mcp_servers'], servers)
-            resume = self.command(settings, daemon=version, mode='resume')
-            self.assertEqual(self.config(resume)['mcp_servers'],
-                             {'mv2_demo_tools': {'args': ['explicit']}, 'another': {'command': 'tool'}})
-            for config in ('plugin_config', 'plugin_user_config'):
-                self.assertNotIn('mcp_servers', resume.rpc_proxy.settings[config])
+                    early = self.command(settings, final=False)
+                    self.assertEqual(self.config(early)['mcp_servers'], servers)
+                    resume = self.command(settings, daemon=version, mode='resume')
+                    self.assertEqual(self.config(resume)['mcp_servers'],
+                                     {'mv2_demo_tools': {'args': ['explicit']}, 'another': {'command': 'tool'}})
+                    for config in ('plugin_config', 'plugin_user_config'):
+                        self.assertNotIn('mcp_servers', resume.rpc_proxy.settings[config])
 
-            dropped = self.command(settings, daemon=(0, 174, 0))
-            self.assertNotIn('mcp_servers', dropped.rpc_proxy.settings['plugin_config'])
-            self.assertEqual(self.config(dropped)['mcp_servers'], self.config(resume)['mcp_servers'])
-            self.assertEqual(dropped.rpc_proxy.settings['plugin_user_config']['mcp_servers'],
-                             self.config(dropped)['mcp_servers'])
+                    dropped = self.command(settings, daemon=(0, 174, 0))
+                    self.assertNotIn('mcp_servers', dropped.rpc_proxy.settings['plugin_config'])
+                    self.assertEqual(self.config(dropped)['mcp_servers'], self.config(resume)['mcp_servers'])
+                    self.assertEqual(dropped.rpc_proxy.settings['plugin_user_config']['mcp_servers'],
+                                     self.config(dropped)['mcp_servers'])
 
-        with patch.object(codex, 'codex_version', return_value=(0, 174, 0)):
-            older_cli = self.command(settings, daemon=version)
-            self.assertIsNotNone(older_cli.rpc_proxy)
-            self.assertEqual(self.config(older_cli).get('mcp_servers'), self.config(resume)['mcp_servers'])
+                with patch.object(codex, 'codex_version', return_value=(0, 174, 0)):
+                    older_cli = self.command(settings, daemon=version)
+                    self.assertIsNotNone(older_cli.rpc_proxy)
+                    self.assertEqual(self.config(older_cli).get('mcp_servers'), self.config(resume)['mcp_servers'])
 
     def test_plugin_entries_apply_only_within_tested_versions(self):
         """A plugin entry applies only within the tested versions of whichever component reads it, CLI or shared
@@ -946,11 +946,12 @@ def register(mv):
         install()
         executable = shutil.which('codex')
         version = subprocess.run([executable, '--version'], capture_output=True, text=True, check=True).stdout.strip()
-        if version != 'codex-cli ' + version_text(CHECKED_VERSION):
-            self.skipTest(f'native evidence requires checked Codex {version_text(CHECKED_VERSION)}')
+        native_version = tuple(map(int, version.removeprefix('codex-cli ').split('.')))
+        if native_version not in ((0, 177, 4), (0, 180, 0)):
+            self.skipTest('native plugin evidence is pinned to Codex 0.177.4 and 0.180.0')
         mcp_output = self.work / 'mcp-env.json'
         helper = """import json, os, pathlib, sys
-keys = ('APP_TOKEN', 'OTHER_API_KEY', 'MV2_AGENT_ID')
+keys = ('APP_TOKEN', 'OTHER_API_KEY', 'MV2_AGENT_ID', 'OVERLAP')
 pathlib.Path(sys.argv[1]).write_text(json.dumps({key: os.environ.get(key) for key in keys}))
 for line in sys.stdin:
     request = json.loads(line)
@@ -970,9 +971,13 @@ for line in sys.stdin:
             if bridge:
                 self.add_plugin(fields={'mcp_servers': {'tools': {'command': sys.executable,
                     'args': ['{plugin_dir}/server.py', str(mcp_output)], 'env_vars': ['APP_TOKEN', 'MV2_AGENT_ID'],
-                    'startup_timeout_sec': 5}}}, files={'server.py': helper})
-            command = self.command({'inbox_bridge': bridge, 'env': {
-                'APP_TOKEN': 'shell-secret', 'OTHER_API_KEY': 'not-for-mcp'}})
+                    'startup_timeout_sec': 5, 'env': {'OVERLAP': 'plugin'}}}}, files={'server.py': helper})
+            args = ['-c', 'mcp_servers.mv2_demo_tools.env.OVERLAP="explicit"'] if bridge else []
+            with patch.object(codex, 'codex_version', return_value=native_version):
+                command = self.command({'inbox_bridge': bridge, 'args': args, 'env': {
+                    'APP_TOKEN': 'shell-secret', 'OTHER_API_KEY': 'not-for-mcp'}}, daemon=native_version)
+            if bridge:
+                self.assertNotIn('mcp_servers', self.config(command))
             self.assertNotIn('shell-secret', '\n'.join(command.argv))
             argv = [executable]
             if not bridge:
@@ -1012,8 +1017,9 @@ for line in sys.stdin:
                             break
                         await asyncio.sleep(.05)
                     connection = await unix_connect(str(socket))
-                await rpc({'id': 1, 'method': 'initialize', 'params': {
+                initialized = await rpc({'id': 1, 'method': 'initialize', 'params': {
                     'clientInfo': {'name': 'mv2-test', 'version': '1'}, 'capabilities': {'experimentalApi': True}}})
+                self.assertEqual(codex.server_version(initialized['userAgent']), native_version)
                 if connection is not None:
                     await connection.send(json.dumps({'method': 'initialized', 'params': {}}))
                 else:
@@ -1042,7 +1048,8 @@ for line in sys.stdin:
                     self.assertEqual(server['runtimeStatus'], 'connected')
                     self.assertIn('ping', server['tools'])
                     self.assertEqual(json.loads(mcp_output.read_text()), {
-                        'APP_TOKEN': 'shell-secret', 'MV2_AGENT_ID': 'target', 'OTHER_API_KEY': None})
+                        'APP_TOKEN': 'shell-secret', 'MV2_AGENT_ID': 'target', 'OTHER_API_KEY': None,
+                        'OVERLAP': 'explicit'})
                     await asyncio.sleep(.1)
                     self.values = {**self.values, 'session_id': thread['thread']['id']}
                     self.context = replace(self.context, values=self.values)

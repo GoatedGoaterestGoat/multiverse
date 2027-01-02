@@ -11,7 +11,7 @@ from unittest.mock import patch
 from isolation import isolate, track
 from multiverse.harnesses.codex.plugins import version_text
 from multiverse.harnesses.codex import run, run_history
-from multiverse.harnesses.types import RunDirectory, RunFailure, RunImage, RunMessage, RunOptions, RunRequest, RunRow, RunText
+from multiverse.harnesses.types import RunDirectory, RunFailure, RunImage, RunMessage, RunRequest, RunRow, RunText
 
 
 def row(kind, payload, **extra):
@@ -71,7 +71,7 @@ class CodexRunTests(unittest.TestCase):
         with patch.object(Path, 'open', opened):
             self.assertEqual(run.login_home(environment), home)
             with patch.object(run, 'executable', return_value='/fake/codex'), patch.object(run, 'codex_version') as version:
-                for observed, supported in (((0, 166, 0), True), ((0, 167, 0), True), ((0, 166, 1), False), ((0, 167, 1), True), ((0, 167, 2), True), ((0, 169, 0), True), ((0, 170, 0), True), ((0, 171, 0), True), ((0, 172, 0), True), ((0, 173, 0), True), ((0, 174, 0), True), ((0, 177, 4), True), ((0, 177, 3), False), ((0, 174, 1), False), ((0, 173, 1), False), ((0, 172, 1), False), ((0, 171, 1), False), ((0, 169, 1), False), ((0, 170, 1), False), (None, False)):
+                for observed, supported in (((0, 166, 0), True), ((0, 167, 0), True), ((0, 166, 1), False), ((0, 167, 1), True), ((0, 167, 2), True), ((0, 169, 0), True), ((0, 170, 0), True), ((0, 171, 0), True), ((0, 172, 0), True), ((0, 173, 0), True), ((0, 174, 0), True), ((0, 177, 4), True), ((0, 180, 0), True), ((0, 180, 1), False), ((0, 177, 3), False), ((0, 174, 1), False), ((0, 173, 1), False), ((0, 172, 1), False), ((0, 171, 1), False), ((0, 169, 1), False), ((0, 170, 1), False), (None, False)):
                     version.return_value = observed
                     self.assertEqual(run.options({'spawn': ['codex']}, environment).supported, supported)
                     if supported:
@@ -269,6 +269,57 @@ else:
         self.assertEqual(rows[0]['content'][1]['image_url'], 'data:image/png;base64,cG5n')
         self.assertEqual(rows[1]['content'], [{'type': 'output_text', 'text': 'seen'}])
 
+    def test_raw_image_references_refuse_before_replay(self):
+        """Private replay must not send a placeholder instead of the selected historical image."""
+        payload = {'type': 'message', 'role': 'user', 'content': [
+            {'type': 'input_image', 'image_url': 'data:image/png;base64,cG5n'}]}
+        for outer, body, pointer in (
+                ('response_item', payload, '/payload/content/0/image_url'),
+                ('compacted', {'replacement_history': [payload]}, '/payload/replacement_history/0/content/0/image_url')):
+            with self.subTest(outer=outer):
+                inline = row(outer, body)
+                self.assertIn(b'data:image/png;base64,cG5n', replay([inline]).content)
+                external = RunRow(format=inline.format, data={**inline.data, 'ordinal': 7, 'images': [
+                    {'pointer': pointer, 'digest': '0' * 64, 'prefix': 'data:image/png;base64,',
+                     'dimensions': [32, 32]}]})
+                with self.assertRaisesRegex(RunFailure, 'images stored outside its rollout'):
+                    replay([external])
+                checkpoint = row('compacted', {'replacement_history': [
+                    {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'kept history'}]}]})
+                self.assertIn(b'kept history', replay([external, checkpoint]).content)
+
+        metadata = {'image_replay_sources': [{'original_data_url': 'data:image/png;base64,AA=='}]}
+        original = row('response_item', payload, ordinal=7, metadata=metadata, images=[
+            {'pointer': '/metadata/image_replay_sources/0/original_data_url', 'digest': '0' * 64,
+             'prefix': 'data:image/png;base64,'}])
+        content = replay([original]).content
+        self.assertIn(b'data:image/png;base64,cG5n', content)
+        self.assertNotIn(b'image_replay_sources', content)
+
+    def test_private_plan_pins_bootstrap_policy_to_one_checked_binary(self):
+        """A version change between planning and handshake cannot reuse a different release's recipe."""
+        directory = RunDirectory(path=Path('/private/test-run'), id='11111111-1111-4111-8111-111111111111')
+        request = RunRequest(messages=(), prompt='question', system='', model='gpt-6-luna')
+        with patch.object(run, 'executable', return_value='/fake/codex') as executable, \
+                patch.object(run, 'login_home', return_value=Path('/source')) as login:
+            for version in (None, (0, 180, 1)):
+                with self.subTest(version=version), patch.object(run, 'codex_version', return_value=version):
+                    with self.assertRaises(RunFailure) as refused:
+                        run.plan({}, request, source={}, directory=directory)
+                    self.assertEqual(refused.exception.code, 'unchecked')
+                    login.assert_not_called()
+            for version in ((0, 177, 4), (0, 180, 0)):
+                with self.subTest(version=version), patch.object(run, 'codex_version', return_value=version) as check:
+                    executable.reset_mock()
+                    plan = run.plan({}, request, source={}, directory=directory)
+                    executable.assert_called_once_with({}, {})
+                    check.assert_called_once_with('/fake/codex', '/fake')
+                    self.assertEqual('features.statsig_gates=false' in plan.command.argv, version == (0, 180, 0))
+                    channel = Channel()  # This mock greets as an earlier checked release.
+                    with self.assertRaisesRegex(RunFailure, 'version has not passed'):
+                        plan.dialogue(channel)
+                    self.assertEqual([frame['method'] for frame in channel.sent], ['initialize'])
+
     def test_pending_settings_do_not_relabel_encrypted_history(self):
         """A settings update affects the next turn, not the writing model of reasoning still arriving in this turn."""
         encrypted = {'type': 'reasoning', 'summary': [], 'encrypted_content': 'old-model-reasoning'}
@@ -290,7 +341,7 @@ else:
                     row('turn_context', {'model': 'gpt-6-sol'}), row('response_item', encrypted))
         directory = RunDirectory(path=Path('/private/test-run'), id='11111111-1111-4111-8111-111111111111')
         request = RunRequest(messages=messages, prompt='question', system='', model='gpt-6-sol')
-        with patch.object(run, 'options', return_value=RunOptions(supported=True)), \
+        with patch.object(run, 'codex_version', return_value=(0, 177, 4)), \
                 patch.object(run, 'executable', return_value='/fake/codex'), \
                 patch.object(run, 'login_home', return_value=Path('/source')), \
                 patch.object(run, 'answer', side_effect=lambda *args, **kw: kw['select_history']) as answer:
@@ -367,7 +418,7 @@ class CodexDialogueTests(unittest.TestCase):
         """Resumed totals include prior spending, and the caller must never send a credential or contact the live thread."""
         channel = Channel()
         result = run.answer(channel, RunRequest(messages=(), prompt='question', system='system', model='gpt-6-luna'),
-                            cwd='/private', effort='low')
+                            version=(0, 166, 0), cwd='/private', effort='low')
         self.assertEqual(result.text, 'text only')
         self.assertEqual(result.usage, {'input': 21, 'output': 3})
         self.assertIsNone(result.cost_usd)

@@ -1,4 +1,5 @@
 """Check local definitions and report uncertain agent state."""
+import shlex
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -9,7 +10,7 @@ from ..runtime import lifecycle, model_choices, native
 from ..runtime.run_environment import launch as launch_environment
 from .. import harnesses, universe
 from ..store import missing_records
-from ..universe import agents, catalog
+from ..universe import agents, catalog, templates
 from ..universe import storage as storage_records
 from ..universe.mailbox import inbox_problem
 
@@ -29,6 +30,23 @@ def _orphan_advice(directory, ambiguous):
             "not an agent ID prefix")
 
 
+def _with_refresh_hint(root, scope, problem, plans):
+    """Append a refresh hint to `problem` only when `mv2 refresh --apply` would really update a file it names."""
+    if scope not in plans:
+        try:
+            plans[scope] = templates.refresh_plan(scope)
+        except Exception:
+            plans[scope] = None
+    plan = plans[scope]
+    if plan is None:
+        return problem
+    files = templates.refresh_fixes(scope, problem, plan=plan)
+    if not files:
+        return problem
+    cmd = "mv2 refresh --apply" if Path(scope) == Path(root) else f"mv2 -u {shlex.quote(str(scope))} refresh --apply"
+    return f"{problem.rstrip('.')}; {cmd} updates {templates.join_paths(files)} from the template"
+
+
 def check(root, notes=None):
     """Each problem twice: as recorded (what --json and callers get) and as a sentence."""
     found = []
@@ -42,13 +60,17 @@ def check(root, notes=None):
             pass  # The normal per-scope listing reports unreadable agent directories below.
     observed_missing = missing_records(lifecycle.observation_paths(directories), observed=True)
     launch_checks = {}
+    refresh_plans = {}
     idle, used, unsure = {}, set(), False
     for scope in scopes:
         try:
             workspace = universe.workspace(scope)
             if not workspace.is_dir():
                 found.append((f"Missing workspace: {scope}", f"The workspace of {scope} does not exist."))
-            entries = catalog.catalog(scope, on_error=lambda error: found.append((str(error), str(error))))
+            entries = catalog.catalog(
+                scope,
+                on_error=lambda error, s=scope: found.append(
+                    (hint := _with_refresh_hint(root, s, str(error), refresh_plans), hint)))
             try:
                 listed = lifecycle.listing_records(scope, observed_missing=observed_missing)
             except (OSError, ValueError, KeyError) as error:
@@ -69,6 +91,7 @@ def check(root, notes=None):
                 if entry['kind'] == 'harnesses' and not entry.get('plugin'):
                     for problem in _harness_problems(scope, entry, workspace, by_harness[entry['name']], launch_checks,
                                                      required=required, unused=unused, notes=notes):
+                        problem = _with_refresh_hint(root, scope, problem, refresh_plans)
                         if (problem, problem) not in found:
                             found.append((problem, problem))
             for name in unused:
@@ -120,8 +143,17 @@ def check(root, notes=None):
             found.append((f"{scope}: {error}", f"{scope}: {error}"))
         from ..runtime.runs import leftovers
         found.extend((problem, problem) for problem in leftovers(scope))
+        try:
+            from ..runtime import store_migration
+            found.extend((problem, problem) for problem in store_migration.doctor_problems(root, scope))
+        except Exception as error:
+            found.append((f"{scope}: older transcript stores could not be checked: {type(error).__name__}: {error}",
+                          f"{scope}: older transcript stores could not be checked: {type(error).__name__}: {error}"))
         # What holds for the whole tree, such as lists of required plugins that differ, is said once.
-        found.extend((problem, problem) for problem in _plugins(scope) if (problem, problem) not in found)
+        for problem in _plugins(scope):
+            problem = _with_refresh_hint(root, scope, problem, refresh_plans)
+            if (problem, problem) not in found:
+                found.append((problem, problem))
         if notes is not None:
             notes.extend(_plugin_notes(scope))
     for required, names in idle.items():  # information, said once for the whole tree

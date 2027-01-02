@@ -4,10 +4,11 @@ Each native form has a parser and a builder here, with small frozen records betw
 and writer share one copy of every string. Nothing here knows the normalized schema, the protobuf layout or the
 database. A parser returns None for text it doesn't recognise; the caller keeps such text as it is.
 
-The strings were read out of the Antigravity CLI 1.5.30 binary, and the builders write its forms. The parsers also take
+The strings were read out of the Antigravity CLI 1.6.6 binary, and the builders write its forms. The parsers also take
 the older and legacy forms that binary still holds, the one known to have changed since 1.5.25 (`parse_task_kill`),
 pretty-printed multi-line JSON alongside compact one-line JSON in `parse_spawned` ("Created the following subagent:"),
-and bare `Duration: <dur>` fired-timer results in `parse_scheduled`.
+bare `Duration: <dur>` fired-timer results in `parse_scheduled`, the 1.5.x `BUDGET_NOTE` wording, and pre-1.6.5 empty
+pre-tool hook denials.
 A version check compares this module with the new binary.
 
 What a tool step stores: `result` is `GenericStepResult.result`, and `error` is `CortexErrorDetails.short_error`. The
@@ -329,6 +330,7 @@ _USER_REJECTED = frozenset({
 _SERVER_SHUTDOWN = 'Step was interrupted due to server shutdown'
 _ASK_CANCELLED = 'user cancelled ask_question'
 _HOOK_DENIED = 'tool call denied by pre-tool hook: '
+_HOOK_NO_REASON = 'no reason provided'
 _RULE_DENIED = 'Permission denied for '
 _PLUGIN_RESERVED = 'It is reserved for plugin '
 # Antigravity's own gates answer through the same hook as a user's or plugin's.
@@ -426,6 +428,8 @@ def _parse_block(error: str) -> Interruption | None:
     if error[:len(_HOOK_DENIED)].lower() == _HOOK_DENIED.lower():
         reason = error[len(_HOOK_DENIED):]
         by = ('harness' if reason.startswith(_PLAN_GATES) else 'safety' if reason.startswith(_SAFETY_GATES) else 'hook')
+        if by == 'hook' and (not reason.strip() or reason == _HOOK_NO_REASON):
+            reason = ''
         return Interruption('blocked', by, reason or None, started=False)
     if error.startswith(_RULE_DENIED):
         rest = error[len(_RULE_DENIED):]
@@ -522,7 +526,7 @@ def _rejection_text(record: Interruption, tool: str, target: str) -> str:
 def _block_text(record: Interruption, tool: str, target: str) -> str:
     reason = record.reason or ''
     if record.by != 'rule' and not reason.startswith(_PLUGIN_RESERVED):
-        return _HOOK_DENIED + reason
+        return _HOOK_DENIED + (reason or _HOOK_NO_REASON)
     denied = _RULE_DENIED + permission_name(tool) + (f'({target})' if target else '')
     return f'{denied}. {reason}' if reason else denied
 
@@ -2361,8 +2365,17 @@ def _fenced(text: str, language: str = '') -> str:
 
 # Media notes
 
-BUDGET_NOTE = ('[Attached images and documents from this turn were omitted to fit the context budget; read them again if '
-               'needed.]')
+BUDGET_NOTE = ('[Attached images and documents from this turn were omitted to fit the context budget; request fewer media '
+               'files in parallel if needed.]')
+BUDGET_NOTES = frozenset({
+    BUDGET_NOTE,
+    '[Attached images and documents from this turn were omitted to fit the context budget; read them again if needed.]',
+})
+
+
+def is_budget_note(text: str) -> bool:
+    """Whether `text` is Antigravity's omitted-media budget notice, from 1.6.6 or 1.5.x."""
+    return text in BUDGET_NOTES
 
 
 def unsupported_media_note(mime_type: str, path: str | None = None, name: str | None = None) -> str:
@@ -2389,8 +2402,9 @@ NATIVE_TOOLS = frozenset({
     'memory_read', 'memory_search', 'memory_write', 'read_file', 'read_resource', 'run_command', 'run_workflow', 'schedule',
     'search_web', 'send_message', 'update_focus', 'update_steps', 'write_file',
     # Off by default, or only in some products.
-    'ask_custom_permission', 'computer_sandbox_read', 'desktop', 'list_plugin_accounts', 'post_message', 'read_board',
-    'search_marketplace', 'swarm', 'swarm_wait', 'webview_browser',
+    'answer_bot_decision', 'ask_custom_permission', 'ask_fg_permission', 'computer_sandbox_read', 'desktop',
+    'generate_music', 'generate_speech', 'list_bots', 'list_plugin_accounts', 'post_message', 'read_board',
+    'read_bot_status', 'search_marketplace', 'send_bot_message', 'swarm', 'swarm_wait', 'webview_browser',
     # Legacy.
     'ask_permission', 'browser_subagent', 'code_search', 'command_status', 'find_by_name', 'grep_search', 'list_dir',
     'list_permissions', 'manage_inbox', 'moma_search', 'multi_replace_file_content', 'notebook_edit', 'notebook_execution',

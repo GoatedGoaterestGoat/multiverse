@@ -2,12 +2,13 @@
 from dataclasses import replace
 from itertools import product
 import json
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from multiverse import harnesses, normalized_transcript as nt
 from multiverse.harnesses.claude import transcripts as t
-from multiverse.harnesses.claude.normalize import entries, incremental, reader
+from multiverse.harnesses.claude.normalize import entries, incremental, media, reader, writer
 from multiverse.harnesses.claude.normalize.tools import schedule
 from multiverse.harnesses.types import (
     NormalizedRowRecord, NormalizedTurnMeta, NormalizeIncrementalResult, NormalizeWriteRequest, SessionHandle)
@@ -31,6 +32,12 @@ def wake(source, reply, id):
     parent = source.say(reply, call(id, 'ScheduleWakeup', delaySeconds=60, prompt='Look', reason='to see'))
     said = schedule.RESULTS['ScheduleWakeup'][1]({}, schedule.Wakeup('01:03:00', 60, 1797037380000))
     source.result(id, said.content, parent, said.structured)
+
+
+def skill(source, id, parent):
+    """The result of a skill call, and the row after it that has the skill's text. Returns that one."""
+    source.result(id, 'Launching skill: tidy', parent, {'success': True, 'commandName': 'tidy'})
+    return source.hidden([text('How it is done')], isMeta=True, sourceToolUseID=id, turnCompanion=True)
 
 
 def said(number, body, role='assistant'):
@@ -144,13 +151,13 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         of_all = () if options else ('cwd', 'title', 'system', 'gap')
         self.assertEqual([getattr(found, name) for name in ('tip', *of_all)], [getattr(whole, name) for name in ('tip', *of_all)])
 
-    def written(self, turns):
+    def written(self, turns, **settings):
         """A conversation of another harness, stored and written for Claude: the session's rows, and what the writer said."""
         self.agent.mkdir(parents=True)
         normalized_store.sync_session(self.root, self.agent, Codex(turns), SessionHandle(
             self.agent.name, 'codex', str(self.work), native_id='x', home=str(self.work)))
         made = harnesses.load(self.root, 'claude').from_normalized(NormalizeWriteRequest(
-            transcript=nt.NormalizedTranscript(turns=turns), cwd=str(self.work), native_id=self.native))
+            transcript=nt.NormalizedTranscript(turns=turns), cwd=str(self.work), native_id=self.native, settings=settings or None))
         normalized_store.record_written_session(
             self.agent, source_harness='codex', source_native_id='x', target_harness='claude', write_result=made)
         source = Stored()
@@ -163,6 +170,201 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         t._transcripts.clear()
         with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):  # no process of it runs
             return self.read().turns
+
+    def test_a_fork_that_opens_with_a_compaction_that_kept_rows_shares_nothing(self):
+        """Claude writes a fork after one of its own compactions that kept messages from the boundary on, and reads that boundary
+        and the summary it moved otherwise than the original does. Shared by ID, the original read the fork's entries: a second
+        compaction in its turn (seed 13 of reviewer-II's kept-fork probe), or without its file a stray opening turn (seed 280),
+        also where the fork was stored first and the original went on after it."""
+        cases = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'kept-fork-seeds.json').read_text())
+        for seed, case in cases.items():
+            def replay(sessions, first=''):
+                self.renew(); folder, natives, reads = self.path.parent, {name: str(uuid4()) for name in case['rows']}, {}
+                def use(name, count=None):
+                    self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                    source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in case['rows'][name][:count]]
+                    self.stored(source); t._transcripts.clear(); return source
+                for name in first:  # each stored whole, in this order
+                    use(name); self.sync()
+                for name, count, most in case['steps']:  # the others as the probe stored them
+                    if name in sessions and name not in first:
+                        use(name, count); self.sync(max_rows=most, **({'max_batches': 1} if most else {}))
+                for name in sessions:
+                    source = use(name)
+                    reads[name] = plain(self.read().turns), plain(reader.read(source.lines()).turns)
+                for name in sessions:
+                    use(name); reads[name] += (plain(self.without_the_file()),)
+                return reads
+            alone = replay('A')
+            # The probe's order; both stored whole, the fork first; the fork stored whole first and the original going on after it.
+            for first in ('', 'BA', 'B'):
+                with self.subTest(seed=seed, first=first):
+                    both = replay('AB', first)
+                    self.assertEqual((both['A'][0], both['A'][2]), (alone['A'][0], alone['A'][2]))
+                    self.assertEqual(both['B'][0], both['B'][1])  # the fork is stored as its own: as its direct read gives it
+
+    def test_a_session_that_comes_to_open_with_a_kept_compaction_is_not_offered_to_others(self):
+        """After Claude's clean-up an original can open with an earlier boundary that kept rows, when a later compaction kept that
+        boundary but not the rows it kept (Claude leaves a boundary's kept rows in front of it, so never the last one). From then
+        on it shares nothing, its fork too, and a copy made before the clean-up must not be offered its rows, though its file
+        has the same IDs: if it were, each would read the other's entries, which only rows of the same line may share."""
+        case = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'cleaned-original-seeds.json').read_text())['122']
+        opens = next(row['uuid'] for row in case['after'] if row.get('uuid'))
+        cut = next(n for n, row in enumerate(case['before']) if row.get('uuid') == opens)
+        files = {**case, 'cut': [row for row in case['before'][:cut] if not row.get('uuid')] + case['before'][cut:],
+                 'copy': case['before']}  # a plain cut: only rows without an ID before that boundary
+        who, refs = {'before': 'A', 'after': 'A', 'cut': 'A', 'fork': 'B', 'copy': 'C'}, {r['uuid'] for r in case['before'] if r.get('uuid')}
+        claude, done = type(harnesses.load(self.root, 'claude')), {}
+
+        def replay(plan, most=None):
+            self.renew(); folder, natives, offered, said, now = self.path.parent, {name: str(uuid4()) for name in 'ABC'}, {}, {}, []
+            real = claude.normalize_incremental
+            def use(name):
+                self.native, self.path = natives[who[name]], folder / f'{natives[who[name]]}.jsonl'
+                source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in files[name]]
+                self.stored(source); t._transcripts.clear(); now.append(who[name]); return source
+            def spy(adapter, request, **options):  # what the store offers this session as rows another one stored
+                offered.setdefault(now[-1], set()).update(ref for ref in refs if ref in request.known_rows)
+                result = real(adapter, request, **options)
+                said.setdefault(now[-1], []).append(result)
+                return result
+            with patch.object(claude, 'normalize_incremental', spy):
+                for name in plan:
+                    use(name)
+                    for _ in range(len(files[name]) + 1):
+                        if not self.sync(**({'max_rows': most, 'max_batches': 1} if most else {}))[1] or not most:
+                            break
+                last = {who[name]: name for name in plan}
+                reads = {}
+                for each in last:
+                    use(last[each]); reads[each] = [plain(self.read().turns)]
+                for each in last:
+                    use(last[each]); reads[each].append(plain(self.without_the_file()))
+            return reads, offered, said
+
+        def alone(plan, each, most):
+            key = (tuple(name for name in plan if who[name] == each), most)
+            if key not in done:
+                done[key] = replay(*key)[0][each]
+            return done[key]
+
+        plans = [(('before', 'after', 'fork'), None), (('before', 'fork', 'after'), None), (('after', 'fork'), None),
+                 (('fork', 'after'), None), (('after', 'fork'), 2), (('fork', 'after'), 2), (('before', 'cut', 'copy'), None)]
+        for plan, most in plans:
+            with self.subTest(plan='>'.join(plan), most=most):
+                reads, offered, said = replay(plan, most)
+                for each in reads:
+                    self.assertEqual(reads[each], alone(plan, each, most), each)
+                self.assertEqual(offered.get('C', set()), set())  # a copy made before the cut is offered none of the original's rows
+                if 'cut' in plan:  # read again with nothing new, the cut original still says it shares nothing
+                    self.assertEqual((said['A'][-1].unshared, said['A'][-1].rows), (True, ()))
+
+    def test_a_shared_row_stands_in_the_turn_that_its_reader_gives_it(self):
+        """A fork after a compaction that kept nothing shares the original's rows, and the session that stored a shared row first
+        gave it its own turn. Borrowed by the other, without its file the original listed the fork's opening block (u0, u2,
+        preamble, u7), and the fork had its compaction in the original's turn. Turn details are each session's own."""
+        made = json.loads((Path(__file__).parent / 'fixtures' / 'claude' / 'cgoat-fork.json').read_text())
+        def listed(turns):
+            return [(each.id, each.kind, len(each.entries)) for each in turns]
+        def replay(order):
+            self.renew(); folder, natives, files, reads = self.path.parent, {name: str(uuid4()) for name in made}, dict(made), {}
+            def use(name, count=None):
+                self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in files[name][:count]]
+                self.stored(source); t._transcripts.clear(); return source
+            for name, count in order:  # each file as it grows
+                use(name, count); self.sync()
+            fork = Stored(); fork.rows = [dict(row) for row in made['F']]  # the fork, rewound to u5, goes on there
+            fork.prompt('Again', **HUMAN); fork.rows[-1].update(uuid='zF1', parentUuid='u5')
+            fork.say('m9', text('More'), parent='zF1'); fork.rows[-1].update(uuid='zF2', parentUuid='zF1')
+            files['F'] = fork.rows; use('F'); self.sync()
+            for name in made:
+                source = use(name); reads[name] = listed(self.read().turns), listed(reader.read(source.lines()).turns)
+            for name in made:
+                use(name); reads[name] += (listed(self.without_the_file()),)
+            return reads
+        for order in ((('O', 5), ('F', 3), ('O', None), ('F', None)), (('F', 3), ('O', 5), ('F', None), ('O', None))):
+            reads = replay(order)
+            for name in made:
+                with self.subTest(first=order[0][0], session=name):
+                    self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
+                    self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
+
+    def test_a_fork_that_shares_no_response_has_it_in_the_commands_turn(self):
+        """Claude's "No response requested." after a command belongs to the command's turn, which the labels don't give. A fork
+        that shares the row is told its turn by the row's own reader: by the labels' turn the original and the fork would place
+        it otherwise, and a stored read would not be the direct one. Both stored, in both orders, with and without the file."""
+        original = Stored()
+        original.prompt('One', **HUMAN)
+        original.say('m1', text('Done one'))
+        original.add('system', subtype='turn_duration', durationMs=5)
+        original.hidden(entries.CAVEAT.render(), isMeta=True)
+        original.hidden(entries.render_command(entries.Command('model')))
+        original.hidden(entries.render_command_output(entries.CommandOutput('Set model')))
+        original.say('mx', text(entries.NO_RESPONSE))
+        original.rows[-1]['message']['model'] = '<synthetic>'
+        shared = len(original.rows)
+        original.prompt('Two', **HUMAN)
+        original.say('m2', text('Done two'))
+        fork = Stored()
+        fork.rows = [dict(row) for row in original.rows[:shared]]
+        fork.prompt('Again', **HUMAN)
+        fork.rows[-1]['uuid'] = 'zF1'
+        fork.say('m9', text('More'))
+        fork.rows[-1].update(uuid='zF2', parentUuid='zF1')
+        made = {'O': original.rows, 'F': fork.rows}
+        def replay(order):
+            self.renew(); folder, natives, reads = self.path.parent, {name: str(uuid4()) for name in made}, {}
+            def use(name):
+                self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                source = Stored(); source.rows = [{**row, 'sessionId': self.native} for row in made[name]]
+                self.stored(source); t._transcripts.clear(); return source
+            for name in order:
+                use(name); self.sync()
+            for name in order:
+                source = use(name); reads[name] = plain(self.read().turns), plain(reader.read(source.lines()).turns)
+            with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+                for name in order:
+                    use(name); reads[name] += (plain(self.without_the_file()),)
+            return reads
+        for order in ('OF', 'FO'):
+            reads = replay(order)
+            for name in order:
+                with self.subTest(first=order[0], session=name):
+                    self.assertEqual(reads[name][0], reads[name][1])  # stored, with the file
+                    self.assertEqual(reads[name][2], reads[name][1])  # stored, without it
+
+    def test_a_shared_row_that_a_rewind_left_stands_in_its_branchs_turn(self):
+        """A copy shares the rows of a branch that a rewind left before either session was stored. They are read on their own
+        branch, so each is given its turn there, in both sessions. None is said to be in no turn: that is only for a row
+        without entries, and these have them."""
+        source = Stored()
+        source.prompt('One', **HUMAN); said = source.say('m1', text('Said one'))
+        two = source.prompt('Two', **HUMAN); left = source.say('m2', text('Said two'))
+        source.prompt('Three', parent=said, **HUMAN); source.say('m3', text('Said three'))
+        claude, given = type(harnesses.load(self.root, 'claude')), {}
+        real = claude.normalize_incremental
+        def spy(adapter, request, **options):
+            result = real(adapter, request, **options)
+            given.setdefault(request.session.native_id, {}).update(result.matched_row_turns)
+            return result
+        for order in (('original', 'copy'), ('copy', 'original')):
+            with self.subTest(first=order[0]), patch.object(claude, 'normalize_incremental', spy):
+                self.renew(); given.clear(); folder, natives = self.path.parent, {name: str(uuid4()) for name in order}
+                def use(name):
+                    self.native, self.path = natives[name], folder / f'{natives[name]}.jsonl'
+                    copy = Stored(); copy.rows = [{**row, 'sessionId': self.native} for row in source.rows]
+                    self.stored(copy); t._transcripts.clear(); return copy
+                for name in order:
+                    use(name); self.sync()
+                second = given[natives[order[1]]]
+                self.assertEqual({row: second.get(row) for row in (two, left)}, {two: two, left: two})
+                self.assertNotIn(None, second.values())
+                for name in order:
+                    copy = use(name)
+                    self.same(copy)
+                    self.same(copy, tip=left)  # a point on the branch the rewind left
+                    self.assertEqual(plain(self.without_the_file()), plain(reader.read(copy.lines()).turns))
 
     def test_the_opening_block_is_the_same_in_every_read(self):
         """Nearly every session of Claude begins with rows of its own that have no entry. A follower of turns sees another first
@@ -255,7 +457,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                         read(self.root, self.agent, limit=5, generation=generation)
                     said.append((str(raised.exception), raised.exception.state))
                 self.assertEqual(said[1], said[0])
-                self.assertFalse((self.agent / 'normalized' / 'conversations.json').exists())
+                self.assertFalse((self.agent / normalized_store.STORE_DIR / 'conversations.json').exists())
         # One that was stored still answers.
         self.renew()
         self.stored(session())
@@ -278,6 +480,32 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                     with self.assertRaises(core.Unavailable) as raised:
                         read()
                     self.assertIs(raised.exception.retry, retry)
+
+    def test_a_wakeup_claude_fired_while_another_turn_replied_is_stored_as_it_reads(self):
+        """The /loop command hangs on a fire row Claude stored back inside the turn before it: a run that starts at the
+        command must read that row too, or the stored read lost the firing the whole read has (22cf6a98's shape)."""
+        s = Stored()
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Working'))
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)', isMeta=False,
+                     taskId='t9', taskKind='loop', cronKind='loop', prompt='Look', timestamp='2026-12-30T17:23:00Z')
+        s.say('m1', text('Still working'), parent='u1')
+        s.rows[int(fire[1:])]['parentUuid'] = s.add('system', subtype='turn_duration', durationMs=5)
+        s.prompts += 1
+        s.add('user', fire, promptId=f'p{s.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup', turnOrigin='scheduled',
+              message={'role': 'user', 'content': '<command-message>loop</command-message>\n<command-name>/loop</command-name>\n'
+                                                  '<command-args>Look</command-args>'})
+        s.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        s.say('m2', text('Looked'))
+        self.renew()
+        whole, s.rows = s.rows, []
+        for stop in range(1, len(whole) + 1):
+            s.rows = whole[:stop]
+            self.stored(s)
+            self.sync(max_rows=1)
+        self.same(s)
+        self.assertEqual(plain(self.without_the_file()), plain(reader.read(s.lines()).turns))
+        self.assertIn('scheduled_prompt', [entry.kind for turn in reader.read(s.lines()).turns for entry in turn.entries])
 
     def test_a_growing_transcript_reads_as_the_whole_one(self):
         """A row is read once, and later ones change what it was: wrong here, it stays wrong in the store for good. Where a
@@ -307,6 +535,73 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.assertIsNone(calls['w2'].arguments.replaces)  # the first wake-up was over
         self.assertEqual([body.output for body in said if isinstance(body, nt.UserShell)], ['a'])
 
+    def test_a_fired_wakeup_is_one_wherever_a_sync_stops(self):
+        """Claude stores a /loop wake-up whose prompt is the /loop command as the row that says it fired, the command, and
+        its hidden prompt: a sync that stopped before that prompt lost the scheduled prompt from the store for good."""
+        source = Stored()
+        source.prompt('Look every minute', **HUMAN)
+        wake(source, 'm1', 'w1')
+        source.say('m2', text('Waiting'))
+        source.add('system', subtype='turn_duration', durationMs=5)
+        fire = source.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)',
+                          isMeta=False, taskId='t9', taskKind='loop', cronKind='loop', prompt='/loop Look')
+        source.rows.append({'type': 'file-history-snapshot', 'messageId': 'f1', 'snapshot': {}})  # a row with no name
+        source.prompts += 1
+        source.add('user', fire, promptId=f'p{source.prompts}', scheduledTaskId='t9', wakeupSource='loop_wakeup',
+                   turnOrigin='scheduled', message={'role': 'user', 'content': '<command-message>loop</command-message>\n'
+                                                    '<command-name>/loop</command-name>\n<command-args>Look</command-args>'})
+        source.hidden([{'type': 'text', 'text': '# /loop: Look'}], isMeta=True, turnCompanion=True, wakeupSource='loop_wakeup')
+        source.say('m3', text('Looked'))
+        whole = source.rows
+        fired = [entry.body for turn in reader.read(source.lines()).turns for entry in turn.entries
+                 if isinstance(entry.body, nt.ScheduledPrompt)]
+        self.assertEqual(len(fired), 1)
+        for cut in range(1, len(whole)):
+            with self.subTest(cut=cut):
+                self.renew()
+                source.rows = whole[:cut]
+                self.stored(source)
+                self.sync()
+                source.rows = whole
+                self.stored(source)
+                t._transcripts.clear()
+                self.sync()
+                self.same(source)
+
+    def test_a_turn_that_got_no_reply_is_told_to_the_store_wherever_a_sync_stops(self):
+        """Claude's "No response requested." places no entry, so the store never heard of it; and after a command, whose
+        output it hangs on, it went to the turn before the command. It belongs to the turn its row hangs in, and the store
+        has it as the direct read does: stored whole, in slices cut before and after it, and read without the file."""
+        source = Stored()
+        source.prompt('One', **HUMAN)
+        source.say('m1', text('Done one'))
+        source.add('system', subtype='turn_duration', durationMs=5)
+        source.hidden(entries.CAVEAT.render(), isMeta=True)
+        source.hidden(entries.render_command(entries.Command('model')))
+        source.hidden(entries.render_command_output(entries.CommandOutput('Set model')))
+        source.say('mx', text(entries.NO_RESPONSE))
+        source.rows[-1]['message']['model'] = '<synthetic>'
+        source.prompt('Two', **HUMAN)
+        source.say('m2', text('Done two'))
+        whole = source.rows
+        direct = reader.read(source.lines())
+        self.assertEqual([sorted(writer.kept(turn.native)) for turn in direct.turns], [['ended'], ['unanswered'], []])
+        for cut in range(1, len(whole) + 1):
+            with self.subTest(cut=cut):
+                self.renew()
+                source.rows = whole[:cut]
+                self.stored(source)
+                self.sync()
+                source.rows = whole
+                self.stored(source)
+                t._transcripts.clear()
+                self.sync()
+                self.same(source)
+        with patch.object(normalization, '_is_launch_proven_stopped', return_value=True):
+            self.path.unlink()
+            t._transcripts.clear()
+            self.same(source)
+
     def test_a_sync_reads_the_new_rows_and_the_turn_they_go_on_from(self):
         """It runs after every turn. Read whole each time, a long conversation would take seconds of it, and nobody would
         see why."""
@@ -331,7 +626,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.stored(source)
         self.sync(max_rows=2)
         self.same(source)
-        log = next(self.agent.glob('normalized/**/log.jsonl')).read_text().splitlines()
+        log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
         self.assertEqual(sum('"kind":"compaction"' in line for line in log), 1)  # not once more for each kept row
 
     def test_rows_that_were_off_the_history_before_the_first_sync(self):
@@ -489,6 +784,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             yield
             wake(source, 'm2', 'w2')  # in place of the first
             source.prompt('What else', **HUMAN)
+            source.say('m3', text('Nothing'))  # answered: a firing under an unanswered prompt would join its turn
             yield
             source.add('system', subtype='scheduled_task_fire', taskKind='loop', cronKind='loop', prompt='Look')
             source.hidden('Look', isMeta=True, scheduledTaskId='timer-1', wakeupSource='schedule_wakeup')
@@ -524,8 +820,8 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             source.rows[-1]['parentUuid'] = back
 
         for story, turns, fired in (
-                (twice, ['prompt', 'command', 'prompt'], ['w']), (before_any_prompt, ['command', 'preamble', 'prompt'], []),
-                (a_turn_later, ['prompt'] * 4, ['w2']), (stopped_later, ['prompt'] * 3, []), (on_branches, ['prompt'] * 3, [])):
+                (twice, ['prompt', 'command', 'prompt', 'prompt'], ['w']), (before_any_prompt, ['command', 'preamble', 'prompt'], []),
+                (a_turn_later, ['prompt'] * 5, ['w2']), (stopped_later, ['prompt'] * 3, []), (on_branches, ['prompt'] * 3, [])):
             for batch in (None, 1):
                 with self.subTest(story=story.__name__, batch=batch):
                     self.renew()
@@ -535,6 +831,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                         self.stored(source, begins)
                         t._transcripts.clear()
                         self.sync(max_rows=batch)
+                    source.say('m8', text('Done'))  # what the story's last prompt asked is answered
                     source.prompt('Thanks', **HUMAN)
                     source.say('m9', text('Good'))
                     tips = [None, *(row['uuid'] for row in source.rows[begins:] if row['type'] == 'assistant')]
@@ -568,10 +865,10 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.hidden('Look', isMeta=True, scheduledTaskId='timer-1', wakeupSource='schedule_wakeup')
         self.stored(source, boundary)
         t._transcripts.clear()
-        turn, = self.read().turns
-        self.assertEqual([entry.kind for entry in turn.entries], [
-            'prompt', 'tool_call', 'tool_result', 'compaction', 'text', 'scheduled_prompt'])
-        self.assertIsNone(turn.entries[-1].body.schedule_id)  # nothing pending was known
+        turn, scheduled = self.read().turns  # the firing is a turn of its own
+        self.assertEqual([entry.kind for entry in turn.entries], ['prompt', 'tool_call', 'tool_result', 'compaction', 'text'])
+        self.assertEqual([entry.kind for entry in scheduled.entries], ['scheduled_prompt'])
+        self.assertIsNone(scheduled.entries[-1].body.schedule_id)  # nothing pending was known
 
     def test_what_mv2_delivered_right_after_an_interruption_is_a_prompt(self):
         """After Esc, Claude stores mv2's message as one from an unnamed session. Read as an agent's, the person's own words
@@ -585,6 +882,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.prompt('Look again', origin={**peer, 'msg_id': 'sent-2'}, **marks)
         source.say('m2', text('Yes'))
         source.prompt('Hello', origin={**peer, 'msg_id': 'not-ours'}, **marks)
+        source.say('m3', text('Hi'))  # answered apart: with no reply between, the two would be one turn
         source.prompt('Damaged', origin={**peer, 'msg_id': ['sent-2']}, **marks)
         self.stored(source)
         direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
@@ -597,6 +895,62 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                                              if entry.kind in ('prompt', 'agent_message')]) for turn in turns], [
                 ('person', [('prompt', 'person'), ('prompt', 'mv2')]), ('mv2', [('prompt', 'mv2')]),
                 *[('agent', [('agent_message', None)])] * 2])
+
+    def test_what_mv2_delivered_in_claudes_own_frame_is_a_prompt(self):
+        """Claude 2.1.280 to 2.1.310 stored a message that came by its peer channel in its own words, "Another Claude session
+        sent a message", also when mv2 had sent it. The turn said mv2 and its entry an unknown agent's message."""
+        source, peer = Stored(), {'kind': 'peer', 'from': 'unknown', 'verifiedPeerPid': 1}
+        marks = {'isMeta': True, 'promptSource': 'system', 'turnOrigin': 'peer'}
+        framed = lambda body, **busy: entries.AROUND['other_session'].render(body=body, **busy)
+        source.version = '2.1.310'
+        source.prompt(framed('Message from lead:\nLook here'), origin={**peer, 'msg_id': 'sent-3'}, **marks)
+        source.say('m1', text('Looked'))
+        source.prompt(framed('Message from lead:\nAnd there', busy=True), origin={**peer, 'msg_id': 'sent-4'}, **marks)
+        source.say('m2', text('There'))
+        source.prompt(framed('Hello from a probe'), origin={**peer, 'msg_id': 'not-ours'}, **marks)
+        source.say('m3', text('Hi'))
+        self.stored(source)
+        direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
+        with patch.object(normalization, '_delivered_ids', return_value=frozenset(('sent-3', 'sent-4'))):
+            found = [self.read()]
+            with direct:
+                found.append(self.read())
+        for read in found:
+            said = [(turn.source, [(entry.kind, getattr(entry.body, 'source', None), media.to_texts(
+                entry.body.parts if entry.kind == 'prompt' else entry.body.content, None)) for entry in turn.entries
+                if entry.kind in ('prompt', 'agent_message')]) for turn in read.turns]
+            self.assertEqual(said, [
+                ('mv2', [('prompt', 'mv2', ['Message from lead:\nLook here'])]),
+                ('mv2', [('prompt', 'mv2', ['Message from lead:\nAnd there'])]),
+                ('agent', [('agent_message', None, ['Hello from a probe'])])])
+            # Written back as Claude's own, the model is given Claude's words around each message again.
+            given = lambda made: [row['message']['content'] for row in made if row['type'] == 'user']
+            self.assertEqual(given(writer.write(read, cwd='/new')[0]), given(source.rows))
+
+    def test_what_mv2_delivered_with_an_envelope_in_claudes_words_stays_a_message(self):
+        """Only Claude's bare words come off a message mv2 delivered. An envelope inside them is what the sender wrote, and
+        unwrapping it as well would drop the sender's own frame."""
+        source, peer = Stored(), {'kind': 'peer', 'from': 'unknown', 'verifiedPeerPid': 1}
+        marks = {'isMeta': True, 'promptSource': 'system', 'turnOrigin': 'peer'}
+        source.version = '2.1.310'
+        source.prompt(entries.render_message(entries.AgentMessage('Message from lead:\nLook here', 'other_session',
+                                                                  sender='lead', values={'around': 'other_session'})),
+                      origin={**peer, 'msg_id': 'sent-5'}, **marks)
+        source.say('m1', text('Looked'))
+        self.stored(source)
+        direct = patch.object(normalized_store, 'read_stored', normalization._read_direct)
+        with patch.object(normalization, '_delivered_ids', return_value=frozenset(('sent-5',))):
+            found = [self.read()]
+            with direct:
+                found.append(self.read())
+        for read in found:
+            said = [(turn.source, [(entry.kind, getattr(entry.body, 'sender', None), media.to_texts(
+                entry.body.parts if entry.kind == 'prompt' else entry.body.content, None))
+                for entry in turn.entries if entry.kind in ('prompt', 'agent_message')])
+                    for turn in read.turns]
+            self.assertEqual(said, [('mv2', [('agent_message', 'lead', ['Message from lead:\nLook here'])])])
+            given = lambda made: [row['message']['content'] for row in made if row['type'] == 'user']
+            self.assertEqual(given(writer.write(read, cwd='/new')[0]), given(source.rows))
 
     def test_a_wakeup_does_not_live_through_a_restart(self):
         """The next wake-up would be told as replacing one that was long gone. Claude's last row before a restart has no name, and
@@ -650,7 +1004,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.say('m1', text('Working'))
         source.compact()
         source.add('user', message={'role': 'user', 'content': 'What happened'})
-        answered = source.result('a', 'A', source.say('m2', call('a', x=1)))
+        added = skill(source, 'a', source.say('m2', call('a', 'Skill', skill='tidy')))
         source.say('m3', text('Still working'))
         self.stored(source)
         self.same(source)
@@ -666,9 +1020,84 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.rows = [*rows, {**source.rows[-1], 'uuid': 'on', 'sessionId': 'old'}]
         self.stored(source)
         self.same(source)
-        self.assertEqual(len(read_json(self.agent / 'normalized' / 'conversations.json')['conversations']), 1)
-        log = next(self.agent.glob('normalized/**/log.jsonl')).read_text().splitlines()
-        self.assertEqual(sum(f'"caused_by_row":"{answered}"' in line for line in log), 1)  # the copy doesn't tell it again
+        self.assertEqual(len(read_json(self.agent / normalized_store.STORE_DIR / 'conversations.json')['conversations']), 1)
+        log = next(self.agent.glob(f'{normalized_store.STORE_DIR}/**/log.jsonl')).read_text().splitlines()
+        self.assertEqual(sum(f'"caused_by_row":"{added}"' in line for line in log), 1)  # the copy doesn't tell it again
+        self.assertFalse([line for line in log if '"unanswered":false' in line])  # a read finds out which calls are answered
+
+    def test_a_fork_stored_in_any_order_reads_as_its_own_file(self):
+        """A conversation and its fork are stored in turns, a few rows at a time, and each row is told by the one that comes to
+        it first. Where that depended on anything but the row, one of them missed a result, had it twice, or kept a call or a
+        result as it was before a later row changed it."""
+        def left(source, asked):
+            source.prompt('Typed and left', **HUMAN)
+            source.say('m2', text('Done'), parent=source.result('a', 'A', asked))
+
+        def typed(source, asked):
+            kept = source.prompt('Typed', **HUMAN)
+            source.result('a', 'A', asked)
+            source.say('m2', text('Done'), parent=kept)
+
+        def between(source, asked):
+            first = source.result('a', 'A', source.say('m1', call('b', x=2), parent=asked))
+            source.prompt('Typed and left', **HUMAN)
+            source.say('m2', text('Done'), parent=source.result('b', 'B', first))
+
+        def together(source, asked):
+            both = source.result('a', 'A', source.say('m1', call('b', 'Skill', skill='tidy'), parent=asked))
+            source.rows[-1]['message']['content'].append({'type': 'tool_result', 'tool_use_id': 'b', 'content': 'Launching skill: tidy'})
+            source.hidden([text('How it is done')], isMeta=True, sourceToolUseID='b', turnCompanion=True, parentUuid=both)
+
+        def changed(source, asked):
+            made = source.say('m1', call('b', 'Edit', file_path='/work/b', old_string='', new_string='x'), parent=asked)
+            source.say('m1', call('c', 'Skill', skill='tidy'))
+            source.result('b', 'File created successfully at: /work/b', made, {
+                'type': 'create', 'filePath': '/work/b', 'content': 'x', 'structuredPatch': [], 'originalFile': None})
+            skill(source, 'c', source.rows[-2]['uuid'])
+
+        def early(source, asked):  # its row is stored before that of its call
+            source.result('a', 'A', asked)
+            source.result('b', 'B', f'u{len(source.rows) + 1}')
+            source.say('m2', call('b', x=2), parent=asked)
+        for shape in (left, typed, between, together, changed, early):
+            source = Stored()
+            source.prompt('Start', **HUMAN)
+            shape(source, source.say('m1', call('a', x=1)))
+            whole = source.rows
+            copied = [whole[i] for i in sorted(t.walk([t.entry(0, line) for line in source.lines()]).rows)]
+            # One of them up to a row from the call on, then the other up to such a row. Then each is read, which stores the rest.
+            for first, second in ((whole, copied), (copied, whole)):
+                for rows in product(range(2, len(first)), range(2, len(second) + 1)):
+                    with self.subTest(shape.__name__, fork_first=first is copied, rows=rows):
+                        self.renew()
+                        sessions = [(self.native, self.path, first)]
+                        sessions.append((native := str(uuid4()), self.path.with_name(f'{native}.jsonl'), second))
+                        for (self.native, self.path, source.rows), count in zip(sessions, rows):
+                            self.stored(source)
+                            self.sync(max_rows=count, max_batches=1)
+                        for self.native, self.path, source.rows in sessions:
+                            self.stored(source)
+                            self.same(source)
+                        self.assertEqual(plain(self.without_the_file()), plain(reader.read(source.lines()).turns))
+
+    def test_a_row_that_a_fork_left_out_keeps_its_place(self):
+        """Claude's forks copy all that is in context today. If one leaves a row out and is stored first, the original tells of
+        shared rows on both sides of its own. Once its file is gone, only the order that the reader gave says which came first."""
+        source = Stored()
+        source.prompt('Start', **HUMAN)
+        source.say('m1', text('One'))
+        only = source.say('m2', text('Two'))
+        source.say('m3', text('Three'))
+        original, whole = (self.native, self.path), source.rows
+        self.native = str(uuid4())
+        self.path = self.path.with_name(f'{self.native}.jsonl')
+        source.rows = [{**row, 'parentUuid': 'u1'} if row['parentUuid'] == only else row for row in whole if row['uuid'] != only]
+        self.stored(source)
+        self.same(source)
+        (self.native, self.path), source.rows = original, whole
+        self.stored(source)
+        self.sync()
+        self.assertEqual(plain(self.without_the_file()), plain(reader.read(source.lines()).turns))
 
     def test_a_call_that_a_copy_stored_itself_is_answered_by_a_row_it_shares(self):
         """A copy is stored in slices, and the original can be stored past one of them in between. Then the copy has a call of
@@ -723,14 +1152,97 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         source.say('m1', text('More done'))
         self.assertEqual([[kind for kind, _ in turn] for turn in stored()[3:]], [['prompt', 'text']])
         self.assertEqual(stored()[:3], whole)
+        # Claude's reply went on in the second turn, so that turn has its model now; the others keep the other harness's.
         self.assertEqual([(turn.source_harness, turn.model, turn.ended_at, turn.end_state) for turn in self.read().turns], [
-            ('codex', 'gpt-6', at(5), 'finished'), ('codex', 'gpt-6', None, 'finished'),
+            ('codex', 'gpt-6', at(5), 'finished'), ('codex', 'claude-haiku-5-5', None, 'finished'),
             ('codex', 'gpt-6', at(len(source.rows) - 4), 'finished'), ('claude', 'claude-haiku-5-5', None, None)])
         test = next(row for row in source.rows if row['type'] == 'user' and 'Test' in json.dumps(row['message']))
         source.prompt('Test more', **HUMAN)
         source.rows[-1]['parentUuid'] = test['parentUuid']
         found = stored()
         self.assertEqual((found[0], [kind for kind, _ in found[1]], len(found)), (whole[0], ['prompt'], 2))
+
+    def test_a_reply_after_the_written_part_tells_the_written_turn_its_model_and_usage(self):
+        """A reply of Claude's after the written part can go on in a turn mv2 wrote, as when the conversation goes on from a
+        turn that had no end. The direct read then gives the turn that reply's model and effort, and the usage of the turn's
+        rows: the written replies' and the new one's. The written session's own stored read said only the end. A converted
+        turn WITH its reply from the other harness, that Claude then goes on in, reads Claude's model and the new reply's
+        usage alone, as the file does; the converted reply keeps its own model and usage on its entry."""
+        claude = Stored()
+        claude.prompt('Build', **HUMAN)
+        claude.say('m1', text('Built'))
+        source_usage = nt.TokenUsage(input_tokens=100, output_tokens=10)
+
+        def converted(harness, source='person'):
+            reply = replace(said(1, nt.Text(parts=part('Built'))), model='gpt-6', effort='medium', usage=source_usage)
+            talk = (said(0, nt.Prompt(parts=part('Build'), source=source, started_turn=True), 'user'), reply)
+            return (nt.Turn(id='x:0', kind='prompt', source=source, source_harness=harness, started_at=at(0), model='gpt-6',
+                            effort='medium', usage=source_usage, entries=talk),)
+        # mv2's message is read back as the person's where no delivery names it: what opened the turn must stay mv2's.
+        sources = {'codex': converted('codex'), 'agy': converted('agy'), 'codex from mv2': converted('codex', 'mv2'),
+                   'claude': reader.read(claude.lines()).turns}
+
+        def facts(turns):
+            turn, = (turn for turn in turns if turn.entries)  # the one turn, which the reply goes on in
+            return turn.model, turn.effort, turn.usage, turn.source_harness
+
+        def opener(turns):
+            turn, = (turn for turn in turns if turn.entries)
+            return turn.kind, turn.source, turn.source_harness, turn.source_format, turn.started_at
+
+        def reply_entry(turns):
+            turn, = (turn for turn in turns if turn.entries)
+            return next((entry.model, entry.effort, entry.usage) for entry in turn.entries if entry.kind == 'text')
+
+        for harness, turns in sources.items():
+            with self.subTest(source=harness):
+                self.renew()
+                source, _ = self.written(turns)
+                self.stored(source)
+                self.assertEqual(facts(self.read().turns)[3], harness.split()[0])
+                opened = opener(self.read().turns)
+                source.say('m0', text('And more'), parent=source.rows[-1]['uuid'])  # Claude goes on in the written turn
+                told, made = [], incremental.NormalizedTurnMeta
+                with patch.object(incremental, 'NormalizedTurnMeta', lambda **meta: told.append(meta) or made(**meta)):
+                    self.stored(source)
+                    stored = self.read().turns
+                # The store keeps a written turn's opening anyway; the reader doesn't tell it to change it either.
+                self.assertTrue(told)
+                self.assertFalse([meta for meta in told if meta.get('id') != 'preamble' and set(meta) & {
+                    'kind', 'source', 'started_at', 'source_harness', 'source_format'}])
+                whole = facts(reader.read(source.lines()).turns)
+                self.assertEqual(whole[:2], ('claude-haiku-5-5', 'high'))
+                # Claude's own written reply kept its usage, so the turn has both replies'; another harness's had none here.
+                self.assertEqual(whole[2].output_tokens, 6 if harness == 'claude' else 3)
+                self.assertEqual(facts(stored)[:3], whole[:3])
+                self.assertEqual(facts(stored)[3], harness.split()[0])  # what opened the turn stays as written
+                if harness != 'claude':  # the other harness's reply keeps its own facts on its entry
+                    self.assertEqual(reply_entry(stored), ('gpt-6', 'medium', source_usage))
+                self.assertEqual(opener(stored), opened)  # what opened the turn: its kind, source, format and start
+                gone = self.without_the_file()
+                self.assertEqual(facts(gone)[:3], whole[:3])
+                self.assertEqual(opener(gone), opened)
+                if harness != 'claude':
+                    self.assertEqual(reply_entry(gone), ('gpt-6', 'medium', source_usage))
+
+    def test_a_turn_claude_answered_two_prompts_in_stays_one_in_a_written_session(self):
+        """The stored read of a written session takes each row's turn from Claude's labels of the written file. Without
+        the turnPosition Claude gives such a pair, the stored read and the direct one split the turn alike."""
+        source, queued = Stored(), {**HUMAN, 'promptSource': 'queued'}
+        for word in ('ALPHA', 'BETA'):
+            source.prompt(f'Say {word}.', turnPosition={'promptIndex': 1, 'turnIndex': 1}, **queued)
+        source.say('m1', text('ALPHA BETA'))
+        source.add('system', subtype='turn_duration', durationMs=5)
+        source.prompt('And GAMMA?', turnPosition={'promptIndex': 2, 'turnIndex': 2}, **HUMAN)
+        source.say('m2', text('GAMMA'))
+        turns = reader.read(source.lines()).turns
+        self.assertEqual(len(turns), 2)
+        written, _ = self.written(turns, version='2.1.358')
+        self.stored(written)
+        self.assertEqual([len(turn.entries) for turn in self.read().turns],
+                         [len(turn.entries) for turn in reader.read(written.lines()).turns])
+        self.assertEqual(len(self.read().turns), 2)
+        self.assertEqual(len(self.without_the_file()), 2)
 
     def test_a_written_turn_is_the_same_with_claudes_file_after_a_clean_up_and_without_it(self):
         """A plugin keeps the ID of a turn. The file can lose its first rows, and Claude deletes it after 30 days. Claude also

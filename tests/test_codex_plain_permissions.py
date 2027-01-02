@@ -13,6 +13,32 @@ from multiverse.harnesses.types import LaunchContext, NativeEndpoint, SessionHan
 
 
 class PlainPermissionsTest(unittest.TestCase):
+    def test_0180_plain_resume_omits_redundant_root_only_for_explicit_full_access(self):
+        """Codex rejects add-dir before resume when replacing the permission profile."""
+        values = {'workspace': '/workspace', 'agent_dir': '/outside/agent', 'name': 'worker',
+                  'bootstrap_json': json.dumps('bootstrap'), 'task': 'literal task',
+                  'session_id': '0b9925e8-814b-474d-b813-2dc9478ba0c9'}
+        session = SessionHandle('agent', 'codex', '/workspace', native_id=values['session_id'])
+        bypass = '--dangerously-bypass-approvals-and-sandbox'
+        for version, mode, flags, roots in (
+                ((0, 180, 0), 'resume', [bypass], []),
+                ((0, 180, 0), 'resume', ['--sandbox', 'danger-full-access'], []),
+                ((0, 180, 0), 'resume', [bypass, '--add-dir=/user/root'], ['/user/root']),
+                ((0, 180, 0), 'resume', [bypass, '--add-dir=/outside/agent'], ['/outside/agent']),
+                ((0, 180, 0), 'resume', ['--sandbox', 'workspace-write'], ['/outside/agent']),
+                ((0, 180, 0), 'spawn', [bypass], ['/outside/agent']),
+                ((0, 177, 4), 'resume', [bypass], ['/outside/agent'])):
+            with self.subTest(version=version, mode=mode, flags=flags), patch(
+                    'multiverse.harnesses.codex.plugins.codex_version', return_value=version):
+                adapter = CodexAdapter.configured('codex', {'inbox_bridge': False, 'args': ['--no-daemon', *flags]})
+                context = LaunchContext(mode, values)
+                command = adapter.spawn(context) if mode == 'spawn' else adapter.resume(session, context)
+                actual = [command.argv[i + 1] for i, flag in enumerate(command.argv) if flag == '--add-dir']
+                self.assertEqual(actual, roots)
+                self.assertEqual(command.argv[-1], values['task'] if mode == 'spawn' else values['session_id'])
+                if '/outside/agent' not in roots:
+                    self.assertIsNone(command.startup_retry)
+
     def test_plain_retry_removes_only_the_generated_root_after_native_refusal(self):
         """A read-only exit retries only mv2's root and explains approval-never failures; wrong grants or recovery advice silently strand agent callbacks."""
         values = {'workspace': '/workspace', 'agent_dir': '/outside/agent', 'name': 'worker',

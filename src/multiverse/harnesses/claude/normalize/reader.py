@@ -59,7 +59,8 @@ NOTES = {
 UNSENT = RECORDS | {'hook_success', 'hook_system_message', 'hook_non_blocking_error', 'hook_permission_decision',
                     'command_permissions'}
 SOURCES = {'human': 'person', 'composer': 'person', 'peer': 'agent', 'coordinator': 'agent',
-           'task-notification': 'task_notice', 'auto-continuation': 'harness', 'plugin': 'harness', 'engine': 'harness'}
+           'task-notification': 'task_notice', 'auto-continuation': 'harness', 'plugin': 'harness', 'engine': 'harness',
+           'schedule': 'schedule'}  # a scheduled task's firing, by its row's link to the fire row
 TRIGGERS = {'manual': 'person', 'auto': 'harness'}  # who asked for a compaction, also for one that a plugin did
 # The texts in each kind of a reply's blocks.
 BLOCKS = {'text': ('text',), 'thinking': ('thinking', 'signature'), 'redacted_thinking': ('data',),
@@ -71,8 +72,13 @@ STOPPED = 'cost-state'  # the last row of a Claude that exits. It has no name an
 _NUMBERS = re.compile(r'\d+')
 # What is known of the rows before the first prompt, which are a turn also when none of them has an entry.
 OPENING = {'kind': 'preamble', 'source': 'harness', 'source_harness': 'claude', 'source_format': FORMAT}
-LATE = 1000  # more than the entries that a row can have of its own
 LOCAL_SENT = (2, 1, 285)  # the first Claude known to send the model its `local_command` rows
+
+
+def unanswered(item, row):
+    """Claude's "No response requested.", which it writes under a prompt or command that got no reply once the session goes
+    on. It belongs to the turn its row hangs in, which the labels needn't give: after a command, they give the turn before."""
+    return item.model == '<synthetic>' and transcripts._text((row.get('message') or {}).get('content')) == entries.NO_RESPONSE
 
 
 def read(lines, *, tip=None, subagent=False, launches=(), check=None):
@@ -189,7 +195,12 @@ class _Slot:
     entry: nt.Entry
     order: int = 0  # the row it came from, counted over the transcript
     kept: list | None = None  # of a compaction: what it kept
-    home: tuple[str, int] | None = None  # the row it is stored with, and which of that row's entries it is
+    call: '_Slot | None' = None  # of a result: its call
+
+    @property
+    def part(self):
+        """Which of its row's entries it is: the block it came from."""
+        return self.entry.part_index or 0
 
     def built(self):
         if not self.kept:
@@ -220,10 +231,9 @@ class _Call:
 class Reader:
     """The conversation as far as its rows have come."""
 
-    def __init__(self, *, ctx=None, subagent=False, apart=None, delivered=(), launches=()):
-        """`apart(call, result)`: whether a turn began between these two rows, also on a branch that isn't read. `delivered`:
-        the IDs of the messages that mv2 delivered. `launches`: the times at which mv2 started the session."""
-        self.ctx, self.subagent, self._apart = ctx or Context(), subagent, apart or (lambda call, result: False)
+    def __init__(self, *, ctx=None, subagent=False, delivered=(), launches=()):
+        """`delivered`: the IDs of the messages that mv2 delivered. `launches`: the times at which mv2 started the session."""
+        self.ctx, self.subagent = ctx or Context(), subagent
         self._delivered = delivered
         self._schedules = self.ctx.schedules
         self._launches = deque(sorted(filter(None, map(_milliseconds, launches))))  # those after the row at hand
@@ -231,15 +241,16 @@ class Reader:
         self.title, self.cwd, self.session, self.system = None, None, None, None
         self._turns, self._from = [], 0  # `_from`: the row of the latest compaction
         self._changed = {}  # the places that the row at hand changed: what stood there before
-        self._homes, self._fed = {}, 0  # a row: how many entries are stored with it; and the row at hand
         self._labels, self._count, self._queue = transcripts.LabelState(), 0, deque()
         self._anchors = turn_anchors(iter(self._queue.popleft, None))
         self._by_anchor, self._refs, self._last = {}, {}, None
+        self._anchors_of = {}  # a row: the row its turn began with
         # Calls by their ID, those with a result by its row, and results before their call.
         self._calls, self._answered, self._early = {}, {}, {}
         # What later rows can add to: the reply, the compaction, the command and the shell escape. Then the rows that
         # wait for the next one: a schedule's firing, and the heading of a command.
         self._reply = self._open = self._command = self._shell = self._fire = self._caveat = None
+        self._fires = {}  # fire rows by their ref: Claude can store one while another turn still replies
         self._preserved, self._summarised, self._named = (), False, False
         self._stops = {}  # the rows that say a turn was interrupted, as an entry for a compaction that keeps them
         self._told = {}  # the row of a compaction's summary: its slot
@@ -254,7 +265,10 @@ class Reader:
         them and passes only some rows. Otherwise the reader works them out, and has to get every row, here or by `skip`."""
         item, self._changed, row = _main(item, self.subagent), {}, self._sound(item, row)
         labels, anchor, order = placed or self._labelled(item)
-        self._at, self._fed, label = _Here(item, labels, anchor, order, cursor), order, labels.label
+        if placed is None and unanswered(item, row):
+            anchor = self._anchors_of.get(item.parent, anchor)
+        self._anchors_of[item.ref] = anchor
+        self._at, label = _Here(item, labels, anchor, order, cursor), labels.label
         if not labels.span:  # the stretch is over, so one that opens on another branch isn't this compaction's
             self._open = None
         if label in ('prompt', 'command') and anchor == order:
@@ -427,24 +441,12 @@ class Reader:
             slot = _Slot(self._open.turn, self._open.place, entry, here.order)
             self._open.kept.append(slot)
         else:
-            slot = _Slot(turn, len(self._turns[turn].slots), entry, here.order, home=self._home(here, call))
+            slot = _Slot(turn, len(self._turns[turn].slots), entry, here.order, call=call and call.slot)
             self._turns[turn].slots.append(slot)
             self._last = last if late and call is not None else slot
         self._refs.setdefault(item.ref, []).append(slot)
         self._changed.setdefault((slot.turn, slot.place), None)
         return slot
-
-    def _home(self, here, call):
-        """The row that a new entry is stored with, and its number there. That is its own row, but a result that came after
-        the call's turn, or before the call, stands at the end of that turn. One that only a later row showed has that row's
-        number, since on another branch another row comes next."""
-        if call is not None and (here.order < call.slot.order or self._apart(call.slot.order, here.order)):
-            return self._turns[call.slot.turn].slots[-1].home[0], LATE + here.order
-        if here.order != self._fed:
-            return here.item.ref, LATE + self._fed
-        number = self._homes.get(here.item.ref, 0)
-        self._homes[here.item.ref] = number + 1
-        return here.item.ref, number
 
     def _within(self):
         """Whether the row at hand is one that a compaction stored."""
@@ -470,6 +472,7 @@ class Reader:
             self._fire = None
             self._reply_row(item, row)
         elif kind == 'user':
+            self._fire = self._fires.pop(item.parent, self._fire)  # the fire row it hangs on, wherever Claude wrote it
             self._user_row(item, row, label)
         elif kind == 'attachment':
             self._attachment(item, row)
@@ -480,7 +483,7 @@ class Reader:
         elif kind == 'system/turn_duration':
             self._turn_end(item, row)
         elif kind == 'system/scheduled_task_fire':
-            self._fire = row
+            self._fire = self._fires[item.ref] = row
         elif kind in ('custom-title', 'ai-title'):
             title = row.get('customTitle') if kind == 'custom-title' else row.get('aiTitle')
             if isinstance(title, str) and (kind == 'custom-title' or not self._named):
@@ -505,7 +508,10 @@ class Reader:
                 self._turns[index].native['error'] = {'marks': carried(row), 'message': _facts(message)}
                 self._set(index, end_state='error', end_reason=transcripts._text(content) or None, ended_at=item.at)
             return
-        if item.model == '<synthetic>' and transcripts._text(content) == entries.NO_RESPONSE:
+        if unanswered(item, row):
+            if not self._within():  # Claude's word for a turn that got no reply, written when the session went on after it
+                self._turns[index].native['unanswered'] = {'marks': carried(row), 'message': _facts(message)}
+                self._changed[index, None] = None  # it places no entry: the store hears of it as of the turn
             return
         if self._turns[index].facts.get('end_state') == 'error' and not self._within():  # it went on after all
             self._turns[index].native.pop('error', None)
@@ -674,6 +680,11 @@ class Reader:
         # Claude can store a hook's feedback with none of its marks.
         hook = topic in ('hook', 'goal') and kind is None and label not in ('prompt', 'mid_turn')
         mine = _by_mv2(origin, text, self._delivered)
+        # Claude 2.1.280 to 2.1.310 put its own words around a message that came by its peer channel, also mv2's.
+        around = entries.parse_message(text) if mine and isinstance(content, str) and text.startswith(ANOTHER) else None
+        if around is not None and around.values.get('bare'):
+            content = text = around.content
+            native['around'] = {key: value for key, value in around.values.items() if key != 'bare'}
         if kind == 'task-notification' or text.startswith(('<task-notification>', '[SYSTEM NOTIFICATION')):
             body, values = bodies.read_notice(text, started) or (None, None)
             topic, event = 'task', None
@@ -835,7 +846,9 @@ class Reader:
             return
         if kind == 'session_cron_carry':
             self._schedules.read_row(stored)
-            self._add(nt.SessionContext(kind='schedules'), row, native={'marks': {}})
+            # What it says goes with it, so that a written session still knows a job that Claude stopped.
+            said = {key: stored[key] for key in ('tasks', 'ended') if key in stored}
+            self._add(nt.SessionContext(kind='schedules'), row, native={'marks': {}, **({'carry': said} if said else {})})
             return
         if kind in UNSENT:
             if kind == 'prompt_snapshot' and isinstance(stored.get('systemPrompt'), list):

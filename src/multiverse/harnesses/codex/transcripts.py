@@ -661,6 +661,10 @@ def active_rollout(session, home, reader):
                                      deadline=getattr(reader, 'deadline', float('inf')))
 
 
+def _rollout_id(path, native_id):
+    return path.name.removesuffix('.zst').removesuffix('.jsonl').partition('_')[2] or native_id
+
+
 def parent_position(segment, reader):
     """Read a strict header from the same snapshot, without caching arbitrary header fields."""
     first = segment.entries[0]
@@ -679,14 +683,19 @@ def parent_position(segment, reader):
     if (not isinstance(parent, str) or type(end) is not int or end <= 0
             or type(size) is not int or size <= 0):
         raise Unreadable('Invalid Codex history position')
-    # An external-looking physical ID alone may just be a missing rewind
-    # segment. Name a fork only on the confirmed direct-parent shape.
-    if parent == payload.get('forked_from_id') and first.ordinal == end:
+    # After a revert the logical parent and its physical rollout differ.
+    # Only the child's explicit fork cut can confirm that shape without opening the parent.
+    fork = payload.get('forked_from_id')
+    if fork is not None and first.ordinal == end:
         try:
-            distinct = normalize_session_id(parent) != normalize_session_id(payload.get('id'))
+            child = normalize_session_id(first.native_id)
+            logical = normalize_session_id(fork)
+            physical = normalize_session_id(parent)
         except ValueError as error:
             raise Unreadable('Invalid Codex fork identity') from error
-        if distinct:
+        cut = payload.get('forked_from_ordinal_exclusive')
+        if (logical != child and physical not in (child, _rollout_id(segment.path, child))
+                and (physical == logical or type(cut) is int and cut == end)):
             raise _ForkedThread(FORK_UNAVAILABLE)
     return parent, end, size
 
@@ -710,8 +719,7 @@ def lineage(session, home, paths, reader, active, selected):
     by_id = defaultdict(list)
     current = None
     for path in paths:
-        suffix = path.name.removesuffix('.zst').removesuffix('.jsonl').partition('_')[2]
-        rollout_id = suffix or session.native_id
+        rollout_id = _rollout_id(path, session.native_id)
         by_id[rollout_id].append(path)
         if path == selected:
             current = rollout_id
@@ -754,8 +762,7 @@ def row_identities(segments, native_id, reader):
     ids, starts = [], {}
     occurrences = Counter()
     for segment in segments:
-        stem = segment.path.name.removesuffix('.zst').removesuffix('.jsonl')
-        physical = stem.partition('_')[2] or native_id
+        physical = _rollout_id(segment.path, native_id)
         starts[physical] = len(ids)
         for item in segment.entries:
             deadline(reader)

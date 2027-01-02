@@ -1,0 +1,57 @@
+[
+  {
+    "name": "fresh-trusted",
+    "expect": "ready",
+    "source": "isolated native macOS tmux capture",
+    "text": "\n  >_ OpenAI Codex (v0.180.0)\n     /private/tmp/mv2-test-fixture0/trusted\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n› Ask Codex to do anything\n\n  GPT-6.1 Terra default · /private/tmp/mv2-test-fixture0/trusted\n  ← for agents · ? for shortcuts",
+    "cli_version": "0.180.0",
+    "cursor_visible": true,
+    "cursor_x": 2,
+    "cursor_y": 24,
+    "width": 120
+  },
+  {
+    "name": "ready-composer-wide",
+    "expect": "ready",
+    "source": "isolated native macOS tmux capture",
+    "text": "\n  >_ OpenAI Codex (v0.180.0)\n     /private/tmp/mv2-test-fixture0\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n› Ask Codex to do anything\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  GPT-6.1 Terra default · /private/tmp/mv2-test-fixture0 · private refusal fixture\n  ← for agents · ? for shortcuts",
+    "cli_version": "0.180.0",
+    "cursor_visible": true,
+    "cursor_x": 2,
+    "cursor_y": 24,
+    "width": 120
+  },
+  {
+    "name": "owned-refusal",
+    "expect": "refused",
+    "source": "isolated native macOS tmux capture",
+    "text": "\n  >_ OpenAI Codex (v0.180.0)\n     /private/tmp/mv2-test-fixture0\n  permissions: YOLO mode\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n  🔒  This conversation is open in another app                      r to retry\n      Close it there and press R to continue here.\n\n   r retry   f fork   ←/esc command center   ⌃c/q exit   ⌃t transcript",
+    "cli_version": "0.180.0",
+    "cursor_visible": false,
+    "cursor_x": 70,
+    "cursor_y": 23,
+    "width": 80
+  },
+  {
+    "name": "ready-composer",
+    "expect": "unconfirmed",
+    "source": "isolated native macOS tmux capture",
+    "text": "\n  >_ OpenAI Codex (v0.180.0)\n     /private/tmp/mv2-test-fixture0\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n────────────────────────────────────────────────────────────────────────────────\n› Ask Codex to do anything\n────────────────────────────────────────────────────────────────────────────────\n  GPT-6.1 Terra default · /private/tmp/mv2-test-fixture0 · private refusal\n  fixture\n  ← for agents · ? for shortcuts",
+    "cli_version": "0.180.0",
+    "cursor_visible": true,
+    "cursor_x": 2,
+    "cursor_y": 19,
+    "width": 80
+  },
+  {
+    "name": "fresh-untrusted",
+    "expect": "unconfirmed",
+    "source": "isolated native macOS tmux capture",
+    "text": "\n  Folder access\n  /private/tmp/mv2-test-fixture0/untrusted\n\n  Config, hooks, and exec policies from untrusted folders stay disabled. Trusted project folders can still contribute\n  settings. Skills still load, and tools follow your permission settings. Opening will not change saved trust.\n\n› 1. Open restricted\n  2. Back to Agent Command Center\n\n  enter continue · esc back · ⌃c quit",
+    "cli_version": "0.180.0",
+    "cursor_visible": false,
+    "cursor_x": 1,
+    "cursor_y": 25,
+    "width": 120
+  }
+]

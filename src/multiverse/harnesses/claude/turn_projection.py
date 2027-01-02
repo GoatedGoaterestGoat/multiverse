@@ -71,8 +71,10 @@ def _state_shape(state):
     """Whether a saved labelling state (LabelState.scalars) has its shape."""
     def text(value):
         return value is None or type(value) is str
-    return (isinstance(state, dict) and set(state) == {'command', 'caveat', 'opened', 'span'}
+    return (isinstance(state, dict) and set(state) == {'command', 'caveat', 'opened', 'span', 'fire', 'kept'}
             and text(state['command']) and text(state['opened']) and type(state['span']) is bool
+            and text(state['fire'])
+            and isinstance(state['kept'], list) and all(type(ref) is str for ref in state['kept'])
             and (state['caveat'] is None or isinstance(state['caveat'], list) and len(state['caveat']) == 2
                  and all(text(value) for value in state['caveat'])))
 
@@ -85,9 +87,20 @@ def _saved_state(stream, sections, columns, header, base, check):
     refs, labels, codes = columns['ref'], columns['label'], columns['codes']
     check()
     outputs = {refs[i] for i in range(base) if refs[i] and codes[labels[i]] == 'command_output'}
+    # Each prompt's chain, by the links, as label_row built it: rebuilt here rather than saved, since it grows with the
+    # conversation (one entry per prompt and per row hanging on one).
+    parents, kinds = _column(stream, sections, 'parent', base, check), _column(stream, sections, 'kind', base, check)
+    marks, positions = _column(stream, sections, 'mark', base, check), _column(stream, sections, 'position', base, check)
+    chain = {}
+    for i in range(base):
+        if not i % 65536:
+            check()
+        rows.carry(chain, refs[i], parents[i], codes[labels[i]], kinds[i], marks[i], tuple(positions[i]))
     return rows.LabelState(seen=seen, outputs=outputs, command=scalars['command'],
                            caveat=tuple(scalars['caveat']) if scalars['caveat'] else None,
-                           opened=scalars['opened'], span=scalars['span'])
+                           opened=scalars['opened'], span=scalars['span'],
+                           chain=chain, fire=scalars['fire'],
+                           kept=set(scalars['kept']))
 
 
 def _column(stream, sections, name, count, check):

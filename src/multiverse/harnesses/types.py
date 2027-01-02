@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 import json
 from pathlib import Path
-from typing import Any, Callable, Generator, Literal, Mapping, Protocol, Required, Sequence, TYPE_CHECKING, TypedDict
+from typing import Any, Callable, Container, Generator, Literal, Mapping, Protocol, Required, Sequence, TYPE_CHECKING, TypedDict
 
 from ..errors import LaunchRefused  # noqa: F401 - adapters and core import it from here
 from ..session_ids import normalize_session_id  # noqa: F401 - adapters and core import it from here
@@ -1011,6 +1011,21 @@ class NormalizedRewind:
 
 
 @dataclass(frozen=True, kw_only=True)
+class NormalizedResultLink:
+    """Optional link from a ToolResult entry to the physical row holding its ToolCall.
+
+    Core pairs the result against the ToolCall on `call_row` whose `call_id` matches `ToolResult.call_id`.
+    - `answers`: True only when this result answers the call (worked out at read time; defaults to False so
+      non-answering notifications such as Codex exec notify() never answer their call).
+    - `in_call_turn`: True when the harness's direct read places this result in `call_row`'s turn rather
+      than its own row's turn (Claude, Antigravity: True; Codex: False).
+    """
+    call_row: str
+    answers: bool = False
+    in_call_turn: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
 class NormalizedRowRecord:
     """One processed native row (0, 1 or several entries) in native storage order.
 
@@ -1021,9 +1036,12 @@ class NormalizedRowRecord:
     native_id: str | None = None          # defaults to request.session.native_id
     turn_id: str | None = None            # turn this row's entries belong to (may name a written row ID)
     entries: tuple[Any, ...] = ()         # tuple[NormalizedEntry, ...], ordered by part_index (0, 1, ...)
-    pending: tuple[int, ...] = ()         # part_indexes in `entries` that may still be updated by later rows
+    parts: tuple[int, ...] = ()           # optional unique storage part_index per entry in `entries` (Rule 2)
+    pending: tuple[int, ...] = ()         # storage part_indexes in `entries` that may still be updated by later rows
+    result_links: Mapping[int, NormalizedResultLink] = field(default_factory=dict)  # keyed by storage part_index
     digest: str | None = None             # optional verification digest (e.g. Codex)
     end_offset: int | None = None         # optional segment-local byte offset (e.g. Codex)
+    shareable: bool = True                # set False when this row must never be offered to other sessions
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1046,6 +1064,7 @@ class NormalizedEntryUpdate:
     unanswered: bool | None = None        # unanswered-only patch for an existing ToolCall entry
     caused_by_row: str | None = None      # contributing native row ID (reverted if cut by a rewind)
     pending: bool = False
+    result_link: NormalizedResultLink | None = None  # optional call link when `entry` is a ToolResult
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1088,7 +1107,7 @@ class NormalizeIncrementalRequest:
     launch_times: tuple[str, ...] = ()
     state: Mapping[str, Any] | None = None          # prior plain JSON-safe adapter resume state
     written_through: str | None = None              # last native row ID produced by from_normalized, if any
-    known_rows: frozenset[str] = field(default_factory=frozenset)  # stored row IDs for matching copied conversations
+    known_rows: Container[str] = field(default_factory=frozenset)  # stored row IDs for matching copied conversations (membership/truthiness only, valid during the call)
     account: str | None = None
     mcp_servers: tuple[str, ...] = ()
     max_rows: int | None = None
@@ -1106,6 +1125,10 @@ class NormalizeIncrementalResult:
     updates: tuple[NormalizedEntryUpdate, ...] = ()
     turns: tuple[NormalizedTurnMeta, ...] = ()
     matched_rows: tuple[str, ...] = ()    # copied row IDs matched against request.known_rows without re-normalizing
+    # Reading session's local turn ID for each matched row (turn ID, 'preamble' for opening block, or None for off-history / outside any turn).
+    matched_row_turns: Mapping[str, str | None] = field(default_factory=dict)
+    # Optional file order of all batch rows (matched_rows and rows) when shared and own rows interleave; empty puts matched_rows before rows.
+    row_order: tuple[str, ...] = ()
     # Optional (alias_row_id, existing_row_id) pairs for in-place ID rotation (e.g. Antigravity double rewind).
     row_aliases: tuple[tuple[str, str], ...] = ()
     schema_version: int = 1
@@ -1120,6 +1143,7 @@ class NormalizeIncrementalResult:
     has_more: bool = False
     unresolved: bool = False              # True when unrecorded cleanup left no unique watermark match (no rewind!)
     written_matched: bool = False         # True when the adapter verified request.written_through in an existing native file
+    unshared: bool = False                # True when this session's rows must not be matched against or offered to other sessions
 
 
 class NormalizerProvider(Protocol):

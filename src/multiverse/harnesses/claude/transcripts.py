@@ -616,7 +616,7 @@ def _account(item, conversation, responses, last, observed):
 # row's fields or labels differently, so an index from older code is read again rather than trusted.
 ROW_STORE = 'claude-rows'
 ROW_SCHEMA = 1
-ROW_DERIVATION = 13
+ROW_DERIVATION = 16
 ROW_STORE_BYTES = 128 << 20
 ENCODE_ROWS = 16384  # rows per encoded chunk of a saved section, each after a deadline check
 ROW_SAVE_INTERVAL = 5
@@ -1007,12 +1007,13 @@ class Entry:
     mark: str = ''                  # which marker head starts with, all labelling reads (_mark): kept without the text
     kept_first: bool = False        # a boundary whose preserved rows come before Claude's summary, not after it
     summarized: int | None = None   # a boundary from the rewind list: how many messages Claude says it summarized
+    position: tuple = ()            # a prompt's turnPosition, (promptIndex, turnIndex): where Claude puts it among its turns
 
 
 # The saved row index's sections: every field but head, which it keeps no text of (ROW_STORE).
 _ROW_FIELDS = tuple(field.name for field in dataclasses.fields(Entry) if field.name != 'head')
 _HEAD = [field.name for field in dataclasses.fields(Entry)].index('head')
-_TUPLES = frozenset(field.name for field in dataclasses.fields(Entry) if field.name in ('answers', 'calls', 'preserved'))
+_TUPLES = frozenset(field.name for field in dataclasses.fields(Entry) if field.name in ('answers', 'calls', 'preserved', 'position'))
 
 
 def _text(content):
@@ -1077,7 +1078,14 @@ def _fields(offset, line, digest, chain, row):
         string(row['perTurnEffort'] if 'perTurnEffort' in row else row.get('effort')) if row.get('type') == 'assistant' else None,
         string(row.get('sessionId')), 'sessionId' in row, _mark(head),
         string(row.get('uuid')) is not None and keeps.get('anchorUuid') == row['uuid'],
-        summarized if type(summarized) is int else None)
+        summarized if type(summarized) is int else None, _position(row.get('turnPosition')))
+
+
+def _position(value):
+    """turnPosition as (promptIndex, turnIndex), or () where a row has none of that shape (Claude before 2.1.285)."""
+    if isinstance(value, dict) and type(value.get('promptIndex')) is int and type(value.get('turnIndex')) is int:
+        return value['promptIndex'], value['turnIndex']
+    return ()
 
 
 def _head(row, content, attachment):
@@ -1102,6 +1110,8 @@ def _mark(head):
         return 'slash'
     if head.startswith(INTERRUPTED):
         return 'interrupted'
+    if head.startswith('<bash-input>'):
+        return 'shell'  # a ! command's input
     return ''
 
 
@@ -1113,18 +1123,24 @@ CAVEAT = '<local-command-caveat>'  # the first of the user rows Claude stores a 
 class LabelState:
     """What labels' rules carry from one row to the next: the promptIds seen, the latest typed command's promptId, the
     (promptId, ref) of the local command a caveat opened, the refs of command output rows, whether a compaction's span
-    is open, and the promptId of Claude's own command in it. `scalars` is what a saved row index keeps of it; the
-    rest is the rows' own saved fields (their promptIds, and which are command output)."""
-    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span')
+    is open, the promptId of Claude's own command in it, the position each prompt's chain carries (the prompt's own, and
+    every row that hangs on it through injected and meta rows only), the latest scheduled task's fire row (the next fire row or a
+    boundary replaces it), and the rows the latest boundary keeps. `scalars` is what a saved row index keeps of it; the
+    rest comes from the rows' own saved fields (their promptIds, which are command output, and the chains)."""
+    __slots__ = ('seen', 'command', 'caveat', 'outputs', 'opened', 'span', 'chain', 'fire', 'kept')
 
-    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False):
+    def __init__(self, seen=None, outputs=None, command=None, caveat=None, opened=None, span=False, chain=None,
+                 fire=None, kept=None):
         self.seen = set() if seen is None else seen
         self.outputs = set() if outputs is None else outputs
         self.command, self.caveat, self.opened, self.span = command, caveat, opened, span
+        self.chain, self.fire = {} if chain is None else chain, fire
+        self.kept = set() if kept is None else kept
 
     def scalars(self):
         return {'command': self.command, 'caveat': list(self.caveat) if self.caveat else None, 'opened': self.opened,
-                'span': self.span}
+                'span': self.span, 'fire': self.fire,
+                'kept': sorted(self.kept)}
 
 
 def label_row(item, state):
@@ -1136,9 +1152,17 @@ def label_row(item, state):
     if item.kind == 'system/compact_boundary':
         label, state.span = 'compaction', True
         state.caveat = state.opened = None  # nothing before the boundary pairs with what the compaction stored
+        state.fire, state.kept = None, set(item.preserved)
     elif state.span and (item.kind == 'assistant' and item.usage or item.kind == 'user' and item.origin
-                         or item.tool_result and item.tool_use_result):
-        state.span = False  # the first real row ends what a compaction stored
+                         or item.tool_result and item.tool_use_result
+                         or item.mark == 'shell' and item.ref not in state.kept and (
+                             state.kept or state.caveat is not None and item.parent == state.caveat[1])):
+        # The first real row ends what a compaction stored. So does a ! command's input that isn't a kept copy, after a
+        # boundary that names the rows it kept, or hanging on the caveat of a command Claude ran after the compaction,
+        # such as its own typed /compact's echo (a fork holds only the history, where the echo's name and output rows,
+        # which end the span in file order, aren't). Otherwise a boundary that names none, such as a tree compaction's
+        # install, keeps the first rule: its copies of the conversation hold earlier ! inputs.
+        state.span = False
     if label == 'compaction':
         pass
     elif item.summary:
@@ -1199,11 +1223,44 @@ def label_row(item, state):
         label = 'command_output' if item.mark in ('output', 'caveat') else 'command'  # a system caveat is output
     elif item.kind == 'assistant':
         label = 'compaction' if state.span else 'response'
+    if item.kind == 'system/scheduled_task_fire':
+        state.fire = item.ref
+    elif item.kind == 'user' and item.parent is not None and item.parent == state.fire and item.ref not in state.kept:
+        # A scheduled task's firing: Claude stores its prompt under the fire row, hidden (2.1.299 on) or as a visible
+        # /loop command message, and answers it in a turn of its own. Its link to the fire row says where it came from,
+        # also where a compaction's stored rows before it leave its span open (a tree compaction's install, 2.1.330).
+        # A row the boundary keeps is the compaction's copy of an earlier firing, written after it (a fork, mv2's writer).
+        label, source = 'prompt', 'schedule'
+    if label == 'prompt':
+        # Prompts Claude answers in one turn: queued together (2.1.358), background tasks' notices or mv2's messages
+        # delivered together. Each hangs on the one before through injected and meta rows only: Claude stored it before
+        # any answer, so both went in one request. A reply, a command, a compaction, an interruption or a turn's end
+        # between keeps them apart, and so do two positions that differ. Claude stops numbering turns after a plugin's
+        # compaction and before 2.1.285, so a missing position keeps nothing apart.
+        # The links alone decide, not which turn file order last opened: a session and its fork then read alike.
+        carried = state.chain.get(item.parent) if item.parent is not None else None
+        if carried is not None and not (item.position and carried and item.position != carried):
+            label = 'mid_turn'
+    carry(state.chain, item.ref, item.parent, label, item.kind, item.mark, item.position)
     if item.prompt_id:
         state.seen.add(item.prompt_id)
     if label == 'command_output' and item.ref:
         state.outputs.add(item.ref)
     return label, source
+
+
+def carry(chain, ref, parent, label, kind, mark, position):
+    """`chain` (LabelState.chain) past one labelled row: a prompt carries its own position, a prompt that joined its
+    own or the one it joined, and an injected or meta row that hangs on a chained row carries that row's, unless it is
+    an interruption or a turn's end. label_row and a saved index's takeover both use it."""
+    if not ref:
+        return
+    if kind == 'user' and label == 'prompt':
+        chain[ref] = position
+    elif kind == 'user' and label == 'mid_turn':
+        chain[ref] = position or chain.get(parent, ())
+    elif label in ('injected', 'meta') and parent in chain and mark != 'interrupted' and kind != 'system/turn_duration':
+        chain[ref] = chain[parent]
 
 
 def labels(entries, check=None, end=None):

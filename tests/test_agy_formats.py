@@ -283,6 +283,10 @@ class Interruptions(unittest.TestCase):
             (ERROR, 'User rejected this step for execution.', Interruption('rejected', 'user', started=False)),
             (ERROR, hook + 'no pushes', Interruption('blocked', 'hook', 'no pushes', started=False)),
             (ERROR, 'T' + hook[1:] + 'no pushes', Interruption('blocked', 'hook', 'no pushes', started=False)),
+            (ERROR, hook, Interruption('blocked', 'hook', None, started=False)),
+            (ERROR, hook + 'no reason provided', Interruption('blocked', 'hook', None, started=False)),
+            (ERROR, hook + 'no reason provided by hook "guard"',
+             Interruption('blocked', 'hook', 'no reason provided by hook "guard"', started=False)),
             (ERROR, hook + plan, Interruption('blocked', 'harness', plan, started=False)),
             (ERROR, hook + 'Blocked by Proctor: no', Interruption('blocked', 'safety', 'Blocked by Proctor: no', started=False)),
             (ERROR, f'Permission denied for read_file(/a. b). {reserved}', Interruption('blocked', 'plugin', reserved, started=False)),
@@ -337,6 +341,8 @@ class Interruptions(unittest.TestCase):
             ('edit_file', Interruption('rejected', 'user', feedback='not here', started=False), {'target': '/a.py'}),
             ('schedule', Interruption('rejected', 'user', feedback='later', started=False), {}),
             ('run_command', Interruption('blocked', 'hook', 'no pushes', started=False), {'target': 'git push'}),
+            ('run_command', Interruption('blocked', 'hook', None, started=False), {'target': 'git push'}),
+            ('run_command', Interruption('blocked', 'hook', 'no reason provided by hook "guard"', started=False), {}),
             ('read_file', Interruption('blocked', 'rule', 'Not allowed.', started=False), {'target': '/a.b c. d'}),
             ('mcp_docs_find', Interruption('blocked', 'rule', 'Not allowed.', started=False), {}),
             ('mcp_docs_find', Interruption('timed_out', 'harness', started=True, timeout_ms=180_000), {'server': 'docs'}),
@@ -361,6 +367,8 @@ class Interruptions(unittest.TestCase):
                 self.assertEqual(agy.read_step(tool, step), StepReading(record, given.get('output', '')))
                 if tool == 'run_command':  # a command's result is what says it was cut short
                     self.assertTrue(step.result or step.error)
+        empty_hook = agy.build_interruption(Interruption('blocked', 'hook', None, started=False), 'run_command')
+        self.assertEqual(empty_hook.error, 'tool call denied by pre-tool hook: no reason provided')
 
     def test_a_command_past_its_limit_keeps_its_output(self):
         """Antigravity counts this as a normal result; written as an error, the command's partial output would be lost."""
@@ -831,12 +839,25 @@ class Names(unittest.TestCase):
                     self.assertRegex(call_id, r'\A[a-zA-Z0-9_-]{1,64}\Z')
                 self.assertEqual([call_id.rpartition('_')[2] for call_id in ids], [str(index) for index in range(count)])
 
+    def test_budget_note_reads_both_wordings_and_writes_current(self):
+        """Antigravity 1.6.6 reworded BUDGET_NOTE; readers must still match 1.5.x transcripts while writers emit 1.6.6."""
+        v15 = '[Attached images and documents from this turn were omitted to fit the context budget; read them again if needed.]'
+        v166 = ('[Attached images and documents from this turn were omitted to fit the context budget; request fewer media '
+                'files in parallel if needed.]')
+        self.assertEqual(agy.BUDGET_NOTE, v166)
+        self.assertTrue(agy.is_budget_note(v166))
+        self.assertTrue(agy.is_budget_note(v15))
+        self.assertFalse(agy.is_budget_note('omitted'))
+
     def test_a_foreign_tool_never_takes_a_native_name(self):
         """A foreign call under a real tool's name would be drawn and imitated as that tool."""
         taken = {'codex_schedule'}
         self.assertEqual([agy.foreign_tool_name(name, 'codex', taken) for name in (
             'ReportFindings', 'run_workflow', 'schedule', 'mcp_docs_find', 'notes.add')],
             ['ReportFindings', 'codex_run_workflow', 'codex_schedule_2', 'codex_mcp_docs_find', 'notes_add'])
+        for tool in ('answer_bot_decision', 'ask_fg_permission', 'generate_music', 'generate_speech',
+                     'list_bots', 'read_bot_status', 'send_bot_message'):
+            self.assertEqual(agy.foreign_tool_name(tool, 'claude'), f'claude_{tool}')
         long = agy.foreign_tool_name('x' * 90, 'claude', {'x' * 64})
         self.assertTrue(len(long) <= 64 and re.fullmatch(r'claude_x+', long))
         crowded = set()

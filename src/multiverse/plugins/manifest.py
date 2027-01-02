@@ -18,7 +18,7 @@ NAME_LENGTH = 40
 # name an agent directory already uses, or one core keeps for itself.
 RESERVED_NAMES = frozenset({
     "launches", "claude-asks", "claude-receipts", "claude-commands", "slash", "prompts", "claude-prompts",
-    "codex-prompts", "normalized", "status-items", "events", "plugins", "host",
+    "codex-prompts", "normalized", "normalized-2", "status-items", "events", "plugins", "host",
     "state", "inbox", "properties", "runtime", "session", "mv2", "multiverse", "core",
 })
 # Extension points of this mv2's plugin API; a later minor version adds more.
@@ -33,6 +33,8 @@ EXTENSION_POINTS = frozenset({
     "launch", "capabilities", "usage", "statusline", "helper",
     # API 1.2: events and long-running work in the plugin host.
     "events", "service",
+    # API 1.28: a one-time step mv2 update runs with the code it installed.
+    "updated",
 })
 # Event types core records; a plugin's own events are PLUGIN.*.
 CORE_EVENTS = ("agent.created", "agent.launched", "agent.ready", "agent.status", "agent.exited", "agent.killed",

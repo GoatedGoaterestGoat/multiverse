@@ -15,12 +15,16 @@ ENTERED = Wording('{how:word} worktree at “{worktree_path:line}”{?branch} on
 EXITED = {
     'keep': Wording('Exited worktree. Your work is preserved at “{worktree_path:line}”{?branch} on branch “{branch:line}”'
                     '{/branch}.{?about} {about:line}{/about} Session is now back in “{original_dir:line}”.' + _NOTE),
-    'remove': Wording('Exited and removed worktree at “{worktree_path:line}”.{?discarded} Discarded {discarded:line}.{/discarded} '
-                      'Session is now back in “{original_dir:line}”.' + _NOTE),
+    'remove': Wording('Exited and removed worktree at “{worktree_path:line}”.{?discarded} Discarded {discarded:line}.{/discarded}'
+                      '{?branch_kept} Branch “{branch_kept:line}” was not deleted: git failed, or Claude Code refused the delete '
+                      'as unsafe. Its commits remain. Tell the user rather than deleting it yourself: after a refusal, deleting it '
+                      'with git could write outside the repository.{/branch_kept} Session is now back in “{original_dir:line}”.'
+                      + _NOTE),
     'not removed': Wording('Exited worktree but {why:line}. It is kept at “{worktree_path:line}”{?branch} on branch '
                            '“{branch:line}”{/branch}.{?about} {about:line}{/about} Session is now back in '
                            '“{original_dir:line}”.' + _NOTE),
 }
+_DISCARDED = re.compile(r'\d+ commits?(?: and \d+ uncommitted files?)?|\d+ uncommitted files?')
 REFUSED = Wording('Worktree has {discarded:line}. Removing will discard this work permanently. Confirm with the user, then '
                   're-invoke with discard_changes: true — or use action: "keep" to preserve the worktree.')
 
@@ -44,6 +48,10 @@ class ExitResult:
     why: str | None = None
     about: str | None = None
     note: str | None = None
+    branch_kept: str | None = None  # of a removal: the branch that git or Claude Code would not delete, as the text names it
+    # Of a removal: the branch deleted with it, which the text doesn't name. It is known only from a 2.1.358 record: `removed`,
+    # no `removalNote`, a `worktreeBranch`, and no sentence that the branch was kept. A hook's worktree names no branch.
+    branch_deleted: str | None = None
 
     @property
     def discarded_files(self):
@@ -90,7 +98,15 @@ def parse_exit(call_input, native):
         return ExitResult('refused', **fields)
     if native.is_error or native.text is None or (found := first(EXITED, native.text)) is None:
         return None
-    return _names(ExitResult(found[0], **found[1]))
+    record = native.structured if isinstance(native.structured, dict) else {}
+    gone, said = record.get('worktreeBranch'), found[1]
+    # Claude says nothing when the branch went, only when it stayed. So the branch is named only where every word of the text is
+    # known: an unknown sentence taken in as the sandbox note or as what was discarded may say that the branch was kept.
+    deleted = (found[0] == 'remove' and record.get('removed') is True and 'removalNote' not in record
+               and isinstance(gone, str) and gone
+               and said.get('branch_kept') is None and said.get('note') == record.get('sandboxNote')
+               and (said.get('discarded') is None or _DISCARDED.fullmatch(said['discarded'])))
+    return _names(ExitResult(found[0], **found[1], branch_deleted=gone if deleted else None))
 
 
 def render_exit(call_input, result):
@@ -98,10 +114,12 @@ def render_exit(call_input, result):
         text = REFUSED.render(discarded=result.discarded)
         return Native(render_tool_error(text), True, f'Error: {text}')
     wording = EXITED[result.outcome]
-    fields = {name: value for name, value in vars(result).items() if name != 'outcome' and value is not None}
+    fields = {name: value for name, value in vars(result).items()
+              if name not in ('outcome', 'branch_deleted') and value is not None}
     text = wording.render(**fields)
     record = {'action': 'keep' if result.outcome == 'keep' else 'remove', 'originalCwd': result.original_dir,
-              'worktreePath': result.worktree_path, 'worktreeBranch': result.branch, 'restoredCwd': result.original_dir,
+              'worktreePath': result.worktree_path, 'worktreeBranch': result.branch or result.branch_deleted or result.branch_kept,
+              'removed': True if result.branch_deleted or result.branch_kept else None, 'restoredCwd': result.original_dir,
               'originalCwdMissing': False, 'message': _message(text, result.note), 'sandboxNote': result.note}
     if result.outcome != 'keep':
         record.update(discardedFiles=result.discarded_files, discardedCommits=result.discarded_commits)
@@ -140,7 +158,8 @@ def _exit_detail(args, record, ctx):
     said = record.discarded if refused else record.why
     return nt.ExitWorktreeDetail(
         outcome='refused' if refused or record.outcome == 'not removed' else 'exited', original_dir=record.original_dir,
-        worktree_path=named.worktree_path, branch=named.branch, **counts), (nt.TextPart(text=said),) if said else ()
+        worktree_path=named.worktree_path, branch=named.branch or getattr(named, 'branch_deleted', None), **counts), (
+            nt.TextPart(text=said),) if said else ()
 
 
 def _exit_record(args, detail, parts, ctx):
@@ -151,6 +170,7 @@ def _exit_record(args, detail, parts, ctx):
         (detail.discarded_commits, 'commit'), (detail.discarded_files, 'uncommitted file')) if count]
     outcome = 'keep' if args.action == 'keep' else 'not removed' if detail.outcome == 'refused' else 'remove'
     return ExitResult(outcome, detail.worktree_path or '', detail.original_dir or '', detail.branch if outcome != 'remove' else None,
+                      branch_deleted=detail.branch if outcome == 'remove' else None,
                       discarded=' and '.join(lost) or None if outcome == 'remove' else None,
                       why=said or 'could not remove it' if outcome == 'not removed' else None)
 

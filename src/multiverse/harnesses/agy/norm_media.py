@@ -1,7 +1,7 @@
 """Media written into an Antigravity conversation: what it accepts, and the files a new conversation brings along.
 
 Antigravity keeps media as files and stores each one's absolute URI, so a written conversation returns its media as files
-beside its database. The limits are Antigravity CLI 1.5.30's own, read from its binary:
+beside its database. The limits are Antigravity CLI 1.6.6's own, read from its binary:
 
 - An attachment holds at most 10 MiB, and a video 50 MiB (`model.mediaFromBytes`).
 - An image is refused above 32,768 pixels a side or 100 million in all (`media.checkDecodedImageBounds`).

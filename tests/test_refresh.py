@@ -607,5 +607,295 @@ refresh.run(Path(root), diff=operation == "diff", apply=operation == "apply")
             self.assertIn("claude-opus-4-7", found["reason"])
             self.assertEqual((outside / policy).read_text(), before)
 
+    def test_doctor_and_refresh_fixes_hint_refresh_only_for_files_refresh_would_write(self):
+        """Doctor and templates.refresh_fixes must name mv2 refresh --apply only when refresh would really update a
+        named file (including relative plugin notes and subverses), skipping kept/conflicting/unusable merges and doing
+        zero refresh work on a healthy universe."""
+        import shlex
+        from multiverse.tools import doctor
+
+        self.put("harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-5-5"}}) + "\n")
+        self.put("plugin-settings/compaction.json",
+                 json.dumps({"schema": 2, "harnesses": {"claude": {"default": {"budget": 150000}}}}) + "\n")
+        self.put("subverses/child/harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-5-5"}}) + "\n")
+        scope = templates.create(self.work / "hint-proj" / ".multiverse", "hint-proj", str(self.template),
+                                 self.work / "hint-proj")
+        child = scope / "subverses" / "child"
+
+        # Healthy universe never plans a refresh during doctor.
+        with mock.patch.object(templates, "refresh_plan", wraps=templates.refresh_plan) as planned, \
+             mock.patch.object(doctor, "_harness_problems", return_value=[]), \
+             mock.patch.object(doctor, "_plugins", return_value=[]), \
+             mock.patch.object(doctor, "_plugin_host", return_value=[]):
+            self.assertEqual(doctor.check(scope), [])
+            self.assertEqual(planned.call_count, 0)
+
+        # Update template files in both root and child subverse.
+        self.put("harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-sonnet-5-5"}}) + "\n")
+        self.put("plugin-settings/compaction.json",
+                 json.dumps({"schema": 2, "harnesses": {"claude": {
+                     "builder": {"model": "claude-sonnet-5-5"}, "default": {"budget": 150000}}}}) + "\n")
+        self.put("subverses/child/harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude", "settings": {"model": "claude-sonnet-5-5"}}) + "\n")
+
+        # Root doctor problem naming absolute compaction.json and relative harnesses/claude/harness.json (GOAT note shape).
+        root_note = (f"Plugin compaction: {scope / 'plugin-settings/compaction.json'}: harnesses.claude.builder: "
+                     "model 'sonnet': Model 'sonnet' is not allowed by harnesses/claude/harness.json")
+        child_note = f"Plugin compaction: disallowed by {child / 'harnesses/claude/harness.json'}"
+        with mock.patch.object(doctor, "_harness_problems", return_value=[]), \
+             mock.patch.object(doctor, "_plugin_host", return_value=[]), \
+             mock.patch.object(doctor, "_plugins", side_effect=lambda s: [root_note] if s == scope else [child_note]):
+            found = [recorded for recorded, _ in doctor.check(scope)]
+        self.assertEqual(len(found), 2)
+        self.assertTrue(found[0].endswith(
+            "; mv2 refresh --apply updates plugin-settings/compaction.json and harnesses/claude/harness.json from the template"
+        ), found[0])
+        self.assertTrue(found[1].endswith(
+            f"; mv2 -u {shlex.quote(str(child))} refresh --apply updates harnesses/claude/harness.json from the template"
+        ), found[1])
+
+        # Boundary checks: another universe's path and suffix-extended paths never match.
+        self.assertEqual(templates.refresh_fixes(scope, f"not allowed by {self.work / 'other/harnesses/claude/harness.json'}"), [])
+        self.assertEqual(templates.refresh_fixes(scope, "plugin-settings/compaction.json.bak is invalid"), [])
+        self.assertEqual(templates.refresh_fixes(None, root_note), [])
+        self.assertEqual(templates.refresh_fixes(self.work / "no-such-universe", root_note), [])
+
+        # Usable harness.json merge is hinted; locally edited conflicting key and unusable merge are never hinted.
+        write(scope / "harnesses" / "claude" / "harness.json",
+              {"schema": 2, "adapter": "claude", "settings": {"args": ["--custom"], "model": "claude-opus-5-5"}})
+        self.assertEqual(templates.refresh_fixes(scope, f"bad {scope / 'harnesses/claude/harness.json'}"),
+                         ["harnesses/claude/harness.json"])
+        write(scope / "plugin-settings" / "compaction.json",
+              {"schema": 2, "harnesses": {"claude": {"builder": {"model": "claude-opus-5-5"}, "default": {"budget": 1}}}})
+        self.assertEqual(templates.refresh_fixes(scope, f"{scope / 'plugin-settings/compaction.json'}: bad"), [])
+        write(scope / "harnesses" / "claude" / "harness.json",
+              {"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-4-7"}})
+        canonical = {k: {} for k in ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")}
+        self.put("harnesses/claude/harness.json",
+                 json.dumps({"schema": 2, "adapter": "claude",
+                             "settings": {"model": "claude-opus-5-5", "models": canonical}}) + "\n")
+        self.assertEqual(templates.refresh_fixes(scope, f"bad {scope / 'harnesses/claude/harness.json'}"), [])
+
+    def test_plugin_settings_merge_key_by_key_with_plugin_defaults(self):
+        """A plugin settings file whose old template left a key unset merges the template's new value when the local
+        file holds the plugin's own default, keeping every other key and leaving user-changed values as conflicts,
+        saving the replaced file to trash and validating against the plugin's schema."""
+        self.assertEqual([key for key, text in shipped_harnesses.PLUGIN_SETTINGS_TEXTS.items()
+                          if templates._text_fingerprint(text) != key], [])
+
+        path = "plugin-settings/compaction.json"
+        budget_only = shipped_harnesses.PLUGIN_SETTINGS_TEXTS[
+            "sha256:5eee727bac61b8f108f786444923db6e7d14936fcfa3460c036c8cd5b9a16b0c"]
+        full_old = shipped_harnesses.PLUGIN_SETTINGS_TEXTS[
+            "sha256:98c3dcd7c7b93301fe8db3741f33541280d4d5284cb0a17874d7e7a4e19df5a7"]
+        new_tpl = json.dumps({
+            "schema": 2,
+            "harnesses": {"claude": {"builder": {"model": "claude-sonnet-5-5"}, "default": {"budget": 150000}}},
+        }, indent=2) + "\n"
+        plugin_defaults = {
+            "schema": 2,
+            "default": {"scheduler": "last_k_raw", "k": 2, "budget": 0, "image_mode": "budget_fit"},
+            "harnesses": {"claude": {"builder": {"model": "sonnet", "fallback_model": None, "effort": "medium"}}},
+        }
+        schema = {
+            "type": "object",
+            "properties": {
+                "default": {"type": "object"},
+                "harnesses": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "builder": {"type": "object", "properties": {"model": {"type": "string"}}},
+                            "default": {"type": "object", "properties": {"budget": {"type": "integer"}}},
+                        },
+                    },
+                },
+            },
+        }
+        tpl = self.work / "ps-tpl"
+        write(tpl / "universe.json", {"schema": 1, "name": "ps-tpl", "workspace": ".."})
+        (tpl / "plugin-settings").mkdir(parents=True)
+        (tpl / path).write_text(budget_only)
+
+        def make_scope(name, *, drop_bases=False):
+            s = templates.create(self.work / name / ".multiverse", name, str(tpl), self.work / name)
+            if drop_bases:
+                m = read(s / templates.MANIFEST)
+                m["bases"] = {}
+                write(s / templates.MANIFEST, m)
+            return s
+
+        # Case 1: old budget-only base (no saved base, found in PLUGIN_SETTINGS_TEXTS) + converted file with default
+        # model="sonnet" and custom effort="high" -> merges builder.model, keeps effort & all other keys, backs up.
+        s1 = make_scope("ps-default", drop_bases=True)
+        converted = json.loads(full_old)
+        converted["harnesses"]["claude"]["default"] = {"budget": 150000}
+        converted["harnesses"]["claude"]["builder"]["effort"] = "high"
+        write(s1 / path, converted)
+        (tpl / path).write_text(new_tpl)
+        with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults):
+            dry = refresh.run(s1)["universes"][0]
+            [change] = [c for c in dry["changes"] if c["path"] == path]
+            self.assertEqual(change["action"], "merge")
+            self.assertIn('changes harnesses.claude.builder.model ("sonnet" -> "claude-sonnet-5-5")', change["reason"])
+            self.assertEqual(templates.refresh_fixes(s1, f"bad {s1 / path}"), [path])
+            applied = refresh.run(s1, apply=True)["universes"][0]
+        self.assertEqual(applied["applied"]["written"], [path])
+        self.assertTrue(Path(applied["applied"]["trash"], path).is_file())
+        merged = read(s1 / path)
+        self.assertEqual(merged["harnesses"]["claude"]["builder"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(merged["harnesses"]["claude"]["builder"]["effort"], "high")
+        self.assertEqual(merged["harnesses"]["claude"]["default"]["budget"], 150000)
+        self.assertEqual(merged["default"]["scheduler"], "last_k_raw")
+        self.assertEqual(read(s1 / templates.MANIFEST)["bases"][path], new_tpl)
+        with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults):
+            again = [c for c in refresh.run(s1)["universes"][0]["changes"] if c["path"] == path]
+            self.assertEqual(again[0]["action"], "local")
+
+        # Case 2: user explicitly changed builder.model (!= plugin default) -> kept conflict, file untouched.
+        (tpl / path).write_text(budget_only)
+        s2 = make_scope("ps-custom")
+        custom = json.loads(full_old)
+        custom["harnesses"]["claude"]["builder"]["model"] = "claude-opus-5-5"
+        write(s2 / path, custom)
+        before = (s2 / path).read_text()
+        (tpl / path).write_text(new_tpl)
+        with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults):
+            res2 = refresh.run(s2, apply=True)["universes"][0]
+            [c2] = [c for c in res2["changes"] if c["path"] == path]
+            self.assertEqual(c2["action"], "conflict")
+            self.assertIn("conflict on harnesses.claude.builder.model, yours kept", c2["reason"])
+            self.assertEqual(templates.refresh_fixes(s2, f"bad {s2 / path}"), [])
+        self.assertEqual((s2 / path).read_text(), before)
+
+        # Case 3: real universe-local plugin copy — untrusted and edited-since-trust ("changed") plugins must never
+        # supply defaults to turn a local setting into a merge; once trusted, its real defaults enable the merge.
+        from multiverse.plugins import trust
+        (tpl / path).write_text(budget_only)
+        s3 = make_scope("ps-trust", drop_bases=True)
+        write(s3 / path, converted)
+        (tpl / path).write_text(new_tpl)
+        pdir = s3 / "plugins" / "compaction"
+        write(pdir / "plugin.json", {
+            "schema": 1, "name": "compaction", "version": "1.0.0", "api": "1.13", "module": "plugin",
+            "settings": {"version": 2, "defaults": "defaults/settings.json"},
+        })
+        (pdir / "plugin.py").write_text("def register(mv): pass\n")
+        write(pdir / "defaults" / "settings.json", plugin_defaults)
+        with mock.patch.object(loader, "CHECKOUT", None):
+            loader.reset()
+            try:
+                [c_untrusted] = [c for c in refresh.run(s3)["universes"][0]["changes"] if c["path"] == path]
+                self.assertEqual(c_untrusted["action"], "conflict")
+                trust.trust(pdir)
+                loader.reset()
+                [c_trusted] = [c for c in refresh.run(s3)["universes"][0]["changes"] if c["path"] == path]
+                self.assertEqual(c_trusted["action"], "merge")
+                self.assertIn('changes harnesses.claude.builder.model ("sonnet" -> "claude-sonnet-5-5")', c_trusted["reason"])
+                # Editing the trusted plugin folder flips state to "changed" and must refuse its defaults again.
+                (pdir / "plugin.py").write_text("def register(mv): print('edited')\n")
+                loader.reset()
+                [c_changed] = [c for c in refresh.run(s3)["universes"][0]["changes"] if c["path"] == path]
+                self.assertEqual(c_changed["action"], "conflict")
+            finally:
+                loader.reset()
+
+        # Case 4: historical full-defaults base (sha256:98c3dcd7..., redteam/version-checks shape) merges cleanly
+        # while keeping any locally edited key (e.g. effort="high").
+        (tpl / path).write_text(full_old)
+        s4 = make_scope("ps-legacy-full", drop_bases=True)
+        write(s4 / path, converted)
+        (tpl / path).write_text(new_tpl)
+        with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults):
+            res4 = refresh.run(s4, apply=True)["universes"][0]
+        self.assertEqual(res4["applied"]["written"], [path])
+        merged4 = read(s4 / path)
+        self.assertEqual(merged4["harnesses"]["claude"]["builder"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(merged4["harnesses"]["claude"]["builder"]["effort"], "high")
+        self.assertEqual(merged4["harnesses"]["claude"]["default"]["budget"], 150000)
+
+        # Case 5: schema-invalid merged plugin settings file (bad field type or wrong schema version) is rejected by
+        # unusable_merge and kept as conflict.
+        (tpl / path).write_text(budget_only)
+        s5 = make_scope("ps-bad-schema")
+        write(s5 / path, converted)
+        fake_manifest = mock.Mock(settings=mock.Mock(version=2))
+        for bad_label, bad_doc in (
+            ("type", {"schema": 2, "harnesses": {"claude": {"builder": {"model": 123}}}}),
+            ("version", {"schema": 3, "harnesses": {"claude": {"builder": {"model": "claude-sonnet-5-5"}}}}),
+        ):
+            with self.subTest(unusable=bad_label):
+                (tpl / path).write_text(json.dumps(bad_doc, indent=2) + "\n")
+                with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults), \
+                     mock.patch.object(templates, "_trusted_plugin_manifest", return_value=fake_manifest), \
+                     mock.patch("multiverse.plugins.settings.schema_of", return_value=schema):
+                    res5 = refresh.run(s5, apply=True)["universes"][0]
+                    [c5] = [c for c in res5["changes"] if c["path"] == path]
+                    self.assertEqual(c5["action"], "conflict")
+                    self.assertIn("can't use", c5["reason"])
+                    self.assertEqual(templates.refresh_fixes(s5, f"bad {s5 / path}"), [])
+
+        # Case 6: when the old template DID set a key and the user changed it to the plugin's default, b is not
+        # MISSING so refresh must keep the user's choice as a conflict; and plugin defaults of another schema version
+        # must never match.
+        base_with_model = json.dumps({
+            "schema": 2,
+            "harnesses": {"claude": {"builder": {"model": "claude-sonnet-4-6"}, "default": {"budget": 150000}}},
+        }, indent=2) + "\n"
+        (tpl / path).write_text(base_with_model)
+        s6 = make_scope("ps-explicit-base")
+        picked_default = json.loads(base_with_model)
+        picked_default["harnesses"]["claude"]["builder"]["model"] = "sonnet"
+        write(s6 / path, picked_default)
+        (tpl / path).write_text(new_tpl)
+        with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults):
+            [c6] = [c for c in refresh.run(s6, apply=True)["universes"][0]["changes"] if c["path"] == path]
+            self.assertEqual(c6["action"], "conflict")
+            self.assertIn("conflict on harnesses.claude.builder.model, yours kept", c6["reason"])
+        self.assertEqual(read(s6 / path)["harnesses"]["claude"]["builder"]["model"], "sonnet")
+
+        (tpl / path).write_text(budget_only)
+        s7 = make_scope("ps-other-schema-defaults")
+        write(s7 / path, converted)
+        (tpl / path).write_text(new_tpl)
+        with mock.patch.object(templates, "_plugin_defaults", return_value={**plugin_defaults, "schema": 3}):
+            [c7] = [c for c in refresh.run(s7)["universes"][0]["changes"] if c["path"] == path]
+            self.assertEqual(c7["action"], "conflict")
+
+        # Case 7: secret safety — plain dry run prints (old -> new) ONLY when replacing a shipped plugin default
+        # with the template value; local values, conflicting values, and base-matched values are never printed.
+        base_secret = json.dumps({
+            "schema": 2,
+            "harnesses": {"claude": {"default": {"budget": 150000}, "base_only": "base-secret-val"}},
+        }, indent=2) + "\n"
+        (tpl / path).write_text(base_secret)
+        s8 = make_scope("ps-secret-safety")
+        mine_secret = json.loads(full_old)
+        mine_secret["secret_local"] = "local-secret-111"
+        mine_secret["harnesses"]["claude"]["default"] = {"budget": 150000}
+        mine_secret["harnesses"]["claude"]["base_only"] = "base-secret-val"
+        mine_secret["harnesses"]["claude"]["conflict_key"] = "conflict-secret-222"
+        write(s8 / path, mine_secret)
+        tpl_secret = json.dumps({
+            "schema": 2,
+            "harnesses": {"claude": {
+                "builder": {"model": "claude-sonnet-5-5"},
+                "default": {"budget": 150000},
+                "base_only": "base-new-val",
+                "conflict_key": "tpl-conflict-val",
+            }},
+        }, indent=2) + "\n"
+        (tpl / path).write_text(tpl_secret)
+        with mock.patch.object(templates, "_plugin_defaults", return_value=plugin_defaults):
+            dry8 = refresh.run(s8)
+        rendered = refresh.format_output(dry8)
+        self.assertIn('harnesses.claude.builder.model ("sonnet" -> "claude-sonnet-5-5")', rendered)
+        for forbidden in ("local-secret-111", "conflict-secret-222", "base-secret-val", "base-new-val", "tpl-conflict-val"):
+            self.assertNotIn(forbidden, rendered)
+
 if __name__ == "__main__":
     unittest.main()

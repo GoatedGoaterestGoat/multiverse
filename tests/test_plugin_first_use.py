@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multiverse import plugins
-from multiverse.plugins import harness, loader, trust
+from multiverse.plugins import api, harness, loader, trust
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.universe import templates
 
@@ -281,3 +281,178 @@ class FirstUseTest(PluginTestCase):
             loader.reset()
             found = [problem for problem in plugins.problems(self.root) if "forked.json" in problem]
             self.assertIn("converted the next time mv2 runs here", found[0])
+
+
+UPDATED = """
+import os, time
+from pathlib import Path
+
+def register(mv):
+    @mv.updated
+    def after(universe, deadline):
+        root = Path(universe)
+        with (root / "updated.log").open("a") as log:
+            log.write(f"{root} {os.environ.get('MV2_UNIVERSE')} {deadline > time.monotonic()}\\n")
+        print(f"converted {root.name}")
+        if (root / "fail").exists():
+            raise ValueError("cannot convert here")
+        if (root / "hang").exists():
+            while not (root / "release").exists() and time.monotonic() < deadline + 10:
+                time.sleep(0.02)
+            print("late")
+            (root / "released").write_text("")
+"""
+
+
+class UpdatedTest(PluginTestCase):
+    def test_an_update_runs_each_plugins_one_time_step_once_per_universe_and_never_changes_its_result(self):
+        """mv.updated (1.28) runs from mv2 update's migrate step: a missed universe, an off plugin called, a
+        failure that changes the result old updaters read, or a step that holds up the update would all go unseen."""
+        import contextlib, io
+        from multiverse.tools import plugins as tool
+        self.write_plugin("stepper", {"module": "plugin", "extends": ["updated"]}, {"plugin.py": UPDATED})
+        self.enable("stepper")
+        child = self.subverse("child")
+        self.enable("stepper", root=child)
+        def log(root):
+            path = Path(root) / "updated.log"
+            return path.read_text().splitlines() if path.exists() else []
+
+        def migrate(**options):
+            loader.reset()
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                result = tool.run(self.root, plugin_action="migrate", **options)
+                if (self.root / "hang").exists():  # let the step mv2 stopped waiting for end, inside this test
+                    (self.root / "release").write_text("")
+                    for _ in range(250):
+                        if (self.root / "released").exists():
+                            break
+                        time.sleep(0.02)
+            self.assertEqual(out.getvalue(), "")  # a step's prints, late ones too, never reach stdout
+            return result, err.getvalue()
+
+        with self.subTest("a dry run calls nothing"):
+            result, _ = migrate(recursive=True)
+            self.assertEqual((log(self.root), log(child)), ([], []))
+            self.assertNotIn("update_steps", result)
+        with self.subTest("--apply --recursive: once in each universe, with it as the API's universe"):
+            result, _ = migrate(apply=True, recursive=True)
+            self.assertEqual(log(self.root), [f"{self.root} {self.root} True"])
+            self.assertEqual(log(child), [f"{child} {child} True"])
+            self.assertIsNot(result.get("ok"), False)
+            self.assertEqual(result["update_steps"], {"done": 2, "failed": 0, "unfinished": 0})
+            self.assertEqual(tool.text("migrate", result), "Ran plugin update steps: 2 done.")
+        with self.subTest("off in a universe: not called there"):
+            self.enable("stepper", False, root=child)
+            migrate(apply=True, recursive=True)
+            self.assertEqual((len(log(self.root)), len(log(child))), (2, 1))
+        with self.subTest("a record that can't be written is said as that, not as steps that didn't run"):
+            with mock.patch.object(plugins, "_update_steps", side_effect=ValueError("no room")):
+                _, said = migrate(apply=True)
+            self.assertIn("mv2 could not record how the update steps went", said)
+            self.assertNotIn("did not run", said)
+        with self.subTest("a failure is said and logged, and the result old updaters read is unchanged"):
+            (self.root / "fail").write_text("")
+            before, _ = migrate(apply=True)
+            (self.root / "fail").unlink()
+            self.assertIsNot(before.get("ok"), False)
+            self.assertEqual(before["update_steps"], {"done": 0, "failed": 1, "unfinished": 0})
+            self.assertEqual(tool.text("migrate", before),
+                             "Ran plugin update steps: 1 failed; mv2 doctor names the rest.")
+            # The updater that runs the first update to this mv2 is main's: its parser takes the new key in stride.
+            import importlib.util, types
+            spec = importlib.util.spec_from_file_location(
+                "main_update", Path(__file__).parent / "fixtures" / "update_conversion_565cb18c.py")
+            main_update = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(main_update)
+            both = {**before, "transcripts": {"converted": 1, "deferred": 0, "unconvertible": 0, "timed_out": False,
+                                              "errors": []}}
+            for record in (before, both):
+                said = types.SimpleNamespace(returncode=0, stdout=json.dumps(record), stderr="")
+                parsed = main_update._conversion(self.root, said)
+                self.assertEqual((parsed["state"], parsed["lines"]), ("none", []))
+            # This mv2's updater carries it through and says it in one line, naming mv2 doctor.
+            from multiverse.tools import update as update_tool
+            parsed = update_tool._conversion(self.root, types.SimpleNamespace(returncode=0, stdout=json.dumps(before),
+                                                                               stderr=""))
+            self.assertEqual(parsed["update_steps"], {"done": 0, "failed": 1, "unfinished": 0})
+            shown = update_tool.format_output({"ok": True, "check": False, "json": False, "commits": 1, "before": "a",
+                                               "after": "b", "notes": [], "environment": {"state": "synced"},
+                                               "update_steps": {"done": 3, "failed": 1, "unfinished": 2}})
+            self.assertIn("Plugin update steps: 1 failed, 2 didn't finish; run mv2 doctor to see which.", shown)
+            quiet = update_tool.format_output({"ok": True, "check": False, "json": False, "commits": 1, "before": "a",
+                                               "after": "b", "notes": [], "environment": {"state": "synced"},
+                                               "update_steps": {"done": 3, "failed": 0, "unfinished": 0}})
+            self.assertNotIn("Plugin update steps", quiet)
+            errors = self.root / "state" / "plugins" / "stepper" / "errors.log"
+            self.assertIn("cannot convert here", errors.read_text())
+            (self.root / "fail").write_text("")
+            _, said = migrate(apply=True)
+            (self.root / "fail").unlink()
+            self.assertIn("stepper's update step failed", said)
+            step = lambda root: [problem for problem in plugins.problems(root) if "update step" in problem]
+            [problem] = step(self.root)  # mv2 doctor names it until it succeeds: a normal update hides stderr
+            self.assertIn("failed here (ValueError: cannot convert here)", problem)
+            self.assertIn("plugins migrate --apply", problem)
+        with self.subTest("its time is bounded: mv2 stops waiting at the deadline and calls nothing after it"):
+            (self.root / "hang").write_text("")
+            self.enable("stepper", root=child)
+            with mock.patch.object(plugins, "UPDATE_SECONDS", 0.5):
+                started = time.monotonic()
+                result, said = migrate(apply=True, recursive=True)
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertIn("reached its time budget", said)
+            self.assertIsNot(result.get("ok"), False)
+            self.assertEqual(result["update_steps"], {"done": 0, "failed": 0, "unfinished": 2})
+            self.assertEqual(len(log(child)), 1)
+            self.assertTrue((self.root / "released").exists())
+            self.assertIn("late", said)
+            (self.root / "hang").unlink()
+            self.assertIn("didn't finish here", step(self.root)[0])
+            self.assertIn("didn't finish here", step(child)[0])  # not reached in that update either
+        with self.subTest("the command's stdout is only its JSON, whatever a step prints, and the step runs last"):
+            order = []
+            with mock.patch.object(plugins, "after_update", side_effect=lambda scopes: order.append("steps") or []), \
+                    mock.patch("multiverse.plugins.host.refresh",
+                               side_effect=lambda root: order.append("host") or {"state": "current"}):
+                migrate(apply=True)
+            self.assertEqual(order, ["host", "steps"])
+            env = {**os.environ, "PYTHONPATH": str(SRC)}
+            env.pop("MV2_UNIVERSE", None)
+            run = subprocess.run([sys.executable, "-m", "multiverse.cli", "-u", str(self.root), "plugins", "migrate",
+                                  "--apply", "--json"], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(json.loads(run.stdout)["universe"], str(self.root), run.stderr)
+            self.assertIn("converted", run.stderr)
+            self.assertEqual(step(self.root), [])  # it succeeded here: doctor stops naming it
+            self.assertEqual(len(step(child)), 1)
+            self.enable("stepper", False, root=child)
+            self.assertEqual(step(child), [])  # turned off there: nothing to finish
+            self.enable("stepper", root=child)
+            self.assertEqual(len(step(child)), 1)
+            api.Plugin(loader.load(self.entry("stepper", root=child))).update_done(child)
+            self.assertEqual(step(child), [])  # finished at its next use, and said so: doctor stops naming it
+            (self.root / "hang").write_text("")  # a step that outlives its budget: the guard stays, and the JSON,
+            (self.root / "release").unlink()     # printed by the main thread after it, still reaches stdout
+            (self.root / "released").unlink()
+            code = ("import sys; from multiverse import plugins, cli; plugins.UPDATE_SECONDS = 0.5; "
+                    "cli.main()")
+            run = subprocess.run([sys.executable, "-c", code, "-u", str(self.root), "plugins", "migrate", "--apply",
+                                  "--json"], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(json.loads(run.stdout)["universe"], str(self.root), run.stderr)
+            self.assertIn("reached its time budget", run.stderr)
+            (self.root / "hang").unlink()
+        with self.subTest("no step anywhere: no key, and the text says there was nothing"):
+            self.enable("stepper", False)
+            self.enable("stepper", False, root=child)
+            result, _ = migrate(apply=True, recursive=True)
+            self.assertNotIn("update_steps", result)
+            self.assertEqual(tool.text("migrate", result), "Nothing to migrate.")
+
+    def test_registering_the_step_needs_updated_in_extends(self):
+        """mv.updated without "updated" in plugin.json would be loaded for nothing: core only loads the plugins that
+        say so in their manifest, so the step would silently never run."""
+        self.write_plugin("quiet", {"module": "plugin"}, {"plugin.py": UPDATED})
+        self.enable("quiet")
+        with self.assertRaisesRegex(loader.PluginError, 'does not list "updated" in "extends"'):
+            self.loaded("quiet")

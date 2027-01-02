@@ -134,6 +134,10 @@ def project(window, previous, bodies, load, contexts, handlers):
     tools, revisions = {}, defaultdict(list)
     for owner, positions, actions, changes, script, complete in plans:
         prior = {}
+        # Compare even the first change with the previous slice. A late
+        # display or output must revise only entries it actually changes.
+        if complete < window.first:
+            changes.insert(0, window.first - 1)
         for cause in changes:
             displays = []
             for action in actions:
@@ -145,8 +149,17 @@ def project(window, previous, bodies, load, contexts, handlers):
             selection = CallIndex()
             if owner in index.outputs:
                 selection.outputs[owner] = [p for p in positions if p <= cause]
-            rendered = tool_reader.project(bodies, contexts, handlers, displays=displays, index=selection)
+            active = contexts
+            if cause < window.first:
+                active = {i: replace(contexts[i], lost=[]) for i in (owner, *(a.index for a in displays))}
+            rendered = tool_reader.project(bodies, active, handlers, displays=displays, index=selection)
             for i, items in rendered.items():
+                # A result in another row answers the call only on branches
+                # that retain that result. Same-row pairs are inseparable.
+                if i == owner and selection.outputs.get(owner) and isinstance(items[0], n.ToolCall):
+                    items[0] = replace(items[0], unanswered=True)
+                if cause < window.first:
+                    continue
                 if i == cause:
                     tools[i] = items
                 elif i in prior and prior[i] == items:
@@ -160,17 +173,17 @@ def project(window, previous, bodies, load, contexts, handlers):
     written = set(window.ids[:window.written])
     pending = window.state['pending'] = {key: binding for key, binding in previous.get('pending', {}).items()
                                          if binding['row'] in written}
-    unpaired, patches = CallIndex(), {}
+    unpaired = CallIndex()
+    owners = {i: window.ids[owner] for i, owner in index.owners.items()}
     for i in index.unpaired:
         if i in window.new:
             key = window.view.rows[i].call_id
             if key in pending:
                 output = bodies[i]['payload']
                 tools[i] = [_written_result(pending[key], output, contexts[i])]
-                if not cells.is_notification(output):
-                    patches[i] = pending[key]['row']
+                owners[i] = pending[key]['row']
             else:
                 unpaired.unpaired.append(i)
     if unpaired.unpaired:
         tools.update(tool_reader.project(bodies, contexts, handlers, displays=(), index=unpaired))
-    return tools, revisions, patches
+    return tools, revisions, owners

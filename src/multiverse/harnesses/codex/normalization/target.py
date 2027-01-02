@@ -56,6 +56,7 @@ class Target:
     direct_servers: frozenset[str]
     direct_connectors: frozenset[str]
     strict_third_party: bool
+    resource_namespace: str | None = None
     mcp_prefix: bool = True
     non_prefixed_servers: frozenset[str] = frozenset()
 
@@ -153,8 +154,17 @@ def resolve(*, model=None, settings=None, environment=None):
     servers = _table(non_prefixed).get('server_names') if _enabled(non_prefixed) else None
     if servers is not None and (not isinstance(servers, list) or not all(isinstance(s, str) for s in servers)):
         raise ValueError('Invalid Codex non-prefixed MCP server list')
+    prefix = not _enabled(non_prefixed) or servers is not None
+    resource_namespace = None
+    if descriptor.get('deferred_mcp_resource_tools'):
+        unprefixed = servers or ()
+        if not prefix:
+            unprefixed = (name for name, config in _table(settings.get('mcp_servers')).items()
+                          if _enabled(_table(config).get('enabled'), True))
+        if not any(map(mcp.uses_resource_namespace, unprefixed)):
+            resource_namespace = 'mcp_utils'
     return Target(
-        mcp_prefix=not _enabled(non_prefixed) or servers is not None,
+        resource_namespace=resource_namespace, mcp_prefix=prefix,
         non_prefixed_servers=frozenset(servers or ()),
         model=model, provider=settings.get('model_provider', 'openai'), tool_mode=mode,
         multi_agent_version=version, agent_namespace=agent_config.get('tool_namespace', 'collaboration'),

@@ -508,7 +508,9 @@ def _read_hosted_image(call, disp, *, ctx):
 
     tool_call_entry = n.ToolCall(call_id=call_id, arguments=n.GenerateImageArgs(hosted_opaque=hosted_opaque))
     content = ()
-    if result_b64:
+    if isinstance(result_b64, media.ExternalImage):
+        content = (result_b64.part(ctx, saved_path),)
+    elif result_b64:
         decoded = _decode_image_b64(result_b64)
         if decoded is not None:
             mime, data = decoded
@@ -545,7 +547,9 @@ def _read_imagegen_display(disp, *, ctx):
         content = (n.ImagePart(file_id=file_id, path=saved_path),)
     else:
         raw_b64 = _opt_str(disp, 'result') or ''
-        if raw_b64:
+        if isinstance(raw_b64, media.ExternalImage):
+            content = (raw_b64.part(ctx, saved_path),)
+        elif raw_b64:
             decoded = _decode_image_b64(raw_b64)
             if decoded is not None:
                 mime, data = decoded

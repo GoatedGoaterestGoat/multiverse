@@ -279,10 +279,10 @@ class CodexAdapter(ConfiguredAdapter):
         command, inputs, version = self._base_command(context, flags)
         from .plugins import prepare, CHECKED_VERSION, version_text
         from .refusal import SCREEN_VERSIONS
-        if version is not None and version not in SCREEN_VERSIONS:  # their screen checks and /btw stay on
+        if version is not None and version not in SCREEN_VERSIONS:
             relation = 'older' if version < CHECKED_VERSION else 'newer'
             note = (f'Codex {version_text(version)} is {relation} than the checked release {version_text(CHECKED_VERSION)}; '
-                    'mv2 startup screen checks are disabled. Native /btw requires a supported client and a supported daemon release.')
+                    'mv2 startup screen checks are disabled.')
             command = replace(command, notices=(*command.notices, note))
         setting = getattr(self, 'settings', {}).get('inbox_bridge')
         policy = 'auto' if setting is None else 'required' if setting else 'plain'
@@ -316,7 +316,16 @@ class CodexAdapter(ConfiguredAdapter):
             from .identity import storage_environment
             argv, removable = plain_arguments(plain_base.argv, self.launch_arguments(context.mode).recipe,
                                              context.values)
-            if flags.selections.get('sandbox') == 'read-only' and removable:
+            sandbox = flags.selections.get('sandbox')
+            full_access = (sandbox == 'danger-full-access'
+                           or '--dangerously-bypass-approvals-and-sandbox' in flags.options)
+            # 0.180.0 can refuse --add-dir before it applies resume permission overrides.
+            # Full access already covers the generated root. Keep any root explicitly requested.
+            if (removable and version == (0, 180, 0) and context.mode == 'resume' and full_access
+                    and str(Path(context.values['agent_dir']).resolve()) not in flags.selections.get('roots', ())):
+                plain_base = replace(plain_base, argv=tuple(argv))
+                removable = False
+            if sandbox == 'read-only' and removable:
                 command_plain = replace(plain_base, argv=tuple(argv), notices=(*plain_base.notices,
                     self._read_only_notice(context)))
                 removable = False
@@ -458,7 +467,7 @@ class CodexAdapter(ConfiguredAdapter):
                             daemon=daemon_version, final=context.executor is not None, harness_name=self.name)
         command = additions.apply(command)
         rpc_mcp = set()
-        if context.mode == 'spawn' and cli_version == daemon_version == (0, 177, 4):
+        if context.mode == 'spawn' and cli_version == daemon_version and cli_version in ((0, 177, 4), (0, 180, 0)):
             # This TUI's LaunchOverrides omits mcp_servers. The final plan
             # supplies these exact operands through the initial thread/start.
             rpc_mcp = {f'{key}={toml_value(value)}'

@@ -47,8 +47,9 @@ class ClaudeNormalizerTest(BaseTest):
         source.say('m7', text('Bye'))
         self.stored(source)
         whole = normalization.read_normalized(self.root, self.agent).transcript
-        self.assertEqual((whole.partial, kinds(whole)[-3:]), (
-            False, [['prompt', 'text', 'harness_note', 'tool_call', 'tool_result'], ['prompt'], ['prompt', 'text']]))
+        # Nothing answered 'Meanwhile' before 'Last' hung on it: Claude took both in one request, so one turn.
+        self.assertEqual((whole.partial, kinds(whole)[-2:]), (
+            False, [['prompt', 'text', 'harness_note', 'tool_call', 'tool_result'], ['prompt', 'prompt', 'text']]))
         turns, at, loaded = [], None, []
         with patch('multiverse.harnesses.claude._stored_line', wraps=harnesses.claude._stored_line) as load:
             while not turns or not page.at_end:

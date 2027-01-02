@@ -550,6 +550,17 @@ def _classify_injected_part(block, kind, prov, *, role, previous_key=None):
     return ('context', _session_context_kind(kind, text))
 
 
+def _context_blocks(blocks, ctx):
+    """Opaque context replays native blocks directly and has no typed media parts."""
+    result = copy.deepcopy(blocks)
+    for i, block in enumerate(result):
+        image = mapping(block).get('image_url')
+        if isinstance(image, media.ExternalImage):
+            image.report(ctx)
+            result[i] = {'type': 'input_text', 'text': media.omission_text('image/png', missing=True)}
+    return result
+
+
 def _build_injected_entry(blocks, annotations, *, ctx, role, label, ref, at, metadata=None, part_index=None,
                           classification=None):
     texts = [b['text'] for b in blocks if isinstance(b, dict) and isinstance(b.get('text'), str)]
@@ -584,7 +595,7 @@ def _build_injected_entry(blocks, annotations, *, ctx, role, label, ref, at, met
     opaque_data = {
         'role': role,
         'annotations': [[k, p] for k, p in annotations],
-        'content': copy.deepcopy(blocks),
+        'content': _context_blocks(blocks, ctx),
     }
     if metadata:
         opaque_data['metadata'] = metadata
@@ -710,7 +721,7 @@ def _read_user_message(payload, metadata, *, ctx, label, source, ref, at):
                 opaque=ctx.opaque(MESSAGE_CONTEXT_FORMAT, {
                     'role': 'user',
                     'annotations': [[k, p] for _, k, p in annotated],
-                    'content': copy.deepcopy(content),
+                    'content': _context_blocks(content, ctx),
                     'metadata': copy.deepcopy(metadata),
                 }),
             ),

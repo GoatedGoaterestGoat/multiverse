@@ -182,11 +182,25 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
                     after_update(scope, deadline=deadline)
             except Exception as error:
                 print(f"Receipt migration did not run: {error}", file=sys.stderr)
+        transcripts_summary = None
+        if apply:
+            # Convert file-gone PR #60 normalized/ stores into normalized-2/ BEFORE mv.updated
+            # runs, within its own 60 s budget. Never alters exit status or older JSON keys.
+            try:
+                from ..runtime import store_migration
+                tx = store_migration.after_update(
+                    scopes, deadline=time.monotonic() + store_migration.SECONDS,
+                )
+                if tx["converted"] or tx["deferred"] or tx["unconvertible"] or tx["timed_out"] or tx["errors"]:
+                    transcripts_summary = tx
+            except Exception as error:
+                print(f"Transcript store migration did not run: {error}", file=sys.stderr)
         result = {"universe": str(root), "planned": planned, "applied": done, "apply": apply,
                   "not_installed": [{"plugin": name, "file": legacy, "universe": str(scope)}
                                     for scope in scopes for name, legacy in plugins.not_installed(scope)],
                   # Plugins whose act a person hasn't allowed to answer prompts yet (1.25), for mv2 update to say.
-                  "answering": [line for scope in scopes for line in plugins.answering_unconfirmed(scope)]}
+                  "answering": [line for scope in scopes for line in plugins.answering_unconfirmed(scope)],
+                  **({"transcripts": transcripts_summary} if transcripts_summary is not None else {})}
         from ..plugins import host
         if apply:
             # The step every mv2 update runs with the code it just installed, older updaters too: a plugin host
@@ -198,6 +212,20 @@ def run(root=None, *, plugin_action="list", name=None, assignments=(), removals=
             result["host"] = {"state": "would_restart", "universe": str(root)}
         if apply and any(item.get("problem") for item in planned):
             result["ok"] = False  # something was not converted: exit 1
+        if apply:
+            # Each plugin's one-time step (mv.updated, 1.28), the very last thing, in its own time: a step mv2 stops
+            # waiting for can't reach the host refresh or anything else here. Its output and what it says go to
+            # stderr, never into the result or the exit status that older updaters read.
+            try:
+                said = plugins.after_update(scopes)
+                for line in said:
+                    print(line, file=sys.stderr)
+                # How they went, for mv2 update to say (1.28): a key older updaters ignore, only when a step ran.
+                steps = {state: getattr(said, state, 0) for state in ("done", "failed", "unfinished")}
+                if any(steps.values()):
+                    result["update_steps"] = steps
+            except Exception as error:
+                print(f"Plugin update steps did not run: {error}", file=sys.stderr)
         return result
     if plugin_action == "events":
         from ..plugins import events
@@ -1154,6 +1182,12 @@ def text(action, result):
                             "failed": f'! Could not restart the plugin host: {restarted.get("reason")}',
                             "would_restart": "Would restart the plugin host: it runs the code from before an update."}
                            [restarted["state"]])
+        steps = result.get("update_steps") or {}
+        if any(steps.get(state) for state in ("done", "failed", "unfinished")):
+            counts = [f'{steps[state]} {label}' for state, label in
+                      (("done", "done"), ("failed", "failed"), ("unfinished", "didn't finish")) if steps.get(state)]
+            rest = "; mv2 doctor names the rest." if steps.get("failed") or steps.get("unfinished") else "."
+            waiting.append("Ran plugin update steps: " + ", ".join(counts) + rest)
         if not result["planned"]:
             if restarted.get("state") == "would_restart":
                 waiting.append("Run with --apply to restart it.")

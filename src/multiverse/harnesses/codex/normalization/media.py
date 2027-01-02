@@ -36,6 +36,116 @@ _INLINE_MARKER = re.compile(r'\[(Image|Audio) #([0-9]+)\]')
 _UNAVAILABLE_OPAQUE = 'Result lost in transcript; call the tool again if you need it.'
 
 
+# Codex 0.180.0 image_envelope.rs binds references only to UNAVAILABLE_DATA_URL
+# or its bare base64 payload. A stale pointer must not replace real inline bytes.
+_FALLBACK_PNG = (
+    'iVBORw0KGgoAAAANSUhEUgAAAHgAAAAYAQAAAAAZ6wQlAAAAiElEQVR42r2QKw7CQBiEv/2rScDVsSeAHoEbcBdM7Q'
+    'bB4zYcoQ5biaxAYBqWYEjIMojyPACMmsk3YjJOfMn4d749nJrYfHL37K/3K18Ox9s0SwGD0eVYMw1RPU0wIMczXxYZ'
+    'HWdHJIXNlazCgD4xOrxBlw+DwmtRt+dTBZJU6iUDyN/73I//uQNz3zV8D3vRdAAAAABJRU5ErkJggg=='
+)
+_FALLBACK_URL = 'data:image/png;base64,' + _FALLBACK_PNG
+_MIME_TOKEN = r'[A-Za-z0-9.+-]+'
+_IMAGE_PREFIX = re.compile(rf'data:image/{_MIME_TOKEN}(?:;{_MIME_TOKEN}={_MIME_TOKEN})*;base64,')
+
+
+class ExternalImage(str):
+    """A private marker that follows the image through tool and display joins."""
+
+    def report(self, ctx):
+        ctx.lost.append(f'Missing Codex image stored outside the rollout ({self})')
+
+    def part(self, ctx, path):
+        self.report(ctx)
+        return n.ImagePart(missing=True, path=path)
+
+
+def mark_external_images(row):
+    """Mark typed slots on a freshly decoded rollout body, before dropping its envelope."""
+    images = row.get('images') if row else None
+    if not isinstance(images, list) or not images or 'ordinal' not in row:
+        return row
+    # Only follow paths we generate for known image fields. Never walk an
+    # arbitrary pointer supplied by the file into message text or arguments.
+    slots = {}
+
+    def slot(obj, field, path):
+        fallback = _FALLBACK_PNG if field == 'result' else _FALLBACK_URL
+        if obj.get(field) == fallback:
+            slots[f'{path}/{field}'] = obj, field
+
+    def visit(item, path):
+        if not isinstance(item, dict):
+            return
+        kind = item.get('type')
+        if kind in ('image_generation_call', 'ImageGeneration', 'image_generation_end') or (
+                kind == 'Extension' and item.get('kind') == 'image_gen.generation'):
+            slot(item, 'result', path)
+        elif kind == 'message' and item.get('role') == 'user':
+            blocks(item, 'content', path)
+        elif kind in ('function_call_output', 'custom_tool_call_output', 'FunctionCallOutput'):
+            blocks(item, 'output', path)
+
+    def blocks(item, field, path):
+        parts = item.get(field)
+        if isinstance(parts, list):
+            for i, block in enumerate(parts):
+                if isinstance(block, dict) and block.get('type') == 'input_image':
+                    slot(block, 'image_url', f'{path}/{field}/{i}')
+
+    payload = row.get('payload')
+    if isinstance(payload, dict):
+        if row.get('type') == 'compacted' and isinstance(payload.get('replacement_history'), list):
+            for i, item in enumerate(payload['replacement_history']):
+                visit(item, f'/payload/replacement_history/{i}')
+        elif row.get('type') == 'event_msg' and payload.get('type') in ('item_started', 'item_completed'):
+            visit(payload.get('item'), '/payload/item')
+        elif row.get('type') in ('response_item', 'event_msg'):
+            visit(payload, '/payload')
+
+    # An optional replay original can be external even when the prepared
+    # image is inline. Codex drops unavailable originals on hydration.
+    originals = []
+
+    def replay(meta, path):
+        sources = meta.get('image_replay_sources') if isinstance(meta, dict) else None
+        if isinstance(sources, list):
+            originals.append(sources)
+            for i, source in enumerate(sources):
+                if isinstance(source, dict):
+                    slot(source, 'original_data_url', f'{path}/image_replay_sources/{i}')
+
+    if row.get('type') == 'response_item':
+        replay(row.get('metadata'), '/metadata')
+    elif row.get('type') == 'compacted' and isinstance(payload, dict):
+        annotations = payload.get('replacement_history_metadata')
+        if isinstance(annotations, list):
+            for i, meta in enumerate(annotations):
+                replay(meta, f'/payload/replacement_history_metadata/{i}')
+
+    for ref in images:
+        if not isinstance(ref, dict) or not isinstance(pointer := ref.get('pointer'), str) or pointer not in slots:
+            continue
+        obj, field = slots[pointer]
+        prefix, digest = ref.get('prefix'), ref.get('digest')
+        if not isinstance(prefix, str) or not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest):
+            continue
+        if field == 'original_data_url':
+            if prefix == 'data:application/octet-stream;base64,':
+                obj[field] = ExternalImage('')
+            continue
+        if not (_IMAGE_PREFIX.fullmatch(prefix) if field == 'image_url' else prefix == ''):
+            continue
+        info = f'digest {digest[:12]}...'
+        dims = ref.get('dimensions')
+        if isinstance(dims, list) and len(dims) == 2 and all(type(x) is int and 0 < x < 2**32 for x in dims):
+            info += f', {dims[0]}x{dims[1]}'
+        obj[field] = ExternalImage(info)
+    for sources in originals:
+        sources[:] = [s for s in sources if not isinstance(s, dict)
+                      or not isinstance(s.get('original_data_url'), ExternalImage)]
+    return row
+
+
 def inline_data(part):
     """Return (media type, bytes) or None for an attachment-store reference.
 
@@ -340,7 +450,9 @@ def read_parts(content, *, ctx, split_markers=False) -> tuple[n.Part, ...]:
                 ctx.lost.append('Omitted Codex text block without string text')
         elif kind == 'input_image':
             detail = block.get('detail') if isinstance(block.get('detail'), str) else None
-            if block.get('image_url') is None and isinstance(block.get('file_id'), str):
+            if isinstance(block.get('image_url'), ExternalImage):
+                items.append((block['image_url'].part(ctx, path), number))
+            elif block.get('image_url') is None and isinstance(block.get('file_id'), str):
                 items.append((n.ImagePart(file_id=block['file_id'], path=path, detail=detail), number))
             else:
                 try:

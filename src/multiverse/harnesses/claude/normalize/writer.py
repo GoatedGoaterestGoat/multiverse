@@ -48,6 +48,41 @@ def write(transcript, *, cwd, model=None, session_id=None, version=None, memory_
     return rows, lost
 
 
+def _rename(boundary, source, kept, rows, sources):
+    """The rows a compaction of Claude's own kept are written under new IDs: its boundary names those, as Claude's own
+    does. Claude finds the kept rows by these names when it resumes, and so do labels and the walk; names that are not
+    in the file keep nothing. The summary stands for the anchor, the boundary for one that named itself."""
+    written, every, at = {}, {}, {about: number for number, about in reversed(list(enumerate(sources)))}
+    summary = next((row['uuid'] for row in rows[rows.index(boundary) + 1:] if row.get('isCompactSummary')), None)
+    for ref, about in kept:
+        number = at.get(about)
+        if ref is None or number is None:
+            continue
+        mine = [row for row, each in zip(rows[number:], sources[number:]) if each == about]
+        written.setdefault(ref, next((row['uuid'] for row in mine if row['type'] in ('user', 'assistant')), mine[0]['uuid']))
+        every.setdefault(ref, [row['uuid'] for row in mine])  # with a firing or a turn's end written for it
+    name = lambda ref: written.get(ref) or (boundary['uuid'] if ref == source else summary)
+    metadata = dict(boundary['compactMetadata'])
+    if (messages := metadata.get('preservedMessages')) is not None:
+        messages = dict(messages)
+        for key in ('uuids', 'allUuids'):  # every row written for what it kept, as Claude names its system rows there too
+            if key in messages:
+                messages[key] = [uuid for ref in dict.fromkeys(messages[key]) if ref in every for uuid in every[ref]]
+        if messages.get('anchorUuid') is not None:
+            messages['anchorUuid'] = name(messages['anchorUuid'])
+        metadata['preservedMessages'] = messages
+    if (segment := metadata.get('preservedSegment')) is not None:
+        names = (metadata.get('preservedMessages') or {}).get('uuids') or []
+        segment = dict(segment)
+        for key, place in (('headUuid', 0), ('tailUuid', -1)):
+            if key in segment:
+                segment[key] = names[place] if names else None
+        if segment.get('anchorUuid') is not None:
+            segment['anchorUuid'] = name(segment['anchorUuid'])
+        metadata['preservedSegment'] = {key: value for key, value in segment.items() if value is not None}
+    boundary['compactMetadata'] = metadata
+
+
 def linked(transcript, *, cwd, model=None, session_id=None, version=None, memory_dir=None, now=None):
     """The same, and a third value: `(row, source)` pairs in the order of the rows, where `row` is a row's name and `source`
     the indexes `(turn, entry, kept)` of what it was written from. `entry` is None for a row about the turn, `kept` for one
@@ -75,8 +110,10 @@ class _Scope:
 
 class _Writer:
     def __init__(self, transcript, session, ctx):
+        self.renamed = []  # (boundary row, its source ref, the source refs and places of what it kept): named at the end
         self.transcript, self.session, self.ctx = transcript, session, ctx
         self.schedules, self.scope, self.turn = ctx.schedules, None, None
+        self.fired = None  # the firing written before the command it ran, as Claude stores a /loop wake-up
         self.last = None  # the time of the last entry, in milliseconds
         self.told = {entry.body.task_id for turn in transcript.turns for entry in turn.entries
                      if isinstance(entry.body, nt.TaskNotice) and not entry.abandoned}  # the tasks with a notice
@@ -88,7 +125,10 @@ class _Writer:
         said = _in_order(self.transcript.turns)
         self._walk(said, [places.get(id(entry), (turns[id(turn)], None, None)) for turn, entry in said])
         self._carry(None)
-        return self.session.rows()
+        rows = self.session.rows()
+        for boundary, source, kept in self.renamed:
+            _rename(boundary, source, kept, rows, self.session.sources)
+        return rows
 
     def _carry(self, at):
         """The row that tells Claude which scheduled jobs go on, where it needs one."""
@@ -98,6 +138,7 @@ class _Writer:
     def _walk(self, said, sources, within=False):
         """Write the pairs that `_in_order` gives. `sources`: where each stands in the transcript."""
         outer, self.scope = self.scope, _scope([entry for _, entry in said], within)
+        counting, self.session.counting = self.session.counting, self.session.counting and not within
         self.scope.sources = {id(entry): source for (_, entry), source in zip(said, sources)}
         self.ctx.schedules = ScheduleTable() if within else self.schedules  # what a compaction stored starts nothing
         for place, (turn, entry) in enumerate(said):
@@ -114,7 +155,7 @@ class _Writer:
             except (Unusable, *registry.MISFIT):  # a damaged row of Claude's, which came in as it was
                 self.ctx.lost(f'an entry of the kind {entry.kind} whose shape is unknown')
         self._settle()
-        self.scope, self.ctx.schedules = outer, self.schedules
+        self.scope, self.ctx.schedules, self.session.counting = outer, self.schedules, counting
 
     @property
     def own(self):
@@ -247,15 +288,17 @@ class _Writer:
 
     # What was given to the model.
 
-    def _given(self, entry, content, native, *, started, marks, mode='prompt'):
+    def _given(self, entry, content, native, *, started, marks, mode='prompt', joins=False):
         """A message to the model: a row of its own when it started a turn, else one that joins the turn. Claude's own
-        goes back as the kind of row it was."""
+        goes back as the kind of row it was. `joins`: a prompt or a notice, which can join the turn as a row of its own."""
         at, session = entry.at, self.session
         if self.own and 'attachment' in native:
             attachment = {**self._renamed(native['attachment']), 'prompt': content}
             session.attach(attachment, at=at, marks=self._marks(native), restored=True)
+        elif self.own and started:
+            session.prompt(content, at=at, marks=self._marks(native))
         elif self.own:
-            (session.prompt if started else session.note)(content, at=at, marks=self._marks(native))
+            session.note(content, at=at, marks=self._marks(native), joins=joins)
         elif self.scope.within:
             session.note(content, at=at, marks=self._marks({'marks': marks}))
         elif started:
@@ -274,11 +317,13 @@ class _Writer:
         if numbers and (not self.own or native.get('listed')):
             marks = {**marks, 'imagePasteIds': numbers}
             native = {**native, 'marks': {**(native.get('marks') or {}), 'imagePasteIds': numbers}}
+        if self.own and 'around' in native:
+            content = entries.render_message(entries.AgentMessage(content, values={**native['around'], 'bare': True}))
         if self.own and 'frame' in native:
             name = native['frame']
             content = entries.FRAMES['plugin' if name else 'person'].render(text=content, **({'plugin': name} if name else {}))
         started = body.started_turn if body.started_turn is not None or self.own else self._first(entry)
-        self._given(entry, content, native, started=started, marks=marks)
+        self._given(entry, content, native, started=started, marks=marks, joins=True)
 
     def _first(self, entry):
         return bool(self.turn.entries) and self.turn.entries[0] is entry
@@ -288,7 +333,7 @@ class _Writer:
             self.ctx.schedules.restart(self.ctx.harness)
         body = replace(body, started_by=self.scope.ids.get(body.started_by, body.started_by))
         text = bodies.write_notice(body, native.get('values') or {}, self.ctx)
-        self._given(entry, text, native, started=body.started_turn, marks=NOTICE, mode='task-notification')
+        self._given(entry, text, native, started=body.started_turn, marks=NOTICE, mode='task-notification', joins=True)
 
     def _agent_message(self, entry, body, native, place):
         text = bodies.write_message(body, native.get('values') or {}, self.ctx)
@@ -329,6 +374,10 @@ class _Writer:
     def _session_context(self, entry, body, native, place):
         if not self.own:  # another harness's session is not this one
             return
+        if body.kind == 'schedules' and 'carry' in native:
+            # Claude's carry can say a job ended, as when the person stopped it at exit. Without that, Claude would start
+            # it again from its call; the session's own carry now says so where Claude needs it.
+            self.schedules.read_row(native['carry'])
         if 'attachment' in native:
             self._restore(entry, native, native.get('texts') or ([] if body.text is None else [body.text]))
         elif body.kind == 'command':
@@ -363,10 +412,27 @@ class _Writer:
                 'content': said if body.output is None else f'{said}\n{body.output}', 'level': 'notice'})
             return
         if self.own and 'rows' in native:
+            # A /loop wake-up whose prompt is the command: Claude stores the firing, then the command, then its prompt.
+            after = self._ran(entry)
+            fire = after is not None and kept(after.native).get('fire')
+            if fire:
+                fire, marks = self._firing(after, after.body, kept(after.native))
+                self.session.system('scheduled_task_fire', at=after.body.fired_at or at, marks=fire)
+                self.fired = (id(after), marks)
             for row in native['rows']:
-                self._command_row(entry, body, row)
+                self._command_row(entry, body, row, opens=bool(fire))
             return
         ran = entries.Command(body.name, body.args)
+        if (after := self._ran(entry)) is not None and not self.own:
+            # Another harness's /loop wake-up whose prompt is the command, written as Claude stores one: else the prompt
+            # under the firing would open a turn of its own and leave the command alone.
+            fire, marks = self._firing(after, after.body, kept(after.native))
+            self.session.system('scheduled_task_fire', at=after.body.fired_at or at, marks=fire)
+            self.fired = (id(after), marks)
+            session.prompt(entries.render_command(replace(ran, form='expands')), at=at, marks={
+                **({'scheduledTaskId': marks['scheduledTaskId']} if 'scheduledTaskId' in marks else {}),
+                'turnOrigin': 'scheduled', **({'wakeupSource': 'loop_wakeup'} if fire.get('taskKind') == 'loop' else {})})
+            return
         if body.expansion is not None:
             session.prompt(entries.render_command(replace(ran, form='expands')), at=at, marks=TYPED)
             session.note(body.expansion, at=at, marks=HIDDEN)
@@ -376,7 +442,7 @@ class _Writer:
         for text in (entries.render_command(ran), *output):
             session.note(text, at=at, marks=LOCAL)
 
-    def _command_row(self, entry, body, row):
+    def _command_row(self, entry, body, row, opens=False):
         kind, marks = row['row'], self._marks(row)
         if kind == 'unseen':
             self.session.system('informational', at=entry.at, marks={'content': row['text'], 'level': 'notice'})
@@ -396,7 +462,7 @@ class _Writer:
             self.session.system('local_command', at=entry.at, marks={**marks, 'content': text})
         elif kind == 'caveat':
             self._heading(text, entry, marks, row)
-        elif kind == 'typed' or kind == 'name' and body.expansion is not None:
+        elif kind == 'typed' or kind == 'name' and (body.expansion is not None or opens):
             self.session.prompt(text, at=entry.at, marks=marks)
         else:
             self.session.note(text, at=entry.at, marks=marks)
@@ -417,7 +483,28 @@ class _Writer:
             said = entries.ShellOutput(body.output or '', body.stderr or '', body.exit_code)
             self.session.note(entries.render_shell_output(said), at=entry.at, marks=more[0])
 
+    def _ran(self, entry):
+        """The scheduled prompt right after a command in its turn: the command is a /loop wake-up's, and its firing comes first.
+        Not among what a compaction kept, which is written in the order it was kept."""
+        if self.scope.within:
+            return None
+        refs = [each.ref for each in self.turn.entries]
+        place = refs.index(entry.ref) if entry.ref in refs else None
+        after = self.turn.entries[place + 1] if place is not None and place + 1 < len(refs) else None
+        return after if after is not None and isinstance(after.body, nt.ScheduledPrompt) else None
+
     def _scheduled_prompt(self, entry, body, native, place):
+        if self.fired is not None and self.fired[0] == id(entry):  # its firing and its command are written: under the command
+            marks, self.fired = self.fired[1], None
+            self.session.note(body.prompt, at=entry.at, marks=marks)
+            return
+        fire, marks = self._firing(entry, body, native)
+        if fire:
+            self.session.system('scheduled_task_fire', at=body.fired_at or entry.at, marks=fire)
+        self.session.prompt(body.prompt, at=entry.at, marks=marks)
+
+    def _firing(self, entry, body, native):
+        """A scheduled prompt's firing row and its own marks, as Claude stores them. Told once: it ends the schedule's wait."""
         timer, schedule = body.kind != 'cron', body.schedule_id
         # What a compaction kept has fired before, and is no second firing.
         made = self.schedules.get(schedule) if self.scope.within else self.schedules.fired(schedule, self.ctx.at, wakeup=timer)
@@ -430,9 +517,7 @@ class _Writer:
                     'prompt': body.prompt, 'taskId': schedule, **({'taskKind': 'loop', 'cronKind': 'loop'} if timer else {})}
             marks = {**FIRED, 'scheduledTaskId': schedule}
             fire, marks = ({key: value for key, value in each.items() if value is not None} for each in (fire, marks))
-        if fire:
-            self.session.system('scheduled_task_fire', at=body.fired_at or entry.at, marks=fire)
-        self.session.prompt(body.prompt, at=entry.at, marks=marks)
+        return fire, marks
 
     # Compactions and the ends of turns.
 
@@ -443,6 +528,7 @@ class _Writer:
             # 0 is what Claude itself puts in where the count is missing, and it shows none then.
             metadata = {'trigger': 'manual' if body.trigger == 'person' else 'auto', 'preTokens': 0}
         self.session.boundary(metadata, at=entry.at, marks=self._marks(native))
+        boundary = self.session.last()
         if said is not None:
             self._summary(entry, text, said)
             text = None
@@ -460,6 +546,9 @@ class _Writer:
         turn, about = self.turn, self.session.about
         kept_at = [(*about[:2], number) if about is not None else None for number in range(len(body.kept))]
         self._walk([(turn, each) for each in body.kept], kept_at, within=True)
+        named = boundary.get('compactMetadata') or {}
+        if self.own and about is not None and (named.get('preservedMessages') or named.get('preservedSegment')):
+            self.renamed.append((boundary, entry.ref, [(each.ref, at) for each, at in zip(body.kept, kept_at)]))
         self.turn, self.ctx.harness, self.session.about = turn, _harness(turn), about
         self.last = _milliseconds(entry.at) or self.last
         self.schedules.compacted()
@@ -478,8 +567,14 @@ class _Writer:
         at = turn.ended_at
         if part == 'interrupted':
             self.session.note(_stopped(what['text']), at=at, marks=what['marks'])
-        elif part == 'error' and what is None:
-            self.session.aside(turn.end_reason, at=at)
+        elif part == 'unanswered':  # what Claude writes under a prompt that got no reply, once the session goes on
+            self._settle()
+            self.session.text(entries.NO_RESPONSE, at=at, group=('unanswered', turn.id), marks=(what or {}).get('marks'),
+                              message={**(what or {}).get('message', {}), 'model': '<synthetic>'})
+        elif part == 'error' and what is None:  # another harness's: as Claude's API error, which the model is never sent
+            self._settle()
+            self.session.text(turn.end_reason, at=at, group=('error', turn.id), marks={'isApiErrorMessage': True},
+                              message={'model': '<synthetic>'})
         elif part == 'error':
             self._settle()
             self.session.text(turn.end_reason, at=at, group=('error', turn.id), marks=what['marks'],
@@ -545,7 +640,7 @@ def _in_order(turns):
     for turn in turns:
         own = _harness(turn) == 'claude'
         refs = {entry.ref for entry in turn.entries if entry.ref}
-        for end in _ends(turn, own):
+        for end in _ends(turn, own, goes_on=turn is not turns[-1]):
             after = end[1].get('after') if own else None
             behind.setdefault(after if after in refs else (id(turn), 'end'), []).append((turn, end))
         for entry in turn.entries:
@@ -573,10 +668,14 @@ def _in_order(turns):
     return said + [each for left in behind.values() for each in left]
 
 
-def _ends(turn, own):
-    """What happened to a turn, as Claude has a row for it."""
+def _ends(turn, own, goes_on=False):
+    """What happened to a turn, as Claude has a row for it. A turn that got no reply and nothing else to end it is
+    followed by Claude's words for that, as Claude writes them when the session goes on: else the next prompt hangs on
+    this one with nothing between, which is how Claude stores prompts it sent in one request."""
     if own:
         native = kept(turn.native)
+        if 'unanswered' in native:
+            yield 'unanswered', native['unanswered']
         yield from (('interrupted', each) for each in native.get('interrupted') or ())
         if 'error' in native and turn.end_reason:
             yield 'error', native['error']
@@ -591,6 +690,9 @@ def _ends(turn, own):
         yield 'error', None
     elif turn.end_state == 'finished' and turn.kind == 'prompt' and timed:
         yield 'ended', {'marks': {'durationMs': stop - start}}
+    elif goes_on and turn.kind == 'prompt' and not any(isinstance(entry.body, (nt.Text, nt.Thinking, nt.ToolCall))
+                                                       for entry in turn.entries):
+        yield 'unanswered', None
 
 
 def _stopped(text):

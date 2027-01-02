@@ -1,10 +1,12 @@
 """A model observation belongs to one launch and conversation, separately from requested choices."""
 from copy import deepcopy
 from dataclasses import asdict
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
-from multiverse import harnesses
+from multiverse import display, harnesses
+from multiverse.harnesses.codex import observation as codex_observation
 from multiverse.harnesses.types import NativeResult, Usage
 from multiverse.plugins.testing import PluginTestCase
 from multiverse.runtime import lifecycle, native
@@ -99,6 +101,44 @@ class ObservedModelTest(PluginTestCase):
             self.assertEqual([value[key] for key in ('model', 'effort', 'observed_at')], [None, None, None])
             self.assertNotIn('native_session_id', value)
 
+    def test_deferred_codex_observation_keeps_null_usage_fields_and_configured_display(self):
+        """Deferred observations must remain safe to index, and adjusters must not invent a model reading."""
+        self.write_plugin('estimate', {'module': 'plugin', 'extends': ['usage']}, {'plugin.py':
+            "def adjust(info, usage):\n"
+            "    observed = [usage[key] for key in ('model', 'effort', 'observed_at')]\n"
+            "    return {**usage, 'observed': observed,\n"
+            "            'model': 'guess', 'effort': 'high', 'observed_at': '2099-01-01T00:00:00Z'}\n"
+            "def register(mv): mv.usage.adjust(adjust)\n"})
+        self.enable('estimate')
+        identity = str(uuid4())
+        home = self.work / 'codex-home'
+        folder = home / 'sessions'
+        folder.mkdir(parents=True)
+        path = folder / f'rollout-2026-11-12T10-01-00-{identity}.jsonl'
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': identity}}) + '\n'
+                        + json.dumps({'type': 'turn_context', 'timestamp': '2026-11-12T10:01:00Z',
+                                      'payload': {'model': 'observed', 'effort': 'high'}}) + '\n')
+        directory = self.agent('worker', harness='codex', native_id=identity, native_session_home=str(home), runtime={
+            'started_at': '2026-11-12T10:00:00Z', 'native_versions': {'cli': '0.180.0', 'daemon': '0.180.0'},
+            'native_mode': {'mode': 'bridge'},
+            'usage': {'native_session_id': identity, 'source': 'codex-app-server', 'context': {'tokens': 10}},
+        })
+        properties, facts = read(directory / 'properties.json'), read(directory / 'runtime.json')
+        self.addCleanup(codex_observation._proof_budgets.clear)
+        with (patch.object(codex_observation, 'PROOF_BYTES_PER_MINUTE', 1),
+              patch.object(codex_observation, 'reserve_proof', wraps=codex_observation.reserve_proof) as reserve):
+            reading = native.usage_snapshot(self.root, properties, facts, reconciled=True)
+        reserve.assert_called_once()
+        self.assertEqual(reading['state'], 'ok', reading)
+        self.assertEqual(reading['value'], {
+            'native_session_id': identity, 'context': {'tokens': 10},
+            'context_source': 'codex-app-server', 'context_reported_at': None,
+            'model': None, 'effort': None, 'observed_at': None, 'observed': [None, None, None],
+        })
+        self.assertEqual(display.model_parts({
+            'live': 'alive', 'model': 'configured', 'effort': 'low', 'usage': reading,
+        }), ('configured', 'low'))
+
     def test_listing_keeps_default_and_observed_labels_separate_from_recorded_choices(self):
         """A missing model or an asynchronous usage update can otherwise inherit another row's label or default effort."""
         configuration = self.root / 'harnesses/claude/harness.json'
@@ -114,7 +154,7 @@ class ObservedModelTest(PluginTestCase):
             rows = {row['name']: row for row in list_agents.cli_run(self.root, json=True)}
             row = rows['recorded']
             self.assertEqual((row['model'], row['effort'], row['model_name'], row.get('observed_model_name')),
-                             ('opus', 'high', 'Opus 5.5', 'Observed locally'))
+                             ('opus', 'high', 'Opus 5.6', 'Observed locally'))
             self.assertIsNone(rows['unset']['usage']['value']['model'])
             self.assertIsNone(rows['unset']['observed_model_name'])
             later = lifecycle.row_usage(row)

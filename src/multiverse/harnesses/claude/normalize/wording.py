@@ -143,12 +143,15 @@ class Wording:
         self._editions.update((name, _Template(source)) for name, source in (older or {}).items())
         self._names = set().union(*(each.fields | each.flags for each in self._editions.values()))
 
-    def parse(self, text):
+    def parse(self, text, accept=None):
         """The fields of `text`, or None when it isn't exactly this wording. A wording with older forms adds
-        `edition`: the name of the form that matched, or None for the current one. `render(**parse(text))` is `text`."""
+        `edition`: the name of the form that matched, or None for the current one. `render(**parse(text))` is `text`.
+        `accept`, given the fields, can refuse a form whose free field took in the words of another form."""
         for name, template in self._editions.items():
             if (fields := template.parse(text)) is not None:
-                return {**fields, 'edition': name} if len(self._editions) > 1 else fields
+                fields = {**fields, 'edition': name} if len(self._editions) > 1 else fields
+                if accept is None or accept(fields):
+                    return fields
         return None
 
     def render(self, edition=None, **fields):
@@ -164,9 +167,10 @@ def to_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 
-def first(wordings, text):
-    """The name and fields of the first of `wordings` (a name -> Wording mapping) that `text` is, or None."""
+def first(wordings, text, accept=None):
+    """The name and fields of the first of `wordings` (a name -> Wording mapping) that `text` is, or None. `accept` is
+    as in `Wording.parse`."""
     for name, wording in wordings.items():
-        if (fields := wording.parse(text)) is not None:
+        if (fields := wording.parse(text, accept)) is not None:
             return name, fields
     return None

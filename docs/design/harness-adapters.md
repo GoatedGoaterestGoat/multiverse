@@ -1058,6 +1058,24 @@ Codex home. The private runner's app-server accepts its configuration overrides
 on 0.177.4. A version check must requalify any of these paths if Codex rejects a
 needed key, changes which layer wins, or restricts app-server overrides.
 
+### Codex 0.180.0 compatibility audit
+
+The [official release](https://github.com/openai/codex/releases/tag/rust-v0.180.0) pins source `cc8ab2ea5654`. The macOS arm64 package matches the published asset digest and the installed binary. The bundled model source is byte-identical to 0.177.4. It changes no models, efforts or template choices.
+
+The isolated bridge checks passed shared startup and resume, idle recovery, steering, queued delivery and FIFO continuation. The connected spawn check confirmed that the relay sends plugin MCP settings with explicit overrides applied. Its argument list carries no duplicate MCP config for matching 0.177.4 or 0.180.0 clients and daemons. Plain fallback retains its complete MCP config.
+
+Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. Navigation and waiting-prompt gates remain at their earlier releases.
+
+Paired startup captures confirm the existing ownership refusal, folder-access prompt and read-only retry. The 0.180.0 startup reader recognizes the bordered composer. A wrapped footer leaves readiness unconfirmed.
+
+The full-access `/btw` fixture completed the side turn and kept messages, usage and status on the primary. A workspace-write fixture failed the TUI's fork permission or directory check. The relay checks the fork shape and ownership on every release and forwards native failures back to the side chat.
+
+The `-c` switch remains deprecated. The frozen list drops `features.incremental_tools_legacy_gcp`. The direct stdio app-server now validates legacy keys. Only Boolean feature overrides on the default Unix listener retain the compatibility exemption. The existing private-run keys pass validation. This release also sends an authenticated feature-gate bootstrap request even with analytics exposure logging off. The 0.180.0 private runner disables `statsig_gates`. Its isolated fixture verifies that each turn sends only its Responses request and declares zero tools. The planned binary release must match the private server greeting.
+
+The native rollout probe confirmed the same rewind and fork history-base contract, including forks from the inherited prefix of a rewound thread. Turn pages gained an `itemsRevision` field. Default image records remain inline. The experimental `rollout_image_blobs` setting writes image references and placeholder media in the rollout. Private native replay refuses copied rows with external images to avoid sending the placeholder.
+
+Codex adds `/persistent` and allows some settings and navigation actions while a turn is running. mv2 still requires an idle primary and empty queue for a conversation switch. The built-in dispatcher has no per-launch custom slash registration. Native queue deletion targets one submission ID. Interruption pauses queue drainage, and focus holds mv2 delivery.
+
 ### Codex shared daemon
 
 `SharedServiceSpec.cwd` optionally selects the service startup directory; other
@@ -1342,7 +1360,7 @@ Multiverse launch. The relay closes with the launch and never restarts the share
 daemon. Relay loss stays sticky for that launch; the qualified idle-recovery worker described below can create a fresh launch. Plain launches have no relay. The development
 template, like base and testing, uses auto; existing unset profiles also try the bridge on their next launch.
 
-Codex 0.163.0's native `/btw` is a narrow exception. Only the bound terminal's
+Native `/btw` is an exception for temporary forks. Only the bound terminal's
 connection may fork its exact primary into one ephemeral side conversation.
 The view keeps the pending fork, side ID and bounded request correlation in
 memory until unsubscribe or connection close. It never publishes a side binding,
@@ -1351,8 +1369,8 @@ primary does not repeat the startup grants, bootstrap or naming. Side input and
 host requests retain Codex's normal tools and permissions; there is no execution
 isolation, and the side can run mv2 commands as the user. Primary send, receipt and
 queue-continuation RPCs still address only the saved primary ID. A native side
-error is forwarded locally without failing the primary. Unknown native versions,
-side resume and persistent forks remain unavailable. Codex `ask` uses the [private tool-free copy provider](transcript-protocols.md#codex).
+error is forwarded locally without failing the primary. The relay validates the fork
+request and reply on every version. Side resume and persistent forks remain unavailable. Codex `ask` uses the [private tool-free copy provider](transcript-protocols.md#codex).
 
 The runner records `native_relay.state=ready` after binding. Loss of the bound
 TUI's relay connection (or an upstream connection failure before binding) records
@@ -1471,8 +1489,11 @@ Claude implements both hooks from its screen (`harnesses/claude/screen.py`), sin
 Claude runs a plugin's calls only once a session has started. A startup prompt is a selection list (one row marked
 `❯`) with an "enter to confirm" footer (capitalized before Claude 2.1.341) and no input box, named by the first line
 under the rule that opens the block ending in that footer (output above it, another section of the screen, never names it): the folder-trust
-question ("Accessing workspace", with the folder), its variant for a folder whose settings declare hooks, and the
-`--add-dir` question ("Adding a new directory"). A dialog inside a session (a tool's approval, a question, `/model`)
+question ("Accessing workspace", with the folder, titled "Trust this folder?" from 2.1.358), its variant for a folder
+whose settings declare hooks, the `--add-dir` question ("Adding a new directory"), and from 2.1.358 "Claude in Chrome
+extension detected". Claude asks that one where Chrome has its extension, after folder trust, at a new session and a
+resume alike, in every permission mode but bypass, until it is answered once on the machine; `--no-chrome` skips it
+(run on 2.1.358). A dialog inside a session (a tool's approval, a question, `/model`)
 has another footer, and the plugin reports those itself. Claude has started once its input box shows: a rule, a row
 starting `❯` (or `!` in shell mode), and another rule within a draft's rows.
 
@@ -1531,6 +1552,10 @@ including Codex's resume usage replay. This is retained measurement, not an
 estimate. A changed thread ID never inherits another thread's count.
 
 Codex usage keeps a bounded observation cache separate from transcript row indexes. Unchanged rollout stamps reuse the saved result without opening the rollout, including empty observations and failures read from a stable copy. Plain growth verifies the complete prior prefix in fixed-size chunks, then parses only the appended complete lines; rewrites and changed compressed copies are rescanned. Inconsistent copies never supply an observed model.
+
+For a large growing conversation, the dashboard shows the configured model and effort until mv2 verifies the current rollout. The first check waits too. Each process budgets full checks at 64 MiB per minute per thread, so a single 262 MB rollout takes about four minutes and a 1 GiB rollout takes about sixteen.
+
+If the conversation grows during the check, the attempt still counts. The saved context count stays visible. Plugins receive `None` for the observed model, effort and timestamp until verification succeeds. Small checks run immediately, and a cached unchanged rollout needs no file read.
 
 Context tokens are `tokenUsage.last.totalTokens`, not the cumulative `total`:
 cached input and reasoning output are already included and are not added again.
@@ -1762,7 +1787,7 @@ nothing on the person's behalf. A harness with its own launch recipe (schema 1)
 passes exactly the flags its recipe names.
 
 `claude/launch.py` reads the definition's flags as Claude's own parser does, from
-the unexpanded `args` and mode arguments, with Claude 2.1.347's option table and
+the unexpanded `args` and mode arguments, with Claude 2.1.358's option table and
 most of its hidden options.
 mv2's command comes from its recipe alone, and the kept flags follow it, so order
 decides nothing. A flag the table lacks is passed on. If it is the last word, the
@@ -1962,8 +1987,10 @@ force already:
 | `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | counted as opened | docs: "Claude's file and web tools, such as Read, Edit, Write, WebFetch, and WebSearch, run outside the sandbox". These tools run outside it, so they would write anywhere without asking, also a settings file that loosens the sandbox |
 | `Read`, or an MCP tool | passes | docs: the same sentence, and "Local MCP servers" are listed among what runs with your access |
 
-Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores that
-parameter" (`dangerouslyDisableSandbox`). The sandbox covers `Bash`, `PowerShell` and
+Leaving is forbidden by `allowUnsandboxedCommands: false`: "Claude Code ignores the
+`dangerouslyDisableSandbox` parameter when the value in effect comes from user settings,
+`--settings`, or managed settings. By default, the same applies when the value in effect comes from a project or local
+file." The sandbox covers `Bash`, `PowerShell` and
 `Monitor` commands. The quotes are from Claude's pages on
 [sandboxing](https://code.claude.com/docs/en/sandbox-reference), its
 [setup](https://code.claude.com/docs/en/sandbox-setup), the
@@ -2504,8 +2531,9 @@ SHA-256 and line chain of the bytes it covers; then one section per row field,
 each with its own length and SHA-256, and the labels and history order from the
 newest row. It holds no row text: each row keeps only its labelling mark, which
 of Claude's markers its text starts with, and of a reply's usage only the
-counters mv2 reads; a view reads a prompt's preview or a command's name and
-arguments from the transcript at that row's offset. The folder is opened
+counters mv2 reads; a view reads a prompt's preview (also a prompt that joined
+the running turn) or a command's name and arguments from the transcript at that
+row's offset. The folder is opened
 without following a link, and the index is read and written relative to it, so
 a linked folder is neither read nor written, and a FIFO in its place never
 blocks a read. A save writes one snapshot of the rows and the proof of the
@@ -2532,7 +2560,7 @@ change, and a deadline during the write leaves neither an index nor a temporary
 file.
 
 An accepted `send` means written to the Claude session inbox; the receipt
-confirms delivery. The mod was tested against Claude Code 2.1.347; the mod API
+confirms delivery. The mod was tested against Claude Code 2.1.358; the mod API
 may change between releases. Its offline tests (`mod/tests/*.test.ts`, run with
 `claude plugin test src/multiverse/harnesses/claude/mod`) cover status, every
 delivery path, `ask` and older tags; the Python suite runs them and `claude

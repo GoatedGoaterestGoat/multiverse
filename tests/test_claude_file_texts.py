@@ -1,4 +1,5 @@
 """Claude's file, notebook and worktree results must read into their parts and build back unchanged."""
+from dataclasses import replace
 import unittest
 
 from multiverse.harnesses.claude.normalize.results import Native, render_tool_error
@@ -128,6 +129,26 @@ class FileTextTest(unittest.TestCase):
         moved = Native('File created successfully at: /r/a.py', structured={'filePath': '/r/a.py'})
         for call in ({'file_path': 'a.py'}, {'file_path': './a.py'}, {'file_path': '/link/a.py'}):  # only the record knows
             self.assertEqual(files.parse_write(call, moved).path, '/r/a.py')
+
+    def test_the_note_on_a_synced_copy_is_read_in_both_forms_and_written_in_todays(self):
+        """Claude 2.1.358 added plugins to it. Read in one form only, the other stays raw; written in the old one, a new
+        session tells the model less than Claude does."""
+        note = ("Note: this file is inside the folder that holds synced copies of the user's account %s. A change or new "
+                'file here is not saved to their account, so do not report it as saved, and the next sync from their account '
+                'can overwrite or remove it. To save it, propose it.')
+        for parse, render, start in (
+                (files.parse_write, files.render_write, 'File created successfully at: /s/SKILL.md'),
+                (files.parse_write, files.render_write, 'The file /s/SKILL.md has been updated successfully.'),
+                (files.parse_edit, files.render_edit, 'The file /s/SKILL.md has been updated successfully.'),
+                (files.parse_edit, files.render_edit, 'The file /s/SKILL.md has been updated. All occurrences were successfully '
+                 'replaced.')):
+            for edition, named in ((None, 'skills or plugins'), ('2.1.347', 'skills')):
+                text = f'{start} {note % named}'
+                with self.subTest(text):
+                    result = parse({'file_path': '/s/SKILL.md'}, Native(text))
+                    self.assertEqual((result.edition, result.synced_skill), (edition, ' To save it, propose it.'))
+                    self.assertEqual(render({}, result).content, text)
+                    self.assertEqual(render({}, replace(result, edition=None)).content, f"{start} {note % 'skills or plugins'}")
 
     def test_a_notebook_edit_takes_its_source_from_the_call(self):
         """The result repeats the whole new source. Kept in both places, the two could come to differ."""

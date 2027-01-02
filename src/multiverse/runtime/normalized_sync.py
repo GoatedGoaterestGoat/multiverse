@@ -72,7 +72,7 @@ def _end_worker(process: subprocess.Popen | None) -> None:
 def _default_slice_seconds(directory: Path) -> float:
     """Use a cold budget before an agent has a stored normalized index, and SLICE_SECONDS after."""
     try:
-        if not (directory / 'normalized' / 'conversations.json').exists():
+        if not (directory / normalized_store.STORE_DIR / 'conversations.json').exists():
             return max(SLICE_SECONDS, COLD_SLICE_SECONDS)
     except OSError:
         pass

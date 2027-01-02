@@ -126,8 +126,8 @@ turns need: which rows are real prompts.
 
 | Label | Means |
 | --- | --- |
-| `prompt` | Starts a turn. `source` says who: `human`, `plugin` (mv2's deliveries), `peer`, `task-notification`, `auto-continuation`. A prompt mv2 puts on Claude's command line, such as a spawn's `--task`, is `human`: Claude stores it as typed |
-| `mid_turn` | Joins the running turn: a steer, or a prompt typed while the model works |
+| `prompt` | Starts a turn. `source` says who: `human`, `plugin` (mv2's deliveries), `peer`, `task-notification`, `auto-continuation`, `schedule` (a scheduled task firing). A prompt mv2 puts on Claude's command line, such as a spawn's `--task`, is `human`: Claude stores it as typed |
+| `mid_turn` | Joins the running turn: a steer, a prompt typed while the model works, or one the harness answers together with the turn's prompt |
 | `tool_result` | A tool's result |
 | `command` | Starts a slash command; core makes it a turn of its own |
 | `command_output` | That command's echo or output, and the note a local command stores for the model under its output (`/context`'s report, `/rename`'s) |
@@ -146,6 +146,43 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   `origin` fall back to a new `promptId` with text or image content.
 - A `mid_turn` message is a `queued_command` attachment with `commandMode`
   `prompt`. With `commandMode` `task-notification` it is `injected`.
+- A prompt row is also `mid_turn` when it hangs on a prompt through `injected`
+  and `meta` rows only, with no reply, tool result, command, compaction,
+  interruption or turn end on the links between, and the two `turnPosition`s
+  don't differ (either may be missing). The links decide, not the file's order,
+  so a session and its fork read the same. It was stored before any reply to
+  that prompt, so Claude answered them in one request and one turn: the first
+  prompt opens the turn, and each later one joins it with its own source. Claude
+  stores prompts queued together so, mv2's messages delivered together, and
+  background-task notifications delivered together. So does a prompt nobody
+  answered, because the session stopped before any reply and left no
+  interruption row, and the next one sent after it resumed: they are one turn,
+  which starts when the first was sent. The same holds after a rewind or a
+  resume onto a prompt left unanswered, also one from before a compaction.
+  Claude writes no `turnPosition` before 2.1.285, nor after a compaction that a
+  plugin installed, so there the link alone decides. Positions that differ keep
+  prompts apart, and so does a link to anything else, such as a reply, as for
+  most prompts typed after a rewind. The version before this one read each such
+  prompt as a turn of its own. The joined turn keeps the first prompt's ID, so a
+  turn ID saved for a later prompt names no turn any more.
+- A scheduled task's firing is a `system/scheduled_task_fire` row with the
+  task's prompt as a user row under it, hidden (`isMeta`) or, for `/loop`, a
+  visible command row. That user row is a `prompt` with source `schedule`, also
+  inside a compaction's span, or `mid_turn` when the rule above joins it. A row
+  the latest boundary keeps is not: written after the boundary (in Claude's fork,
+  or by mv2's writer), it is that compaction's
+  copy of an earlier firing, and reads like the compaction's other kept rows.
+  Claude stores firings so from 2.1.299 on, and
+  answers each in a turn of its own. The version before this one read the
+  firing inside the turn before.
+- A plugin that follows turns is told of these regroupings only where its own
+  turn cursor names a turn that no longer exists, a later joined prompt's: it
+  gets `diverged` once, with a resume before the joined turn. A cursor made
+  before these regroupings, or by a reader that groups otherwise, whose turn now
+  holds rows after the cursor's own row gets `diverged` once, with a resume
+  before that turn. This holds for a harness that has a grouping version,
+  Claude's today. A cursor before or past the regrouped rows isn't told, and the
+  turns it read before stay as they were read.
 - A `command` is a typed slash command (a new `promptId`, no `origin`), or the
   `<command-name>` or `system/local_command` row that starts one. Where Claude
   stores a local command as user rows, its first row is a meta caveat
@@ -177,7 +214,12 @@ Claude's rules, checked on rows written by Claude Code 2.1.286 to 2.1.310:
   `/compact`'s own output, the last row Claude writes for it, so a command
   typed next is outside it. That finds the rows a `session.compact` hook
   installed, which carry no field of their own, without knowing the plugin
-  that wrote them.
+  that wrote them. Where the boundary names the rows it kept, a `!` command's
+  input that isn't one of them ends the span and opens its turn. A boundary that
+  names none, such as a plugin's installed compaction, keeps the rule above. In
+  any compaction's span, a `!` command's input that hangs on the caveat of a
+  command Claude ran after the compaction, such as its own typed `/compact`'s
+  echo, ends the span too: it was typed after the compaction ended.
 
 ### Codex rollout rules
 
@@ -225,14 +267,18 @@ neither change nor unpack native files.
 - On a direct Codex target, a script poll or cancellation stays a foreign pair. A running task keeps its session or cell ID. An acknowledgement without output, exit code or timing keeps its recorded status.
 - A non-script `task_control` kill writes `write_stdin` with Ctrl-C only when earlier non-abandoned history at that position—across turns, nested script actions or retained checkpoint entries—or Codex `write_stdin` provenance affirmatively identifies the task as a shell, with no future lookahead. Unknown and non-shell tasks stay foreign pairs.
 - Modern Codex `exec_command` output has no field for `killed` or `timed_out` shell states, so the writer reports those state losses even when an exit code is present; only a direct legacy shell output with a recorded `timed_out_ms` preserves `timed_out`.
-- When a script's result arrives, the reader fills the script's reserved position. Later display items can extend that result. If the turn closes without a result, the call stays unanswered and completed inner actions stand on their own. A tool answer, a usage record or a turn end revises the original entry or turn. Each revision identifies the row that supplied it so a rewind can undo it.
+- Each Codex tool result stays in its own row's turn and links to the physical row of its call. Hosted calls and standalone display items can hold both in one row. A yielded script or shell answers the call. An exec `notify()` reports progress and leaves the call unanswered.
+- When a script's result arrives, the reader fills the script's reserved position. Later display items can extend that result. If the turn closes without a result, the call stays unanswered and completed inner actions stand on their own. Each revision identifies the row that supplied it so a rewind can undo it.
 - The Codex reader and writer use UTC for direct and JSON clock results. They treat bare clock timestamps as UTC and convert explicit offsets before adding the UTC suffix.
 - A replacement rollout cuts at the last retained ancestor row, or before the first row for an empty replacement. A legacy `thread_rolled_back` event cuts at the native input boundary, which can be a steer. If a saved position disappears without a recorded cut, the reader reports the gap and leaves the stored history intact.
 - The Codex `web.run` result includes cited URLs missing from the summary so the model can see them even without the display record.
 - Only turns sourced from Codex may emit `file_id`-backed image or audio blocks (and `ImageGeneration.fileId` display references). Foreign or unknown-provenance media parts with only a `file_id` are omitted as unavailable text with a loss record across messages, compactions and tool outputs.
 - Multi-part injected Codex messages classify each part by its own annotation and split contiguous runs whenever parts differ in normalized kind, event or topic, so harness notes are not swallowed by a leading session context block and session context does not leak through a leading harness note.
+- For each shared row, the Codex reader gives the store the local turn chosen by the reading session's public grouping. A task start before the first prompt still belongs to the preamble.
 - When one Codex row yields several entries, direct and stored reads use the same native row ID as their `group_id`. A public cursor can change across agents or generations without changing that group.
 - When the Codex writer re-encodes an image at unchanged dimensions without flattening animation (for example, converting a BMP to JPEG or a static GIF to PNG), it records one re-encoding loss. Images that pass through with unchanged bytes record no loss, and resized or flattened animated images keep their resize or animation loss without a duplicate re-encoding notice.
+- Codex can block a subagent's app action before execution when human approval is unavailable. The exact refusal on the direct result or Code Mode display records a rule block with `started=False`.
+- Codex can put its three MCP resource helpers under `mcp_utils`. The reader requires the helper's unframed resource JSON or a matching `McpToolCall` for a different server. A known MCP server using that namespace takes precedence. The writer uses `mcp_utils` only when the target model lists `deferred_mcp_resource_tools` and no known server uses that namespace.
 - A Codex tool search can return an app namespace and a member named `_search`. The normalized match uses an explicit separator, as in `mcp__codex_apps__my_drive__search`, and keeps `_search` in the original definition. A result stored only as a flat name stays as written because the app boundary is unknown.
 - `thread_rolled_back.num_turns` removes the newest non-contextual native input boundaries and their following rows, including steers within one public prompt turn. These boundaries are tracked separately from public turn grouping. The cut moves backward over immediately preceding contextual developer/user model messages, as native `trim_pre_turn_context_updates` does; rollout bookkeeping and response records filtered by native `is_api_message` (system messages, unowned configuration updates, compaction triggers and `Other`) do not block it. Harness-authored configuration updates and other actual model items still act as barriers. Context before the first ordinary input and context separated by a non-context model item stay. An unknown fragment or malformed context shape makes trimming unreadable rather than preserving guessed instructions. Supported native input/context predicates, ordinary-user provenance and unambiguous plain-text legacy echoes establish the boundaries; native inter-agent items also count. Context-looking legacy text cannot gain a rollback boundary from its echo alone. Uncertain input boundaries make a rollback history unreadable rather than deleting an earlier proven prompt. A compaction checkpoint whose tail cannot be proved a non-context barrier is also unreadable when trimming would reach it, because its replacement history is one stored row. Raw reads retain these abandoned rows. A native item ref can select the stored history before that rollback. An unknown tip falls back to the current history with its actual tip and no gap. An in-place rewrite changes positions instead.
 - Copies of one physical rollout must agree byte for byte through the older copy's complete rows. Every other copy must be a prefix of the selected file. Without a committed selection the newest copy wins. Every identity-bearing session header must name the recorded thread under the same strict duplicate-key parsing as the first header; an ambiguous later header remains an invalid identity record. Other ambiguous records remain unreadable metadata and cannot supply rollback or model-membership proof. A completed metadata scan is validated before publication or caching; a changed file needs a stable open-file prefix proof, so mixed scans never release previews. Conflicting copies, unreadable storage, links and unsupported matching filenames report an error rather than guessed history. Body reads permit concurrent appends, re-proving the indexed prefix on the opened file when its signature changes; a rewrite hidden by growth still fails. Earlier-generation readability uses these same consistency and history checks, returning unknown for unsupported or inconsistent storage.
@@ -510,9 +556,12 @@ it, and core never matches a delivery by its text.
 **Inputs taken in together.** A harness can take several stored inputs in at
 once, such as ones queued behind a turn. Each is still named as the turns
 above group its row, and none is merged into another: an input whose row opens
-a turn gets its own `turn.started`, with its own `ref` and, for an mv2
-message, its own `message`, and one whose row joins a turn gets `turn.joined`.
-A turn that the next input's turn follows before any reply of its own ends
+a turn gets its own `turn.started`, and one whose row joins a turn gets
+`turn.joined`, each with its own `ref` and, for an mv2 message, its own
+`message`. Which of the two it is follows the harness: where it answers the
+inputs in one turn, as Claude does, the later ones join the first one's turn.
+Where it answers each in a turn of its own, a turn that the next input's turn
+follows before any reply of its own ends
 `finished`, since a later prompt turn is stored, with `ref` its last stored
 row, usually its input's own. It holds no reply, so its `finished` doesn't
 mean its input was answered: the reply to them all is in the last one's turn,
@@ -603,6 +652,15 @@ rule, regular files only, an unreadable folder that could hold the session as
 "can't tell"), an incremental index of the newest copy, rebuilt when the
 copy shrinks, changes inode or changes before a cursor, and raw copies for the
 evidence readers.
+
+A Claude session the adapter writes from a normalized transcript is written
+for the Claude Code version the caller names in `settings`, else for the one
+the target agent is launched with. That one is read with `claude --version`,
+once per binary per process, waiting at most two seconds; when it can't be
+read, the session names no version, as before. A session written for a version
+that numbers turns is numbered on past a plugin's compaction, where Claude
+itself stops numbering; nothing reads otherwise for it, and a resumed Claude
+goes on numbering from there.
 
 ## Models
 
@@ -776,6 +834,11 @@ CLAUDE -p --resume RUN_ID --no-session-persistence --tools ''
   since their last compaction, with its summary. It doesn't get the context that
   a harness adds to its sessions, such as the folder and the date, since the run
   has its own. What Claude can't be given is in the reply's `lost`.
+  A turn that got no reply ends as Claude ends one, so that the next prompt
+  doesn't join it: a failed one with Claude's API error reply, which the model
+  is never sent, and one with no end of its own, when another turn follows,
+  with "No response requested.", as Claude writes it when a session goes on
+  after such a turn (2.1.358).
   The last turn may have ended without a reply, in an interruption or a tool's
   result: Claude puts "No response requested." between that and the prompt. One
   that ends with a prompt is refused, since the model would answer both.

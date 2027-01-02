@@ -80,6 +80,7 @@ def test_runs_at_once_share_the_machines_slots(self):
 | `test_tui*.py`, `test_portal.py` | The dashboard |
 | `test_compaction.py` | Tree compaction, independent of any harness |
 | `test_docs.py` | Relative links in the docs, and the generated CLI reference |
+| `test_imports.py` | Each `src/multiverse` module imports first, on its own; and no module there or in a checked-out plugin repository reads a name it binds nowhere, annotations included. In a package's `__init__.py` its submodules count as bound, since importing one anywhere binds its name there |
 | `run.py`, `tracking.py`, `test_run.py`, `durations.json` | The parallel runner, and what it records to end after a unit (not test modules); the runner's tests; the module times a fresh checkout plans by |
 | `isolation.py`, `home_safety.py`, `credentials.py` | Each test's own HOME and environment, the guard on the real `~/.multiverse`, `~/.claude`, `~/.claude.json` and `~/.codex`, and which variables count as credentials (not test modules) |
 | `native_safety.py` | The Codex daemon guard (not a test module) |

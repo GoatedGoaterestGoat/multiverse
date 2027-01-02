@@ -521,7 +521,7 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
 
             with self.subTest("the subset, in table order, an alias resolved, and no default for the model"):
                 await draft()
-                self.assertEqual(menu(), ["Haiku 5.5 (claude-haiku-5-5)", "Sonnet 5.5 (claude-sonnet-5-5)"])
+                self.assertEqual(menu(), ["Haiku 5.5 (claude-haiku-5-5)", "Sonnet 5.6 (claude-sonnet-5-6)"])
                 self.assertIn("narrowed in this universe's harness settings", str(d.app.query_one("#selection").render()))
                 await d.press("enter")  # none picked, and the settings name no default
                 await d.settle()
@@ -541,7 +541,7 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.press(*"claude-opus-5-5")
                 self.assertEqual(d.app.draft.values["model"], "")
                 await d.press("down", "down", "tab", *"max")  # Sonnet
-                self.assertEqual((d.app.draft.values["model"], d.app.draft.values["effort"]), ("claude-sonnet-5-5", ""))
+                self.assertEqual((d.app.draft.values["model"], d.app.draft.values["effort"]), ("claude-sonnet-5-6", ""))
             with self.subTest("each model's efforts as narrowed, or all of them with {}; default is always there"):
                 await draft()
                 await d.press("down", "down", "tab")  # Sonnet
@@ -551,18 +551,18 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 await d.settle()
                 self.assertEqual(menu(), ["default", "low", "medium", "high", "xhigh", "max"])
                 await d.press(*"ultra", "shift+tab", "down")  # typed for Haiku, so Sonnet drops it
-                self.assertEqual((d.app.draft.values["model"], d.app.draft.values["effort"]), ("claude-sonnet-5-5", ""))
+                self.assertEqual((d.app.draft.values["model"], d.app.draft.values["effort"]), ("claude-sonnet-5-6", ""))
                 await d.press("up", "tab")
             with self.subTest("Enter sends exactly the picked model and effort to spawn"):
                 await d.press("shift+tab", "down", "tab", "down", "down", "enter")  # Sonnet, medium
                 await d.settle()
                 self.assertEqual({k: created[-1][k] for k in ("harness", "model", "effort")},
-                                 {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
+                                 {"harness": "claude", "model": "claude-sonnet-5-6", "effort": "medium"})
             with self.subTest("settings.model in the subset: default leaves it unset, its effort follows it"):
                 write(settings, {**base, "settings": {"model": "sonnet", "models": {"sonnet": {"efforts": ["low"]}},
-                                                      "model_names": {"claude-sonnet-5-5": "Sonnet (team)"}}})
+                                                      "model_names": {"claude-sonnet-5-6": "Sonnet (team)"}}})
                 await draft()  # named as the Model column names it: the universe's own name, else mv2's
-                self.assertEqual(menu(), ["default (Sonnet (team))", "Sonnet (team) (claude-sonnet-5-5)"])
+                self.assertEqual(menu(), ["default (Sonnet (team))", "Sonnet (team) (claude-sonnet-5-6)"])
                 await d.press("tab")
                 await d.settle()
                 self.assertEqual(menu(), ["default", "low"])
@@ -571,13 +571,13 @@ class NarrowedSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({k: created[-1][k] for k in ("model", "effort")}, {"model": "", "effort": "low"})
             with self.subTest("unnarrowed, default names the spelling a launch records, as the Model column will"):
                 write(settings, {**base, "settings": {"model": "sonnet",
-                                                      "model_names": {"claude-sonnet-5-5": "Sonnet (team)"}}})
+                                                      "model_names": {"claude-sonnet-5-6": "Sonnet (team)"}}})
                 await draft()  # records 'sonnet', which only the ID's custom name doesn't cover
                 found = menu()
-                self.assertEqual(found[0], "default (Sonnet 5.5)")
-                self.assertIn("Sonnet (team) (claude-sonnet-5-5)", found)
+                self.assertEqual(found[0], "default (Sonnet 5.6)")
+                self.assertIn("Sonnet (team) (claude-sonnet-5-6)", found)
                 # The same lookup as the Model column: the exact spelling's own name, else mv2's for it trimmed.
-                for spelling, names, expected in ((" sonnet ", {"claude-sonnet-5-5": "Sonnet (team)"}, "Sonnet 5.5"),
+                for spelling, names, expected in ((" sonnet ", {"claude-sonnet-5-6": "Sonnet (team)"}, "Sonnet 5.6"),
                                                   (" sonnet ", {" sonnet ": "Spaced"}, "Spaced")):
                     write(settings, {**base, "settings": {"model": spelling, "model_names": names}})
                     await draft()
@@ -651,14 +651,14 @@ class SetModelSettingsTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
 
             with self.subTest("a saved alias is picked as its listed ID, with its effort"):
                 await edit("aliased")
-                self.assertEqual(menu(), ["Haiku 5.5 (claude-haiku-5-5)", "Sonnet 5.5 (claude-sonnet-5-5)"])
+                self.assertEqual(menu(), ["Haiku 5.5 (claude-haiku-5-5)", "Sonnet 5.6 (claude-sonnet-5-6)"])
                 picked = (d.app.draft.values["model"], d.app.draft.values["effort"])
-                self.assertEqual(picked, ("claude-sonnet-5-5", "low"))
+                self.assertEqual(picked, ("claude-sonnet-5-6", "low"))
             with self.subTest("Tab to Effort and Enter saves the pick to the record"):
                 await d.press("tab", "down", "enter")  # medium
                 await d.settle()
                 self.assertIsNone(d.app.draft)
-                self.assertEqual(saved(aliased), ("claude-sonnet-5-5", "medium"))
+                self.assertEqual(saved(aliased), ("claude-sonnet-5-6", "medium"))
             with self.subTest("a person keeps a saved choice outside the subset, or types another, through core"):
                 await edit("outside")
                 kept = (d.app.draft.values["model"], d.app.draft.values["effort"])

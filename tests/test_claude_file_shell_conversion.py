@@ -256,6 +256,33 @@ class ReadingTest(unittest.TestCase):
             with self.subTest(native.content):
                 self.check_plain('ExitWorktree', {'action': action}, native, **expected)
 
+        text = f'Exited and removed worktree at “/r/w”. Discarded 1 uncommitted file.{back}'
+        record = {'action': 'remove', 'originalCwd': '/r', 'worktreePath': '/r/w', 'worktreeBranch': 'b', 'removed': True,
+                  'discardedFiles': 1, 'discardedCommits': 0, 'restoredCwd': '/r', 'originalCwdMissing': False, 'message': text}
+        removal = {'outcome': 'exited', 'discarded_files': 1, 'discarded_commits': 0, **where}
+        kept = text.replace(' Session', ' Branch “b” was not deleted: git failed, or Claude Code refused the delete as unsafe. Its '
+                            'commits remain. Tell the user rather than deleting it yourself: after a refusal, deleting it with git '
+                            'could write outside the repository. Session')
+        hooked = {name: value for name, value in record.items() if name != 'worktreeBranch'}
+        older = {name: value for name, value in record.items() if name != 'removed'}
+        for label, native, branch in (  # only a 2.1.358 record that says nothing of a kept branch names it
+                ('deleted', Native(text, None, record), 'b'),
+                ('kept, said in the text', Native(kept, None, {**record, 'message': kept}), None),
+                ('a note', Native(text, None, {**record, 'removalNote': 'why'}), None),
+                ('made by a hook', Native(text, None, hooked), None),
+                ('no branch name', Native(text, None, {**record, 'worktreeBranch': ''}), None),
+                ('before 2.1.358', Native(text, None, older), None),
+                # Claude doesn't say that a branch went. Read an unknown sentence as one, and a kept branch would be deleted.
+                ('an unknown sentence at the end', Native(f'{text} Its branch stays.', None, record), None),
+                ('an unknown sentence after the discarded',
+                 Native(text.replace('file.', 'file. Its branch stays.'), None, record), None)):
+            with self.subTest(label):
+                named = {'branch': branch} if branch else {}
+                self.check('ExitWorktree', {'action': 'remove'}, native, **named, **removal)
+        step, _ = WritingTest.one(None, nt.ExitWorktreeArgs(action='remove'), nt.ExitWorktreeDetail(
+            outcome='exited', worktree_path='/r/w', original_dir='/r', branch='b', discarded_files=1, discarded_commits=0))
+        self.assertEqual((step.result.content, step.result.structured), (text, record))
+
         ctx, gone = Context(), Native(f'Exited and removed worktree at “/r/w”.{back}')
         for path, branch in (('/r/old', 'old'), ('/r/w', 'b')):
             read('EnterWorktree', {'name': 'w'}, Native(f'Created worktree at “{path}” on branch “{branch}”.{stay}'), ctx=ctx,
