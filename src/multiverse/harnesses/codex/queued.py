@@ -7,9 +7,6 @@ from ..types import NativeResult, RpcNotification, RpcRequest, RpcSpec
 from .plugins import server_version
 from .protocol import _read_thread, result
 
-# Independently qualified queue processor/storage/schema; never widen implicitly
-# when a different feature's checked release changes.
-VERSIONS = frozenset({'0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4', '0.180.0'})
 LIMIT = 100
 RESPONSE_BYTES = 64 << 20
 SCOPE = ('Codex after-turn queue only; active-turn steers and terminal-local input '
@@ -25,7 +22,7 @@ def available(session):
                 and session.endpoint and session.endpoint.transport == 'unix-websocket'
                 and isinstance(session.native_mode, Mapping) and session.native_mode.get('mode') == 'bridge'
                 and isinstance(session.native_relay, Mapping) and session.native_relay.get('state') == 'ready'
-                and versions.get('cli') in VERSIONS and versions.get('daemon') == versions.get('cli'))
+                and versions.get('daemon') == versions.get('cli'))
 
 
 def unavailable():
@@ -69,7 +66,7 @@ def read(session):
         }, on_success=(RpcNotification('initialized', {}),))))
         if (isinstance(initialized, NativeResult)
                 or server_version(initialized.get('userAgent')) != tuple(map(int, session.native_versions['cli'].split('.')))):
-            return NativeResult('unavailable', 'The native greeting did not confirm the checked Codex queue version')
+            return NativeResult('unavailable', 'The native greeting did not match the recorded Codex daemon')
         thread = yield from _read_thread(session, read_only=True)
         if isinstance(thread, NativeResult):
             return NativeResult('unavailable', 'The exact Codex queue thread and workspace could not be verified')
@@ -81,8 +78,7 @@ def read(session):
 
 def report(session, executor):
     if not available(session):
-        return NativeResult('unavailable', 'Queued prompts need a live verified Codex bridge on matching checked '
-                            '0.166.0, 0.167.0, 0.167.1, 0.167.2, 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.177.4 or 0.180.0 CLI and daemon releases')
+        return NativeResult('unavailable', 'Queued prompts need a live verified Codex bridge with matching CLI and daemon identities')
     try:
         # Do not call capabilities(executor): its separate control probe has a
         # five-second budget. Initialization, identity and list share this one.

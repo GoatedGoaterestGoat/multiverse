@@ -3,6 +3,7 @@
 Never starts/resumes a thread. A rejected steer stays rejected: racing turn
 completion is not permission to submit the message to a different turn.
 """
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..types import FollowUpSteerOutcome, NativeResult, RpcRequest, RpcNotification, NativeActivity
@@ -11,7 +12,6 @@ RESTORATION_PAGES = 32
 # initialize, two initial reads, three inventories and the final read, plus pages.
 RECOVERY_MAX_REQUESTS = RESTORATION_PAGES + 7
 CONTINUATION_MAX_REQUESTS = 4
-FOLLOW_UP_STEER_VERSION = (0, 177, 4)
 
 
 def object_field(value, name):
@@ -41,17 +41,20 @@ def result(response):
     return value
 
 
-def _thread(session, *, allow_unloaded=False, read_only=False, expected_version=None):
+def _thread(session, *, allow_unloaded=False, read_only=False, verify_daemon=False):
     initialized = result((yield RpcRequest('initialize', {
         'clientInfo': {'name': 'multiverse', 'title': 'Multiverse native delivery', 'version': '1'},
         'capabilities': {'experimentalApi': True},
     }, on_success=(RpcNotification('initialized', {}),))))
     if isinstance(initialized, NativeResult):
         return initialized
-    if expected_version is not None:
-        from .plugins import server_version
-        if server_version(initialized.get('userAgent')) != expected_version:
-            return NativeResult('unavailable', 'Automatic steering requires a checked Codex daemon version')
+    if verify_daemon:
+        from .plugins import server_version, version_text
+        version = server_version(initialized.get('userAgent'))
+        versions = session.native_versions
+        if (version is None or not isinstance(versions, Mapping)
+                or version_text(version) != versions.get('daemon')):
+            return NativeResult('unavailable', 'Automatic steering requires the recorded Codex daemon')
     return (yield from _read_thread(session, allow_unloaded=allow_unloaded, read_only=read_only))
 
 
@@ -248,7 +251,7 @@ def _working_persistent_turn(session, thread):
 
 def follow_up_steer_turn(session):
     """Confirm that the observed Persistent turn is still the working native turn."""
-    thread = yield from _thread(session, expected_version=FOLLOW_UP_STEER_VERSION)
+    thread = yield from _thread(session, verify_daemon=True)
     if isinstance(thread, NativeResult):
         return thread
     observed = _working_persistent_turn(session, thread)
@@ -260,7 +263,7 @@ def follow_up_steer_turn(session):
 
 def send_message(session, message, mode):
     pinned = message.expected_turn_id
-    thread = yield from _thread(session, expected_version=FOLLOW_UP_STEER_VERSION if pinned is not None else None)
+    thread = yield from _thread(session, verify_daemon=pinned is not None)
     if isinstance(thread, NativeResult):
         return thread
     if not message.id:

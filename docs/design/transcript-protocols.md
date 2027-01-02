@@ -733,7 +733,7 @@ transport_retries=, timeout=, cancel=)` (API 1.14, `spend`, needs
 `models.FAMILY`) gets one model reply to a context the plugin supplies, with
 no tools and no saved conversation. `run_options()` (`observe`, but it may start
 the harness once per process to read its version) says whether a
-harness runs at all and what it keeps. Claude and checked Codex releases implement it; Antigravity CLI (1.5.14 lacks a zero-tools headless mode, a persistence-free option and synthetic conversation-history import), Pi and custom harnesses report it unsupported.
+harness runs at all and what it keeps. Claude and Codex implement it; Antigravity CLI (1.5.14 lacks a zero-tools headless mode, a persistence-free option and synthetic conversation-history import), Pi and custom harnesses report it unsupported.
 
 - **Messages.** A `Row` is the native passthrough: this harness's format, with
   its body, used in the order given as one linear conversation, with the
@@ -876,7 +876,7 @@ CLAUDE -p --resume RUN_ID --no-session-persistence --tools ''
 
 ### Codex
 
-The Codex plan starts an owned `app-server` over stdio in a disposable home. Its same-model catalogue removes tool declarations, with explicit settings disabling the remaining tool and extension paths. New Codex versions are unavailable until the separate zero-tools release check passes. Production has no request proxy or per-request attestation. The native file-login links and refresh behavior are described in [harnesses](../use/harnesses.md#codexs-questions-and-one-shot-runs).
+The Codex plan starts an owned `app-server` over stdio in a disposable home. Its same-model catalogue removes tool declarations, with explicit settings disabling the remaining tool and extension paths. The private app-server greeting must match the planned executable. Release qualification verifies the tool inventory in an isolated native run. Production has no request proxy or per-request attestation. The native file-login links and refresh behavior are described in [harnesses](../use/harnesses.md#codexs-questions-and-one-shot-runs).
 
 Login preflight checks credential metadata without reading credentials. It opens configuration nonblocking, refuses symlinks, and checks the descriptor is a regular file distinct from both credential targets by device and inode. Only that validated descriptor receives a bounded read. Special or unverifiable files report unavailable during synchronous capability and plan checks, before any producer starts.
 

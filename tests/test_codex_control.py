@@ -111,7 +111,7 @@ class CodexControlTest(unittest.TestCase):
         self.ctx = replace(self.ctx, home=str(home), state='running', status='working',
                            endpoint=NativeEndpoint('unix-websocket', '/tmp/fake.sock'),
                            native_relay={'state': 'ready'},
-                           native_versions={'cli': '0.177.4', 'daemon': '0.177.4'})
+                           native_versions={'cli': '0.999.0', 'daemon': '0.999.0'})
         return location
 
     def write_rollout(self, location, *rows):
@@ -128,7 +128,7 @@ class CodexControlTest(unittest.TestCase):
         return {'type': 'turn_context', 'payload': {'turn_id': 'exact-turn', 'model': 'gpt-6.3-astra',
                                                   'effort': 'persistent', **extra}}
 
-    def live_replies(self, location, *, kind='active', flags=(), version='0.177.4'):
+    def live_replies(self, location, *, kind='active', flags=(), version='0.999.0'):
         return {'initialize': {'result': {'userAgent': f'test/{version}'}},
                 'thread/read': {'result': {'thread': {
                     'id': self.ctx.native_id, 'cwd': self.ctx.workspace, 'path': str(location),
@@ -139,7 +139,7 @@ class CodexControlTest(unittest.TestCase):
         location = self.persistent_rollout()
         path = location
         flags = []
-        version = '0.177.4'
+        version = '0.999.0'
 
         def rpc(spec, *, timeout):
             return self.run_plan(plan=spec.plan(), overrides=self.live_replies(path, flags=flags, version=version))
@@ -165,8 +165,8 @@ class CodexControlTest(unittest.TestCase):
 
         self.write_rollout(location, began, context())
         flags = []
-        for versions in (None, {'cli': '0.177.3', 'daemon': '0.177.4'},
-                         {'cli': '0.177.4', 'daemon': '0.177.3'}):
+        for versions in (None, {'cli': '0.177.3', 'daemon': '0.999.0'},
+                         {'cli': '0.999.0', 'daemon': '0.177.3'}):
             with self.subTest(versions=versions):
                 executor.rpc.reset_mock()
                 self.assertIsNone(adapter.follow_up_steer(replace(self.ctx, native_versions=versions), executor))
@@ -177,7 +177,7 @@ class CodexControlTest(unittest.TestCase):
         self.assertEqual([request.method for request in self.requests], ['initialize'])
         self.assertEqual(self.run_plan('follow-up', overrides=self.live_replies(path, version=version)).state,
                          'native_queued')
-        version = '0.177.4'
+        version = '0.999.0'
         large_output = {'type': 'response_item', 'payload': {'output': 'x' * (128 << 10)}}
         self.write_rollout(location, began, context(), *([large_output] * 72), context())
         with self.subTest('more than 8 MiB since the turn began'):
@@ -205,11 +205,11 @@ class CodexControlTest(unittest.TestCase):
         executor.rpc.side_effect = lambda spec, **_: self.run_plan(plan=spec.plan(),
                                                                    overrides=self.live_replies(location))
         for name, effort, kind, flags, version, rejected, expected, writes in (
-                ('same turn', 'persistent', 'active', [], '0.177.4', False, 'native_queued', True),
-                ('rolled over', 'persistent', 'active', [], '0.177.4', True, 'error', True),
-                ('idle', 'persistent', 'idle', [], '0.177.4', False, 'error', False),
-                ('approval', 'persistent', 'active', ['waitingOnApproval'], '0.177.4', False, 'error', False),
-                ('new effort', 'high', 'active', [], '0.177.4', False, 'error', False),
+                ('same turn', 'persistent', 'active', [], '0.999.0', False, 'native_queued', True),
+                ('rolled over', 'persistent', 'active', [], '0.999.0', True, 'error', True),
+                ('idle', 'persistent', 'idle', [], '0.999.0', False, 'error', False),
+                ('approval', 'persistent', 'active', ['waitingOnApproval'], '0.999.0', False, 'error', False),
+                ('new effort', 'high', 'active', [], '0.999.0', False, 'error', False),
                 ('new daemon', 'persistent', 'active', [], '0.177.3', False, 'unavailable', False)):
             with self.subTest(name):
                 started, initial = self.started(), self.turn_context()
@@ -224,7 +224,7 @@ class CodexControlTest(unittest.TestCase):
                     overrides['turn/steer'] = {'error': {'code': -32600, 'message': 'turn changed'}}
                 self.assertEqual(self.run_plan('steer', overrides=overrides).state, expected)
                 methods = ['initialize']
-                if version == '0.177.4':
+                if version == '0.999.0':
                     methods.append('thread/read')
                 if writes:
                     methods.append('turn/steer')

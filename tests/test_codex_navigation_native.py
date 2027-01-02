@@ -25,7 +25,6 @@ from native_cli import mv2_launcher
 from native_processes import PrivateDaemonGroups
 from native_safety import install, isolated_home
 from multiverse.harnesses.codex.plugins import CHECKED_VERSION, version_text
-from multiverse.harnesses.codex.navigation import VERSIONS as NAVIGATION_VERSIONS
 from multiverse.harnesses.types import NativeResult, RpcNotification, RpcRequest, RpcSpec
 from multiverse.runtime import lifecycle, native, recovery, transcripts
 from multiverse.store import existing_lock, read, write
@@ -385,8 +384,6 @@ class NativeNavigationTest(TerminalBase):
         if subprocess.check_output(['codex', '--version'], stdin=subprocess.DEVNULL,
                                    text=True).strip() != 'codex-cli ' + version_text(CHECKED_VERSION):
             self.skipTest(f'native navigation evidence pinned to {version_text(CHECKED_VERSION)}')
-        if CHECKED_VERSION not in NAVIGATION_VERSIONS:
-            self.skipTest(f'In-terminal navigation is not qualified on Codex {version_text(CHECKED_VERSION)}')
         self.enterContext(patch.object(lifecycle, '_cli_path', return_value=mv2_launcher(self.work)))
         requests = []
         work = self.work / 'project'

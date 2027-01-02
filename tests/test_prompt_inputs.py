@@ -97,15 +97,15 @@ class PromptInputTest(BaseTest):
 
     def test_real_async_recipe_and_early_echo_keep_core_delivery_once_and_fifo(self):
         """The real registry and core must agree on input identity before an echo races the send receipt."""
-        from multiverse.harnesses.codex import async_questions, prompt_codec, prompts as registry
+        from multiverse.harnesses.codex import async_questions, prompts as registry
 
         self.enterContext(patch.object(prompt_events, '_journal_event', return_value='retry'))
-        version = '.'.join(map(str, prompt_codec.VERSION))
+        version = '0.999.0'
         agents.update_runtime(self.directory, self.launch, native_versions={'cli': version, 'daemon': version})
         connection = SimpleNamespace(
             root=SimpleNamespace(native_id=self.thread, bound=True, launch_refusal=None,
-                                 settings={'navigation_cli': prompt_codec.VERSION}),
-            version=prompt_codec.VERSION, owns_primary=lambda: True, ended=False, connection_id=str(uuid4()))
+                                 settings={'navigation_cli': (0, 999, 0)}),
+            version=(0, 999, 0), owns_primary=lambda: True, ended=False, connection_id=str(uuid4()))
         relay = registry.Relay(connection, {'agent_directory': str(self.directory), 'launch_id': self.launch})
         relay.observe('outgoing', {'id': 'mode', 'method': 'turn/start', 'params': {'threadId': self.thread}})
         relay.observe('incoming', {'id': 'mode', 'result': {'turn': {'id': 'first'}}})

@@ -6,15 +6,10 @@ from ..types import NativeResult
 from ...store import read, retry_missing
 
 
-# Qualify turn-context observations independently of other versioned features.
-MODEL_VERSIONS = frozenset({'0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4', '0.180.0'})
-
-
 def observation(session, *, bridge):
     from . import observation as rollout_observation, transcripts
     versions = session.native_versions
     if (not isinstance(versions, Mapping) or not isinstance(versions.get('cli'), str)
-            or versions.get('cli') not in MODEL_VERSIONS
             or bridge and versions.get('daemon') != versions.get('cli')):
         return {}
     try:

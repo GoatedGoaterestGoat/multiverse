@@ -152,7 +152,7 @@ class CodexUsageRuntimeTest(unittest.TestCase):
                          + json.dumps(context('Side', 'high', '2026-11-12T10:05:00Z')) + '\n')
         self.assertEqual(observe(), expected)
         self.assertEqual(self.adapter.get_usage(session).value.get('native_session_id'), native)
-        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4', '0.180.0'):
+        for version in ('0.166.0', '0.167.0', '0.167.1', '0.167.2', '0.169.0', '0.170.0', '0.171.0', '0.172.0', '0.173.0', '0.174.0', '0.177.4', '0.180.0', '0.999.0'):
             with self.subTest(checked_version=version):
                 value = self.adapter.get_usage(replace(session,
                     native_versions={'cli': version, 'daemon': version})).value
@@ -162,24 +162,18 @@ class CodexUsageRuntimeTest(unittest.TestCase):
         self.assertEqual({key: value.get(key) for key in expected}, expected)
         self.assertTrue(value['context']['last_known'])
         for versions in ({}, {'cli': ['0.167.2'], 'daemon': '0.167.2'},
-                         {'cli': '0.168.0', 'daemon': '0.168.0'},
                          {'cli': '0.169.0', 'daemon': '0.167.2'},
                          {'cli': '0.167.2', 'daemon': '0.169.0'},
-                         {'cli': '0.169.1', 'daemon': '0.169.1'},
                          {'cli': '0.170.0', 'daemon': '0.169.0'},
                          {'cli': '0.169.0', 'daemon': '0.170.0'},
                          {'cli': '0.171.0', 'daemon': '0.170.0'},
                          {'cli': '0.170.0', 'daemon': '0.171.0'},
                          {'cli': '0.172.0', 'daemon': '0.171.0'},
                          {'cli': '0.171.0', 'daemon': '0.172.0'},
-                         {'cli': '0.173.1', 'daemon': '0.173.1'},
                          {'cli': '0.172.0', 'daemon': '0.173.0'},
                          {'cli': '0.173.0', 'daemon': '0.172.0'},
                          {'cli': '0.174.0', 'daemon': '0.173.0'},
                          {'cli': '0.173.0', 'daemon': '0.174.0'},
-                         {'cli': '0.172.1', 'daemon': '0.172.1'},
-                         {'cli': '0.171.1', 'daemon': '0.171.1'},
-                         {'cli': '0.170.1', 'daemon': '0.170.1'},
                          {'cli': '0.167.2', 'daemon': '0.167.1'}):
             with self.subTest(versions=versions):
                 value = self.adapter.get_usage(replace(session, native_versions=versions)).value

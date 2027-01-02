@@ -37,19 +37,18 @@ class CodexAskTests(BaseTest):
         """A version refusal must stay distinguishable through preflight and the private native greeting."""
         self.write()
         executor = Mock()
-        unchecked = (987, 654, 321)
 
         def preflight(adapter, _, prepare):
             return runs.run_once(adapter, prepare(), root=self.root, plugin='core-ask', environment={})
 
         executor.run_once.side_effect = preflight
-        for gate, versions in (('CLI preflight', [unchecked]), ('plan recheck', [max(run.VERSIONS), unchecked])):
+        for gate, versions in (('CLI preflight', [None]), ('plan recheck', [(0, 999, 0), None])):
             with self.subTest(gate=gate), patch.object(run, 'executable', return_value='/fixture/codex'), \
                     patch.object(run, 'codex_version', side_effect=versions), \
                     patch.object(run, 'login_home', return_value=self.home), patch.object(runs, '_execute') as execute:
                 result = self.adapter.ask(self.session, 'question', executor)
                 self.assertEqual((result.state, getattr(result, 'code', None)), ('unavailable', 'unchecked'))
-                self.assertIn('987.654.321', result.reason)
+                self.assertIn('version could not be read', result.reason)
                 execute.assert_not_called()
 
         class UncheckedGreeting(Channel):
@@ -60,11 +59,15 @@ class CodexAskTests(BaseTest):
 
         channel = UncheckedGreeting()
         executor.run_once.side_effect = lambda adapter, session, prepare: run.answer(
-            channel, prepare(), version=(0, 166, 0), cwd=self.work)
+            channel, replace(prepare(), model='gpt-6-luna'), version=(0, 999, 0), cwd=self.work)
         with self.subTest(gate='private greeting'):
             result = self.adapter.ask(self.session, 'question', executor)
             self.assertEqual((result.state, getattr(result, 'code', None)), ('unavailable', 'unchecked'))
             self.assertEqual([frame['method'] for frame in channel.sent], ['initialize'])
+        channel = Channel()
+        channel.version = '0.999.0'
+        result = self.adapter.ask(self.session, 'question', executor)
+        self.assertEqual(result.state, 'ok', result)
 
     def test_ask_refuses_external_image_before_starting_private_codex(self):
         """The snapshot must carry the native image envelope into private-run admission."""

@@ -11,8 +11,6 @@ from .launch import LaunchProtocol, navigation_environments, navigation_workspac
 from .protocol import object_field, result
 from .side import local_error
 
-VERSION = (0, 177, 4)
-VERSIONS = frozenset(((0, 166, 0), (0, 167, 0), (0, 167, 1), (0, 167, 2), (0, 169, 0), (0, 170, 0), (0, 171, 0), (0, 172, 0), (0, 173, 0), (0, 174, 0), VERSION))
 # Pinned app-server-protocol common.rs reads. New thread-scoped methods fail
 # closed instead of accidentally granting stale-widget mutation authority.
 READ_ONLY = frozenset(('thread/goal/get', 'thread/queue/list', 'thread/attachment/list',
@@ -71,15 +69,17 @@ class Selection:
             raise local_error('Native conversation selection requires an object of parameters', identifier)
         cli = self.root.settings.get('navigation_cli')
         if (not self.connection.owns_primary() or not isinstance(cli, (list, tuple))
-                or any(type(part) is not int for part in cli) or tuple(cli) not in VERSIONS
+                or any(type(part) is not int for part in cli)
                 or self.connection.version != tuple(cli)):
-            raise local_error('Conversation navigation requires the owning verified Codex bridge on matching checked CLI and daemon releases; use mv2 resume', identifier)
+            raise local_error('Conversation navigation requires the owning verified Codex bridge with matching CLI and daemon identities; use mv2 resume', identifier)
         if (pending or self.connection.side_id is not None or self.connection.fork_request is not None
                 or self.connection.primary.pending is not None or self.connection.primary.prompt_request is not None):
             raise local_error('Finish the current selection, input or /btw conversation before switching', identifier)
         if (type(identifier) is not int or identifier < 0 or identifier > 2**63 - 1
                 or identifier <= previous_integer or self.connection._pending(identifier)):
             raise local_error('Native selection requires a new checked terminal request ID', identifier)
+        # In 0.180.0 the remote TUI sends the same null-cwd resume for
+        # Navigate, PreserveExistingThread and Reconnect (app_server_session.rs).
         if not navigation_workspace(params.get('cwd'), self.root.settings['workspace']):
             raise local_error('Conversation navigation must keep this agent workspace; another folder or worktree is not supported', identifier)
         if any(params.get(key) is not None for key in ('path', 'history', 'lastTurnId', 'beforeTurnId')):

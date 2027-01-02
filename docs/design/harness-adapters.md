@@ -434,9 +434,8 @@ requested grants before input. A resume that omits grant overrides
 retains the conversation's saved grants. A refusal keeps the earlier
 comparison point and any saved wake message. A successful attachment
 remains the comparison point after connection loss. A queued wake
-requires the bridge. Plain resume remains available on unchecked releases.
-In-terminal navigation uses its separately checked conversation and grant
-rules.
+requires the bridge. In-terminal navigation requires the owning bridge and
+checks the selected conversation and grants.
 
 Codex plans both launch modes with the selected executable version in
 `LaunchInfo`. Bridge mode plans in the first pass, including environment
@@ -1064,7 +1063,7 @@ The [official release](https://github.com/openai/codex/releases/tag/rust-v0.180.
 
 The isolated bridge checks passed shared startup and resume, idle recovery, steering, queued delivery and FIFO continuation. The connected spawn check confirmed that the relay sends plugin MCP settings with explicit overrides applied. Its argument list carries no duplicate MCP config for matching 0.177.4 or 0.180.0 clients and daemons. Plain fallback retains its complete MCP config.
 
-Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. The navigation gate remains at its earlier releases.
+Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. The captured remote TUI picker sent `thread/resume` with a null `cwd`. In the pinned `tui/src/app_server_session.rs`, Navigate, PreserveExistingThread and Reconnect construct the same request fields. The request failed mv2's workspace check. The pinned `core/src/config/mod.rs` defaults eligible OpenAI workspace-write sessions with on-request approvals to `auto_review`. The mapper refuses those settings because it can carry the `user` reviewer only. Explicit `/new` and `/clear` passed with the `user` reviewer and verified grants.
 
 Paired waiting-prompt schemas retain the same wire types. The 0.180.0 native fixture checks command approval and cancellation, typed blocking answers and retained asynchronous answers. A sandbox retry retains the command item ID and requests a distinct approval callback. The relay refuses an answer to the settled callback.
 

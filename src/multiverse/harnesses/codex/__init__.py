@@ -152,10 +152,6 @@ class CodexAdapter(ConfiguredAdapter):
                     'conversation after its last client leaves; restarting the frontend does not guarantee fresh tool settings.')
         return None
 
-    def supports_launch_refusal(self, cli_version):
-        from .refusal import supports_plain_refusal
-        return supports_plain_refusal(cli_version)
-
     def startup_retryable(self, snapshot):
         from .launch import startup_retryable
         return startup_retryable(snapshot)
@@ -277,13 +273,7 @@ class CodexAdapter(ConfiguredAdapter):
     def _launch_command(self, context):
         flags = self._flags(context)
         command, inputs, version = self._base_command(context, flags)
-        from .plugins import prepare, CHECKED_VERSION, version_text
-        from .refusal import SCREEN_VERSIONS
-        if version is not None and version not in SCREEN_VERSIONS:
-            relation = 'older' if version < CHECKED_VERSION else 'newer'
-            note = (f'Codex {version_text(version)} is {relation} than the checked release {version_text(CHECKED_VERSION)}; '
-                    'mv2 startup screen checks are disabled.')
-            command = replace(command, notices=(*command.notices, note))
+        from .plugins import prepare
         setting = getattr(self, 'settings', {}).get('inbox_bridge')
         policy = 'auto' if setting is None else 'required' if setting else 'plain'
         plain = None
@@ -735,14 +725,13 @@ class CodexAdapter(ConfiguredAdapter):
             partial(continue_queued, session, dict(accepted_receipts)), max_requests=CONTINUATION_MAX_REQUESTS), timeout=5)
 
     def follow_up_steer(self, session: SessionHandle, executor: Executor) -> str | FollowUpSteerOutcome | None:
-        from .plugins import version_text
-        from .protocol import FOLLOW_UP_STEER_VERSION, follow_up_steer_turn
+        from .protocol import follow_up_steer_turn
         versions = session.native_versions or {}
-        checked = version_text(FOLLOW_UP_STEER_VERSION)
         if (session.state != 'running' or session.status != 'working' or not session.native_id
                 or not self._uses_bridge(session) or not session.endpoint or session.endpoint.transport != 'unix-websocket'
                 or (session.native_relay or {}).get('state') != 'ready' or not session.home
-                or not isinstance(versions, Mapping) or versions.get('cli') != checked or versions.get('daemon') != checked):
+                or not isinstance(versions, Mapping) or not isinstance(versions.get('cli'), str)
+                or versions.get('daemon') != versions.get('cli')):
             return None
         try:
             result = executor.rpc(RpcSpec(session.endpoint.address, partial(follow_up_steer_turn, session),

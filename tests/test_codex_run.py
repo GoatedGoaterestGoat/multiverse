@@ -9,7 +9,6 @@ import unittest
 from unittest.mock import patch
 
 from isolation import isolate, track
-from multiverse.harnesses.codex.plugins import version_text
 from multiverse.harnesses.codex import run, run_history
 from multiverse.harnesses.types import RunDirectory, RunFailure, RunImage, RunMessage, RunRequest, RunRow, RunText
 
@@ -37,7 +36,7 @@ class CodexRunTests(unittest.TestCase):
 
     def test_catalogue_removes_model_selected_tools_without_changing_model_identity(self):
         """Native model metadata can enable tools despite feature switches, so every shipped model must be trimmed."""
-        self.assertEqual(run.catalogue()['codex'], version_text(max(run.VERSIONS)))
+        self.assertEqual(run.catalogue()['codex'], '0.180.0')
         self.assertTrue(run.catalogue()['models'])
         for model in run.catalogue()['models']:
             with self.subTest(model=model['slug']):
@@ -56,8 +55,8 @@ class CodexRunTests(unittest.TestCase):
         self.assertFalse(values['tools.experimental_request_user_input.enabled'])
         self.assertEqual(values['project_doc_max_bytes'], 0)
 
-    def test_file_login_is_observed_without_opening_credentials_and_unchecked_versions_refuse(self):
-        """Only Codex may read auth.json, and upgrading its tool catalogue must disable runs until checked."""
+    def test_file_login_is_observed_without_opening_credentials_on_later_versions(self):
+        """Only Codex may read auth.json, and a newer version can still use the bundled recipe."""
         home = Path.home() / 'native'
         home.mkdir()
         auth = home / 'auth.json'
@@ -71,7 +70,8 @@ class CodexRunTests(unittest.TestCase):
         with patch.object(Path, 'open', opened):
             self.assertEqual(run.login_home(environment), home)
             with patch.object(run, 'executable', return_value='/fake/codex'), patch.object(run, 'codex_version') as version:
-                for observed, supported in (((0, 166, 0), True), ((0, 167, 0), True), ((0, 166, 1), False), ((0, 167, 1), True), ((0, 167, 2), True), ((0, 169, 0), True), ((0, 170, 0), True), ((0, 171, 0), True), ((0, 172, 0), True), ((0, 173, 0), True), ((0, 174, 0), True), ((0, 177, 4), True), ((0, 180, 0), True), ((0, 180, 1), False), ((0, 177, 3), False), ((0, 174, 1), False), ((0, 173, 1), False), ((0, 172, 1), False), ((0, 171, 1), False), ((0, 169, 1), False), ((0, 170, 1), False), (None, False)):
+                for observed in ((0, 166, 0), (0, 180, 0), (0, 999, 0), None):
+                    supported = observed is not None
                     version.return_value = observed
                     self.assertEqual(run.options({'spawn': ['codex']}, environment).supported, supported)
                     if supported:
@@ -302,13 +302,12 @@ else:
         request = RunRequest(messages=(), prompt='question', system='', model='gpt-6-luna')
         with patch.object(run, 'executable', return_value='/fake/codex') as executable, \
                 patch.object(run, 'login_home', return_value=Path('/source')) as login:
-            for version in (None, (0, 180, 1)):
-                with self.subTest(version=version), patch.object(run, 'codex_version', return_value=version):
-                    with self.assertRaises(RunFailure) as refused:
-                        run.plan({}, request, source={}, directory=directory)
-                    self.assertEqual(refused.exception.code, 'unchecked')
-                    login.assert_not_called()
-            for version in ((0, 177, 4), (0, 180, 0)):
+            with patch.object(run, 'codex_version', return_value=None):
+                with self.assertRaises(RunFailure) as refused:
+                    run.plan({}, request, source={}, directory=directory)
+                self.assertEqual(refused.exception.code, 'unchecked')
+                login.assert_not_called()
+            for version in ((0, 177, 4), (0, 180, 0), (0, 999, 0)):
                 with self.subTest(version=version), patch.object(run, 'codex_version', return_value=version) as check:
                     executable.reset_mock()
                     plan = run.plan({}, request, source={}, directory=directory)
@@ -316,9 +315,12 @@ else:
                     check.assert_called_once_with('/fake/codex', '/fake')
                     self.assertEqual('features.statsig_gates=false' in plan.command.argv, version == (0, 180, 0))
                     channel = Channel()  # This mock greets as an earlier checked release.
-                    with self.assertRaisesRegex(RunFailure, 'version has not passed'):
+                    with self.assertRaisesRegex(RunFailure, 'greeting did not match'):
                         plan.dialogue(channel)
                     self.assertEqual([frame['method'] for frame in channel.sent], ['initialize'])
+                    channel = Channel()
+                    channel.version = '.'.join(map(str, version))
+                    self.assertIsNotNone(plan.dialogue(channel))
 
     def test_pending_settings_do_not_relabel_encrypted_history(self):
         """A settings update affects the next turn, not the writing model of reasoning still arriving in this turn."""
@@ -388,6 +390,8 @@ else:
 
 
 class Channel:
+    version = '0.166.0'
+
     def __init__(self):
         self.sent, self.pending = [], []
 
@@ -395,7 +399,7 @@ class Channel:
         self.sent.append(value)
         if 'id' not in value:
             return
-        results = {'initialize': {'userAgent': 'codex/0.166.0'},
+        results = {'initialize': {'userAgent': f'codex/{self.version}'},
                    'account/read': {'account': {'type': 'chatgpt'}},
                    'config/read': {'config': {'mcp_servers': {}}},
                    'thread/start': {'thread': {'id': 'private'}, 'model': 'gpt-6-luna', 'modelProvider': 'openai'},

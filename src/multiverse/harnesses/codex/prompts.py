@@ -88,7 +88,6 @@ def available(session):
             and (session.native_mode or {}).get('mode') == 'bridge'
             and (session.native_relay or {}).get('state') == 'ready'
             and isinstance(versions.get('cli'), str)
-            and versions.get('cli') in {'.'.join(map(str, known)) for known in codec.VERSIONS}
             and versions.get('daemon') == versions.get('cli'))
 
 
@@ -248,7 +247,6 @@ class Relay:
         return (not self.disabled and not connection.ended and root.bound
                 and connection.owns_primary() is True and root.launch_refusal is None
                 and isinstance(cli, (list, tuple)) and all(type(part) is int for part in cli)
-                and tuple(cli) in codec.VERSIONS
                 and connection.version == tuple(cli))
 
     def envelope(self, native_id, id=None):

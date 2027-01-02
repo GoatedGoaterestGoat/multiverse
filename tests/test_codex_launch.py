@@ -137,7 +137,7 @@ class CodexLaunchTest(unittest.TestCase):
     def test_update_check_is_off_on_every_launch_path_unless_set(self):
         """Every launch path passes check_for_update_on_startup=false exactly once unless the user set it; fragile
         because Codex accepts five -c spellings across three argument sources, and a miss leaves a wake prompt stuck
-        behind the update dialog (2fd65b2); unchecked releases must disclose disabled startup checks or that guarantee silently disappears."""
+        behind the update dialog (2fd65b2)."""
         session = SessionHandle('agent', 'codex', '/workspace', native_id=self.native_id)
         unrelated = ['-c', 'developer_instructions="check_for_update_on_startup=true"']
         for settings in ({}, {'inbox_bridge': True}, {'inbox_bridge': False},
@@ -179,25 +179,13 @@ class CodexLaunchTest(unittest.TestCase):
                                 self.assertEqual(observed[0].rsplit('=', 1)[1].strip(), expected)
                         self.assertEqual(settings[source], flags)
 
-        with self.subTest('unchecked CLI reports disabled startup screen checks'):
-            # 0.163.0's screens are checked too, so it gets no notice: its checks stay on.
-            for version, relation in (((0, 154, 0), 'older'), ((0, 162, 1), 'older'), ((0, 163, 0), None),
-                                      ((0, 164, 0), None), ((0, 165, 0), 'older'), ((0, 166, 0), None),
-                                      ((0, 167, 0), None), ((0, 167, 1), None), ((0, 167, 2), None), ((0, 169, 0), None), ((0, 170, 0), None),
-                                      ((0, 171, 0), None), ((0, 172, 0), None), ((0, 173, 0), None), ((0, 174, 0), None),
-                                      ((0, 169, 1), 'older'), ((0, 170, 1), 'older'),
-                                      ((0, 171, 1), 'older'), ((0, 172, 1), 'older'), ((0, 173, 1), 'older'), ((0, 174, 1), 'older'), ((0, 177, 3), 'older'), ((0, 177, 4), None), ((0, 177, 5), 'newer'), ((0, 180, 0), None), ((0, 180, 1), 'newer'), (None, None)):
-                with patch('multiverse.harnesses.codex.plugins.codex_version', return_value=version):
-                    for mode in ('spawn', 'resume'):
-                        adapter = CodexAdapter.configured('codex', {})
-                        command = adapter.spawn(self.context) if mode == 'spawn' else adapter.resume(session, self.context)
-                        for candidate in (command, command.fallback):
-                            if candidate is not None:
-                                notices = [note for note in candidate.notices if 'startup screen checks are disabled' in note]
-                                self.assertEqual(len(notices), int(relation is not None))
-                                if relation is not None:
-                                    self.assertIn(relation + ' than the checked release', notices[0])
-                                    self.assertNotIn('/btw', notices[0])
+        with self.subTest('a future release has no preemptive startup-screen notice'), \
+                patch('multiverse.harnesses.codex.plugins.codex_version', return_value=(0, 999, 0)):
+            adapter = CodexAdapter.configured('codex', {})
+            for command in (adapter.spawn(self.context), adapter.resume(session, self.context)):
+                for candidate in (command, command.fallback):
+                    if candidate is not None:
+                        self.assertFalse(any('startup screen' in note for note in candidate.notices))
 
     def test_resume_permission_flags_become_grants(self):
         """Explicit spawn/resume permission flags become native grants without blocking in-terminal navigation

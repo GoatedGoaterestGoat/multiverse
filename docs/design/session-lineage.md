@@ -121,7 +121,7 @@ The journal preserves history for explicit transcript or accounting features.
 
 ## Codex conversation switches
 
-On [checked Codex releases](../reference/compatibility.md#checked-harness-versions) with mv2's bridge, the person can switch the agent's
+With mv2's verified bridge and matching Codex CLI and daemon versions, the person can switch the agent's
 conversation from its terminal: `/new` and `/clear` start a fresh thread, and
 `/resume` returns to an earlier one. The agent, launch, workspace, Codex
 storage, grants and inbox stay; only its current conversation changes, and mv2
@@ -129,15 +129,15 @@ follows it as it follows Claude's `/clear`. Earlier threads stay claimed by the
 agent and readable.
 
 **What counts as a switch.** Codex has no event that says which thread its
-terminal shows. mv2 follows only the explicit navigation requests the checked
-Codex terminal sends on the agent's own bound connection: a persistent start of
+terminal shows. mv2 follows explicit navigation requests on the agent's
+own bound connection. A switch can be a persistent start of
 a fresh thread in the same workspace (`/new`, or `/clear` with its own source),
 or a full resume of a different thread (`/resume`), and only after Codex's
 matching success reply. Background attachments, reconnects, queue loading,
-`/btw` side threads, review threads and subagents are never a switch. Another
-Codex version, a plain or fallback launch, or a request shape the checked
-version doesn't send is refused in the terminal with the reason, and the
-conversation stays as it was.
+`/btw` side threads, review threads and subagents are never a switch.
+An unverifiable request is refused in the terminal with the reason. Plain and
+fallback launches have no relay to follow a switch. See the
+[0.180.0 limits](../reference/compatibility.md#checked-harness-versions).
 
 **Which threads.** `/resume` returns only to a thread in this agent's own
 lineage that isn't retired and has the same storage home, and only after the
@@ -171,7 +171,7 @@ and environments. Those fields preserve the thread's existing selection.
 Other requests that reselect an unverified environment invalidate the cached
 grants before forwarding. Native settings notifications omit top-level runtime
 workspace roots.
-Codex 0.169.0, 0.170.0, 0.171.0, 0.172.0, 0.173.0, 0.174.0 and 0.177.4 require an ordinary root conversation with
+Codex 0.169.0 and later require an ordinary root conversation with
 explicitly null parent, attachment and fork relations and no feature thread source. Each
 initial, selected or reselected reply must expose exactly one built-in `local`
 environment. Its native cwd and complete runtime root set must match the known
@@ -190,8 +190,7 @@ request semantics and must confirm the full reply before committing.
 Current-thread settings notifications must report that same canonical selection
 and an unchanged permission projection. Emptying or changing the selection
 invalidates grants; a later matching notification or reselection cannot revive
-authority or replace the launch ceiling. Earlier checked releases retain their
-qualified omission/null behavior. These checks do not establish freshness beyond
+authority or replace the launch ceiling. Earlier releases may omit the environment or return null. These checks do not establish freshness beyond
 observations on this launch or cover inherited owner updates.
 
 A complete, unchanged permission projection in the same workspace only preserves
