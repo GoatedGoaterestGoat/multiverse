@@ -608,10 +608,10 @@ class CodexAdapter(ConfiguredAdapter):
         result = super().capabilities(session, executor)
         from .prompts import supported
         result['answer'] = (Capability('supported', mechanism='codex-terminal-relay') if supported(session) else
-                            Capability('unavailable', 'Waiting prompts need a live prompt relay on matching checked Codex CLI and daemon releases; resume with it'))
+                            Capability('unavailable', 'Waiting prompts need a live prompt relay with matching Codex CLI and daemon versions. Resume to start the relay.'))
         from .queued import available
         result['queued'] = (Capability('supported', mechanism='codex-after-turn-queue') if available(session) else
-                            Capability('unavailable', 'No verified Codex queue on matching checked CLI and daemon releases'))
+                            Capability('unavailable', 'No verified Codex queue with matching CLI and daemon versions'))
         result['ask'] = (Capability('supported', mechanism='private-codex-copy')
                          if session.native_id and session.home and session.session_file else
                          Capability('unavailable', 'No recorded Codex conversation and home'))
@@ -725,13 +725,12 @@ class CodexAdapter(ConfiguredAdapter):
             partial(continue_queued, session, dict(accepted_receipts)), max_requests=CONTINUATION_MAX_REQUESTS), timeout=5)
 
     def follow_up_steer(self, session: SessionHandle, executor: Executor) -> str | FollowUpSteerOutcome | None:
+        from .plugins import recorded_version
         from .protocol import follow_up_steer_turn
-        versions = session.native_versions or {}
         if (session.state != 'running' or session.status != 'working' or not session.native_id
                 or not self._uses_bridge(session) or not session.endpoint or session.endpoint.transport != 'unix-websocket'
                 or (session.native_relay or {}).get('state') != 'ready' or not session.home
-                or not isinstance(versions, Mapping) or not isinstance(versions.get('cli'), str)
-                or versions.get('daemon') != versions.get('cli')):
+                or recorded_version(session.native_versions) is None):
             return None
         try:
             result = executor.rpc(RpcSpec(session.endpoint.address, partial(follow_up_steer_turn, session),

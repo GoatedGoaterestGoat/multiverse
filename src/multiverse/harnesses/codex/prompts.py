@@ -12,6 +12,7 @@ from uuid import uuid4
 from ..types import NativeResult, PromptClosed, PromptInput, PromptOpened, PromptTransition
 from . import prompt_codec as codec
 from . import async_questions
+from .plugins import recorded_version
 from .prompt_files import Candidate, Files, identifier
 
 
@@ -82,13 +83,11 @@ def files_for(session):
 
 
 def available(session):
-    versions = session.native_versions or {}
     return (session.state == 'running' and session.native_id and session.launch_id and session.session_file
             and session.endpoint is not None and session.endpoint.transport == 'unix-websocket'
             and (session.native_mode or {}).get('mode') == 'bridge'
             and (session.native_relay or {}).get('state') == 'ready'
-            and isinstance(versions.get('cli'), str)
-            and versions.get('daemon') == versions.get('cli'))
+            and recorded_version(session.native_versions) is not None)
 
 
 def supported(session):

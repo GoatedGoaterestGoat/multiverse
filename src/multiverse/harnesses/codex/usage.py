@@ -1,16 +1,14 @@
 """Measured context and latest primary-turn metadata for one exact Codex thread."""
-from collections.abc import Mapping
 from pathlib import Path
 
 from ..types import NativeResult
 from ...store import read, retry_missing
+from .plugins import recorded_version
 
 
 def observation(session, *, bridge):
     from . import observation as rollout_observation, transcripts
-    versions = session.native_versions
-    if (not isinstance(versions, Mapping) or not isinstance(versions.get('cli'), str)
-            or bridge and versions.get('daemon') != versions.get('cli')):
+    if recorded_version(session.native_versions, matching=bridge) is None:
         return {}
     try:
         home = transcripts.reading_home(session)

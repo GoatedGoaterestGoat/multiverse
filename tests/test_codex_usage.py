@@ -161,6 +161,15 @@ class CodexUsageRuntimeTest(unittest.TestCase):
         value = self.adapter.get_usage(plain).value
         self.assertEqual({key: value.get(key) for key in expected}, expected)
         self.assertTrue(value['context']['last_known'])
+        for malformed in ('', '0.999.0-beta'):
+            for candidate in (session, plain):
+                with self.subTest(malformed=malformed, mode=candidate.native_mode), \
+                        patch.object(observation, 'read') as scanned:
+                    value = self.adapter.get_usage(replace(candidate,
+                        native_versions={'cli': malformed, 'daemon': malformed})).value
+                    self.assertEqual({key: value.get(key) for key in expected}, empty)
+                    self.assertEqual(value['context']['tokens'], 17457)
+                    scanned.assert_not_called()
         for versions in ({}, {'cli': ['0.167.2'], 'daemon': '0.167.2'},
                          {'cli': '0.169.0', 'daemon': '0.167.2'},
                          {'cli': '0.167.2', 'daemon': '0.169.0'},

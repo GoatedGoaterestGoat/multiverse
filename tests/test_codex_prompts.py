@@ -825,9 +825,10 @@ class PromptRelayTest(unittest.TestCase):
                     owns_primary=lambda: True, ended=False, connection_id='versions')
                 relay = prompts.Relay(connection, {'agent_directory': str(self.directory), 'launch_id': self.launch})
                 self.assertEqual(relay.eligible(), expected)
-        for malformed in ([0, 167, 0], {'version': '0.167.0'}):
-            self.assertFalse(prompts.available(replace(self.session,
-                native_versions={'cli': malformed, 'daemon': '0.167.0'})))
+        for malformed in ([0, 167, 0], {'version': '0.167.0'}, '', '0.999.0-beta'):
+            with self.subTest(malformed=malformed):
+                self.assertFalse(prompts.available(replace(self.session,
+                    native_versions={'cli': malformed, 'daemon': malformed})))
         before = self.relay.files.read('index.json')
         secondary = prompts.Relay(SimpleNamespace(root=self.connection.root, version=FIXTURE_VERSION,
             owns_primary=lambda: False, ended=False, connection_id='secondary'),

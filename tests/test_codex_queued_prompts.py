@@ -105,6 +105,8 @@ class QueueReadTest(unittest.TestCase):
                 {'endpoint': NativeEndpoint('unix-lines', 'unused')},
                 {'native_versions': None}, {'native_versions': ['bad']},
                 {'native_versions': {'cli': [], 'daemon': []}},
+                {'native_versions': {'cli': '', 'daemon': ''}},
+                {'native_versions': {'cli': '0.999.0-beta', 'daemon': '0.999.0-beta'}},
                 {'native_versions': {'cli': '0.166.0', 'daemon': '0.167.1'}},
                 {'native_versions': {'cli': '0.167.1', 'daemon': '0.167.2'}},
                 {'native_versions': {'cli': '0.167.2', 'daemon': '0.167.1'}},

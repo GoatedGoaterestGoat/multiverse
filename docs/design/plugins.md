@@ -1435,7 +1435,7 @@ feature gating need proof before `harnesses.codex.dir` is offered.
 
 #### Tree compaction for Codex: analysis only
 
-Codex reads conversations through the rollout transcript protocol and supports [one-shot runs](transcript-protocols.md#codex) through a private tool-free process on checked releases. Installing a tree still has no native replacement, as below.
+Codex reads conversations through the rollout transcript protocol and supports [one-shot runs](transcript-protocols.md#codex) through a private tool-free process whose greeting must match the selected executable. Installing a tree still has no native replacement, as below.
 
 Codex could implement `CompactionSource` one day, but lifecycle signals are not
 enough. It needs:

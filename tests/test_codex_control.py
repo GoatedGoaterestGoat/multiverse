@@ -166,7 +166,8 @@ class CodexControlTest(unittest.TestCase):
         self.write_rollout(location, began, context())
         flags = []
         for versions in (None, {'cli': '0.177.3', 'daemon': '0.999.0'},
-                         {'cli': '0.999.0', 'daemon': '0.177.3'}):
+                         {'cli': '0.999.0', 'daemon': '0.177.3'},
+                         {'cli': '', 'daemon': ''}, {'cli': '0.999.0-beta', 'daemon': '0.999.0-beta'}):
             with self.subTest(versions=versions):
                 executor.rpc.reset_mock()
                 self.assertIsNone(adapter.follow_up_steer(replace(self.ctx, native_versions=versions), executor))

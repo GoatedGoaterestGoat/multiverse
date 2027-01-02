@@ -51,9 +51,9 @@ model.
   `effort`, as Claude's own reader does. A model that takes no effort stores none, so the cell shows the recorded
   effort. Claude's `<synthetic>` rows, subagent rows and compaction's kept copies are skipped; `observed_at` is the
   row's own time.
-- **Codex.** The primary thread's latest `turn_context` model and effort in its rollout, with that line's time, on
-  checked versions, read through the existing rollout reader. Codex's live settings notifications describe settings,
-  not a turn that ran, so they don't count. Codex's turn context always records a model, so a latest context without
+- **Codex.** The rollout reader takes the primary thread's latest `turn_context` model, effort and timestamp.
+  A bridge must have matching, readable CLI and daemon versions. Live settings notifications carry configuration
+  changes. Codex's turn context always records a model, so a latest context without
   a valid one is damaged: all three fields stay empty, and nothing is taken from an earlier turn. The fields are
   added only to a usage result that is already `ok`, so whether Codex usage is available doesn't change; until Codex
   reports this launch's first token count, the cell shows the recorded model.

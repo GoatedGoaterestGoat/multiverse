@@ -4,7 +4,7 @@ from functools import partial
 from collections.abc import Mapping
 
 from ..types import NativeResult, RpcNotification, RpcRequest, RpcSpec
-from .plugins import server_version
+from .plugins import recorded_version, server_version
 from .protocol import _read_thread, result
 
 LIMIT = 100
@@ -16,13 +16,11 @@ UNAVAILABLE = ('The Codex after-turn queue could not be verified within its read
 
 
 def available(session):
-    versions = session.native_versions or {}
-    return bool(isinstance(versions, Mapping) and isinstance(versions.get('cli'), str)
+    return bool(recorded_version(session.native_versions) is not None
                 and session.state == 'running' and session.native_id and session.launch_id and session.session_file
                 and session.endpoint and session.endpoint.transport == 'unix-websocket'
                 and isinstance(session.native_mode, Mapping) and session.native_mode.get('mode') == 'bridge'
-                and isinstance(session.native_relay, Mapping) and session.native_relay.get('state') == 'ready'
-                and versions.get('daemon') == versions.get('cli'))
+                and isinstance(session.native_relay, Mapping) and session.native_relay.get('state') == 'ready')
 
 
 def unavailable():
@@ -59,13 +57,16 @@ def _page(value):
 
 
 def read(session):
+    version = recorded_version(session.native_versions)
+    if version is None:
+        return unavailable()
     try:
         initialized = result((yield RpcRequest('initialize', {
             'clientInfo': {'name': 'multiverse', 'title': 'Multiverse queue observation', 'version': '1'},
             'capabilities': {'experimentalApi': True},
         }, on_success=(RpcNotification('initialized', {}),))))
         if (isinstance(initialized, NativeResult)
-                or server_version(initialized.get('userAgent')) != tuple(map(int, session.native_versions['cli'].split('.')))):
+                or server_version(initialized.get('userAgent')) != version):
             return NativeResult('unavailable', 'The native greeting did not match the recorded Codex daemon')
         thread = yield from _read_thread(session, read_only=True)
         if isinstance(thread, NativeResult):
