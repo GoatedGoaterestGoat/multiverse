@@ -522,7 +522,8 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
 
     def test_a_turn_end_stored_before_its_parent_gives_the_opening_turn_its_end(self):
         """The known limit with a turn end: Claude stores it before the reply row it hangs on (2f0f6c0a), and a sync that ends
-        there tells its end as the opening turn's. The turn it ends reads unfinished, with the file too."""
+        there tells its end as the opening turn's. The turn it ends reads unfinished, with the file too. Without the file a
+        history with no opening turn lists an extra one between two others, empty and finished at the turn end's time."""
         for opening in (True, False):
             with self.subTest(opening=opening):
                 s = Stored()
@@ -541,17 +542,17 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
                 self.sync()
                 self.stored(s)
                 self.sync()
-                ends = lambda turns: [(turn.id, turn.ended_at, turn.end_state) for turn in turns]
+                ends = lambda turns: [(turn.id, len(turn.entries), turn.started_at, turn.ended_at, turn.end_state) for turn in turns]
                 with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
                     direct = ends(self.read().turns)
                 ended, first = s.rows[int(end[1:])]['timestamp'], 'u1' if opening else 'u0'
-                self.assertIn((first, ended, 'finished'), direct)
-                stored = ends(self.read().turns)
-                self.assertIn((first, None, None), stored)
-                self.assertEqual([turn for turn in stored if turn[0] != 'preamble'],
-                                 [(first, None, None) if turn[0] == first else turn for turn in direct if turn[0] != 'preamble'])
-                if opening:
-                    self.assertIn(('preamble', ended, 'finished'), stored)
+                self.assertIn((first, ended, 'finished'), [(turn[0], *turn[3:]) for turn in direct])
+                taken = ('preamble', 0, ended, ended, 'finished')
+                limit = [(*turn[:3], None, None) if turn[0] == first else taken if turn[0] == 'preamble' else turn for turn in direct]
+                self.assertEqual(ends(self.read().turns), limit)
+                if not opening:
+                    limit.insert(1, taken)
+                self.assertEqual(ends(self.without_the_file()), limit)  # every turn, the extra one too
 
     def test_an_attachment_stored_before_its_parent_stands_in_the_opening_turn(self):
         """The known limit with an attachment, its likely real form: Claude stores one up to hundreds of rows before the row it
@@ -594,7 +595,7 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
 
     def late_command(self):
         """0787ab35's form: a local command's turn, its caveat its one entry, then an attachment Claude stored two rows before the
-        prompt it hangs on. One sync ends at the attachment, then the rest. The turns, the direct read's and the stored reads'."""
+        prompt it hangs on. One sync ends at the attachment, then the rest. The turns of the direct read and the stored one."""
         s = Stored()
         s.add('system', subtype='informational', content='Hi')
         s.prompt('Go', **HUMAN)
@@ -612,18 +613,28 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
         self.sync()
         self.stored(s)
         self.sync()
-        listed = lambda turns: [(turn.id, turn.kind, [entry.kind for entry in turn.entries]) for turn in turns]
         with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
-            direct = listed(self.read().turns)
-        self.assertIn((caveat, 'command', ['session_context']), direct)
-        return caveat, direct, listed(self.read().turns), listed(self.without_the_file())
+            direct = self.read().turns
+        return caveat, late, direct, self.read().turns
 
     def test_a_command_turn_before_a_late_attachment_is_lost_without_the_file(self):
         """The known limit's worst real form (0787ab35): a sync that ends at the attachment puts the command turn off the history
         it reads. With the file the stored read lists that turn with no entry; without the file it leaves the turn out."""
-        caveat, direct, stored, gone = self.late_command()
+        listed = lambda turns: [(turn.id, turn.kind, [entry.kind for entry in turn.entries]) for turn in turns]
+        caveat, _, *reads = self.late_command()
+        direct, stored, gone = map(listed, (*reads, self.without_the_file()))
+        self.assertIn((caveat, 'command', ['session_context']), direct)
         self.assertEqual(stored, [(caveat, 'command', []) if turn[0] == caveat else turn for turn in direct])
         self.assertNotIn(caveat, [turn[0] for turn in gone])
+
+    def test_a_late_attachments_native_differs_with_the_file(self):
+        """The known limit's with-file difference in an entry (0787ab35): the stored entry was read without the row it follows,
+        and its native doesn't name that row. Nothing else of the entry differs."""
+        caveat, late, direct, stored = self.late_command()
+        direct, stored = (next(entry for turn in turns for entry in turn.entries if entry.ref == late) for turns in (direct, stored))
+        self.assertEqual(json.loads(direct.native.data), {**json.loads(stored.native.data), 'after': caveat})
+        self.assertNotIn('after', json.loads(stored.native.data))
+        self.assertEqual(replace(stored, native=None), replace(direct, native=None))
 
     def test_a_fire_row_stored_before_its_parent_moves_the_opening_turns_time(self):
         """The known limit's other form: where the file opens with a row of its own, a sync that ends at such a fire row tells the
