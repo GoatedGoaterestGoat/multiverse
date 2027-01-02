@@ -489,7 +489,9 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
 
     def test_a_wakeup_claude_fired_while_another_turn_replied_is_stored_as_it_reads(self):
         """The /loop command hangs on a fire row Claude stored back inside the turn before it: a run that starts at the
-        command must read that row too, or the stored read lost the firing the whole read has (22cf6a98's shape)."""
+        command must read that row too, or the stored read lost the firing the whole read has (22cf6a98's shape). Stored one
+        row a sync, the store keeps the opening turn it was told while the file ended at the fire row: a known limit, pinned
+        exactly so that its fix turns this red."""
         s = Stored()
         s.prompt('Go', **HUMAN)
         s.say('m1', text('Working'))
@@ -510,8 +512,140 @@ class ClaudeIncrementalTest(ClaudeNormalizerTest):
             self.stored(s)
             self.sync(max_rows=1)
         self.same(s)
-        self.assertEqual(plain(self.without_the_file()), plain(reader.read(s.lines()).turns))
+        direct = plain(reader.read(s.lines()).turns)
         self.assertIn('scheduled_prompt', [entry.kind for turn in reader.read(s.lines()).turns for entry in turn.entries])
+        gone = plain(self.without_the_file())
+        self.assertEqual(list(gone), ['u0', 'preamble', 'u5'])  # the Limits line's extra empty preamble, once the file is gone
+        stray = gone.pop('preamble')
+        self.assertEqual((stray['kind'], stray['entries']), ('preamble', []))
+        self.assertEqual(gone, direct)
+
+    def test_a_turn_end_stored_before_its_parent_gives_the_opening_turn_its_end(self):
+        """The known limit with a turn end: Claude stores it before the reply row it hangs on (2f0f6c0a), and a sync that ends
+        there tells its end as the opening turn's. The turn it ends reads unfinished, with the file too."""
+        for opening in (True, False):
+            with self.subTest(opening=opening):
+                s = Stored()
+                if opening:
+                    s.add('system', subtype='informational', content='Hi')
+                s.prompt('Go', **HUMAN)
+                s.say('m1', text('Working'))
+                end = s.add('system', subtype='turn_duration', durationMs=5)
+                s.say('m1', text('Done'), parent=s.rows[-2]['uuid'])
+                s.rows[int(end[1:])]['parentUuid'] = s.rows[-1]['uuid']
+                s.prompt('On', **HUMAN)
+                s.rows[-1]['parentUuid'] = end
+                s.say('m2', text('Yes'))
+                self.renew()
+                self.stored(s, end=int(end[1:]) + 1)
+                self.sync()
+                self.stored(s)
+                self.sync()
+                ends = lambda turns: [(turn.id, turn.ended_at, turn.end_state) for turn in turns]
+                with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+                    direct = ends(self.read().turns)
+                ended, first = s.rows[int(end[1:])]['timestamp'], 'u1' if opening else 'u0'
+                self.assertIn((first, ended, 'finished'), direct)
+                stored = ends(self.read().turns)
+                self.assertIn((first, None, None), stored)
+                self.assertEqual([turn for turn in stored if turn[0] != 'preamble'],
+                                 [(first, None, None) if turn[0] == first else turn for turn in direct if turn[0] != 'preamble'])
+                if opening:
+                    self.assertIn(('preamble', ended, 'finished'), stored)
+
+    def test_an_attachment_stored_before_its_parent_stands_in_the_opening_turn(self):
+        """The known limit with an attachment, its likely real form: Claude stores one up to hundreds of rows before the row it
+        hangs on (a707ccb7). A sync that ends between them reads it as the opening turn's: that turn takes its time, with the
+        file too, and without the file its entry stands there, once, and not in its own turn."""
+        for opening in (True, False):
+            with self.subTest(opening=opening):
+                s = Stored()
+                if opening:
+                    s.add('system', subtype='informational', content='Hi')
+                s.prompt('Go', **HUMAN)
+                s.say('m1', text('Working'))
+                late = s.add('attachment', attachment={'type': 'date_change', 'newDate': '2026-12-31'})
+                s.say('m1', text('Done'), parent=s.rows[-2]['uuid'])
+                s.rows[int(late[1:])]['parentUuid'] = s.rows[-1]['uuid']
+                s.prompt('On', **HUMAN)
+                s.rows[-1]['parentUuid'] = late
+                s.say('m2', text('Yes'))
+                self.renew()
+                self.stored(s, end=int(late[1:]) + 1)
+                self.sync()
+                self.stored(s)
+                self.sync()
+                listed = lambda turns: [(turn.id, [entry.kind for entry in turn.entries], turn.started_at) for turn in turns]
+                with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+                    direct = listed(self.read().turns)
+                first, at = 'u1' if opening else 'u0', s.rows[int(late[1:])]['timestamp']
+                mine = [turn for turn in direct if turn[0] == first][0]
+                self.assertIn('session_context', mine[1])
+                moved = [('preamble', kinds, at) if opening and name == 'preamble' else (name, kinds, started)
+                         for name, kinds, started in direct]
+                self.assertEqual(listed(self.read().turns), moved)
+                without = [kind for kind in mine[1] if kind != 'session_context']
+                gone = [(first, without, mine[2]) if turn[0] == first else
+                        ('preamble', ['session_context'], at) if turn[0] == 'preamble' else turn for turn in moved]
+                if not opening:
+                    gone.insert(1, ('preamble', ['session_context'], None))
+                read = listed(self.without_the_file())  # the extra preamble's own time is no part of the limit
+                self.assertEqual([(name, kinds, None if name == 'preamble' and not opening else started) for name, kinds, started in read], gone)
+
+    def late_command(self):
+        """0787ab35's form: a local command's turn, its caveat its one entry, then an attachment Claude stored two rows before the
+        prompt it hangs on. One sync ends at the attachment, then the rest. The turns, the direct read's and the stored reads'."""
+        s = Stored()
+        s.add('system', subtype='informational', content='Hi')
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Yes'))
+        caveat = s.prompt(entries.CAVEAT.render(), isMeta=True)
+        late = s.add('attachment', attachment={'type': 'date_change', 'newDate': '2026-12-31'})
+        s.rows.append({'type': 'last-prompt', 'sessionId': 'old'})
+        s.rows[int(late[1:])]['parentUuid'] = s.prompt('On', **HUMAN)
+        s.rows[-1]['parentUuid'] = caveat
+        s.add('attachment', attachment={'type': 'date_change', 'newDate': '2027-01-01'})
+        s.rows[-1]['parentUuid'] = late  # as Claude chains the attachments of a prompt, the reply under the last
+        s.say('m2', text('Done'))
+        self.renew()
+        self.stored(s, end=int(late[1:]) + 1)
+        self.sync()
+        self.stored(s)
+        self.sync()
+        listed = lambda turns: [(turn.id, turn.kind, [entry.kind for entry in turn.entries]) for turn in turns]
+        with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+            direct = listed(self.read().turns)
+        self.assertIn((caveat, 'command', ['session_context']), direct)
+        return caveat, direct, listed(self.read().turns), listed(self.without_the_file())
+
+    def test_a_command_turn_before_a_late_attachment_is_lost_without_the_file(self):
+        """The known limit's worst real form (0787ab35): a sync that ends at the attachment puts the command turn off the history
+        it reads. With the file the stored read lists that turn with no entry; without the file it leaves the turn out."""
+        caveat, direct, stored, gone = self.late_command()
+        self.assertEqual(stored, [(caveat, 'command', []) if turn[0] == caveat else turn for turn in direct])
+        self.assertNotIn(caveat, [turn[0] for turn in gone])
+
+    def test_a_fire_row_stored_before_its_parent_moves_the_opening_turns_time(self):
+        """The known limit's other form: where the file opens with a row of its own, a sync that ends at such a fire row tells the
+        opening turn again, with the fire row's time, and the stored read keeps that time, with the file too."""
+        s = Stored()
+        s.add('system', subtype='informational', content='Hi')
+        s.prompt('Go', **HUMAN)
+        s.say('m1', text('Working'))
+        fire = s.add('system', subtype='scheduled_task_fire', content='Claude resuming /loop wakeup (Dec 30 5:23pm)', isMeta=False,
+                     taskId='t9', taskKind='loop', cronKind='loop', prompt='Look', timestamp='2026-12-30T17:23:00Z')
+        s.say('m1', text('Still working'), parent='u2')
+        s.rows[int(fire[1:])]['parentUuid'] = s.add('system', subtype='turn_duration', durationMs=5)
+        self.renew()
+        for stop in range(1, len(s.rows) + 1):
+            self.stored(s, end=stop)
+            self.sync(max_rows=1)
+        with patch.object(type(harnesses.load(self.root, 'claude')), 'normalize_incremental', None):
+            direct = self.read().turns
+        stored = self.read().turns
+        self.assertEqual([turn.id for turn in stored], [turn.id for turn in direct])
+        self.assertEqual((direct[0].id, direct[0].started_at), ('preamble', s.rows[0]['timestamp']))
+        self.assertEqual(stored[0].started_at, '2026-12-30T17:23:00Z')
 
     def test_each_row_says_where_it_stands_from_itself_and_the_rows_before_it(self):
         """A read at an earlier point without the file has only these fields: one the reader doesn't tell is gone with the file."""
