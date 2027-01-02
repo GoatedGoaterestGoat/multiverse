@@ -773,8 +773,9 @@ class FakeRuns:
         if not (test.bin / "claude").exists():  # what the run options ask the harness's executable; never a session
             test.executable("claude", f"echo '{version} (Claude Code)'")
         if not (test.bin / "codex").exists():  # Codex's: a checked release and a file login in the test's home
-            from ..harnesses.codex import run as codex_run
-            test.executable("codex", f"echo 'codex-cli {'.'.join(map(str, max(codex_run.VERSIONS)))}'")
+            from ..harnesses import PACKAGES
+            defaults = json.loads((PACKAGES / "codex" / "defaults.json").read_text(encoding="utf-8"))
+            test.executable("codex", f"echo 'codex-cli {defaults['checked_cli_version']}'")
             login = Path(os.environ.get("CODEX_HOME") or test.home / ".codex") / "auth.json"
             if not login.exists():  # only its kind is checked before a run; the fake never starts one
                 login.parent.mkdir(parents=True, exist_ok=True)
