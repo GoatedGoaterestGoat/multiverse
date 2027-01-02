@@ -1064,7 +1064,9 @@ The [official release](https://github.com/openai/codex/releases/tag/rust-v0.180.
 
 The isolated bridge checks passed shared startup and resume, idle recovery, steering, queued delivery and FIFO continuation. The connected spawn check confirmed that the relay sends plugin MCP settings with explicit overrides applied. Its argument list carries no duplicate MCP config for matching 0.177.4 or 0.180.0 clients and daemons. Plain fallback retains its complete MCP config.
 
-Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. Navigation and waiting-prompt gates remain at their earlier releases.
+Plain resume in 0.180.0 checks each `--add-dir` against the saved thread's local runtime workspace roots before sending input. The tested plain wake exited when an mv2 agent path failed that check. In the bridge, native `/resume` reached mv2's workspace check without a qualifying cwd. Eligible OpenAI workspace-write sessions also now default to `auto_review` for on-request approvals. mv2's navigation mapper currently requires the `user` reviewer. The navigation gate remains at its earlier releases.
+
+Paired waiting-prompt schemas retain the same wire types. The 0.180.0 native fixture checks command approval and cancellation, typed blocking answers and retained asynchronous answers. A sandbox retry retains the command item ID and requests a distinct approval callback. The relay refuses an answer to the settled callback.
 
 Paired startup captures confirm the existing ownership refusal, folder-access prompt and read-only retry. The 0.180.0 startup reader recognizes the bordered composer. A wrapped footer leaves readiness unconfirmed.
 

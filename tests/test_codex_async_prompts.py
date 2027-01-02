@@ -369,6 +369,9 @@ class AsyncQuestionTest(unittest.TestCase):
 
     def test_discovery_is_live_primary_only_and_unsupported_views_never_gain_input_authority(self):
         """Replayed history, another thread and review traffic cannot become answerable primary questions."""
+        self.connection.version = (0, 180, 0)
+        self.connection.root.settings['navigation_cli'] = (0, 180, 0)
+        self.session = replace(self.session, native_versions={'cli': '0.180.0', 'daemon': '0.180.0'})
         self.question_event(target='foreign')
         self.assertEqual(prompts.catalog(self.session).value['prompts'], [])
         self.relay.observe('incoming', {'id': 'history', 'result': {'thread': {

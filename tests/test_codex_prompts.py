@@ -811,6 +811,8 @@ class PromptRelayTest(unittest.TestCase):
                                       ('0.174.0', '0.174.0', True), ('0.174.0', '0.173.0', False),
                                       ('0.173.0', '0.174.0', False), ('0.174.1', '0.174.1', False),
                                       ('0.177.4', '0.177.4', True), ('0.177.4', '0.174.0', False),
+                                      ('0.180.0', '0.180.0', True), ('0.180.0', '0.177.4', False),
+                                      ('0.177.4', '0.180.0', False), ('0.180.1', '0.180.1', False),
                                       ('0.177.3', '0.177.3', False),
                                       ('0.173.1', '0.173.1', False), ('0.172.1', '0.172.1', False),
                                       ('0.171.1', '0.171.1', False)):
@@ -1024,6 +1026,9 @@ class PromptRelayTest(unittest.TestCase):
 
     def test_review_intervals_and_mid_turn_rejoins_never_authorize_child_prompts(self):
         """Inline review forwards child requests through the primary, so a matching thread ID alone is insufficient."""
+        self.connection.version = (0, 180, 0)
+        self.connection.root.settings['navigation_cli'] = (0, 180, 0)
+        self.session = replace(self.session, native_versions={'cli': '0.180.0', 'daemon': '0.180.0'})
         def marker(type, turn, item):
             for method in ('item/started', 'item/completed'):
                 self.relay.observe('incoming', {'method': method, 'params': {'threadId': self.native,
